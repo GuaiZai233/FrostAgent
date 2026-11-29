@@ -181,6 +181,26 @@ func TestRestoreRefusesFieldsItCannotPreserve(t *testing.T) {
 		t.Fatalf("known memory lost in round trip: %+v %v", decoded.Memories.PrivateEntries, err)
 	}
 
+	// A second JSON value after a memory record with a retired field must not
+	// slip past the trailing-content check when the retired field is removed.
+	retired := withMemory(map[string]any{"visibility": "public"})
+	if _, err := m.RestoreInstanceZIP("Synthetic retired field", retired); err != nil {
+		t.Fatal("retired visibility label rejected:", err)
+	}
+	trailing := appendToBackupMember(t, retired, "memory.json", `{"format_version":1}`)
+	before, _ := m.List()
+	_, verifyErr := m.VerifyBackup(context.Background(), trailing, "Synthetic trailing content")
+	_, restoreErr := m.RestoreInstanceZIP("Synthetic trailing content", trailing)
+	after, _ := m.List()
+	for label, err := range map[string]error{"verify": verifyErr, "restore": restoreErr} {
+		if err == nil || !strings.Contains(err.Error(), "memory.json contains trailing content") {
+			t.Fatalf("%s accepted trailing content after a retired field: %v", label, err)
+		}
+	}
+	if len(before) != len(after) {
+		t.Fatal("rejected trailing-content restore created an instance")
+	}
+
 	cases := map[string][]byte{
 		"memory record field": newerManifest(withMemory(map[string]any{"source_excerpt_language": "zh-CN"})),
 		"top-level member field": rewriteBackupMember(t, archive, "setting.json", func(settings map[string]any) {
@@ -208,4 +228,40 @@ func TestRestoreRefusesFieldsItCannotPreserve(t *testing.T) {
 			}
 		})
 	}
+}
+
+// appendToBackupMember returns archive with suffix appended to one member's raw bytes.
+func appendToBackupMember(t *testing.T, archive []byte, member, suffix string) []byte {
+	t.Helper()
+	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+	for _, f := range reader.File {
+		source, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := io.ReadAll(source)
+		source.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.Name == member {
+			content = append(content, suffix...)
+		}
+		target, err := writer.Create(f.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := target.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buffer.Bytes()
 }

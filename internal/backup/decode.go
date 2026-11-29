@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
@@ -193,6 +194,9 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 // member and field instead of reporting a lossy restore as success.
 func decodeMember(name string, data []byte, value any) error {
 	data, err := dropRetiredFields(name, data)
+	if errors.Is(err, errTrailingContent) {
+		return fmt.Errorf("%s contains trailing content", name)
+	}
 	if err != nil {
 		return fmt.Errorf("decode %s: %w", name, err)
 	}
@@ -209,6 +213,8 @@ func decodeMember(name string, data []byte, value any) error {
 	}
 	return nil
 }
+
+var errTrailingContent = errors.New("trailing content")
 
 // retiredFields lists keys that released versions exported and the current
 // model retired on purpose, so discarding them loses no supported data. Paths
@@ -233,6 +239,11 @@ func dropRetiredFields(name string, data []byte) ([]byte, error) {
 	var document any
 	if err := decoder.Decode(&document); err != nil {
 		return nil, err
+	}
+	// Rewriting keeps only the first value, so trailing content must be
+	// rejected here; the strict decode afterwards sees only the rewrite.
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, errTrailingContent
 	}
 	removed := false
 	for _, path := range paths {

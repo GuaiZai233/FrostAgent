@@ -27,6 +27,12 @@ func TestDecodeMemberAcceptsOnlyRetiredUnknownFields(t *testing.T) {
 			t.Fatalf("unknown field accepted or unnamed: %v", err)
 		}
 	}
+	for _, trailing := range []string{retired + `{"format_version":1}`, retired + ` []`, retired + ` "extra"`} {
+		err := decodeMember("memory.json", []byte(trailing), &Memories{})
+		if err == nil || !strings.Contains(err.Error(), "memory.json contains trailing content") {
+			t.Fatalf("trailing value after a retired field accepted: %v", err)
+		}
+	}
 	if err := decodeMember("setting.json", []byte(`{"format_version":1,"visibility":"x"}`), &Settings{}); err == nil {
 		t.Fatal("retired memory path applied to another member")
 	}
