@@ -8,7 +8,6 @@ import (
 	"io"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -134,7 +133,10 @@ func render(out, diagnostics io.Writer, format string, result Result) error {
 			fmt.Fprintf(diagnostics, "resource: %s\n", result.Resource)
 		}
 		if len(result.Verification) > 0 {
-			fmt.Fprintf(diagnostics, "verify: %s\n", shellJoin(result.Verification))
+			fmt.Fprintf(diagnostics, "verify (POSIX shell): %s\n", shellJoin(result.Verification))
+			if argv, err := json.Marshal(result.Verification); err == nil {
+				fmt.Fprintf(diagnostics, "verify argv: %s\n", argv)
+			}
 		}
 		for _, key := range slices.Sorted(maps.Keys(result.Correlation)) {
 			fmt.Fprintf(diagnostics, "correlation %s: %s\n", key, result.Correlation[key])
@@ -151,13 +153,19 @@ func render(out, diagnostics io.Writer, format string, result Result) error {
 	return renderTable(out, object)
 }
 
-// shellJoin quotes arguments a POSIX shell would split or expand, so a printed
-// verification command can be pasted as-is.
+// shellJoin renders args for a POSIX shell. Arguments with any character
+// outside a conservative safe set are single-quoted, which disables every
+// expansion; an embedded single quote becomes '\”.
 func shellJoin(args []string) string {
 	quoted := make([]string, len(args))
 	for n, arg := range args {
-		if arg == "" || strings.ContainsAny(arg, " \t\n'\"\\$`;&|<>()*?[]{}#~!") {
-			arg = strconv.Quote(arg)
+		safe := arg != ""
+		for _, char := range arg {
+			safe = safe && (char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' ||
+				strings.ContainsRune("-_./:=@%+,", char))
+		}
+		if !safe {
+			arg = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
 		}
 		quoted[n] = arg
 	}

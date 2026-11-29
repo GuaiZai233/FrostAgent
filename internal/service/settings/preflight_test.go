@@ -67,7 +67,7 @@ func TestListenerPreflightMatchesApply(t *testing.T) {
 	}
 	svc := NewScoped(nil, global, nil)
 	for _, dryRun := range []bool{true, false} {
-		for _, address := range []string{"invalid-listener", "127.0.0.1:not-a-port"} {
+		for _, address := range []string{"invalid-listener", "127.0.0.1:not-a-port", "[::1::2]:18080"} {
 			req := &v1.UpdateEnvVarsRequest{Scope: "global", DryRun: dryRun, Updates: []*v1.EnvVar{{Key: "LISTEN_ADDR", Value: address}}}
 			result, err := svc.UpdateEnvVars(context.Background(), connect.NewRequest(req))
 			if err != nil {

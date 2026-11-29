@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,12 +166,58 @@ func TestUnknownWriteTableOutputShowsRecoveryDetails(t *testing.T) {
 		combined := stdout + stderr
 		wants := []string{`"config"`, `"list"`, "synthetic-instance", "synthetic-operation"}
 		if output == "table" {
-			wants = []string{"verify: frostctl config list --instance synthetic-instance", "operationId: synthetic-operation"}
+			wants = []string{"verify (POSIX shell): frostctl config list --instance synthetic-instance", "operationId: synthetic-operation"}
 		}
 		for _, want := range wants {
 			if !strings.Contains(combined, want) {
 				t.Fatalf("%s output lacks %q:\nstdout=%s\nstderr=%s", output, want, stdout, stderr)
 			}
 		}
+	}
+}
+
+func TestTableVerificationCommandPreservesArguments(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		io.WriteString(w, `{"state":"unknown","operationId":"synthetic-operation"}`)
+	}))
+	defer server.Close()
+	session := "group:$ROOM it's"
+	code, _, stderr := runAgainst(t, server, "session", "summary", "clear", session, "--instance", "synthetic", "--confirm")
+	if code != 3 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr)
+	}
+	var command, argvLine string
+	for _, line := range strings.Split(stderr, "\n") {
+		if value, ok := strings.CutPrefix(line, "verify (POSIX shell): "); ok {
+			command = value
+		}
+		if value, ok := strings.CutPrefix(line, "verify argv: "); ok {
+			argvLine = value
+		}
+	}
+	if !strings.Contains(command, `'group:$ROOM it'\''s'`) {
+		t.Fatalf("session argument not single-quoted: %q", command)
+	}
+	var argv []string
+	if err := json.Unmarshal([]byte(argvLine), &argv); err != nil || !slices.Contains(argv, session) {
+		t.Fatalf("argv lost the literal session: %q %v", argvLine, err)
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		return
+	}
+	// Run the printed command through a real shell with ROOM set, printing
+	// each argument it receives instead of invoking frostctl.
+	script := `frostctl() { for a in "$@"; do printf '%s\n' "$a"; done; }; ` + command
+	cmd := exec.Command(sh, "-c", script)
+	cmd.Env = append(os.Environ(), "ROOM=other-room")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if !slices.Equal(got, argv[1:]) {
+		t.Fatalf("shell received %q, want %q", got, argv[1:])
 	}
 }

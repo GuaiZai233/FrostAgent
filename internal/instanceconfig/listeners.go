@@ -3,6 +3,8 @@ package instanceconfig
 import (
 	"fmt"
 	"net"
+	"net/netip"
+	"strings"
 )
 
 // Default listener addresses can be overridden at link time for container builds.
@@ -21,9 +23,12 @@ var (
 // so settings validation and listener application share one result.
 func ValidateListeners(listenAddr, wsListenAddr string) error {
 	for _, listener := range []struct{ name, address string }{{"management", listenAddr}, {"adapter", wsListenAddr}} {
-		_, port, err := net.SplitHostPort(listener.address)
+		host, port, err := net.SplitHostPort(listener.address)
 		if err != nil {
 			return fmt.Errorf("invalid %s listener %q: %w", listener.name, listener.address, err)
+		}
+		if !validListenerHost(host) {
+			return fmt.Errorf("invalid %s listener %q: host must be empty, an IP address, or a hostname", listener.name, listener.address)
 		}
 		if _, err := net.LookupPort("tcp", port); err != nil {
 			return fmt.Errorf("invalid %s port: %w", listener.name, err)
@@ -33,6 +38,34 @@ func ValidateListeners(listenAddr, wsListenAddr string) error {
 		return ValidateContainerListeners(listenAddr, wsListenAddr)
 	}
 	return nil
+}
+
+// validListenerHost accepts the host forms net.Listen can bind without
+// resolving anything here: empty (all interfaces), an IP address with an
+// optional zone, or an RFC 1123 hostname.
+func validListenerHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	// A dotted all-numeric name is a malformed IPv4 address, not a hostname.
+	if len(host) > 253 || strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, char := range label {
+			if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ValidateContainerListeners keeps management separate from adapter ingress.
