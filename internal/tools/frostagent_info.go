@@ -53,6 +53,10 @@ type FrostAgentInfoSource struct {
 	DialogueModel func(ctx context.Context) (string, error)
 	// Features reports availability keyed by the Feature* constants.
 	Features func() map[string]bool
+	// HideIdentity reports whether the current run must not learn the bot's name
+	// or aliases, as in a temporary conversation that ignores the persona. A nil
+	// function never hides them.
+	HideIdentity func(ctx context.Context) bool
 	// Now is optional and exists so tests can fix the clock.
 	Now func() time.Time
 }
@@ -83,7 +87,11 @@ func FrostAgentInfoTool(source FrostAgentInfoSource) Tool {
 			}
 			switch section {
 			case frostInfoSectionOverview:
-				return marshalFrostInfo(frostInfoOverview(source))
+				overview := frostInfoOverview(source)
+				if source.HideIdentity != nil && source.HideIdentity(ctx) {
+					return marshalFrostInfo(overview.withoutIdentity())
+				}
+				return marshalFrostInfo(overview)
 			case frostInfoSectionModel:
 				return marshalFrostInfo(frostInfoModel(ctx, source))
 			default:
@@ -120,6 +128,18 @@ type frostInfoOverviewResult struct {
 	Uptime        string   `json:"uptime"`
 	UptimeSeconds int64    `json:"uptime_seconds"`
 	Platforms     []string `json:"platforms"`
+}
+
+// frostInfoAnonymousOverview is the overview without the bot's name and aliases.
+type frostInfoAnonymousOverview struct {
+	Version       string   `json:"version"`
+	Uptime        string   `json:"uptime"`
+	UptimeSeconds int64    `json:"uptime_seconds"`
+	Platforms     []string `json:"platforms"`
+}
+
+func (r frostInfoOverviewResult) withoutIdentity() frostInfoAnonymousOverview {
+	return frostInfoAnonymousOverview{Version: r.Version, Uptime: r.Uptime, UptimeSeconds: r.UptimeSeconds, Platforms: r.Platforms}
 }
 
 func frostInfoOverview(source FrostAgentInfoSource) frostInfoOverviewResult {

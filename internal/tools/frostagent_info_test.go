@@ -179,3 +179,35 @@ func TestFrostAgentInfoReadsLiveValuesOnEachCall(t *testing.T) {
 		t.Fatalf("values were cached: %s / %s", first, second)
 	}
 }
+
+func TestFrostAgentInfoOverviewHidesIdentityWhenRequested(t *testing.T) {
+	hide := false
+	source := fixedFrostInfoSource()
+	source.HideIdentity = func(context.Context) bool { return hide }
+	tool := FrostAgentInfoTool(source)
+
+	hide = true
+	out, err := tool.Execute(`{"section":"overview"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leaked := range []string{"bot_name", "aliases", "霜降", "小狐狸", "fx"} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("overview leaked %q: %s", leaked, out)
+		}
+	}
+	for _, want := range []string{`"version":"1.2.3"`, `"uptime_seconds"`, `"platforms":["onebot"]`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("overview missing %s: %s", want, out)
+		}
+	}
+
+	hide = false
+	out, err = tool.Execute(`{"section":"overview"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `"bot_name":"霜降"`) || !strings.Contains(out, `"aliases"`) {
+		t.Fatalf("overview lost identity when not hidden: %s", out)
+	}
+}

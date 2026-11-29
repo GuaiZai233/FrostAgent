@@ -17,7 +17,7 @@
 | 选项 | 含义 |
 | --- | --- |
 | （无） | 带着人设、记忆和当前会话历史回答，但回答不会写回。 |
-| `-np`（personality） | 忽略一切人格提示词：`SYSTEM_PROMPT`、人设与示例对话、记忆目录索引。后端运行协议仍然保留。 |
+| `-np`（personality） | 忽略一切人格提示词：`SYSTEM_PROMPT`、人设与示例对话、记忆目录索引。`get_frostagent_info` 的 `overview` 不再返回 `bot_name` 和 `aliases`。后端运行协议仍然保留。 |
 | `-nm`（memory） | 忽略一切记忆与历史：召回的记忆、记忆目录索引、成员画像、当前会话历史、群聊摘要和最近群消息；同时不提供 `search_chat_history`、`read_tool_history`，也没有“近期工具记录”。 |
 
 无论选项如何，临时对话都不提供 `memory` 工具（它能写入），也不会记录记忆召回次数。
