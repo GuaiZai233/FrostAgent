@@ -121,7 +121,6 @@ type wsConnection struct {
 	inboundFileMu       sync.Mutex
 	inboundFiles        []*inboundFile
 	fileHTTPClient      *http.Client
-	peerMentionSpace    atomic.Bool // Peer appends its own space after @ elements.
 }
 
 func newWSConnection(conn *websocket.Conn, scopes ...*runtimescope.Scope) *wsConnection {
@@ -1794,7 +1793,6 @@ func sendDirectReplyFor(origin *model.TempChatOrigin, action, type1, id, echo st
 		TempChat: origin,
 	}
 
-	botAction = conn.adaptMentionSpacing(botAction)
 	if origin != nil {
 		// Temporary replies must stay findable by /msgid and by quote guidance, so
 		// the ACK carrying the message ID is awaited. Callers may be the read loop
