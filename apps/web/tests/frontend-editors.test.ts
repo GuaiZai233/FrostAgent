@@ -223,8 +223,8 @@ try {
   const groupVision = groupDialog.querySelector(`[data-workload="${ModelWorkload.VISION}"]`)!;
   assert.equal(groupVision.nextElementSibling?.textContent, visionHint);
   assert.ok(groupVision.nextElementSibling?.classList.contains('text-muted'));
-  const groupMedia = groupDialog.querySelector(`[data-workload="${ModelWorkload.MEDIA}"]`)!;
-  assert.equal(groupMedia.nextElementSibling?.textContent, mediaHint);
+  // Media is global-only: group overrides are never persisted.
+  assert.equal(groupDialog.querySelector(`[data-workload="${ModelWorkload.MEDIA}"]`), null);
   click(groupDialog, '.dialog-close-btn');
   stopHintRouter();
   hintRoot.remove();

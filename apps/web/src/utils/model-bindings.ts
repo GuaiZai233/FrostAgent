@@ -19,6 +19,10 @@ export const workloads = [
   { value: ModelWorkload.EMBEDDING, label: 'Embedding' },
 ] as const;
 
+// Group overrides cannot carry the media workload: it is configured globally
+// only, because group-level media bindings are never persisted.
+export const groupWorkloads = workloads.filter((workload) => workload.value !== ModelWorkload.MEDIA);
+
 export function bindingFor(bindings: ModelBinding[], workload: ModelWorkload): ModelBinding | undefined {
   return bindings.find((binding) => binding.workload === workload);
 }

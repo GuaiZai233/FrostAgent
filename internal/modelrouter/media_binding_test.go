@@ -3,6 +3,7 @@ package modelrouter
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -130,5 +131,34 @@ func TestGroupMediaOverrideIsNotStored(t *testing.T) {
 	}
 	if media != 0 || dialogue != 1 {
 		t.Fatalf("stored media rows=%d group dialogue rows=%d", media, dialogue)
+	}
+}
+
+// An explicit group media binding would be silently stripped by the clone in
+// the save/publish path, so the API boundary must reject it instead.
+func TestGroupMediaOverrideIsRejected(t *testing.T) {
+	db := catalogTestDB(t, storage.SQLite)
+	seedCatalog(t, db, "https://synthetic.invalid/v1")
+	for name, routes := range map[string]*Manager{
+		"sql":  NewSQL(db, "instance-a"),
+		"file": New(filepath.Join(t.TempDir(), "router.json")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, binding := range []Binding{{Mode: BindingDisabled}, {Mode: BindingModel, ModelID: "model-a"}} {
+				config := cloneConfiguration(routes.Active())
+				config.GroupOverrides = []GroupOverride{{Platform: "onebot", GroupID: "g1", Bindings: map[Workload]Binding{WorkloadMedia: binding}}}
+				if err := routes.SaveDraft(config); err == nil || !strings.Contains(err.Error(), "globally") {
+					t.Fatalf("SaveDraft(%+v) = %v", binding, err)
+				}
+				if _, err := routes.PublishExpectedRoutes(config); err == nil || !strings.Contains(err.Error(), "globally") {
+					t.Fatalf("PublishExpectedRoutes(%+v) = %v", binding, err)
+				}
+			}
+			config := cloneConfiguration(routes.Active())
+			config.GroupOverrides = []GroupOverride{{Platform: "onebot", GroupID: "g1", Bindings: map[Workload]Binding{WorkloadMedia: {Mode: BindingInherit}}}}
+			if err := rejectGroupMediaOverrides(config); err != nil {
+				t.Fatalf("inherit must stay accepted: %v", err)
+			}
+		})
 	}
 }
