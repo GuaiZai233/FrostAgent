@@ -1,7 +1,7 @@
 import { create } from '@bufbuild/protobuf';
 import { GroupModelOverrideSchema, ModelWorkload } from '@frostagent/proto';
 import type { createInstanceAPI } from '../api/client';
-import { bindingFor, bindingOptions, setBinding, workloads } from '../utils/model-bindings';
+import { bindingFor, bindingOptions, groupWorkloads, setBinding } from '../utils/model-bindings';
 import { openDialog } from './dialog';
 import { toast } from './toast';
 
@@ -61,7 +61,7 @@ export function openGroupModelConfig(
           const group = index >= 0
             ? structuredClone(configuration.groupOverrides[index])
             : create(GroupModelOverrideSchema, { platform: platform || 'onebot', groupId });
-          body.innerHTML = workloads.map((workload) => `
+          body.innerHTML = groupWorkloads.map((workload) => `
             <div class="form-group">
               <label class="form-label" for="group-model-${workload.value}">${workload.label}</label>
               <select class="select group-model-binding" id="group-model-${workload.value}" data-workload="${workload.value}">${bindingOptions(configuration, bindingFor(group.bindings, workload.value), true, '继承实例默认', workload.value !== ModelWorkload.REFLECTION && workload.value !== ModelWorkload.EMBEDDING, workload.value !== ModelWorkload.DIALOGUE && workload.value !== ModelWorkload.EMBEDDING)}</select>

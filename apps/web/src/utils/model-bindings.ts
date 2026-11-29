@@ -12,11 +12,16 @@ export const workloads = [
   { value: ModelWorkload.DIALOGUE, label: '主对话' },
   { value: ModelWorkload.SUBAGENT, label: '子 Agent' },
   { value: ModelWorkload.VISION, label: '多模态（图片）' },
+  { value: ModelWorkload.MEDIA, label: '多模态（全链路）' },
   { value: ModelWorkload.REFLECTION, label: '反思' },
   { value: ModelWorkload.MEMORY_EXTRACT, label: '记忆提取' },
   { value: ModelWorkload.GROUP_COMPACT, label: '上下文压缩' },
   { value: ModelWorkload.EMBEDDING, label: 'Embedding' },
 ] as const;
+
+// Group overrides cannot carry the media workload: it is configured globally
+// only, because group-level media bindings are never persisted.
+export const groupWorkloads = workloads.filter((workload) => workload.value !== ModelWorkload.MEDIA);
 
 export function bindingFor(bindings: ModelBinding[], workload: ModelWorkload): ModelBinding | undefined {
   return bindings.find((binding) => binding.workload === workload);

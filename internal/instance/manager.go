@@ -211,6 +211,16 @@ func newManager(root string, global *instanceconfig.Store, db *storage.DB, build
 	m.general = mux
 	sandboxCfg := sandbox.LoadConfig(global.Get)
 	m.sandbox = sandbox.NewConfigManager(sandboxCfg)
+	m.sandbox.SetNetworkPolicyApplier(func(ctx context.Context, cfg sandbox.Config, allow bool) error {
+		return codeinterpreter.New(cfg).SetPublicNetwork(ctx, allow)
+	})
+	// Workers that outlive a FrostAgent restart are only known to the gateway, so
+	// the persisted switch is pushed once at startup.
+	syncCtx, cancelSync := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := m.sandbox.SyncNetworkPolicy(syncCtx); err != nil {
+		logs.General.Warn(logs.SYSTEM, fmt.Sprintf("沙箱联网策略同步失败，将在下次设置变更时重试: %v", err))
+	}
+	cancelSync()
 	settingsPath, settingsHandler := pbconnect.NewSettingsServiceHandler(settingssvc.NewScoped(nil, global, m.sandbox), connect.WithInterceptors(m.globalSettingsInterceptor()))
 	mux.Handle(settingsPath, m.globalSettingsHandler(settingsHandler))
 	mux.HandleFunc("/api/diagnostics", m.serveDiagnostics)
@@ -271,7 +281,7 @@ func newManager(root string, global *instanceconfig.Store, db *storage.DB, build
 }
 func (m *Manager) dir(id string) string { return filepath.Join(m.root, "instance_"+id) }
 
-var mcpBuiltinNames = []string{"send_message", "send_rich_image", "stay_silent", "use_subagent", "memory", "send_sticker", "steal_sticker", "inspect_message_image", "execute_command", "load_skill", "read_skill_resource", "run_skill"}
+var mcpBuiltinNames = []string{"send_message", "send_rich_image", "stay_silent", "use_subagent", "memory", "send_sticker", "steal_sticker", "inspect_message_image", "execute_command", "import_received_file", "load_skill", "read_skill_resource", "run_skill"}
 
 func (m *Manager) ensureInstanceMCP(i *managed) {
 	i.mu.Lock()

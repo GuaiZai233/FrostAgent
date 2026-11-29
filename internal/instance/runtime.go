@@ -111,6 +111,7 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	routerManager.SetUsageStore(tokenUsage)
 	foregroundProvider := routerManager.Provider(modelrouter.WorkloadDialogue, false, 120*time.Second)
 	visionProvider := routerManager.Provider(modelrouter.WorkloadVision, false, 120*time.Second)
+	mediaProvider := routerManager.Provider(modelrouter.WorkloadMedia, false, 180*time.Second)
 	subagentProvider := routerManager.Provider(modelrouter.WorkloadSubagent, false, 120*time.Second)
 	memoryProvider := routerManager.Provider(modelrouter.WorkloadMemoryExtract, false, 120*time.Second)
 	memoryConfig := memory.DefaultConfig()
@@ -226,14 +227,20 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	if sandboxManager != nil {
 		dynamicSandbox = sandbox.NewDynamicBackend(func() sandbox.Config {
 			cfg := sandboxManager.Get()
+			cfg.PolicyOwner = cfg.Owner()
 			cfg.SessionNamespace = strings.TrimRight(cfg.SessionNamespace, "/") + "/" + instanceID
 			return cfg
 		}, func(cfg sandbox.Config) sandbox.Backend {
-			return codeinterpreter.New(cfg, codeinterpreter.WithLogger(logger))
+			return codeinterpreter.New(cfg, codeinterpreter.WithLogger(logger),
+				codeinterpreter.WithNetworkPolicy(func() bool { return sandboxManager.Get().AllowNetwork }))
 		})
 		commandTool := tools.ExecuteCommandTool(dynamicSandbox)
 		registry[commandTool.Name()] = commandTool
 	}
+	// Always registered: the adapter reports a disabled or unhealthy sandbox
+	// for each import instead of the model seeing an unknown tool.
+	importFileTool := tools.ImportReceivedFileTool()
+	registry[importFileTool.Name()] = importFileTool
 
 	// Initialize ActionsCat client & tools
 	actionsCatClient := actionscat.New(scope.Getenv)
@@ -291,6 +298,7 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		ToolRegistry:   executorMap,
 		Provider:       foregroundProvider,
 		VisionProvider: visionProvider,
+		MediaProvider:  mediaProvider,
 		TokenUsage:     tokenUsage,
 		StorageUsage:   storageusage.New(db, instanceID, filepath.Join(dir, "sticker"), filepath.Join(dir, "logs"), filepath.Join(dir, "session-checkpoints")),
 		ModelRouter:    routerManager,

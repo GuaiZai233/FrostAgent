@@ -262,6 +262,9 @@ func (m *Manager) SaveDraft(cfg Configuration) error {
 }
 
 func (m *Manager) SaveDraftForOwner(cfg Configuration, owner string) error {
+	if err := rejectGroupMediaOverrides(cfg); err != nil {
+		return err
+	}
 	if m.db != nil {
 		return m.saveSQLDraft(cfg, owner)
 	}
@@ -421,6 +424,9 @@ func (m *Manager) PublishForOwner(owner string) (Configuration, error) {
 // PublishExpectedRoutes publishes only if the draft still matches the routes
 // saved by this caller. The comparison and write share the publication lock.
 func (m *Manager) PublishExpectedRoutes(expected Configuration) (Configuration, error) {
+	if err := rejectGroupMediaOverrides(expected); err != nil {
+		return Configuration{}, err
+	}
 	return m.publishForOwner("", &expected)
 }
 
@@ -847,6 +853,20 @@ func validateBinding(binding Binding, models map[string]Model, endpoints map[str
 	default:
 		return fmt.Errorf("unknown binding mode %q", binding.Mode)
 	}
+}
+
+// rejectGroupMediaOverrides refuses explicit group-level media bindings at the
+// API boundary. They are never persisted (older binaries reject the unknown
+// workload in every override), so accepting one would report success for a
+// setting that silently never takes effect. It must run before any JSON clone,
+// which strips these bindings.
+func rejectGroupMediaOverrides(cfg Configuration) error {
+	for _, group := range cfg.GroupOverrides {
+		if binding, ok := group.Bindings[WorkloadMedia]; ok && binding.Mode != "" && binding.Mode != BindingInherit {
+			return fmt.Errorf("group %s/%s: the media workload can only be configured globally", group.Platform, group.GroupID)
+		}
+	}
+	return nil
 }
 
 func knownWorkload(workload Workload) bool {
