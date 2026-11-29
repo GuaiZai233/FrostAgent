@@ -19,7 +19,7 @@ import { toast } from '../components/toast';
 import { randomUUID } from '../utils/random-id';
 import { escapeHtml } from '../utils/formatters';
 import { shouldApplyInferredCapabilities } from './model-capability-policy';
-import { bindingFor, bindingOptions, setBinding, workloads } from '../utils/model-bindings';
+import { bindingFor, bindingOptions, groupWorkloads, setBinding, workloads } from '../utils/model-bindings';
 
 const apiKeyStorageUnspecified = ModelAPIKeyStorage.MODEL_API_KEY_STORAGE_UNSPECIFIED;
 const apiKeyStorageManual = ModelAPIKeyStorage.MODEL_API_KEY_STORAGE_MANUAL;
@@ -361,23 +361,30 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
           </div>`;
         }).join('')}
       </div>
-      ${dialogueModelHasVision()
+      ${dialogueModelHasCapability('vision')
         ? '<div class="card p-3 mt-3 text-xs text-muted flex gap-2" role="note"><span aria-hidden="true">ⓘ</span><span>主对话模型已勾选识图能力，当多模态模型 Disable 时，图片内容会直接输入主对话模型。</span></div>'
+        : ''}
+      ${dialogueModelHasCapability('audio') || dialogueModelHasCapability('video')
+        ? '<div class="card p-3 mt-3 text-xs text-muted flex gap-2" role="note"><span aria-hidden="true">ⓘ</span><span>主对话模型已勾选音频/视频能力，当多模态（全链路）模型 Disable 时，语音、音频和视频内容会直接输入主对话模型。</span></div>'
         : ''}`;
   }
 
   function workloadHint(workload: ModelWorkload): string {
-    return workload === ModelWorkload.VISION
-      ? '<p class="text-xs text-muted mt-2">仅用于图片内容转述，如果配置，将默认使用该模型处理图片后，再传入主模型。</p>'
-      : '';
+    if (workload === ModelWorkload.VISION) {
+      return '<p class="text-xs text-muted mt-2">仅用于图片内容转述，如果配置，将默认使用该模型处理图片后，再传入主模型。</p>';
+    }
+    if (workload === ModelWorkload.MEDIA) {
+      return '<p class="text-xs text-muted mt-2">仅用于转述音频、视频等多模态内容，如果配置，将默认使用该模型处理内容后，再传入主模型。</p>';
+    }
+    return '';
   }
 
-  function dialogueModelHasVision(): boolean {
+  function dialogueModelHasCapability(capability: string): boolean {
     const binding = bindingFor(draft.globalBindings, ModelWorkload.DIALOGUE);
     if (binding?.mode !== ModelBindingMode.MODEL) return false;
     // Match the backend's Target.HasCapability: trim and lowercase before comparing.
     return draft.models.some((model) => model.id === binding.modelId
-      && model.capabilities.some((capability) => capability.trim().toLowerCase() === 'vision'));
+      && model.capabilities.some((value) => value.trim().toLowerCase() === capability));
   }
 
   function renderGroups(): string {
@@ -641,7 +648,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         <div class="form-group"><label class="form-label">Endpoint 模型名称</label><div class="flex gap-2"><input class="input font-mono" id="model-upstream" value="${escapeHtml(model.upstreamModel)}" style="min-width:0;flex:1"><button type="button" class="btn btn-outline btn-icon-sm" id="upstream-model-picker" style="display:none" title="选择获取到的模型" aria-label="选择获取到的模型" aria-haspopup="listbox" aria-expanded="false">${icon('chevron_down', 'w-3.5 h-3.5')}</button><div class="router-model-options" id="upstream-model-options" popover="auto" role="listbox" aria-label="获取到的模型"></div><button type="button" class="btn btn-outline btn-sm" id="fetch-models">获取名称</button></div></div>
         <div class="form-group"><label class="form-label">显示名称（留空自动生成）</label><input class="input" id="model-name" value="${escapeHtml(model.displayName)}"></div>
         <div class="form-group"><label class="form-label" for="model-max-input">最大输入 Tokens（可选）</label><input class="input" id="model-max-input" type="number" min="0" step="1" value="${model.maxInputTokens || ''}" placeholder="未配置时，超限输入将跳过处理"></div>
-        <div class="form-group"><label class="form-label">能力标签（纯元数据）</label><div class="flex gap-4 flex-wrap">${['text', 'tools', 'vision', 'embedding'].map((capability) => `<label class="flex items-center gap-2 text-sm"><input type="checkbox" class="checkbox model-cap" value="${capability}" ${model.capabilities.includes(capability) ? 'checked' : ''} ${model.upstreamModel.trim() ? 'disabled' : ''}>${capability}</label>`).join('')}</div><p class="form-hint text-muted" id="model-capability-status" style="display:${model.upstreamModel.trim() ? 'block' : 'none'}">正在获取元数据...</p></div>
+        <div class="form-group"><label class="form-label">能力标签（纯元数据）</label><div class="flex gap-4 flex-wrap">${['text', 'tools', 'vision', 'audio', 'video', 'embedding'].map((capability) => `<label class="flex items-center gap-2 text-sm"><input type="checkbox" class="checkbox model-cap" value="${capability}" ${model.capabilities.includes(capability) ? 'checked' : ''} ${model.upstreamModel.trim() ? 'disabled' : ''}>${capability}</label>`).join('')}</div><p class="form-hint text-muted" id="model-capability-status" style="display:${model.upstreamModel.trim() ? 'block' : 'none'}">正在获取元数据...</p></div>
         <p class="form-hint" id="model-capability-hint" style="display:none">根据 models.dev 的列表自动获取并勾选了元数据，可能存在偏差，请以实际表现为准。</p>
         <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="checkbox" id="model-enabled" ${model.enabled ? 'checked' : ''}>启用 Model</label>`,
       footerHtml: `<button class="btn btn-outline btn-sm dialog-close-btn">取消</button><button class="btn btn-primary btn-sm" id="model-confirm">保存</button>`,
@@ -874,7 +881,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
       maxWidth: '38rem',
       bodyHtml: `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:.75rem"><div class="form-group"><label class="form-label">平台</label><input class="input" id="group-platform" value="${escapeHtml(group.platform)}"></div><div class="form-group"><label class="form-label">群 ID</label><input class="input font-mono" id="group-id" value="${escapeHtml(group.groupId)}"></div></div>
-        ${workloads.map((workload) => `<div class="card router-group-card p-3"><div class="flex items-center justify-between gap-2 mb-2"><strong class="text-sm">${workload.label}</strong></div><select class="select group-binding" data-workload="${workload.value}">${bindingOptions(draft, bindingFor(group.bindings, workload.value), true, '继承实例默认', workload.value !== ModelWorkload.REFLECTION && workload.value !== ModelWorkload.EMBEDDING, workload.value !== ModelWorkload.DIALOGUE && workload.value !== ModelWorkload.EMBEDDING)}</select>${workloadHint(workload.value)}</div>`).join('')}`,
+        ${groupWorkloads.map((workload) => `<div class="card router-group-card p-3"><div class="flex items-center justify-between gap-2 mb-2"><strong class="text-sm">${workload.label}</strong></div><select class="select group-binding" data-workload="${workload.value}">${bindingOptions(draft, bindingFor(group.bindings, workload.value), true, '继承实例默认', workload.value !== ModelWorkload.REFLECTION && workload.value !== ModelWorkload.EMBEDDING, workload.value !== ModelWorkload.DIALOGUE && workload.value !== ModelWorkload.EMBEDDING)}</select>${workloadHint(workload.value)}</div>`).join('')}`,
       footerHtml: `<button class="btn btn-outline btn-sm dialog-close-btn">取消</button><button class="btn btn-primary btn-sm" id="group-confirm">保存</button>`,
       onMount: (dialog, close) => {
         dialog.querySelector('#group-confirm')?.addEventListener('click', () => {
