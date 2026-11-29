@@ -72,6 +72,14 @@ def main():
             identifier = json.loads(result.read_text())
             run(v16, "verify-restored", second, instance=identifier)
             if current:
+                # Strict archive decoding must still accept every released
+                # export: restore both pinned ZIPs with the current binary.
+                for label, old_archive in [(origin, archive), (origin + "-v16", second_archive)]:
+                    legacy_target = base / (label + "-current-legacy")
+                    run(current, "init", legacy_target)
+                    run(current, "restore", legacy_target, archive=old_archive, result=result)
+                    legacy_id = json.loads(result.read_text())
+                    run(current, "verify-restored", legacy_target, instance=legacy_id)
                 # Preserve the full historical test above, then migrate its
                 # actual v16 database using the current release binary.
                 run(current, "verify-restored", second, instance=identifier)

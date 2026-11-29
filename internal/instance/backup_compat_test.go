@@ -8,7 +8,10 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/backup"
+	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
@@ -133,5 +136,76 @@ func TestRestoreCompatibilityUsesMinimumVersion(t *testing.T) {
 	}
 	if _, err := m.RestoreInstanceZIP("Synthetic future", requiresNewer); err == nil {
 		t.Fatal("restore accepted a backup that needs newer database capabilities")
+	}
+}
+
+func TestRestoreRefusesFieldsItCannotPreserve(t *testing.T) {
+	m, archive := newBackupTestManager(t)
+	now := time.Now().UTC()
+	entry, err := json.Marshal(memory.MemoryEntry{ID: "synthetic-memory", Owner: "synthetic-user",
+		Content: "synthetic fact", Source: memory.Source("manual"), CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withMemory := func(extra map[string]any) []byte {
+		return rewriteBackupMember(t, archive, "memory.json", func(memories map[string]any) {
+			var record map[string]any
+			if err := json.Unmarshal(entry, &record); err != nil {
+				t.Fatal(err)
+			}
+			for key, value := range extra {
+				record[key] = value
+			}
+			memories["private_entries"] = []any{record}
+		})
+	}
+	newerManifest := func(zip []byte) []byte {
+		return rewriteBackupMember(t, zip, "manifest.json", func(manifest map[string]any) {
+			manifest["database_schema_version"] = storage.SupportedSchemaVersion + 1
+			manifest["database_minimum_compatible_version"] = storage.SupportedSchemaVersion
+		})
+	}
+
+	// Known content from a newer source still restores and re-exports intact.
+	known := newerManifest(withMemory(nil))
+	restored, err := m.RestoreInstanceZIP("Synthetic known fields", known)
+	if err != nil {
+		t.Fatal("known-only memory backup rejected:", err)
+	}
+	exported, err := m.InstanceZIP(restored.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := backup.DecodeInstanceZIP(exported)
+	if err != nil || len(decoded.Memories.PrivateEntries) != 1 || decoded.Memories.PrivateEntries[0].Content != "synthetic fact" {
+		t.Fatalf("known memory lost in round trip: %+v %v", decoded.Memories.PrivateEntries, err)
+	}
+
+	cases := map[string][]byte{
+		"memory record field": newerManifest(withMemory(map[string]any{"source_excerpt_language": "zh-CN"})),
+		"top-level member field": rewriteBackupMember(t, archive, "setting.json", func(settings map[string]any) {
+			settings["synthetic_future_module"] = map[string]any{"enabled": true}
+		}),
+	}
+	for name, broken := range cases {
+		t.Run(name, func(t *testing.T) {
+			field := `"source_excerpt_language"`
+			member := "memory.json"
+			if name == "top-level member field" {
+				field, member = `"synthetic_future_module"`, "setting.json"
+			}
+			before, _ := m.List()
+			_, verifyErr := m.VerifyBackup(context.Background(), broken, "Synthetic lossy restore")
+			_, restoreErr := m.RestoreInstanceZIP("Synthetic lossy restore", broken)
+			after, _ := m.List()
+			for label, err := range map[string]error{"verify": verifyErr, "restore": restoreErr} {
+				if err == nil || !strings.Contains(err.Error(), member) || !strings.Contains(err.Error(), field) {
+					t.Fatalf("%s must name %s and %s, got %v", label, member, field, err)
+				}
+			}
+			if len(before) != len(after) {
+				t.Fatal("rejected restore created an instance")
+			}
+		})
 	}
 }
