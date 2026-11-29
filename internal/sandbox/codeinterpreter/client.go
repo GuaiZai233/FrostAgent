@@ -301,6 +301,9 @@ func (c *Client) ensureSession(ctx context.Context, userUUID string) error {
 	for attempt := 0; attempt < maxPolicyAttempts; attempt++ {
 		mode := c.currentNetworkMode()
 		if mode == networkModePublic {
+			if c.owner == sandbox.DefaultSessionNamespace {
+				return sandbox.ErrSharedOwner
+			}
 			if err := c.requirePublicNetworkAllowed(ctx); err != nil {
 				return err
 			}

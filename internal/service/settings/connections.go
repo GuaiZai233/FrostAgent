@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
+	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 )
 
 // Validate the final adapter configuration before any setting is committed.
@@ -36,6 +37,33 @@ func (s *Service) validateConnectionChanges(changes map[string]*string) error {
 		if _, err := wsclient.Load(get, adapter); err != nil {
 			return fmt.Errorf("%s 连接配置无效: %w", adapter, err)
 		}
+	}
+	return s.validateSandboxNetworkChange(changes)
+}
+
+// validateSandboxNetworkChange rejects enabling sandbox networking while the
+// effective session namespace is the default shared by all installations.
+func (s *Service) validateSandboxNetworkChange(changes map[string]*string) error {
+	get := func(key string) string {
+		if value, changed := changes[key]; changed {
+			if value == nil {
+				return ""
+			}
+			return *value
+		}
+		if store := s.store(key); store != nil {
+			return store.Get(key)
+		}
+		return os.Getenv(key)
+	}
+	_, a := changes["SANDBOX_ALLOW_NETWORK"]
+	_, n := changes["SANDBOX_SESSION_NAMESPACE"]
+	if !a && !n {
+		return nil
+	}
+	cfg := sandbox.LoadConfig(get)
+	if cfg.AllowNetwork && cfg.SharedOwner() {
+		return sandbox.ErrSharedOwner
 	}
 	return nil
 }

@@ -34,6 +34,15 @@ type Config struct {
 	ClientTimeout time.Duration
 }
 
+// ErrSharedOwner is returned when network access is requested under the default
+// namespace. The owner scopes the gateway's allow and revoke decisions, and the
+// default is the same for every installation, so two installations sharing a
+// gateway would grant and destroy each other's public workers.
+var ErrSharedOwner = fmt.Errorf("SANDBOX_ALLOW_NETWORK requires a SANDBOX_SESSION_NAMESPACE unique to this deployment; the default %q is shared by every installation", DefaultSessionNamespace)
+
+// SharedOwner reports whether the policy owner is the default namespace.
+func (c Config) SharedOwner() bool { return c.Owner() == DefaultSessionNamespace }
+
 // Owner returns the ownership domain used for the gateway network policy.
 func (c Config) Owner() string {
 	if c.PolicyOwner != "" {
@@ -106,6 +115,9 @@ func (c Config) Validate() error {
 
 	if c.SessionNamespace == "" {
 		return errors.New("SANDBOX_SESSION_NAMESPACE cannot be empty when SANDBOX_ENABLED is true")
+	}
+	if c.AllowNetwork && c.SharedOwner() {
+		return ErrSharedOwner
 	}
 
 	return nil

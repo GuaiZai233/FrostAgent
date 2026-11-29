@@ -3,6 +3,7 @@ package codeinterpreter_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -481,5 +482,20 @@ func TestStaleReplicaCannotRestoreAccessAfterRevokeAndRestart(t *testing.T) {
 	}
 	if got := gw.mode(stale.SessionIDToUUID("s2")); got == "public" {
 		t.Fatal("a public worker exists after revocation")
+	}
+}
+
+func TestPublicCommandsRefusedUnderTheSharedDefaultOwner(t *testing.T) {
+	gw := newStatefulGateway()
+	srv := httptest.NewServer(gw.handler(t))
+	defer srv.Close()
+	client := codeinterpreter.New(sandbox.Config{BaseURL: srv.URL, AuthToken: "tok", AllowNetwork: true, SessionNamespace: sandbox.DefaultSessionNamespace},
+		codeinterpreter.WithHTTPClient(srv.Client()))
+	_, err := client.Exec(context.Background(), sandbox.ExecRequest{SessionID: "s1", Command: "true", Timeout: time.Second})
+	if !errors.Is(err, sandbox.ErrSharedOwner) {
+		t.Fatalf("want ErrSharedOwner, got %v", err)
+	}
+	if len(gw.requests) != 0 {
+		t.Fatalf("nothing may reach the gateway: %v", gw.requests)
 	}
 }

@@ -518,3 +518,25 @@ func TestSyncNetworkPolicyRevokesPreviousOwnerWhenNamespaceChanges(t *testing.T)
 		t.Fatalf("namespace change must revoke the previous owner: %v", owners)
 	}
 }
+
+// Two independent installations that kept the default namespace share one owner on
+// a shared gateway, so neither may ever be told to allow networking.
+func TestSyncNetworkPolicyNeverAllowsTheSharedDefaultOwner(t *testing.T) {
+	ctx := context.Background()
+	for range 2 {
+		m := NewConfigManager(Config{BaseURL: "http://shared-gw", AuthToken: "t", SessionNamespace: DefaultSessionNamespace, AllowNetwork: true})
+		var calls []policyCall
+		m.SetNetworkPolicyApplier(func(_ context.Context, cfg Config, allow bool) error {
+			calls = append(calls, policyCall{cfg.BaseURL, allow})
+			return nil
+		})
+		if err := m.SyncNetworkPolicy(ctx); !errors.Is(err, ErrSharedOwner) {
+			t.Fatalf("misconfiguration must be reported, got %v", err)
+		}
+		for _, c := range calls {
+			if c.allow {
+				t.Fatalf("allow was pushed for the shared owner: %v", calls)
+			}
+		}
+	}
+}

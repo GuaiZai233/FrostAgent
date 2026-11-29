@@ -1745,6 +1745,7 @@ func TestGlobalSettingsApplyPushesSandboxNetworkPolicyToGateway(t *testing.T) {
 	m := testManagerWithGlobal(t, map[string]string{
 		"SANDBOX_ENABLED": "true", "SANDBOX_BASE_URL": gateway.URL,
 		"SANDBOX_AUTH_TOKEN": "synthetic-token", "SANDBOX_ALLOW_NETWORK": "true",
+		"SANDBOX_SESSION_NAMESPACE": "unique-installation",
 	})
 	last := func() (bool, int) {
 		mu.Lock()

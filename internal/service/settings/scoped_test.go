@@ -69,6 +69,12 @@ func TestScopedSettingsRetainTrustBoundaryWithoutProcessEnv(t *testing.T) {
 	if err != nil || !deleteResponse.Msg.Success || sandboxManager.Get().Enabled {
 		t.Fatalf("shared sandbox disable failed: response=%v error=%v", deleteResponse, err)
 	}
+	if update("SANDBOX_ALLOW_NETWORK", "true") {
+		t.Fatal("network access must be rejected while the namespace is the shared default")
+	}
+	if !update("SANDBOX_SESSION_NAMESPACE", "unique-installation") {
+		t.Fatal("namespace update rejected")
+	}
 	if !update("SANDBOX_ALLOW_NETWORK", "true") || !sandboxManager.Get().AllowNetwork || g.Get("SANDBOX_ALLOW_NETWORK") != "true" {
 		t.Fatal("sandbox network switch did not apply immediately")
 	}

@@ -106,8 +106,14 @@ func (m *ConfigManager) SyncNetworkPolicy(ctx context.Context) error {
 	}
 	current := gatewayKey{cfg.BaseURL, cfg.Owner()}
 	configured := cfg.AuthToken != "" && cfg.BaseURL != ""
-
+	// Network access is never allowed under the shared default owner; it is pushed
+	// as denied and the misconfiguration is reported.
 	var errs []error
+	if cfg.AllowNetwork && cfg.SharedOwner() {
+		cfg.AllowNetwork = false
+		errs = append(errs, ErrSharedOwner)
+	}
+
 	for key, state := range m.applied {
 		if (configured && key == current) || !state.allow {
 			continue

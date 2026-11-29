@@ -1,6 +1,7 @@
 package sandbox_test
 
 import (
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -138,5 +139,28 @@ func TestLoadConfigAllowNetwork(t *testing.T) {
 		if cfg.AllowNetwork != want {
 			t.Fatalf("SANDBOX_ALLOW_NETWORK=%q: AllowNetwork=%v, want %v", raw, cfg.AllowNetwork, want)
 		}
+	}
+}
+
+func TestAllowNetworkRequiresDeploymentUniqueNamespace(t *testing.T) {
+	base := map[string]string{
+		"SANDBOX_ENABLED": "true", "SANDBOX_BASE_URL": "http://gw:3874", "SANDBOX_AUTH_TOKEN": "t",
+		"SANDBOX_ALLOW_NETWORK": "true",
+	}
+	if err := sandbox.LoadConfigFromMap(base).Validate(); !errors.Is(err, sandbox.ErrSharedOwner) {
+		t.Fatalf("default namespace must be rejected, got %v", err)
+	}
+	base["SANDBOX_SESSION_NAMESPACE"] = "frostagent"
+	if err := sandbox.LoadConfigFromMap(base).Validate(); !errors.Is(err, sandbox.ErrSharedOwner) {
+		t.Fatalf("explicit default namespace must be rejected, got %v", err)
+	}
+	base["SANDBOX_SESSION_NAMESPACE"] = "homelab-frostagent"
+	if err := sandbox.LoadConfigFromMap(base).Validate(); err != nil {
+		t.Fatalf("unique namespace rejected: %v", err)
+	}
+	base["SANDBOX_SESSION_NAMESPACE"] = ""
+	base["SANDBOX_ALLOW_NETWORK"] = "false"
+	if err := sandbox.LoadConfigFromMap(base).Validate(); err != nil {
+		t.Fatalf("the default namespace stays valid while networking is off: %v", err)
 	}
 }
