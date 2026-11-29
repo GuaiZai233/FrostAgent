@@ -448,6 +448,12 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		BotName: func() string { return engine.Getenv("BOT_NAME") },
 		Aliases: func() []string { return strings.Split(engine.Getenv("BOT_ALIASES"), ",") },
 		Version: func() string { return engine.Version },
+		// /tempchat -np ignores the persona, so it must not learn the bot's name
+		// from this tool either.
+		HideIdentity: func(ctx context.Context) bool {
+			runContext, ok := llm.RunContextFromContext(ctx)
+			return ok && runContext.TempChat != nil && runContext.TempChat.NoPersonality
+		},
 		StartedAt: func() time.Time {
 			return engine.StartedAt
 		},
