@@ -48,6 +48,14 @@
 `get_private_file_url` 或 `get_group_file_url`。只接受 QQ 文件下载域名：
 `multimedia.nt.qq.com.cn`、`gchat.qpic.cn`、`c2cpicdw.qpic.cn`、`offline.qq.com`
 及 `*.ftn.qq.com`，并校验重定向和解析后的网络地址。不读取网关或宿主机本地路径。
+
+唯一的域名例外：私聊中 `get_private_file_url` 动作返回的 URL（例如 SnowLuma 生成的
+`http://<CDN IP>:80/asn.com/qqdownloadftnv5?...&rkey=...`）。该例外同时要求：地址来自
+网关动作返回值（消息段里的 `url` 不适用）、私聊、`http` 且端口 80、主机为通过上述
+公网校验的 IP 字面量、路径恰为 `/asn.com/qqdownloadftnv5` 且 `rkey` 非空。群文件不适用。
+重定向仍只接受上面的 QQ 域名白名单，该 IP 例外不会被重定向沿用。注意此类下载使用明文
+HTTP，`rkey` 和文件内容会以明文发往网关指定的公网 IP，因此这条例外等于信任已配置的
+OneBot 网关。
 连接前校验全部 DNS 结果：拒绝内网、CGNAT（包括 `100.100.100.200`）、基准测试 /
 fake-IP、文档、保留及协议专用网段。IPv4 映射地址按原始 IPv4 校验；IPv6 仅接受
 `2000::/3` 中的普通公网地址，排除文档、Teredo 和 6to4 等特殊用途。任一 DNS 结果
