@@ -158,13 +158,19 @@
 .storage-usage-segment[data-storage-category="memory"], li[data-storage-category="memory"] .storage-usage-swatch { background: var(--storage-memory); }
 .storage-usage-legend {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
-  gap: 0.5rem 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 0.75rem 1rem;
   margin: 0;
   padding: 0;
   list-style: none;
   font-size: 0.75rem;
 }
-.storage-usage-legend li { display: flex; align-items: center; gap: 0.5rem; }
+.storage-usage-legend li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  column-gap: 0.5rem;
+  row-gap: 0.125rem;
+}
 .storage-usage-swatch { flex: none; width: 0.7rem; height: 0.7rem; border-radius: 3px; background: var(--storage-other); }
-.storage-usage-size { margin-left: auto; color: var(--muted-foreground); white-space: nowrap; }
+.storage-usage-size { grid-column: 2; color: var(--muted-foreground); white-space: nowrap; }
