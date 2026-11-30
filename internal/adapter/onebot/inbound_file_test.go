@@ -31,6 +31,9 @@ import (
 
 const fixtureFileURL = "https://multimedia.nt.qq.com.cn/download?token=fixture-private-token"
 
+// fixturePrivateGatewayURL has the shape SnowLuma builds for get_private_file_url.
+const fixturePrivateGatewayURL = "http://8.8.8.8:80/asn.com/qqdownloadftnv5?ver=2&rkeycodec=base62&rkey=fixture-private-token&isthumb=0"
+
 type inboundRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f inboundRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -464,6 +467,55 @@ func TestInboundFileURLPolicy(t *testing.T) {
 	}
 }
 
+func TestPrivateFileGatewayURLPolicy(t *testing.T) {
+	for _, raw := range []string{fixturePrivateGatewayURL, "http://8.8.8.8/asn.com/qqdownloadftnv5?rkey=x", "http://[2606:4700:4700::1111]:80/asn.com/qqdownloadftnv5?rkey=x"} {
+		if !allowedPrivateFileGatewayURL(raw) {
+			t.Fatalf("gateway URL rejected: %s", raw)
+		}
+	}
+	for _, raw := range []string{
+		"http://example.invalid/asn.com/qqdownloadftnv5?rkey=x",
+		"http://127.0.0.1/asn.com/qqdownloadftnv5?rkey=x",
+		"http://10.0.0.3/asn.com/qqdownloadftnv5?rkey=x",
+		"http://169.254.169.254/asn.com/qqdownloadftnv5?rkey=x",
+		"http://100.64.0.1/asn.com/qqdownloadftnv5?rkey=x",
+		"http://8.8.8.8:8080/asn.com/qqdownloadftnv5?rkey=x",
+		"https://8.8.8.8/asn.com/qqdownloadftnv5?rkey=x",
+		"http://8.8.8.8/other/path?rkey=x",
+		"http://8.8.8.8/asn.com/qqdownloadftnv5",
+		"http://8.8.8.8/asn.com/qqdownloadftnv5?rkey=",
+		"http://user:pass@8.8.8.8/asn.com/qqdownloadftnv5?rkey=x",
+		"http://8.8.8.8/asn.com/qqdownloadftnv5?rkey=x#fragment",
+	} {
+		if allowedPrivateFileGatewayURL(raw) {
+			t.Fatalf("unsafe gateway URL accepted: %s", raw)
+		}
+	}
+	// The relaxed shape must never widen the general QQ origin policy.
+	if allowedInboundFileURL(fixturePrivateGatewayURL) {
+		t.Fatal("gateway URL accepted as a general QQ origin")
+	}
+}
+
+func TestPrivateFileGatewayURLOnlyTrustedFromGatewayAction(t *testing.T) {
+	c, _, count := fileTestConnection(t, []byte("fixture"))
+	// URLs copied from message segments keep the strict domain allowlist.
+	if _, err := c.downloadInboundFile(context.Background(), fixturePrivateGatewayURL, 10); err == nil || count.Load() != 0 {
+		t.Fatalf("segment URL reached HTTP client: err=%v downloads=%d", err, count.Load())
+	}
+	// Group file URLs never get the private-chat exception.
+	if _, err := c.downloadGatewayFile(context.Background(), fixturePrivateGatewayURL, false, 10); err == nil || count.Load() != 0 {
+		t.Fatalf("group gateway URL reached HTTP client: err=%v downloads=%d", err, count.Load())
+	}
+	if _, err := c.downloadGatewayFile(context.Background(), "http://8.8.8.8/other?rkey=x", true, 10); err == nil || count.Load() != 0 {
+		t.Fatalf("unexpected path reached HTTP client: err=%v downloads=%d", err, count.Load())
+	}
+	data, err := c.downloadGatewayFile(context.Background(), fixturePrivateGatewayURL, true, 10)
+	if err != nil || string(data) != "fixture" || count.Load() != 1 {
+		t.Fatalf("private gateway URL: data=%q err=%v downloads=%d", data, err, count.Load())
+	}
+}
+
 func TestInboundUploadNoticesStayInSourceConversation(t *testing.T) {
 	for _, notice := range []string{"group_upload", "offline_file"} {
 		t.Run(notice, func(t *testing.T) {
@@ -590,6 +642,9 @@ func TestInboundMissingURLResolvesGateway(t *testing.T) {
 						t.Errorf("wrong URL request: %s", action.Action)
 					}
 					response = map[string]any{"url": fixtureFileURL}
+					if kind == "private" {
+						response = map[string]any{"url": fixturePrivateGatewayURL}
+					}
 					resolved = true
 				case "get_group_info":
 					response = map[string]any{"group_id": 22, "group_name": "fixture group"}

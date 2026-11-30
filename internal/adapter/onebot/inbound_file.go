@@ -261,6 +261,25 @@ func allowedInboundFileURL(raw string) bool {
 		host == "offline.qq.com" || strings.HasSuffix(host, ".ftn.qq.com")
 }
 
+// allowedPrivateFileGatewayURL accepts the plain-HTTP offline-file origin that
+// OneBot implementations such as SnowLuma build for get_private_file_url:
+// http://<server>:80/asn.com/qqdownloadftnv5?...&rkey=... where <server> is a
+// CDN IP literal chosen by QQ. The path shape is not a trust boundary on its
+// own (anyone can host it), so this check applies only to URLs returned by the
+// gateway action, never to URLs taken from message segments. The transport
+// still rejects non-public addresses after resolution.
+func allowedPrivateFileGatewayURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Fragment != "" || (u.Port() != "" && u.Port() != "80") {
+		return false
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil || !allowedInboundFileIP(ip) {
+		return false
+	}
+	return u.Path == "/asn.com/qqdownloadftnv5" && u.Query().Get("rkey") != ""
+}
+
 // Reviewed against IANA's special-purpose registries on 2026-11-15:
 // https://www.iana.org/assignments/iana-ipv4-special-registry/
 // https://www.iana.org/assignments/iana-ipv6-special-registry/
@@ -360,6 +379,19 @@ func (c *wsConnection) downloadInboundFile(ctx context.Context, source string, l
 	if !allowedInboundFileURL(source) {
 		return nil, errors.New("附件没有受信任的 QQ 下载地址")
 	}
+	return c.fetchInboundFile(ctx, source, limit)
+}
+
+// downloadGatewayFile downloads a URL that the OneBot gateway itself returned
+// for a file action. Message-segment URLs must keep using downloadInboundFile.
+func (c *wsConnection) downloadGatewayFile(ctx context.Context, source string, privateChat bool, limit int64) ([]byte, error) {
+	if !allowedInboundFileURL(source) && !(privateChat && allowedPrivateFileGatewayURL(source)) {
+		return nil, errors.New("附件没有受信任的 QQ 下载地址")
+	}
+	return c.fetchInboundFile(ctx, source, limit)
+}
+
+func (c *wsConnection) fetchInboundFile(ctx context.Context, source string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return nil, errors.New("附件下载地址无效")
@@ -406,7 +438,7 @@ func (c *wsConnection) inboundFileURL(ctx context.Context, f *inboundFile) (stri
 	var data struct {
 		URL string `json:"url"`
 	}
-	if json.Unmarshal(response.Data, &data) != nil || !allowedInboundFileURL(data.URL) {
+	if json.Unmarshal(response.Data, &data) != nil || !(allowedInboundFileURL(data.URL) || (f.groupID == 0 && allowedPrivateFileGatewayURL(data.URL))) {
 		return "", errors.New("QQ 网关未返回受信任的附件下载地址")
 	}
 	return data.URL, nil
@@ -453,7 +485,7 @@ func (c *wsConnection) prepareInboundFile(ctx context.Context, backend sandbox.B
 	if len(data) == 0 && ctx.Err() == nil && (source == "" || f.fileID != "") {
 		source, err = c.inboundFileURL(ctx, f)
 		if err == nil {
-			data, err = c.downloadInboundFile(ctx, source, remaining)
+			data, err = c.downloadGatewayFile(ctx, source, f.groupID == 0, remaining)
 		}
 	}
 	if ctx.Err() != nil {

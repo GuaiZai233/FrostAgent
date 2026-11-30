@@ -192,7 +192,7 @@ func (c *wsConnection) fetchInboundMediaFile(ctx context.Context, event model.On
 	if err != nil {
 		return nil, err
 	}
-	return c.downloadInboundFile(ctx, source, limit)
+	return c.downloadGatewayFile(ctx, source, event.GroupID == 0, limit)
 }
 
 // fetchMediaAction calls a OneBot file action and reads its Base64 payload or
