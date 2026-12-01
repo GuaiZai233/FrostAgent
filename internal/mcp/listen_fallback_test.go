@@ -311,3 +311,27 @@ func TestStartClosesConnectionOpenedAfterCallerCancels(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestStartClosesConnectionImmediatelyWhenPeerIsSilent(t *testing.T) {
+	var opened, closed atomic.Int32
+	factory := func(TransportConfig) (officialmcp.Transport, error) {
+		// Nothing serves the other end, so the handshake never gets a reply.
+		_, clientTransport := officialmcp.NewInMemoryTransports()
+		return closeCountingTransport{Transport: clientTransport, opened: &opened, closed: &closed}, nil
+	}
+
+	srv := newListenTestManagerInactive(t, factory)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := srv.Start(ctx); err == nil {
+		t.Fatal("Start succeeded against a silent peer")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for opened.Load() == 0 || closed.Load() < opened.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("connection leaked: opened=%d closed=%d", opened.Load(), closed.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

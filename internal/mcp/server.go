@@ -375,8 +375,11 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 
 		select {
 		case <-ctx.Done():
-			// The handshake goroutine may still finish after we return; it must
-			// not leave a session or raw connection behind with no owner.
+			// Close the raw connection now so a handshake blocked on a silent
+			// peer unblocks, and so a connection opened after this point is
+			// closed on arrival. The handshake goroutine may still finish after
+			// we return; it must not leave a session behind with no owner.
+			tracked.closeConn()
 			go func() {
 				res := <-connCh
 				if res.session != nil {
@@ -683,24 +686,32 @@ func (s *ServerRuntime) createTransport(cfg TransportConfig) (officialmcp.Transp
 // fails after the transport is established can still release it.
 type connTrackingTransport struct {
 	officialmcp.Transport
-	mu   sync.Mutex
-	conn officialmcp.Connection
+	mu     sync.Mutex
+	conn   officialmcp.Connection
+	closed bool
 }
 
 func (t *connTrackingTransport) Connect(ctx context.Context) (officialmcp.Connection, error) {
 	conn, err := t.Transport.Connect(ctx)
-	if err == nil {
-		t.mu.Lock()
-		t.conn = conn
-		t.mu.Unlock()
+	if err != nil {
+		return conn, err
 	}
-	return conn, err
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		_ = conn.Close()
+		return nil, context.Canceled
+	}
+	t.conn = conn
+	t.mu.Unlock()
+	return conn, nil
 }
 
 func (t *connTrackingTransport) closeConn() {
 	t.mu.Lock()
 	conn := t.conn
 	t.conn = nil
+	t.closed = true
 	t.mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
