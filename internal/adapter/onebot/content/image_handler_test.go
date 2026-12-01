@@ -180,3 +180,16 @@ func TestImageContentPartsPreserveBase64Image(t *testing.T) {
 		t.Fatalf("unexpected image URL: %q", parts[0].ImageURL.URL)
 	}
 }
+
+func TestProcessImageDescribedRejectsDegradedCaption(t *testing.T) {
+	// The only image is unreadable, so the vision model is never called and the
+	// caption comes back unchanged; it must not be reported as a description.
+	segments := []MessageSegment{
+		{Type: "text", Data: map[string]any{"text": "这是什么"}},
+		{Type: "image", Data: map[string]any{"base64": "!!not-base64!!"}},
+	}
+	text, described := ProcessImageDescribed(context.Background(), segments, nil, core.RouteContext{})
+	if described || text != "这是什么" {
+		t.Fatalf("text=%q described=%v", text, described)
+	}
+}

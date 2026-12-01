@@ -79,10 +79,10 @@ func TestOneBotHistoryBeforeWakeAndWhitelist(t *testing.T) {
 	c := &wsConnection{engine: engine}
 	event.GroupID = 45
 	event.MessageID = 2
-	c.recordIncomingHistory(event, "")
+	c.recordIncomingHistory(event)
 	event.GroupID = fixtureGroup
 	c.mock = true
-	c.recordIncomingHistory(event, "")
+	c.recordIncomingHistory(event)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := engine.ChatHistory.Flush(ctx); err != nil {
@@ -158,5 +158,74 @@ func TestOneBotHistoryACKAndFailure(t *testing.T) {
 				t.Fatalf("ACK archive: %#v", records)
 			}
 		})
+	}
+}
+
+func TestOneBotHistoryImageDescriptionBindsToCollectedRow(t *testing.T) {
+	engine := newTestEngine(&mockLLMProvider{})
+	engine.Scope = newTestScopeWithEnv(t, map[string]string{chathistory.GroupWhitelistKey: "42"})
+	db := enableHistoryTest(t, engine)
+	c := &wsConnection{engine: engine}
+	// No platform message ID: re-recording would have created a second row.
+	event := model.OneBotEvent{PostType: "message", MessageType: "group", GroupID: 42, UserID: 43,
+		Message: json.RawMessage(`[{"type":"image","data":{"file":"x"}}]`)}
+	event.HistoryID = c.recordIncomingHistory(event)
+	if event.HistoryID == "" {
+		t.Fatal("collected message has no archive ID")
+	}
+	c.attachHistoryImageDescription(event.HistoryID, event, "fixture description")
+	// A group that is not collected has no ID, so nothing can be attached or inserted.
+	other := event
+	other.GroupID = 99
+	other.HistoryID = c.recordIncomingHistory(other)
+	c.attachHistoryImageDescription(other.HistoryID, other, "ghost")
+	c.attachHistoryImageDescription(chathistory.RecordID(historyEventScope(other), "user", "7"), other, "ghost")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := engine.ChatHistory.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	var content, description string
+	if err := db.SQL.QueryRowContext(ctx, `SELECT COUNT(*), MAX(content), MAX(image_description) FROM chat_history`).Scan(&rows, &content, &description); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 || content != "[image]" || description != "fixture description" {
+		t.Fatalf("rows=%d content=%q description=%q", rows, content, description)
+	}
+}
+
+func TestOneBotHistoryRecordsActionModelNotLiveRoute(t *testing.T) {
+	engine := newTestEngine(&mockLLMProvider{})
+	engine.Scope = newTestScopeWithEnv(t, map[string]string{chathistory.GroupWhitelistKey: "42"})
+	db := enableHistoryTest(t, engine)
+	c := &wsConnection{engine: engine}
+	send := func(id, text, modelName string) {
+		c.recordHistoryAction(model.OneBotAction{Action: "send_group_msg", Model: modelName,
+			Params: map[string]any{"group_id": 42, "message": text}},
+			oneBotAPIResponse{Data: json.RawMessage(`{"message_id":` + id + `}`)}, "delivered")
+	}
+	send("1", "generated", "pinned-model")
+	send("2", "local status receipt", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := engine.ChatHistory.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	rows, err := db.SQL.QueryContext(ctx, `SELECT message_id, model FROM chat_history`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, modelName string
+		if err := rows.Scan(&id, &modelName); err != nil {
+			t.Fatal(err)
+		}
+		got[id] = modelName
+	}
+	if got["1"] != "pinned-model" || got["2"] != "" {
+		t.Fatalf("models = %v", got)
 	}
 }

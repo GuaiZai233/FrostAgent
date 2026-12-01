@@ -52,6 +52,9 @@ type Record struct {
 	Model string `json:"model,omitempty"`
 	// ImageDescription is the vision transcription of attached images, if any.
 	ImageDescription string `json:"image_description,omitempty"`
+
+	// annotateOnly queues an update of an existing row, never an insert.
+	annotateOnly bool
 }
 
 func (r Record) Validate() error {

@@ -3,6 +3,7 @@ package onebot
 import (
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 )
 
 // Only include text supplied in an outbound node. Referenced messages remain
@@ -56,12 +57,23 @@ func historyInlineForwardText(content any) string {
 		if name == "" {
 			name = record.senderID
 		}
-		entry := "\n" + name + ": " + line
-		if text.Len()+len(entry) > maxHistoryForwardText {
-			text.WriteString("\n…")
-			break
-		}
-		text.WriteString(entry)
+		text.WriteString("\n" + name + ": " + line)
 	}
-	return text.String()
+	return clipHistoryForward(text.String())
+}
+
+const historyForwardMarker = "\n…"
+
+// clipHistoryForward keeps a readable prefix of an over-long expansion and
+// reserves room for the marker, so the result never exceeds the byte budget and
+// never splits a UTF-8 character.
+func clipHistoryForward(text string) string {
+	if len(text) <= maxHistoryForwardText {
+		return text
+	}
+	cut := maxHistoryForwardText - len(historyForwardMarker)
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + historyForwardMarker
 }

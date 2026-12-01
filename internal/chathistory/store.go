@@ -35,9 +35,7 @@ func (s *Store) SaveTx(ctx context.Context, q interface {
 	}
 	_, err := q.ExecContext(ctx, s.db.Bind(`INSERT INTO chat_history
 		(instance_id, `+recordColumns+`, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (instance_id, id) DO UPDATE SET
-			image_description = CASE WHEN excluded.image_description <> '' THEN excluded.image_description ELSE chat_history.image_description END,
-			model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE chat_history.model END`), s.instanceID, r.ID, r.Platform, r.MessageType,
+		ON CONFLICT (instance_id, id) DO NOTHING`), s.instanceID, r.ID, r.Platform, r.MessageType,
 		r.TargetID, r.MessageID, r.SenderID, r.SenderName, r.Role, r.Content, r.ReplyTo,
 		r.OccurredAt.UnixMilli(), r.DeliveryStatus, r.Model, r.ImageDescription, strings.ToLower(r.Content))
 	return err
@@ -169,4 +167,21 @@ func Snippets(records []Record, keywords []string) []Hit {
 		result = append(result, hit)
 	}
 	return result
+}
+
+// SetImageDescription annotates an already archived user message. It never
+// inserts: a message that was not collected stays absent, so a later policy
+// change or a duplicate event cannot create or duplicate originals.
+func (s *Store) SetImageDescription(ctx context.Context, scope Scope, id, description string) error {
+	scope = scope.Canonical()
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if id == "" || len(description) > MaxContentBytes {
+		return fmt.Errorf("invalid chat history annotation")
+	}
+	_, err := s.db.SQL.ExecContext(ctx, s.db.Bind(`UPDATE chat_history SET image_description = ?
+		WHERE instance_id = ? AND id = ? AND platform = ? AND message_type = ? AND target_id = ? AND role = 'user'`),
+		description, s.instanceID, id, scope.Platform, scope.MessageType, scope.TargetID)
+	return err
 }
