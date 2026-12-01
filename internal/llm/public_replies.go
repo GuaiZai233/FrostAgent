@@ -245,7 +245,11 @@ func (p *PublicReplyLog) commitFinalLocked(text string, interrupted bool) bool {
 	if p.fallbackText != "" && p.fallbackText == text {
 		return true
 	}
-	if !interrupted {
+	// Provisional entries are only a stand-in for a final answer that repeats
+	// them. A distinct final (e.g. a progress note sent before a sub-agent call,
+	// then the sub-agent's result) is a separate public message: the earlier
+	// text was really delivered and must stay in history.
+	if !interrupted && p.finalRepeatsRecorded(text) {
 		for _, id := range p.ids {
 			for i, seq := range p.session.historySeq {
 				if seq == id {
@@ -267,6 +271,15 @@ func (p *PublicReplyLog) commitFinalLocked(text string, interrupted bool) bool {
 		}
 	}
 	return true
+}
+
+// finalRepeatsRecorded reports whether text is exactly the recorded replies
+// joined, i.e. the final answer restates what was already delivered.
+func (p *PublicReplyLog) finalRepeatsRecorded(text string) bool {
+	if len(p.texts) == 0 {
+		return true
+	}
+	return text == strings.Join(p.texts, "\n") || text == strings.Join(p.texts, "\n\n")
 }
 
 // imageKeysMatch reports whether the recorded keys pair with text's placeholders.

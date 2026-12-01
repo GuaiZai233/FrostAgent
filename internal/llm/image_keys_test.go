@@ -69,7 +69,9 @@ func TestPublicReplyLogPairsKeysWithFinalPrivateHistory(t *testing.T) {
 	rewritten := NewPublicReplyLog(other, other.Epoch())
 	rewritten.RecordWithImages("[image a.png]", []string{syntheticKeyA}, nil)
 	rewritten.CommitFinal("no images any more", false)
-	if got := other.Snapshot(); len(got) != 1 || len(got[0].ImageKeys) != 0 {
+	// The delivered image stays in history with its own key; the distinct final
+	// is a separate entry that owns none.
+	if got := other.Snapshot(); len(got) != 2 || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) || len(got[1].ImageKeys) != 0 {
 		t.Fatalf("mismatched final reused keys: %+v", got)
 	}
 }
@@ -93,7 +95,7 @@ func TestPublicReplyLogRejectsKeysForDifferentFinalText(t *testing.T) {
 	log.RecordWithImages("[image a.png]", []string{syntheticKeyA}, nil)
 	// Same placeholder count, different text: must not borrow the recorded key.
 	log.CommitFinal("[图片] changed", false)
-	if got := session.Snapshot(); len(got) != 1 || len(got[0].ImageKeys) != 0 {
+	if got := session.Snapshot(); len(got) != 2 || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) || len(got[1].ImageKeys) != 0 {
 		t.Fatalf("different text of equal placeholder count reused keys: %+v", got)
 	}
 }

@@ -271,10 +271,12 @@ func TestPublicReplyLogCommitDelivered(t *testing.T) {
 				log.Record("confirmed reply", nil)
 			}
 			want := "confirmed reply"
+			var wantAll []string
 			switch phase {
 			case "already final":
 				log.CommitFinal("different final", false)
-				want = "different final"
+				// The distinct final is a separate message; the delivered one stays.
+				wantAll = []string{"confirmed reply", "different final"}
 			case "reset":
 				if err := session.ResetSession(nil); err != nil {
 					t.Fatal(err)
@@ -292,7 +294,16 @@ func TestPublicReplyLogCommitDelivered(t *testing.T) {
 				t.Fatal("stale final callback admitted after reset")
 			}
 			got := session.Snapshot()
-			if want == "" {
+			if wantAll != nil {
+				if len(got) != len(wantAll) {
+					t.Fatalf("history=%+v want %v", got, wantAll)
+				}
+				for i, text := range wantAll {
+					if got[i].Content != text {
+						t.Fatalf("history=%+v want %v", got, wantAll)
+					}
+				}
+			} else if want == "" {
 				if len(got) != 0 {
 					t.Fatalf("unexpected history: %+v", got)
 				}
@@ -300,6 +311,21 @@ func TestPublicReplyLogCommitDelivered(t *testing.T) {
 				t.Fatalf("history=%+v want one %q", got, want)
 			}
 		})
+	}
+}
+
+// A progress message delivered before a sub-agent call is a real public reply;
+// the distinct final answer must not erase it from history.
+func TestPublicReplyLogKeepsInterimReplyBeforeDistinctFinal(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:fixture-interim")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.Record("assigned the sub-agent", nil)
+	if !log.CommitFinal("the sub-agent returned: hello", false) {
+		t.Fatal("final commit rejected")
+	}
+	got := session.Snapshot()
+	if len(got) != 2 || got[0].Content != "assigned the sub-agent" || got[1].Content != "the sub-agent returned: hello" {
+		t.Fatalf("history=%+v want interim then final", got)
 	}
 }
 

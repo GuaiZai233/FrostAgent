@@ -3406,14 +3406,29 @@ func TestWS_SendMessage_ACKSuccess(t *testing.T) {
 		t.Errorf("期望第二轮 LLM 请求收到 Tool 结果 '消息已发送'，实际 messages: %+v", req2.Messages)
 	}
 
-	// 验证 Session.History 中不包含中间消息
+	// 已送达的中间消息是真实的公开回复，最终回复不同时也必须保留在
+	// Session.History 中，且位于最终回复之前。
 	sess := engine.SessionManager.GetOrCreate("private:112233")
-	history := sess.Snapshot()
-	for _, m := range history {
-		contentStr, _ := m.Content.(string)
-		if strings.Contains(contentStr, "正在处理中...") {
-			t.Errorf("Session.History 严禁包含 send_message 中间消息，实际: %s", contentStr)
+	interimAt, finalAt := -1, -1
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		interimAt, finalAt = -1, -1
+		for i, m := range sess.Snapshot() {
+			contentStr, _ := m.Content.(string)
+			if m.Role == string(core.RoleAssistant) && contentStr == "正在处理中..." {
+				interimAt = i
+			}
+			if m.Role == string(core.RoleAssistant) && strings.Contains(contentStr, "处理完成") {
+				finalAt = i
+			}
 		}
+		if interimAt >= 0 && finalAt >= 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if interimAt < 0 || finalAt < 0 || interimAt >= finalAt {
+		t.Errorf("Session.History 应依次包含中间消息和最终回复，interim=%d final=%d history=%+v", interimAt, finalAt, sess.Snapshot())
 	}
 }
 
