@@ -52,14 +52,14 @@ type PublicReplyLog struct {
 	// imageKeys holds one console preview key per image placeholder across the
 	// recorded texts, in order, so the final history entry can be paired.
 	imageKeys []string
-	// visibles runs parallel to texts: what the user actually saw for each
-	// recorded reply, used only to tell whether a final restates it. Replies
-	// whose rendering cannot be compared as plain text (media, mentions)
-	// hold uncomparableVisible and never match a final.
-	visibles []string
+	// visibles and comparable run parallel to texts: what the user actually saw
+	// for each recorded reply, used only to tell whether a final restates it.
+	// A reply whose rendering cannot be compared as plain text (media, mentions,
+	// differing decoration) is flagged not comparable and never matches a final;
+	// the flag is separate from the text so no text can collide with a marker.
+	visibles   []string
+	comparable []bool
 }
-
-const uncomparableVisible = "\x00uncomparable"
 
 func NewPublicReplyLog(session *SessionContext, epoch uint64) *PublicReplyLog {
 	return &PublicReplyLog{session: session, epoch: epoch}
@@ -171,15 +171,14 @@ func (p *PublicReplyLog) RecordDelivery(text, visible string, imageKeys []string
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	if visible == "" {
-		visible = uncomparableVisible
-	}
+	isComparable := visible != ""
 	if p.session == nil {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if !p.closed {
 			p.texts = append(p.texts, text)
 			p.visibles = append(p.visibles, visible)
+			p.comparable = append(p.comparable, isComparable)
 		}
 		return
 	}
@@ -195,6 +194,7 @@ func (p *PublicReplyLog) RecordDelivery(text, visible string, imageKeys []string
 			p.ids = append(p.ids, id)
 			p.texts = append(p.texts, text)
 			p.visibles = append(p.visibles, visible)
+			p.comparable = append(p.comparable, isComparable)
 			p.imageKeys = append(p.imageKeys, alignImageKeys(text, imageKeys)...)
 		}
 		if compact != nil {
@@ -329,7 +329,7 @@ func (p *PublicReplyLog) finalRepeatsRecorded(visible string) bool {
 	if len(p.texts) == 0 {
 		return true
 	}
-	if visible == "" {
+	if visible == "" || p.hasUncomparableDelivery() {
 		return false
 	}
 	return visible == strings.Join(p.visibles, "\n") || visible == strings.Join(p.visibles, "\n\n")
@@ -403,5 +403,5 @@ func (p *PublicReplyLog) SpokeText() string {
 // hasUncomparableDelivery reports whether any recorded reply has no comparable
 // plain rendering (media, mentions); such a delivery is never replaced by a final.
 func (p *PublicReplyLog) hasUncomparableDelivery() bool {
-	return slices.Contains(p.visibles, uncomparableVisible)
+	return slices.Contains(p.comparable, false)
 }

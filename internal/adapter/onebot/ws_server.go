@@ -1032,10 +1032,15 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			deliveries.Finish(turn.Interrupted())
 		}()
-		recordDelivery := func(messages []tools.Msg) {
+		// comparable says whether the delivery reached the user in the same form a
+		// plain final would, so equal text means a restatement.
+		recordDelivery := func(messages []tools.Msg, comparable bool) {
 			deliveries.NoteConfirmed()
 			if deliveredReply := qqDeliveredText(messages); strings.TrimSpace(deliveredReply) != "" {
-				visibleReply, _ := plainVisibleText(messages)
+				visibleReply := ""
+				if comparable {
+					visibleReply, _ = plainVisibleText(messages)
+				}
 				deliveries.RecordDelivery(deliveredReply, visibleReply, qqDeliveredImageKeys(messages), func(live bool) {
 					if event.MessageType == "group" {
 						botName := engine.Getenv("BOT_NAME")
@@ -1116,7 +1121,12 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			conn.rememberActionMessageSession(ackResp, conn.historyKey(event))
 			conn.recordBotMessageRef(conn.historyKey(event), botAction, ackResp, true)
-			recordDelivery(toolOutput.Messages)
+			// A group final is wrapped with the configured reply/@ decoration. A
+			// delivery sent without it (decoration off, or a specific quote) is a
+			// differently rendered message even when its text is identical.
+			undecorated := toolOutput.SuppressAutoMention || (toolOutput.UseFrostAgentDecoration != nil && !*toolOutput.UseFrostAgentDecoration)
+			decorationDiffers := event.MessageType == "group" && undecorated && groupDecorationEnabled(engine)
+			recordDelivery(toolOutput.Messages, !decorationDiffers)
 			return nil
 		}
 
@@ -1271,7 +1281,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			InstanceID:         engine.InstanceID,
 			SendHook:           sendHook,
 			RefreshPrompt:      refreshPrompt,
-			PlatformActionHook: conn.qqActionHookFor(origin, event, turn, recordDelivery, engine),
+			PlatformActionHook: conn.qqActionHookFor(origin, event, turn, func(messages []tools.Msg) { recordDelivery(messages, false) }, engine),
 			FinalReplyText:     plainFinalReplyText,
 			CanReplyToMessage: func(messageID string) bool {
 				mid, ok := numericMessageID(messageID)
@@ -1953,6 +1963,12 @@ func wrapGroupReply(base []tools.OneBotSegment, event model.OneBotEvent, scopes 
 	enableReply := scope.Getenv("ENABLE_REPLY_IN_GROUP_MSG") == "true"
 	enableAt := scope.Getenv("ENABLE_AT_IN_GROUP_MSG") == "true"
 	return parity.WrapGroupReplyOneBot(base, int64(event.MessageID), event.UserID, enableReply, enableAt)
+}
+
+// groupDecorationEnabled reports whether group replies currently get the
+// configured reply/@ wrapping (see wrapGroupReply).
+func groupDecorationEnabled(engine *llm.Engine) bool {
+	return engine.Getenv("ENABLE_AT_IN_GROUP_MSG") == "true" || engine.Getenv("ENABLE_REPLY_IN_GROUP_MSG") == "true"
 }
 
 func buildChatMessagesFromEvent(event model.OneBotEvent, engine *llm.Engine) []llm.ChatMessage {

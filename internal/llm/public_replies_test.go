@@ -510,3 +510,21 @@ func TestPublicReplyLogCommitDeliveredFinalReplacesMedia(t *testing.T) {
 		t.Fatalf("history=%+v want one entry keeping the key", got)
 	}
 }
+
+// Neither a final's visible text nor a flagged delivery can collide with an
+// internal marker: a final whose text happens to be NUL-prefixed still must not
+// replace a media delivery.
+func TestPublicReplyLogVisibleTextCannotCollideWithMediaMarker(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:fixture-marker")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.RecordDelivery("[image a.png]", "", []string{syntheticKeyA}, nil)
+	const spoof = "\x00uncomparable"
+	if !log.CommitFinalVisible(spoof, spoof, false) {
+		t.Fatal("final commit rejected")
+	}
+	log.Finish(false)
+	got := session.Snapshot()
+	if len(got) != 2 || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) {
+		t.Fatalf("image delivery and its key must survive a colliding final: %+v", got)
+	}
+}

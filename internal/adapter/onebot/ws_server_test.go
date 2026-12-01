@@ -6045,3 +6045,82 @@ func TestWS_SendMessage_LiteralJSONDeliveryArchivedOnce(t *testing.T) {
 		t.Fatalf("assistant history=%q want exactly the delivered literal text once", got)
 	}
 }
+
+// With group decoration on, a tool delivery sent without it and a final that is
+// decorated render differently even when the text is identical. History must
+// keep both, because the user saw both messages.
+func TestWS_SendMessage_GroupUndecoratedDeliveryIsNotRestatedByDecoratedFinal(t *testing.T) {
+	t.Setenv("ENABLE_AT_IN_GROUP_MSG", "true")
+	args, _ := json.Marshal(map[string]any{
+		"messages":                  plainChain("好的"),
+		"use_frostagent_decoration": false,
+	})
+	mockLLM := &mockLLMProvider{responses: []*core.ChatResponse{
+		{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{
+			ID: "call_group_1", Type: "function",
+			Function: core.ToolCallFunction{Name: "send_message", Arguments: string(args)},
+		}}}},
+		{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "好的"}},
+	}}
+	engine := newTestEngine(mockLLM)
+	engine.ToolRegistry["send_message"] = tools.SendMsgTool()
+	srv, wsURL := startReplyWSTestServer(t, engine)
+	t.Cleanup(srv.Close)
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("WebSocket 连接失败: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	event := model.OneBotEvent{
+		SelfID:      700000011,
+		PostType:    "message",
+		MessageType: "group",
+		GroupID:     700000012,
+		UserID:      700000013,
+		MessageID:   700000014,
+		Message:     json.RawMessage(`[{"type":"at","data":{"qq":"700000011"}},{"type":"text","data":{"text":"开始"}}]`),
+	}
+	eventBytes, _ := json.Marshal(event)
+	if err := conn.WriteMessage(websocket.TextMessage, eventBytes); err != nil {
+		t.Fatalf("发送事件失败: %v", err)
+	}
+
+	sends := 0
+	deadline := time.Now().Add(5 * time.Second)
+	for sends < 2 {
+		conn.SetReadDeadline(deadline)
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("读取 action 失败(已发送 %d 条): %v", sends, err)
+		}
+		var action model.OneBotAction
+		if err := json.Unmarshal(raw, &action); err != nil || action.Echo == "" {
+			t.Fatalf("解析 action 失败: err=%v raw=%s", err, raw)
+		}
+		resp := map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo}
+		if action.Action == "get_group_info" {
+			resp["data"] = map[string]any{"group_id": event.GroupID, "group_name": "装饰测试群"}
+		} else {
+			sends++
+		}
+		b, _ := json.Marshal(resp)
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			t.Fatalf("发送 ACK 失败: %v", err)
+		}
+	}
+
+	key := "group:" + strconv.FormatInt(event.GroupID, 10)
+	var got []string
+	for waited := 0; waited < 50; waited++ {
+		got = assistantTexts(engine.SessionManager.GetOrCreate(key))
+		if len(got) >= 2 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if sends != 2 || len(got) != 2 {
+		t.Fatalf("sends=%d assistant history=%q want both messages kept", sends, got)
+	}
+}
