@@ -91,7 +91,7 @@ func TestOneBotHistoryCQMediaPersistence(t *testing.T) {
 	c.recordIncomingHistory(model.OneBotEvent{
 		PostType: "message", MessageType: "group", GroupID: 42, UserID: 43,
 		MessageID: 1, Message: raw,
-	})
+	}, "")
 	expected := map[string]string{"1": want}
 	for i, action := range []model.OneBotAction{
 		{Action: "send_private_msg", Params: map[string]any{"user_id": 42, "message": message}},

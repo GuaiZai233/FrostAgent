@@ -45,7 +45,7 @@ try {
   const record = {
     id: 'record-fixture', messageId: 'msg-fixture', senderId: 'synthetic-user', senderName: '<b>Fixture</b>',
     role: 'user', content: '<script>untrusted</script>\n第二行', occurredAt: '2026-01-02T03:00:00Z',
-    deliveryStatus: 'received', replyTo: '<source>',
+    deliveryStatus: 'received', replyTo: '<source>', imageDescription: '图片 <i>描述</i>', model: '',
   };
   const toolLikeOriginal = '【工具执行记录】\n- 工具调用: send_message (ref_id: tool_fixture)';
   const api = {
@@ -56,7 +56,7 @@ try {
       if (after) return { records: [], nextPageToken: '' };
       return token
         ? { records: [{ ...record, id: 'older', content: 'older original' }], nextPageToken: '' }
-        : { records: [record, { ...record, role: 'assistant', senderName: '', senderId: '', content: toolLikeOriginal, deliveryStatus: 'sent' }], nextPageToken: 'next-fixture' };
+        : { records: [record, { ...record, role: 'assistant', senderName: '', senderId: '', content: toolLikeOriginal, deliveryStatus: 'sent', model: 'fixture-model', imageDescription: '' }, { ...record, id: 'legacy-reply', role: 'assistant', content: 'legacy reply', imageDescription: '', model: '' }], nextPageToken: 'next-fixture' };
     },
   } as unknown as Pick<ReturnType<typeof createInstanceAPI>, 'getSessionHistory'>;
 
@@ -73,6 +73,11 @@ try {
   assert.match(records.innerHTML, /回复 #&lt;source&gt;/);
   assert.match(records.textContent!, /Configured Bot/);
   assert.match(records.textContent!, /未经平台确认/);
+  assert.ok(records.textContent!.includes('Bot (fixture-model)'), 'archived reply shows its recorded model');
+  assert.ok(records.textContent!.includes('Bot (未记录)'), 'legacy reply must not claim the current model');
+  assert.doesNotMatch(records.textContent!, /未知模型/);
+  assert.match(records.innerHTML, /图片识别结果/);
+  assert.ok(records.innerHTML.includes('图片 &lt;i&gt;描述&lt;/i&gt;'), 'image description is escaped');
   assert.match(records.textContent!, /【工具执行记录】/, 'archive original must not become a tool annotation');
   assert.equal(records.querySelector('script'), null);
   assert.equal(records.querySelector('[data-tool-activity]'), null);

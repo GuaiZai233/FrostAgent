@@ -68,7 +68,7 @@ func (s *Service) GetSessionHistory(ctx context.Context, req *connect.Request[v1
 			Id: record.ID, MessageId: record.MessageID, SenderId: record.SenderID,
 			SenderName: record.SenderName, Role: record.Role, Content: record.Content,
 			OccurredAt: record.OccurredAt.Format(time.RFC3339Nano), ReplyTo: record.ReplyTo,
-			DeliveryStatus: record.DeliveryStatus,
+			DeliveryStatus: record.DeliveryStatus, Model: record.Model, ImageDescription: record.ImageDescription,
 		})
 	}
 	return connect.NewResponse(response), nil

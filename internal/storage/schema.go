@@ -202,6 +202,7 @@ var migrations = []migration{
 	{version: 18, statements: toolHistorySchema},
 	{version: 19, statements: sessionStateSchema},
 	{version: 20, statements: sessionImageSchema},
+	{version: 21, statements: chatHistoryModelMediaSchema},
 }
 
 func (d *DB) initSchema(ctx context.Context) error {

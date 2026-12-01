@@ -29,3 +29,39 @@ func historyForwardText(raw json.RawMessage) string {
 	}
 	return text.String()
 }
+
+// maxHistoryForwardText bounds the expansion of one inbound forward. The
+// archive never calls the platform to resolve a forward that only carries an
+// ID: it must not do I/O on the receive path, so such forwards stay "[forward]".
+const maxHistoryForwardText = 4096
+
+// historyInlineForwardText renders nodes the platform already embedded in the
+// segment itself.
+func historyInlineForwardText(content any) string {
+	if content == nil {
+		return ""
+	}
+	raw, err := json.Marshal(content)
+	if err != nil {
+		return ""
+	}
+	records, err := decodeQQForwardRecords(raw)
+	if err != nil {
+		return ""
+	}
+	var text strings.Builder
+	for _, record := range records {
+		line, _ := historyMessageText(record.content)
+		name := record.name
+		if name == "" {
+			name = record.senderID
+		}
+		entry := "\n" + name + ": " + line
+		if text.Len()+len(entry) > maxHistoryForwardText {
+			text.WriteString("\n…")
+			break
+		}
+		text.WriteString(entry)
+	}
+	return text.String()
+}

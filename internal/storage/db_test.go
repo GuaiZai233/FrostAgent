@@ -62,6 +62,14 @@ func fixtureSecretInsert(db *DB) string {
 
 // Only used on fresh disposable test databases to reconstruct historical schemas.
 func prepareOldSchema(t *testing.T, db *DB, version int) {
+	// v21 added reply model and image description columns to chat_history.
+	if version >= 17 && version < 21 {
+		for _, column := range []string{"model", "image_description"} {
+			if _, err := db.SQL.Exec(`ALTER TABLE chat_history DROP COLUMN ` + column); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if version < 20 {
 		if _, err := db.SQL.Exec(`DROP TABLE session_images`); err != nil {
 			t.Fatal(err)

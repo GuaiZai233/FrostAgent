@@ -330,3 +330,42 @@ func TestRecorderPolicyChangesRetainArchive(t *testing.T) {
 		t.Fatalf("old records should remain searchable: %#v %v", got, err)
 	}
 }
+
+func TestStoreKeepsModelAndImageDescriptionAcrossRewrites(t *testing.T) {
+	db, _, _ := historyDB(t, storage.SQLite)
+	ctx := context.Background()
+	store := NewStore(db, "fixture-instance")
+	first := fixtureRecord("fixture-media", "[image]")
+	if err := store.Save(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	// The vision result arrives after the original row was archived.
+	withDescription := first
+	withDescription.ImageDescription = "fixture description"
+	if err := store.Save(ctx, withDescription); err != nil {
+		t.Fatal(err)
+	}
+	// A later rewrite without a description must not erase it.
+	if err := store.Save(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	reply := fixtureRecord("fixture-reply", "answer")
+	reply.Role, reply.DeliveryStatus, reply.Model = "assistant", "delivered", "fixture-model"
+	if err := store.Save(ctx, reply); err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.Export(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]Record{}
+	for _, record := range records {
+		got[record.ID] = record
+	}
+	if got["fixture-media"].ImageDescription != "fixture description" || got["fixture-media"].Content != "[image]" {
+		t.Fatalf("media row = %+v", got["fixture-media"])
+	}
+	if got["fixture-reply"].Model != "fixture-model" || got["fixture-reply"].ImageDescription != "" {
+		t.Fatalf("reply row = %+v", got["fixture-reply"])
+	}
+}

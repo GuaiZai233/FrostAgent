@@ -540,6 +540,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if imageDesc != "" {
 				memoryImageDescription = imageDesc
+				// The archive row was written before vision ran; attach the result.
+				if tempChat == nil {
+					conn.recordIncomingHistory(event, imageDesc)
+				}
 				if turn != nil {
 					turn.StagedGuard().SetImageDescription(imageDesc)
 				}

@@ -79,10 +79,10 @@ func TestOneBotHistoryBeforeWakeAndWhitelist(t *testing.T) {
 	c := &wsConnection{engine: engine}
 	event.GroupID = 45
 	event.MessageID = 2
-	c.recordIncomingHistory(event)
+	c.recordIncomingHistory(event, "")
 	event.GroupID = fixtureGroup
 	c.mock = true
-	c.recordIncomingHistory(event)
+	c.recordIncomingHistory(event, "")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := engine.ChatHistory.Flush(ctx); err != nil {

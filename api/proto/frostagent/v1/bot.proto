@@ -163,6 +163,10 @@ message SessionChatRecord {
   string occurred_at = 7;
   string reply_to = 8;
   string delivery_status = 9;
+  // Dialogue model that produced an assistant reply; empty when it was not recorded.
+  string model = 10;
+  // Vision model transcription of the message images, when one was produced.
+  string image_description = 11;
 }
 
 message GetSessionHistoryResponse {

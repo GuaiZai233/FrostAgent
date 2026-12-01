@@ -19,7 +19,7 @@ func NewStore(db *storage.DB, instanceID string) *Store {
 	return &Store{db: db, instanceID: instanceID}
 }
 
-const recordColumns = `id, platform, message_type, target_id, message_id, sender_id, sender_name, role, content, reply_to, occurred_at, delivery_status`
+const recordColumns = `id, platform, message_type, target_id, message_id, sender_id, sender_name, role, content, reply_to, occurred_at, delivery_status, model, image_description`
 
 func (s *Store) Save(ctx context.Context, r Record) error {
 	return s.SaveTx(ctx, s.db.SQL, r)
@@ -34,10 +34,12 @@ func (s *Store) SaveTx(ctx context.Context, q interface {
 		return err
 	}
 	_, err := q.ExecContext(ctx, s.db.Bind(`INSERT INTO chat_history
-		(instance_id, `+recordColumns+`, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (instance_id, id) DO NOTHING`), s.instanceID, r.ID, r.Platform, r.MessageType,
+		(instance_id, `+recordColumns+`, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (instance_id, id) DO UPDATE SET
+			image_description = CASE WHEN excluded.image_description <> '' THEN excluded.image_description ELSE chat_history.image_description END,
+			model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE chat_history.model END`), s.instanceID, r.ID, r.Platform, r.MessageType,
 		r.TargetID, r.MessageID, r.SenderID, r.SenderName, r.Role, r.Content, r.ReplyTo,
-		r.OccurredAt.UnixMilli(), r.DeliveryStatus, strings.ToLower(r.Content))
+		r.OccurredAt.UnixMilli(), r.DeliveryStatus, r.Model, r.ImageDescription, strings.ToLower(r.Content))
 	return err
 }
 
@@ -122,7 +124,7 @@ func readRecords(rows *sql.Rows) ([]Record, error) {
 	for rows.Next() {
 		var r Record
 		var occurred int64
-		if err := rows.Scan(&r.ID, &r.Platform, &r.MessageType, &r.TargetID, &r.MessageID, &r.SenderID, &r.SenderName, &r.Role, &r.Content, &r.ReplyTo, &occurred, &r.DeliveryStatus); err != nil {
+		if err := rows.Scan(&r.ID, &r.Platform, &r.MessageType, &r.TargetID, &r.MessageID, &r.SenderID, &r.SenderName, &r.Role, &r.Content, &r.ReplyTo, &occurred, &r.DeliveryStatus, &r.Model, &r.ImageDescription); err != nil {
 			return nil, err
 		}
 		r.OccurredAt = time.UnixMilli(occurred).UTC()

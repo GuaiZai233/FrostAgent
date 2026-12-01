@@ -48,13 +48,17 @@ type Record struct {
 	OccurredAt time.Time `json:"occurred_at"`
 	// received: inbound; delivered: platform ACK; sent: transport write only.
 	DeliveryStatus string `json:"delivery_status"`
+	// Model is the dialogue model behind an assistant reply; empty when unknown.
+	Model string `json:"model,omitempty"`
+	// ImageDescription is the vision transcription of attached images, if any.
+	ImageDescription string `json:"image_description,omitempty"`
 }
 
 func (r Record) Validate() error {
 	if err := r.Scope.Validate(); err != nil {
 		return err
 	}
-	if r.ID == "" || r.OccurredAt.IsZero() || len(r.Content) > MaxContentBytes {
+	if r.ID == "" || r.OccurredAt.IsZero() || len(r.Content) > MaxContentBytes || len(r.ImageDescription) > MaxContentBytes {
 		return fmt.Errorf("invalid chat history record identity, time or size")
 	}
 	if r.Role != "user" && r.Role != "assistant" {

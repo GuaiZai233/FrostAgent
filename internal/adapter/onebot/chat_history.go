@@ -9,6 +9,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 )
 
 func historyMessageText(raw json.RawMessage) (string, string) {
@@ -27,6 +28,8 @@ func historyMessageText(raw json.RawMessage) (string, string) {
 			replyTo = fmt.Sprint(part.Data["id"])
 		case "at":
 			text.WriteString("[@" + fmt.Sprint(part.Data["qq"]) + "]")
+		case "forward":
+			text.WriteString("[forward]" + historyInlineForwardText(part.Data["content"]))
 		default:
 			text.WriteString("[" + part.Type + "]")
 		}
@@ -34,7 +37,7 @@ func historyMessageText(raw json.RawMessage) (string, string) {
 	return text.String(), replyTo
 }
 
-func (c *wsConnection) recordIncomingHistory(event model.OneBotEvent) {
+func (c *wsConnection) recordIncomingHistory(event model.OneBotEvent, imageDescription string) {
 	if c.mock || c.engine == nil || c.engine.ChatHistory == nil || event.PostType != "message" {
 		return
 	}
@@ -49,7 +52,7 @@ func (c *wsConnection) recordIncomingHistory(event model.OneBotEvent) {
 	record := chathistory.Record{
 		Scope:    chathistory.Scope{Platform: "qq", MessageType: event.MessageType, TargetID: target},
 		SenderID: strconv.FormatInt(event.UserID, 10), Role: "user", Content: text,
-		ReplyTo: replyTo, DeliveryStatus: "received",
+		ReplyTo: replyTo, DeliveryStatus: "received", ImageDescription: imageDescription,
 	}
 	if event.MessageID != 0 {
 		record.MessageID = strconv.FormatInt(int64(event.MessageID), 10)
@@ -114,6 +117,7 @@ func (c *wsConnection) recordHistoryAction(action model.OneBotAction, response o
 		Scope:     chathistory.Scope{Platform: "qq", MessageType: kind, TargetID: target},
 		MessageID: historyRawID(result.MessageID), SenderName: c.engine.Getenv("BOT_NAME"),
 		Role: "assistant", Content: text, ReplyTo: replyTo, DeliveryStatus: status,
+		Model: c.historyDialogueModel(kind, target),
 	})
 }
 
@@ -126,4 +130,22 @@ func historyRawID(raw json.RawMessage) string {
 		return text
 	}
 	return string(raw)
+}
+
+// historyDialogueModel names the dialogue model the router currently selects
+// for a conversation, which is the model behind a reply being archived. An
+// unresolvable route is recorded as unknown rather than guessed.
+func (c *wsConnection) historyDialogueModel(kind, target string) string {
+	if c.engine == nil || c.engine.ModelRouter == nil {
+		return ""
+	}
+	scope := modelrouter.Scope{Platform: "onebot"}
+	if kind == "group" {
+		scope.GroupID = target
+	}
+	resolved, err := c.engine.ModelRouter.Resolve(modelrouter.WorkloadDialogue, scope)
+	if err != nil {
+		return ""
+	}
+	return resolved.UpstreamModel
 }
