@@ -14,6 +14,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	officialmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -295,10 +296,11 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 		return errors.New("server start was aborted or superseded")
 	}
 
-	client := officialmcp.NewClient(&officialmcp.Implementation{
+	impl := &officialmcp.Implementation{
 		Name:    "FrostAgent",
 		Version: "0.1.0",
-	}, &officialmcp.ClientOptions{
+	}
+	client := officialmcp.NewClient(impl, &officialmcp.ClientOptions{
 		ToolListChangedHandler: func(changedCtx context.Context, req *officialmcp.ToolListChangedRequest) {
 			notifiedSession, ok := req.GetSession().(*officialmcp.ClientSession)
 			if !ok || notifiedSession == nil {
@@ -320,49 +322,104 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 		session *officialmcp.ClientSession
 		err     error
 	}
-	connCh := make(chan connResult, 1)
-	go func() {
-		sess, err := client.Connect(reservation.lifecycleCtx, transport, nil)
-		connCh <- connResult{session: sess, err: err}
-	}()
-
-	var session *officialmcp.ClientSession
-	select {
-	case <-ctx.Done():
+	failStart := func(msg string) {
 		cancelLifecycle()
 		s.mu.Lock()
 		if s.generation == gen && !s.retired {
 			s.status = StatusFailed
-			s.lastError = fmt.Sprintf("mcp connect timed out: %v", ctx.Err())
+			s.lastError = msg
 		}
 		s.mu.Unlock()
-		return fmt.Errorf("mcp connect timed out: %w", ctx.Err())
-	case res := <-connCh:
-		if res.err != nil {
-			cancelLifecycle()
-			s.mu.Lock()
-			if s.generation == gen && !s.retired {
-				s.status = StatusFailed
-				s.lastError = fmt.Sprintf("mcp connect failed: %v", res.err)
-			}
-			s.mu.Unlock()
-			return fmt.Errorf("mcp connect failed: %w", res.err)
-		}
-		session = res.session
+	}
+	startStale := func() bool {
+		return !s.isStartReservationCurrent(gen) || reservation.lifecycleCtx.Err() != nil || ctx.Err() != nil
 	}
 
-	// Initial catalog sync (guarded by caller's ctx)
-	toolsRes, err := session.ListTools(ctx, nil)
-	if err != nil {
-		_ = session.Close()
-		cancelLifecycle()
-		s.mu.Lock()
-		if s.generation == gen && !s.retired {
-			s.status = StatusFailed
-			s.lastError = fmt.Sprintf("tools/list failed: %v", err)
+	// Attempt 0 registers the list-changed handler, which makes the SDK open a
+	// SEP-2575 subscriptions/listen stream. Some stateful servers (e.g. GitHub's
+	// MCP endpoint) reject that stream and tear the connection down, either
+	// during Connect or on the first request. Attempt 1 retries once with a fresh
+	// transport and no handlers; the catalog is then only synced at connect time.
+	var (
+		session  *officialmcp.ClientSession
+		toolsRes *officialmcp.ListToolsResult
+	)
+	for attempt := 0; ; attempt++ {
+		attemptClient, attemptTransport := client, transport
+		if attempt > 0 {
+			// The retry must not start a process for a stopped or superseded attempt.
+			if startStale() {
+				failStart("server start was aborted or superseded")
+				return errors.New("server start was aborted or superseded")
+			}
+			attemptClient = officialmcp.NewClient(impl, nil)
+			var terr error
+			attemptTransport, terr = s.createTransport(reservation.transportCfg)
+			if terr != nil {
+				failStart(terr.Error())
+				return fmt.Errorf("transport creation failed: %w", terr)
+			}
+			// createTransport may block; re-check before Connect can start a process.
+			if startStale() {
+				failStart("server start was aborted or superseded")
+				return errors.New("server start was aborted or superseded")
+			}
 		}
-		s.mu.Unlock()
-		return fmt.Errorf("tools/list failed: %w", err)
+
+		tracked := &connTrackingTransport{Transport: attemptTransport}
+		connCh := make(chan connResult, 1)
+		go func() {
+			sess, err := attemptClient.Connect(reservation.lifecycleCtx, tracked, nil)
+			connCh <- connResult{session: sess, err: err}
+		}()
+
+		select {
+		case <-ctx.Done():
+			// Close the raw connection now so a handshake blocked on a silent
+			// peer unblocks, and so a connection opened after this point is
+			// closed on arrival. The handshake goroutine may still finish after
+			// we return; it must not leave a session behind with no owner.
+			// Closing can block (a stdio child may take seconds to exit), so
+			// hand it to the background and let the caller's timeout return.
+			if conn := tracked.detach(); conn != nil {
+				go func() { _ = conn.Close() }()
+			}
+			go func() {
+				res := <-connCh
+				if res.session != nil {
+					_ = res.session.Close()
+				}
+				tracked.closeConn()
+			}()
+			failStart(fmt.Sprintf("mcp connect timed out: %v", ctx.Err()))
+			return fmt.Errorf("mcp connect timed out: %w", ctx.Err())
+		case res := <-connCh:
+			if res.err != nil {
+				// The SDK drops its session when Connect fails, so release the
+				// connection it may have left open.
+				tracked.closeConn()
+				if attempt == 0 && isSubscriptionUnsupported(res.err) {
+					continue
+				}
+				failStart(fmt.Sprintf("mcp connect failed: %v", res.err))
+				return fmt.Errorf("mcp connect failed: %w", res.err)
+			}
+			session = res.session
+		}
+
+		// Initial catalog sync (guarded by caller's ctx)
+		var err error
+		toolsRes, err = session.ListTools(ctx, nil)
+		if err != nil {
+			_ = session.Close()
+			if attempt == 0 && isSubscriptionUnsupported(err) {
+				continue
+			}
+			failStart(fmt.Sprintf("tools/list failed: %v", err))
+			return fmt.Errorf("tools/list failed: %w", err)
+		}
+		client = attemptClient
+		break
 	}
 
 	s.mu.Lock()
@@ -627,4 +684,61 @@ func (s *ServerRuntime) createTransport(cfg TransportConfig) (officialmcp.Transp
 		return s.transportFactory(cfg)
 	}
 	return CreateTransport(cfg)
+}
+
+// connTrackingTransport remembers the connection it produced so a connect that
+// fails after the transport is established can still release it.
+type connTrackingTransport struct {
+	officialmcp.Transport
+	mu     sync.Mutex
+	conn   officialmcp.Connection
+	closed bool
+}
+
+func (t *connTrackingTransport) Connect(ctx context.Context) (officialmcp.Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return conn, err
+	}
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		_ = conn.Close()
+		return nil, context.Canceled
+	}
+	t.conn = conn
+	t.mu.Unlock()
+	return conn, nil
+}
+
+// detach marks the transport closed and takes ownership of its current
+// connection, if any, without closing it. Connections opened later are closed
+// on arrival.
+func (t *connTrackingTransport) detach() officialmcp.Connection {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	conn := t.conn
+	t.conn = nil
+	t.closed = true
+	return conn
+}
+
+func (t *connTrackingTransport) closeConn() {
+	if conn := t.detach(); conn != nil {
+		_ = conn.Close()
+	}
+}
+
+// isSubscriptionUnsupported reports whether err means the server cannot serve
+// the subscriptions/listen stream (session missing or method not found), as
+// opposed to a transient failure such as HTTP 503 or a network timeout.
+func isSubscriptionUnsupported(err error) bool {
+	if !strings.Contains(err.Error(), "subscriptions/listen") {
+		return false
+	}
+	if errors.Is(err, officialmcp.ErrSessionMissing) || strings.Contains(err.Error(), "session not found") {
+		return true
+	}
+	var rpcErr *jsonrpc.Error
+	return errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeMethodNotFound
 }
