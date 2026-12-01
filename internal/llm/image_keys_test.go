@@ -117,3 +117,25 @@ func TestPublicReplyLogClearsBorrowedKeysWhenFinalGrows(t *testing.T) {
 		t.Fatalf("only the delivered image entry may keep the key: %+v", got)
 	}
 }
+
+// A literal text final that spells the same placeholder as a delivered image is a
+// separate message: it must not borrow the image's preview key, whether it is
+// committed directly or first published through final progress.
+func TestPublicReplyLogPlainTextFinalDoesNotBorrowImageKey(t *testing.T) {
+	for _, withProgress := range []bool{false, true} {
+		session := NewSessionManager().GetOrCreate("private:synthetic-literal")
+		log := NewPublicReplyLog(session, session.Epoch())
+		log.RecordDelivery("[image a.png]", "", []string{syntheticKeyA}, nil)
+		if withProgress {
+			log.RecordFinalProgress("[image a.png]", nil)
+		}
+		if !log.CommitFinalVisible("[image a.png]", "[image a.png]", false) {
+			t.Fatalf("withProgress=%v: final commit rejected", withProgress)
+		}
+		log.Finish(false)
+		got := session.Snapshot()
+		if len(got) != 2 || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) || len(got[1].ImageKeys) != 0 {
+			t.Fatalf("withProgress=%v: only the delivered image keeps the key: %+v", withProgress, got)
+		}
+	}
+}

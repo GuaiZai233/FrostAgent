@@ -2,6 +2,7 @@ package llm
 
 import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -124,7 +125,7 @@ func (p *PublicReplyLog) RecordFinalProgress(text string, turn *SessionTurn) {
 		p.acknowledgedFinalText = &text
 		p.session.mu.Lock()
 		defer p.session.unlockCheckpoint()
-		message := p.updateFinalLocked(text)
+		message := p.updateFinalLocked(text, !p.hasUncomparableDelivery())
 		if turn == nil || turn.lane == nil {
 			return
 		}
@@ -136,18 +137,20 @@ func (p *PublicReplyLog) RecordFinalProgress(text string, turn *SessionTurn) {
 }
 
 // The caller holds both the reply-log and session mutexes.
-func (p *PublicReplyLog) updateFinalLocked(text string) core.ChatMessage {
+// keysMayMove is whether the final may take over the recorded replies' preview
+// keys, i.e. it stands in for those deliveries rather than being a separate message.
+func (p *PublicReplyLog) updateFinalLocked(text string, keysMayMove bool) core.ChatMessage {
 	message := p.finalMessageForText(text)
 	for i, id := range p.session.historySeq {
 		if p.finalID != 0 && id == p.finalID {
 			p.session.History[i].Content = text
 			p.session.History[i].ProviderState = message.ProviderState
-			p.applyImageKeysLocked(text)
+			p.applyImageKeysLocked(text, keysMayMove)
 			return message
 		}
 	}
 	p.finalID = p.session.addMessageLocked(message)
-	p.applyImageKeysLocked(text)
+	p.applyImageKeysLocked(text, keysMayMove)
 	return message
 }
 
@@ -306,11 +309,14 @@ func (p *PublicReplyLog) commitFinalLocked(text string, interrupted, replace boo
 	}
 	p.ids = nil
 	p.closed = true
+	// Preview keys follow the deliveries only when the final replaced them; if
+	// they stay in history (distinct or interrupted), they keep their own keys.
+	keysMayMove := replace && !interrupted
 	if p.finalID != 0 {
-		p.updateFinalLocked(text)
+		p.updateFinalLocked(text, keysMayMove)
 	} else {
 		id := p.session.addMessageLocked(p.finalMessageForText(text))
-		if p.imageKeysMatch(text) {
+		if keysMayMove && p.imageKeysMatch(text) {
 			p.session.setHistoryImageKeysLocked(id, p.imageKeys)
 		}
 	}
@@ -340,11 +346,13 @@ func (p *PublicReplyLog) imageKeysMatch(text string) bool {
 }
 
 // The caller holds both the reply-log and session mutexes.
-func (p *PublicReplyLog) applyImageKeysLocked(text string) {
+func (p *PublicReplyLog) applyImageKeysLocked(text string, keysMayMove bool) {
 	if p.finalID == 0 {
 		return
 	}
-	if p.imageKeysMatch(text) {
+	// Equal text is not enough: a literal "[image a.png]" sent after a real image
+	// is a different message and must not borrow the image's key.
+	if keysMayMove && p.imageKeysMatch(text) {
 		p.session.setHistoryImageKeysLocked(p.finalID, p.imageKeys)
 		return
 	}
@@ -390,4 +398,10 @@ func (p *PublicReplyLog) SpokeText() string {
 		return "[已发送非文本消息]"
 	}
 	return ""
+}
+
+// hasUncomparableDelivery reports whether any recorded reply has no comparable
+// plain rendering (media, mentions); such a delivery is never replaced by a final.
+func (p *PublicReplyLog) hasUncomparableDelivery() bool {
+	return slices.Contains(p.visibles, uncomparableVisible)
 }
