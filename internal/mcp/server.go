@@ -332,7 +332,7 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 		s.mu.Unlock()
 	}
 	startStale := func() bool {
-		return !s.isStartReservationCurrent(gen) || reservation.lifecycleCtx.Err() != nil
+		return !s.isStartReservationCurrent(gen) || reservation.lifecycleCtx.Err() != nil || ctx.Err() != nil
 	}
 
 	// Attempt 0 registers the list-changed handler, which makes the SDK open a
@@ -375,6 +375,15 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 
 		select {
 		case <-ctx.Done():
+			// The handshake goroutine may still finish after we return; it must
+			// not leave a session or raw connection behind with no owner.
+			go func() {
+				res := <-connCh
+				if res.session != nil {
+					_ = res.session.Close()
+				}
+				tracked.closeConn()
+			}()
 			failStart(fmt.Sprintf("mcp connect timed out: %v", ctx.Err()))
 			return fmt.Errorf("mcp connect timed out: %w", ctx.Err())
 		case res := <-connCh:

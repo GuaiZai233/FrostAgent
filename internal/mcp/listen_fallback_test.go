@@ -75,6 +75,21 @@ func (t failingConnectTransport) Connect(context.Context) (officialmcp.Connectio
 
 func newListenTestManager(t *testing.T, factory func(TransportConfig) (officialmcp.Transport, error)) *ServerRuntime {
 	t.Helper()
+	srv, manager := newListenTestServer(t, factory)
+	if err := manager.SetRuntimeActive(true); err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+func newListenTestManagerInactive(t *testing.T, factory func(TransportConfig) (officialmcp.Transport, error)) *ServerRuntime {
+	t.Helper()
+	srv, _ := newListenTestServer(t, factory)
+	return srv
+}
+
+func newListenTestServer(t *testing.T, factory func(TransportConfig) (officialmcp.Transport, error)) (*ServerRuntime, *Manager) {
+	t.Helper()
 	manager := newManager(NewConfigStore(filepath.Join(t.TempDir(), "mcp.json")), nil, factory, false)
 	t.Cleanup(func() { _ = manager.Close() })
 	if err := manager.AddServer(context.Background(), ServerConfig{
@@ -89,10 +104,7 @@ func newListenTestManager(t *testing.T, factory func(TransportConfig) (officialm
 	if !ok {
 		t.Fatal("server not registered")
 	}
-	if err := manager.SetRuntimeActive(true); err != nil {
-		t.Fatal(err)
-	}
-	return srv
+	return srv, manager
 }
 
 func waitStatus(t *testing.T, srv *ServerRuntime, want ServerStatus) {
@@ -209,4 +221,93 @@ type connectFlagTransport struct{ flag *atomic.Bool }
 func (t connectFlagTransport) Connect(context.Context) (officialmcp.Connection, error) {
 	t.flag.Store(true)
 	return nil, errors.New("unexpected connect")
+}
+
+func TestSubscriptionFallbackSkippedWhenCallerCancelsDuringTransportCreation(t *testing.T) {
+	var calls atomic.Int32
+	retryCreating := make(chan struct{})
+	releaseRetry := make(chan struct{})
+	var retryConnected atomic.Bool
+	factory := func(TransportConfig) (officialmcp.Transport, error) {
+		if calls.Add(1) == 1 {
+			return failingConnectTransport{err: fmt.Errorf("opening subscriptions/listen: %w", officialmcp.ErrSessionMissing)}, nil
+		}
+		close(retryCreating)
+		<-releaseRetry
+		return connectFlagTransport{flag: &retryConnected}, nil
+	}
+
+	srv := newListenTestManagerInactive(t, factory)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx) }()
+
+	select {
+	case <-retryCreating:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fallback transport was never requested")
+	}
+	cancel()
+	close(releaseRetry)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Start succeeded after the caller canceled")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start did not return")
+	}
+	if retryConnected.Load() {
+		t.Fatal("fallback connected after the caller canceled")
+	}
+}
+
+type gatedTransport struct {
+	officialmcp.Transport
+	release chan struct{}
+	entered chan struct{}
+}
+
+func (t gatedTransport) Connect(ctx context.Context) (officialmcp.Connection, error) {
+	close(t.entered)
+	<-t.release
+	return t.Transport.Connect(context.WithoutCancel(ctx))
+}
+
+func TestStartClosesConnectionOpenedAfterCallerCancels(t *testing.T) {
+	server := newPingServer()
+	var opened, closed atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	factory := func(TransportConfig) (officialmcp.Transport, error) {
+		serverTransport, clientTransport := officialmcp.NewInMemoryTransports()
+		if _, err := server.Connect(context.Background(), serverTransport, nil); err != nil {
+			return nil, err
+		}
+		return gatedTransport{
+			Transport: closeCountingTransport{Transport: clientTransport, opened: &opened, closed: &closed},
+			release:   release,
+			entered:   entered,
+		}, nil
+	}
+
+	srv := newListenTestManagerInactive(t, factory)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx) }()
+
+	<-entered
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("Start succeeded after the caller canceled")
+	}
+	close(release)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for opened.Load() == 0 || closed.Load() < opened.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("connection leaked: opened=%d closed=%d", opened.Load(), closed.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
