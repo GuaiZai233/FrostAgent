@@ -20,6 +20,8 @@ export interface GroupMessageItem {
   imageDescription?: string;
   /** Media model transcription of audio/video in this message. */
   mediaDescription?: string;
+  /** Model recorded with an archived assistant reply; "" when it was not recorded. */
+  model?: string;
   toolActivity?: ToolActivity;
   isSummarized?: boolean;
   promptContexts?: Array<{ name: string; content: string }>;
@@ -1274,13 +1276,17 @@ export function renderSingleMessageRow(
   const roleClass = isAssistant ? 'is-assistant' : 'is-user';
   const defaultSender = isAssistant ? botName : '用户';
   const displaySender = msg.sender || defaultSender;
+  const recordedModel = msg.model;
+  const modelBadge = recordedModel === undefined
+    ? { label: model || '未知模型', title: '当前上下文模型，历史回复当时使用的模型可能不同' }
+    : { label: recordedModel || '未记录', title: '生成该回复时记录的模型；早期记录未保存' };
 
   return `
     <div class="group-msg-row ${uncompactedClass} ${roleClass}" ${msg.id ? `data-msg-id="${escapeHtml(msg.id)}"` : ''}>
       <div class="msg-meta">
         ${
           isAssistant
-            ? `<span class="badge badge-purple msg-role-badge text-[10px] py-0 px-1 font-medium" title="当前上下文模型，历史回复当时使用的模型可能不同">Bot (${escapeHtml(model || '未知模型')})</span>`
+            ? `<span class="badge badge-purple msg-role-badge text-[10px] py-0 px-1 font-medium" title="${escapeHtml(modelBadge.title)}">Bot (${escapeHtml(modelBadge.label)})</span>`
             : `<span class="badge badge-outline msg-role-badge text-[10px] py-0 px-1 font-medium text-muted">User</span>`
         }
         ${msg.time ? `<span class="msg-time">${escapeHtml(formatMessageTime(msg.time))}</span>` : ''}

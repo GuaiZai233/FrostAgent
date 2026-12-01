@@ -82,10 +82,14 @@ func CallVisionModelWithError(ctx context.Context, provider core.LLMProvider, ro
 		bytes, _ := json.Marshal(resp.Message.Content)
 		contentStr = string(bytes)
 	} else {
-		contentStr = "【视觉模型未返回内容】"
+		contentStr = VisionEmptyPlaceholder
 	}
 
 	runtimescope.FromContext(ctx).Log().Info(logs.SYSTEM, "调用视觉模型，描述："+contentStr)
 
 	return contentStr, nil
 }
+
+// VisionEmptyPlaceholder is returned when the vision model answered without
+// content. It is not a transcription of the image.
+const VisionEmptyPlaceholder = "【视觉模型未返回内容】"

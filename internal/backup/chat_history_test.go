@@ -38,3 +38,27 @@ func TestChatHistoryImportValidatesAndRollsBack(t *testing.T) {
 		t.Fatalf("failed import left partial originals: %#v %v", got, err)
 	}
 }
+
+func TestChatHistoryRoundTripKeepsModelAndImageDescription(t *testing.T) {
+	db := computerUseBackupDatabase(t)
+	scope := chathistory.Scope{Platform: "qq", MessageType: "group", TargetID: "fixture-group"}
+	now := time.Now().UTC()
+	data := ChatHistory{FormatVersion: FormatVersion, Records: []chathistory.Record{
+		{Scope: scope, ID: "fixture-user", Role: "user", Content: "[image]", ImageDescription: "fixture description", OccurredAt: now, DeliveryStatus: "received"},
+		{Scope: scope, ID: "fixture-bot", Role: "assistant", Content: "reply", Model: "fixture-model", OccurredAt: now, DeliveryStatus: "delivered"},
+	}}
+	if err := ImportChatHistory(db, "synthetic-target", data); err != nil {
+		t.Fatal(err)
+	}
+	exported, err := ExportChatHistory(db, "synthetic-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]chathistory.Record{}
+	for _, record := range exported.Records {
+		got[record.ID] = record
+	}
+	if got["fixture-user"].ImageDescription != "fixture description" || got["fixture-bot"].Model != "fixture-model" {
+		t.Fatalf("round trip lost data: %+v", got)
+	}
+}

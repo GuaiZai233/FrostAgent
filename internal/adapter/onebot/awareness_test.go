@@ -116,3 +116,50 @@ func TestGroupNameRefreshFailureRetainsDurableAndCachedNames(t *testing.T) {
 		t.Fatalf("refresh failure erased cached name: %q", name)
 	}
 }
+
+func TestAwarenessOneBotArchivesGeneratingModel(t *testing.T) {
+	engine := newTestEngine(&mockLLMProvider{})
+	engine.Scope = newTestScopeWithEnv(t, nil)
+	db := enableHistoryTest(t, engine)
+	adapter := NewAdapter(engine)
+	server := httptest.NewServer(http.HandlerFunc(adapter.Handler()))
+	defer server.Close()
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	deadline := time.Now().Add(time.Second)
+	for !adapter.AwarenessReady() {
+		if time.Now().After(deadline) {
+			t.Fatal("transport not ready")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	target := llm.AwarenessTargetFor("qq", "private", "700000091")
+	target.Model = "pinned-awareness-model"
+	done := make(chan error, 1)
+	go func() {
+		done <- adapter.SendAwareness(context.Background(), target, []proactive.AwarenessMessage{{Type: "plain", Text: "hello"}}, nil)
+	}()
+	client.SetReadDeadline(time.Now().Add(time.Second))
+	var action model.OneBotAction
+	if err := client.ReadJSON(&action); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 700000093}, "echo": action.Echo}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := engine.ChatHistory.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := db.SQL.QueryRow(`SELECT model FROM chat_history WHERE role = 'assistant'`).Scan(&got); err != nil || got != "pinned-awareness-model" {
+		t.Fatalf("archived model = %q err=%v", got, err)
+	}
+}

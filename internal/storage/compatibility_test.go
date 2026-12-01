@@ -325,6 +325,11 @@ func compatibilityExec(t *testing.T, db *DB, statement string, args ...any) {
 }
 
 func compatibilityMetadata(t *testing.T, db *DB, version int, declared bool, floor any) {
+	// v21 added reply model and image description columns to chat_history.
+	if version >= 17 && version < 21 {
+		compatibilityExec(t, db, `ALTER TABLE chat_history DROP COLUMN model`)
+		compatibilityExec(t, db, `ALTER TABLE chat_history DROP COLUMN image_description`)
+	}
 	if version < 20 {
 		compatibilityExec(t, db, `DROP TABLE IF EXISTS session_images`)
 	}

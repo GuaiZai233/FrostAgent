@@ -517,7 +517,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	// Backend silence keeps the original marker for history and memory buffering.
 	if currentHasImage && !forceStickerSilence {
 		if visionEnabled {
-			imageDesc := content.ProcessImage(routeCtx, segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
+			imageDesc, imageDescribed := content.ProcessImageDescribed(routeCtx, segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
 			if imageDesc != "" {
 				if engine != nil && engine.Security != nil {
 					principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
@@ -540,6 +540,11 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if imageDesc != "" {
 				memoryImageDescription = imageDesc
+				// The archive row was written before vision ran; annotate that row
+				// with the vetted transcription. A degraded caption is not one.
+				if imageDescribed && tempChat == nil {
+					conn.attachHistoryImageDescription(event.HistoryID, event, imageDesc)
+				}
 				if turn != nil {
 					turn.StagedGuard().SetImageDescription(imageDesc)
 				}
@@ -552,7 +557,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if !content.IsContainImage(quote.Segments) {
 				continue
 			}
-			imageDesc := content.ProcessImage(routeCtx, quote.Segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
+			imageDesc, imageDescribed := content.ProcessImageDescribed(routeCtx, quote.Segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
 			if imageDesc != "" {
 				if engine != nil && engine.Security != nil {
 					principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
@@ -575,6 +580,11 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if imageDesc != "" {
 				quote.addImageDescription(imageDesc, engine.Scope)
+				// Credit the originally archived image, only inside this session and only
+				// when this very event was admitted by the collection policy at inbound time.
+				if imageDescribed && tempChat == nil && quote.SessionID == conn.historyKey(event) {
+					conn.attachQuotedHistoryImageDescription(event, quote.MessageID, imageDesc)
+				}
 			}
 		}
 	}
@@ -1091,6 +1101,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				},
 				Echo:     echo,
 				TempChat: origin,
+				Model:    dialogueArchiveModel(routeSnapshot, routeScope),
 			}
 			if turn.Interrupted() || (session != nil && session.Epoch() != startEpoch) {
 				return errors.New("会话已重置，取消发送中间消息")
@@ -1259,7 +1270,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			InstanceID:         engine.InstanceID,
 			SendHook:           sendHook,
 			RefreshPrompt:      refreshPrompt,
-			PlatformActionHook: conn.qqActionHookFor(origin, event, turn, recordDelivery, engine),
+			PlatformActionHook: conn.qqActionHookForModel(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),
 			FinalReplyText:     plainFinalReplyText,
 			CanReplyToMessage: func(messageID string) bool {
 				mid, ok := numericMessageID(messageID)
@@ -1498,11 +1509,13 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	// (Note: Terminal model output security inspection is centrally owned by llm.Engine at StageModelOutput).
 	var finalMessage any
 
+	localNotice := false
 	finalMessages, parseErr := parseFinalMessages(replyText)
 	if parseErr == nil {
 		for _, message := range finalMessages {
 			if (message.IsSticker || message.Type == "mface") && sticker.ActivityLevel(engine.Getenv(sticker.ActivityEnvKey)) == 0 {
 				replyText = "表情包发送功能已被禁用，请管理员在 FrostAgent 后端启用此功能。"
+				localNotice = true
 				finalMessages = nil
 				break
 			}
@@ -1511,6 +1524,13 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 		}
 	}
+	// Only text the model produced carries its model: failed runs, blocked
+	// output and a bare billing receipt are locally generated.
+	finalReplyModel := ""
+	if !localNotice && runResult.Error == nil && !runResult.LLMFailed && !runResult.OutputBlocked &&
+		(strings.TrimSpace(replyText) != "" || len(finalMessages) > 0) {
+		finalReplyModel = finalReplyArchiveModel(routeSnapshot, routeScope)
+	}
 	if !conn.mock && !wakeSignals.Proactive && nativeQQFinal(finalMessages) {
 		if receiptText != "" {
 			finalMessages = append(finalMessages, tools.Msg{Type: "plain", Text: receiptText})
@@ -1518,7 +1538,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		request, _ := json.Marshal(tools.QQRequest{Action: "send", Arguments: tools.QQArguments{Messages: finalMessages}})
 		turn.AwaitDelivery(func() {
 			var acknowledged []tools.Msg
-			result, err := conn.qqActionHookFor(origin, event, turn, func(messages []tools.Msg) {
+			result, err := conn.qqActionHookForModel(origin, finalReplyModel, event, turn, func(messages []tools.Msg) {
 				stickerSent := false
 				for _, m := range messages {
 					stickerSent = stickerSent || m.IsSticker || m.Type == "mface"
@@ -1610,6 +1630,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		},
 		Echo:     echo,
 		TempChat: origin,
+		Model:    finalReplyModel,
 	}
 
 	if turn.Interrupted() || (session != nil && session.Epoch() != startEpoch) {
@@ -1632,7 +1653,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 						body = wrapGroupReply(base, event, engine.Scope)
 					}
 				}
-				actions = append(actions, model.OneBotAction{Action: action, Params: map[string]any{type1: id, "message": body}, Echo: echo, TempChat: origin})
+				actions = append(actions, model.OneBotAction{Action: action, Params: map[string]any{type1: id, "message": body}, Echo: echo, TempChat: origin, Model: finalReplyModel})
 			}
 		}
 		var delivered []string

@@ -114,6 +114,12 @@ func (c *wsConnection) qqActionHook(event model.OneBotEvent, turn *llm.SessionTu
 // qqActionHookFor is qqActionHook for a run that may be a temporary
 // conversation: every action it sends carries origin.
 func (c *wsConnection) qqActionHookFor(origin *model.TempChatOrigin, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
+	return c.qqActionHookForModel(origin, "", event, turn, delivered, engine)
+}
+
+// qqActionHookForModel also tags every sent action with the dialogue model that
+// generated it, for the chat archive. Empty means locally generated.
+func (c *wsConnection) qqActionHookForModel(origin *model.TempChatOrigin, modelName string, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
 	return func(ctx context.Context, raw string) (core.PlatformActionResult, error) {
 		var request tools.QQRequest
 		if err := json.Unmarshal([]byte(raw), &request); err != nil {
@@ -214,6 +220,7 @@ func (c *wsConnection) qqActionHookFor(origin *model.TempChatOrigin, event model
 					return oneBotAPIResponse{Status: "failed", RetCode: 403}, fmt.Errorf("目标群会话已重置，未发送")
 				}
 				action.TempChat = origin
+				action.Model = modelName
 				timeout := actionACKTimeout(c.Scope)
 				if strings.HasPrefix(action.Action, "upload_") && timeout == defaultActionACKTimeout {
 					timeout = 120 * time.Second

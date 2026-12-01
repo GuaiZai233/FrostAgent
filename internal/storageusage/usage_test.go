@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -319,4 +320,28 @@ func TestCloseCancelsInFlightMeasurementAndBlocksNewOnes(t *testing.T) {
 		t.Fatal("a closed collector started a new measurement")
 	}
 	collector.Close() // idempotent
+}
+
+func TestSnapshotCountsChatModelAndImageDescription(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.SQL.Exec(`INSERT INTO chat_history(instance_id,id,platform,message_type,target_id,message_id,sender_id,sender_name,role,content,search_text,reply_to,occurred_at,delivery_status,model,image_description)
+		VALUES('synthetic-a','1','p','group','t','m','s','n','user','x','x','',1,'','','')`); err != nil {
+		t.Fatal(err)
+	}
+	measure := func() int64 {
+		snapshot, err := New(db, "synthetic-a", t.TempDir(), t.TempDir(), t.TempDir()).Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytesOf(t, snapshot, CategoryChat)
+	}
+	before := measure()
+	// 8192 bytes of image description (multi-byte: counted as UTF-8 bytes) plus a model name.
+	description := strings.Repeat("图", 2730)
+	if _, err := db.SQL.Exec(`UPDATE chat_history SET image_description = ?, model = 'fixture-model' WHERE id = '1'`, description); err != nil {
+		t.Fatal(err)
+	}
+	if grew, want := measure()-before, int64(len(description)+len("fixture-model")); grew != want {
+		t.Fatalf("chat bytes grew by %d, want %d", grew, want)
+	}
 }

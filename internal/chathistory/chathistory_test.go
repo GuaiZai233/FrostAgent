@@ -330,3 +330,95 @@ func TestRecorderPolicyChangesRetainArchive(t *testing.T) {
 		t.Fatalf("old records should remain searchable: %#v %v", got, err)
 	}
 }
+
+func TestAttachImageDescriptionOnlyUpdatesExistingUserRow(t *testing.T) {
+	db, _, _ := historyDB(t, storage.SQLite)
+	ctx := context.Background()
+	store := NewStore(db, "fixture-instance")
+	row := fixtureRecord("fixture-media", "[image]")
+	if err := store.Save(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetImageDescription(ctx, row.Scope, row.ID, "fixture description"); err != nil {
+		t.Fatal(err)
+	}
+	// An unknown row, another conversation and an assistant row are never touched or created.
+	if err := store.SetImageDescription(ctx, row.Scope, "never-collected", "ghost"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetImageDescription(ctx, Scope{"qq", "group", "fixture-user"}, row.ID, "foreign"); err != nil {
+		t.Fatal(err)
+	}
+	reply := fixtureRecord("fixture-reply", "answer")
+	reply.Role, reply.DeliveryStatus, reply.Model = "assistant", "delivered", "fixture-model"
+	if err := store.Save(ctx, reply); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetImageDescription(ctx, reply.Scope, reply.ID, "assistant"); err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.Export(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("annotation created rows: %+v", records)
+	}
+	for _, record := range records {
+		switch record.ID {
+		case "fixture-media":
+			if record.ImageDescription != "fixture description" || record.Content != "[image]" {
+				t.Fatalf("media row = %+v", record)
+			}
+		case "fixture-reply":
+			if record.ImageDescription != "" || record.Model != "fixture-model" {
+				t.Fatalf("reply row = %+v", record)
+			}
+		}
+	}
+}
+
+func TestRecorderAnnotatesTheCollectedRowOnly(t *testing.T) {
+	db, _, _ := historyDB(t, storage.SQLite)
+	store := NewStore(db, "fixture-instance")
+	cfg := map[string]string{GroupWhitelistKey: ""}
+	recorder := NewRecorder(store, func(k string) string { return cfg[k] }, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); recorder.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	group := Scope{"qq", "group", "42"}
+	// Group not whitelisted: the message is not collected, so it has no ID to annotate.
+	skipped := Record{Scope: group, SenderID: "1", Role: "user", Content: "[image]", DeliveryStatus: "received"}
+	if id, ok := recorder.RecordWithID(skipped); ok || id != "" {
+		t.Fatal("uncollected message reported an archive ID")
+	}
+	cfg[GroupWhitelistKey] = "42"
+	// Annotating a row that was not collected must not capture it afterwards.
+	recorder.AttachImageDescription(group, RecordID(group, "user", "ghost"), "ghost")
+	// Two events without platform message IDs get distinct rows; each ID addresses its own row.
+	first, ok1 := recorder.RecordWithID(Record{Scope: group, SenderID: "1", Role: "user", Content: "[image]", DeliveryStatus: "received"})
+	second, ok2 := recorder.RecordWithID(Record{Scope: group, SenderID: "1", Role: "user", Content: "[image]", DeliveryStatus: "received"})
+	if !ok1 || !ok2 || first == second {
+		t.Fatalf("ids = %q %q", first, second)
+	}
+	recorder.AttachImageDescription(group, first, "fixture description")
+	flush, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if err := recorder.Flush(flush); err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.Export(context.Background())
+	if err != nil || len(records) != 2 {
+		t.Fatalf("records = %+v err=%v", records, err)
+	}
+	for _, record := range records {
+		want := ""
+		if record.ID == first {
+			want = "fixture description"
+		}
+		if record.ImageDescription != want {
+			t.Fatalf("row %s description = %q, want %q", record.ID, record.ImageDescription, want)
+		}
+	}
+}

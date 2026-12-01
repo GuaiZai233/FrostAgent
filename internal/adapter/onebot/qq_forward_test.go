@@ -72,6 +72,9 @@ func TestQQReadForwardNestedPathAndInlineContent(t *testing.T) {
 	if err != nil || !strings.Contains(root.Content, `"forward_count":1`) || len(calls) != 1 {
 		t.Fatalf("nested card fetched eagerly: %s %v %v", root.Content, calls, err)
 	}
+	if strings.Contains(root.Content, "nested text") {
+		t.Fatalf("root page expanded the nested card: %s", root.Content)
+	}
 	args.Path = []tools.QQForwardStep{{NodeIndex: 1}}
 	result, err := readQQForwardPage(source, args, call)
 	if err != nil || !strings.Contains(result.Content, "nested text") || !reflect.DeepEqual(calls, []string{"root", "root"}) {

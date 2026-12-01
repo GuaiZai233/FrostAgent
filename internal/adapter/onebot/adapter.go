@@ -434,7 +434,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 			tempChat, _ = parseTempChatCommand(event)
 		}
 		if tempChat == nil {
-			wsConn.recordIncomingHistory(event)
+			event.HistoryID = wsConn.recordIncomingHistory(event)
 		}
 
 		if event.PostType == "notice" && !wsConn.mock && a.engine != nil && a.engine.GroupManager != nil {

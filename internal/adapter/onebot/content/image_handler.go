@@ -42,7 +42,8 @@ func IsContainImage(segments []MessageSegment) bool {
 }
 
 func ProcessImage(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext) string {
-	return processImage(ctx, segments, provider, route, false)
+	text, _ := processImage(ctx, segments, provider, route, false)
+	return text
 }
 
 // ProcessImageWithFallback includes available image bytes from the same quoted
@@ -50,10 +51,11 @@ func ProcessImage(ctx context.Context, segments []MessageSegment, provider core.
 func ProcessImageWithFallback(ctx context.Context, segments, forwarded []MessageSegment, provider core.LLMProvider, route core.RouteContext) string {
 	combined := append([]MessageSegment(nil), forwarded...)
 	combined = append(combined, segments...)
-	return processImage(ctx, combined, provider, route, true)
+	text, _ := processImage(ctx, combined, provider, route, true)
+	return text
 }
 
-func processImage(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext, deduplicate bool) string {
+func processImage(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext, deduplicate bool) (string, bool) {
 	var userTexts []string
 	var imageBase64List []string
 	seenImages := make(map[[32]byte]struct{})
@@ -105,11 +107,12 @@ func processImage(ctx context.Context, segments []MessageSegment, provider core.
 		jsonBytes, err := json.Marshal(contentBlocks)
 		if err != nil {
 			runtimescope.FromContext(ctx).Log().Error(logs.WEBSOCKET, fmt.Sprintf("序列化消息失败: %v", err))
-			return "无法读取图片"
+			return "无法读取图片", false
 		}
-		return llm.CallVisionModel(ctx, provider, route, string(jsonBytes))
+		description := llm.CallVisionModel(ctx, provider, route, string(jsonBytes))
+		return description, description != "" && description != llm.VisionEmptyPlaceholder
 	}
-	return combinedText
+	return combinedText, false
 }
 
 // ImageContentParts converts trusted inbound image segments into OpenAI
@@ -275,4 +278,11 @@ func imageSourceToBase64(source string, contexts ...context.Context) (string, er
 	}
 
 	return base64.StdEncoding.EncodeToString(imgBytes), nil
+}
+
+// ProcessImageDescribed is ProcessImage that also reports whether the returned
+// text is a vision model transcription. Without readable images the caller's
+// own caption is returned unchanged and described is false.
+func ProcessImageDescribed(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext) (string, bool) {
+	return processImage(ctx, segments, provider, route, false)
 }
