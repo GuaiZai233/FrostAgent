@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,10 +70,10 @@ func SendRichImageTool(getenv func(string) string) Tool {
 				return textResult(""), fmt.Errorf("send_rich_image 需要当前活动的 OneBot 会话")
 			}
 			var input struct {
-				Format  string `json:"format"`
-				Content string `json:"content"`
-				Theme   string `json:"theme"`
-				Width   int    `json:"width"`
+				Format  string     `json:"format"`
+				Content string     `json:"content"`
+				Theme   string     `json:"theme"`
+				Width   lenientInt `json:"width"`
 			}
 			decoder := json.NewDecoder(strings.NewReader(args))
 			decoder.DisallowUnknownFields()
@@ -93,7 +94,7 @@ func SendRichImageTool(getenv func(string) string) Tool {
 				Format:  input.Format,
 				Content: input.Content,
 				Theme:   richimage.EffectiveTheme(mode, input.Theme, time.Now()),
-				Width:   input.Width,
+				Width:   int(input.Width),
 				// Fonts are a deployment-level setting, read from the process environment.
 				FontPath: strings.TrimSpace(os.Getenv(richimage.FontEnvKey)),
 				FontDir:  strings.TrimSpace(os.Getenv(richimage.FontDirEnvKey)),
@@ -141,4 +142,28 @@ func writeRichImage(data []byte) (string, error) {
 		return "", fmt.Errorf("无法写入临时图片: %w", err)
 	}
 	return file.Name(), nil
+}
+
+// lenientInt decodes an integer that models sometimes send as a JSON string
+// ("800") or as an integral float (800.0). Non-integral values stay errors.
+type lenientInt int
+
+func (n *lenientInt) UnmarshalJSON(data []byte) error {
+	text := strings.TrimSpace(string(data))
+	if text == "null" {
+		return nil
+	}
+	if unquoted, err := strconv.Unquote(text); err == nil {
+		text = strings.TrimSpace(unquoted)
+	}
+	if v, err := strconv.Atoi(text); err == nil {
+		*n = lenientInt(v)
+		return nil
+	}
+	f, err := strconv.ParseFloat(text, 64)
+	if err != nil || f != float64(int(f)) {
+		return fmt.Errorf("cannot parse %s as an integer", string(data))
+	}
+	*n = lenientInt(int(f))
+	return nil
 }
