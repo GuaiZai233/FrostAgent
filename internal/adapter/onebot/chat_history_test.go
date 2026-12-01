@@ -263,3 +263,36 @@ func TestOneBotHistoryQuoteBackfillRespectsCollectionPolicy(t *testing.T) {
 		t.Fatalf("description = %q err=%v", description, err)
 	}
 }
+
+func TestOneBotHistoryQuoteBackfillRequiresInboundAdmission(t *testing.T) {
+	engine := newTestEngine(&mockLLMProvider{})
+	engine.Scope = newTestScopeWithEnv(t, map[string]string{chathistory.GroupWhitelistKey: "42"})
+	db := enableHistoryTest(t, engine)
+	c := &wsConnection{engine: engine}
+	original := model.OneBotEvent{PostType: "message", MessageType: "group", GroupID: 42, UserID: 43, MessageID: 5,
+		Message: json.RawMessage(`[{"type":"image","data":{"file":"x"}}]`)}
+	original.HistoryID = c.recordIncomingHistory(original)
+	c.attachHistoryImageDescription(original.HistoryID, original, "original description")
+	// The quoting message arrived while collection was off, so it has no
+	// archive row; collection being re-enabled during vision changes nothing.
+	quoting := model.OneBotEvent{PostType: "message", MessageType: "group", GroupID: 42, UserID: 43, MessageID: 6}
+	c.attachQuotedHistoryImageDescription(quoting, "5", "rewritten")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := engine.ChatHistory.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var description string
+	if err := db.SQL.QueryRow(`SELECT image_description FROM chat_history WHERE message_id = '5'`).Scan(&description); err != nil || description != "original description" {
+		t.Fatalf("description = %q err=%v", description, err)
+	}
+	// An admitted quoting event may still credit the original image.
+	quoting.HistoryID = "admitted"
+	c.attachQuotedHistoryImageDescription(quoting, "5", "credited")
+	if err := engine.ChatHistory.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SQL.QueryRow(`SELECT image_description FROM chat_history WHERE message_id = '5'`).Scan(&description); err != nil || description != "credited" {
+		t.Fatalf("description = %q err=%v", description, err)
+	}
+}

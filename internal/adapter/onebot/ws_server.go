@@ -9,7 +9,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/parity"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
-	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -581,9 +580,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if imageDesc != "" {
 				quote.addImageDescription(imageDesc, engine.Scope)
-				// Credit the originally archived image, only inside this session.
-				if imageDescribed && tempChat == nil && quote.SessionID == conn.historyKey(event) && quote.MessageID != "" {
-					conn.attachHistoryImageDescription(chathistory.RecordID(historyEventScope(event), "user", quote.MessageID), event, imageDesc)
+				// Credit the originally archived image, only inside this session and only
+				// when this very event was admitted by the collection policy at inbound time.
+				if imageDescribed && tempChat == nil && quote.SessionID == conn.historyKey(event) {
+					conn.attachQuotedHistoryImageDescription(event, quote.MessageID, imageDesc)
 				}
 			}
 		}
@@ -1509,11 +1509,13 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	// (Note: Terminal model output security inspection is centrally owned by llm.Engine at StageModelOutput).
 	var finalMessage any
 
+	localNotice := false
 	finalMessages, parseErr := parseFinalMessages(replyText)
 	if parseErr == nil {
 		for _, message := range finalMessages {
 			if (message.IsSticker || message.Type == "mface") && sticker.ActivityLevel(engine.Getenv(sticker.ActivityEnvKey)) == 0 {
 				replyText = "表情包发送功能已被禁用，请管理员在 FrostAgent 后端启用此功能。"
+				localNotice = true
 				finalMessages = nil
 				break
 			}
@@ -1525,9 +1527,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	// Only text the model produced carries its model: failed runs, blocked
 	// output and a bare billing receipt are locally generated.
 	finalReplyModel := ""
-	if runResult.Error == nil && !runResult.LLMFailed && !runResult.OutputBlocked &&
+	if !localNotice && runResult.Error == nil && !runResult.LLMFailed && !runResult.OutputBlocked &&
 		(strings.TrimSpace(replyText) != "" || len(finalMessages) > 0) {
-		finalReplyModel = dialogueArchiveModel(routeSnapshot, routeScope)
+		finalReplyModel = finalReplyArchiveModel(routeSnapshot, routeScope)
 	}
 	if !conn.mock && !wakeSignals.Proactive && nativeQQFinal(finalMessages) {
 		if receiptText != "" {

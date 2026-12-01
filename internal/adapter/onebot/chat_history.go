@@ -189,3 +189,18 @@ func dialogueArchiveModel(snapshot *modelrouter.Snapshot, scope modelrouter.Scop
 	}
 	return target.UpstreamModel
 }
+
+// attachQuotedHistoryImageDescription credits the originally archived image a
+// message quotes. Only an event the collection policy admitted at inbound time
+// may do so: a conversation that was not being collected when the quote
+// arrived must not rewrite old rows, even if collection resumed meanwhile.
+func (c *wsConnection) attachQuotedHistoryImageDescription(event model.OneBotEvent, quotedMessageID, description string) {
+	if event.HistoryID == "" || quotedMessageID == "" {
+		return
+	}
+	c.attachHistoryImageDescription(chathistory.RecordID(historyEventScope(event), "user", quotedMessageID), event, description)
+}
+
+// finalReplyArchiveModel resolves the model recorded for a final reply; tests
+// replace it to observe which sends carry a model.
+var finalReplyArchiveModel = dialogueArchiveModel

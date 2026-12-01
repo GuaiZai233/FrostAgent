@@ -16,6 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
@@ -856,6 +857,9 @@ func TestOneBotFinalStickerRespectsActivityAndResetsQuota(t *testing.T) {
 			provider := &mockLLMProvider{responses: []*core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, Content: rawSticker}}}}
 			engine := newTestEngine(provider)
 			engine.ToolRegistry["send_sticker"] = tools.SendStickerTool(nil)
+			finalReplyArchiveModel = func(*modelrouter.Snapshot, modelrouter.Scope) string { return "stub-model" }
+			t.Cleanup(func() { finalReplyArchiveModel = dialogueArchiveModel })
+			historyDB := enableHistoryTest(t, engine)
 			if tc.wantSticker {
 				for range 4 {
 					engine.RecordBotTurn()
@@ -894,6 +898,29 @@ func TestOneBotFinalStickerRespectsActivityAndResetsQuota(t *testing.T) {
 			}
 			if err := conn.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo}); err != nil {
 				t.Fatal(err)
+			}
+			{
+				// A disabled-sticker text is a local notice, not model output.
+				wantModel := "stub-model"
+				if !tc.wantSticker {
+					wantModel = ""
+				}
+				var rows int
+				var archivedModel string
+				for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+					flushCtx, stop := context.WithTimeout(context.Background(), time.Second)
+					_ = engine.ChatHistory.Flush(flushCtx)
+					stop()
+					if err := historyDB.SQL.QueryRow(`SELECT COUNT(*), COALESCE(MAX(model), '') FROM chat_history WHERE role = 'assistant'`).Scan(&rows, &archivedModel); err != nil {
+						t.Fatal(err)
+					}
+					if rows > 0 {
+						break
+					}
+				}
+				if rows != 1 || archivedModel != wantModel {
+					t.Fatalf("archived rows=%d model=%q want %q", rows, archivedModel, wantModel)
+				}
 			}
 			if tc.wantSticker {
 				deadline := time.Now().Add(time.Second)
