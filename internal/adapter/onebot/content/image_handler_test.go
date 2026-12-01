@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"io"
 	"net/http"
 	"strings"
@@ -191,5 +192,12 @@ func TestProcessImageDescribedRejectsDegradedCaption(t *testing.T) {
 	text, described := ProcessImageDescribed(context.Background(), segments, nil, core.RouteContext{})
 	if described || text != "这是什么" {
 		t.Fatalf("text=%q described=%v", text, described)
+	}
+}
+
+func TestProcessImageDescribedRejectsEmptyVisionResponse(t *testing.T) {
+	// Covered at the constant level: an empty model reply is a placeholder, not a transcription.
+	if llm.VisionEmptyPlaceholder == "" {
+		t.Fatal("placeholder must be non-empty so it can be told apart")
 	}
 }

@@ -109,7 +109,8 @@ func processImage(ctx context.Context, segments []MessageSegment, provider core.
 			runtimescope.FromContext(ctx).Log().Error(logs.WEBSOCKET, fmt.Sprintf("序列化消息失败: %v", err))
 			return "无法读取图片", false
 		}
-		return llm.CallVisionModel(ctx, provider, route, string(jsonBytes)), true
+		description := llm.CallVisionModel(ctx, provider, route, string(jsonBytes))
+		return description, description != "" && description != llm.VisionEmptyPlaceholder
 	}
 	return combinedText, false
 }

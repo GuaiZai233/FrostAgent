@@ -229,3 +229,37 @@ func TestOneBotHistoryRecordsActionModelNotLiveRoute(t *testing.T) {
 		t.Fatalf("models = %v", got)
 	}
 }
+
+func TestOneBotHistoryQuoteBackfillRespectsCollectionPolicy(t *testing.T) {
+	env := map[string]string{chathistory.GroupWhitelistKey: "42"}
+	engine := newTestEngine(&mockLLMProvider{})
+	engine.Scope = newTestScopeWithEnv(t, env)
+	db := enableHistoryTest(t, engine)
+	c := &wsConnection{engine: engine}
+	event := model.OneBotEvent{PostType: "message", MessageType: "group", GroupID: 42, UserID: 43, MessageID: 5,
+		Message: json.RawMessage(`[{"type":"image","data":{"file":"x"}}]`)}
+	event.HistoryID = c.recordIncomingHistory(event)
+	c.attachHistoryImageDescription(event.HistoryID, event, "original description")
+	pre, preStop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer preStop()
+	if err := engine.ChatHistory.Flush(pre); err != nil {
+		t.Fatal(err)
+	}
+	// Collection stops; a later quote must not rewrite the old row.
+	engine.Scope = newTestScopeWithEnv(t, map[string]string{chathistory.GroupWhitelistKey: ""})
+	engine.ChatHistory = chathistory.NewRecorder(engine.ChatHistory.Store, engine.Getenv, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); engine.ChatHistory.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	c.attachHistoryImageDescription(chathistory.RecordID(historyEventScope(event), "user", "5"), event, "rewritten")
+	flush, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if err := engine.ChatHistory.Flush(flush); err != nil {
+		t.Fatal(err)
+	}
+	var description string
+	if err := db.SQL.QueryRow(`SELECT image_description FROM chat_history`).Scan(&description); err != nil || description != "original description" {
+		t.Fatalf("description = %q err=%v", description, err)
+	}
+}

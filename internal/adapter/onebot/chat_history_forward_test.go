@@ -51,3 +51,13 @@ func TestHistoryForwardClipKeepsPrefixAndBudget(t *testing.T) {
 		t.Fatalf("long first node lost: %d bytes", len(archived))
 	}
 }
+
+func TestHistoryForwardKeepsReadableNodesBesideReferenceNode(t *testing.T) {
+	raw := json.RawMessage(`[{"type":"forward","data":{"content":[` +
+		`{"type":"node","data":{"nickname":"Alice","content":"readable"}},` +
+		`{"type":"node","data":{"id":"ref-1"}}]}}]`)
+	got, _ := historyArchiveText(raw)
+	if !strings.Contains(got, "Alice: readable") || !strings.Contains(got, "[转发消息]") {
+		t.Fatalf("mixed forward = %q", got)
+	}
+}

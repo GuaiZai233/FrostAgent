@@ -37,21 +37,33 @@ func historyForwardText(raw json.RawMessage) string {
 const maxHistoryForwardText = 4096
 
 // historyInlineForwardText renders nodes the platform already embedded in the
-// segment itself.
+// segment itself. Each node is decoded on its own so a reference-only node
+// leaves a placeholder instead of discarding its readable siblings, and
+// rendering stops once the byte budget is reached.
 func historyInlineForwardText(content any) string {
 	if content == nil {
 		return ""
 	}
 	raw, err := json.Marshal(content)
-	if err != nil {
+	if err != nil || len(raw) > maxQQForwardResponse {
 		return ""
 	}
-	records, err := decodeQQForwardRecords(raw)
-	if err != nil {
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
 		return ""
 	}
 	var text strings.Builder
-	for _, record := range records {
+	for _, entry := range entries {
+		if text.Len() > maxHistoryForwardText {
+			break
+		}
+		single, _ := json.Marshal([]json.RawMessage{entry})
+		records, err := decodeQQForwardRecords(single)
+		if err != nil || len(records) != 1 {
+			text.WriteString("\n[转发消息]")
+			continue
+		}
+		record := records[0]
 		line, _ := historyMessageText(record.content)
 		name := record.name
 		if name == "" {

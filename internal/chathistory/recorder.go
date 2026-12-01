@@ -207,3 +207,9 @@ func (r *Recorder) Flush(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Allowed reports whether the collection policy admits a conversation, so
+// callers can skip expensive rendering for messages that would be dropped.
+func (r *Recorder) Allowed(scope Scope) bool {
+	return r != nil && RecordingAllowed(r.getenv, scope.Canonical())
+}

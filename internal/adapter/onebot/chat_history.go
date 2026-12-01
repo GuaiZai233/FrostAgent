@@ -65,6 +65,9 @@ func (c *wsConnection) recordIncomingHistory(event model.OneBotEvent) string {
 	if event.MessageType == "group" {
 		target = strconv.FormatInt(event.GroupID, 10)
 	}
+	if !c.engine.ChatHistory.Allowed(historyEventScope(event)) {
+		return ""
+	}
 	text, replyTo := historyArchiveText(event.Message)
 	record := chathistory.Record{
 		Scope:    chathistory.Scope{Platform: "qq", MessageType: event.MessageType, TargetID: target},
@@ -165,7 +168,12 @@ func (c *wsConnection) attachHistoryImageDescription(id string, event model.OneB
 		(event.MessageType == "group" && event.GroupID <= 0) {
 		return
 	}
-	c.engine.ChatHistory.AttachImageDescription(historyEventScope(event), id, description)
+	// Collection must still be admitted for this event: after a conversation is
+	// removed from the whitelist a later quote may not rewrite old rows.
+	scope := historyEventScope(event)
+	if c.engine.ChatHistory.Allowed(scope) {
+		c.engine.ChatHistory.AttachImageDescription(scope, id, description)
+	}
 }
 
 // dialogueArchiveModel names the dialogue model of the route snapshot pinned
