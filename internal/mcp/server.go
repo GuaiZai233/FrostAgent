@@ -379,7 +379,11 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 			// peer unblocks, and so a connection opened after this point is
 			// closed on arrival. The handshake goroutine may still finish after
 			// we return; it must not leave a session behind with no owner.
-			tracked.closeConn()
+			// Closing can block (a stdio child may take seconds to exit), so
+			// hand it to the background and let the caller's timeout return.
+			if conn := tracked.detach(); conn != nil {
+				go func() { _ = conn.Close() }()
+			}
 			go func() {
 				res := <-connCh
 				if res.session != nil {
@@ -707,13 +711,20 @@ func (t *connTrackingTransport) Connect(ctx context.Context) (officialmcp.Connec
 	return conn, nil
 }
 
-func (t *connTrackingTransport) closeConn() {
+// detach marks the transport closed and takes ownership of its current
+// connection, if any, without closing it. Connections opened later are closed
+// on arrival.
+func (t *connTrackingTransport) detach() officialmcp.Connection {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	conn := t.conn
 	t.conn = nil
 	t.closed = true
-	t.mu.Unlock()
-	if conn != nil {
+	return conn
+}
+
+func (t *connTrackingTransport) closeConn() {
+	if conn := t.detach(); conn != nil {
 		_ = conn.Close()
 	}
 }

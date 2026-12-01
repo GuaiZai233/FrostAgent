@@ -31,9 +31,12 @@ func (t closeCountingTransport) Connect(ctx context.Context) (officialmcp.Connec
 
 type closeCountingConn struct {
 	officialmcp.Connection
-	closed  *atomic.Int32
-	mu      sync.Mutex
-	failure error
+	closed *atomic.Int32
+	// closeGate, when set, makes Close announce itself and wait to be released.
+	closeEntered chan struct{}
+	closeGate    chan struct{}
+	mu           sync.Mutex
+	failure      error
 }
 
 // Write fails subscriptions/listen the way the streamable HTTP client does when
@@ -63,6 +66,13 @@ func (c *closeCountingConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 }
 
 func (c *closeCountingConn) Close() error {
+	if c.closeGate != nil {
+		select {
+		case c.closeEntered <- struct{}{}:
+		default:
+		}
+		<-c.closeGate
+	}
 	c.closed.Add(1)
 	return c.Connection.Close()
 }
@@ -331,6 +341,60 @@ func TestStartClosesConnectionImmediatelyWhenPeerIsSilent(t *testing.T) {
 	for opened.Load() == 0 || closed.Load() < opened.Load() {
 		if time.Now().After(deadline) {
 			t.Fatalf("connection leaked: opened=%d closed=%d", opened.Load(), closed.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type slowCloseTransport struct {
+	officialmcp.Transport
+	entered chan struct{}
+	gate    chan struct{}
+	closed  *atomic.Int32
+}
+
+func (t slowCloseTransport) Connect(ctx context.Context) (officialmcp.Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &closeCountingConn{Connection: conn, closed: t.closed, closeEntered: t.entered, closeGate: t.gate}, nil
+}
+
+func TestStartTimeoutDoesNotWaitForSlowConnectionClose(t *testing.T) {
+	var closed atomic.Int32
+	entered := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	factory := func(TransportConfig) (officialmcp.Transport, error) {
+		_, clientTransport := officialmcp.NewInMemoryTransports()
+		return slowCloseTransport{Transport: clientTransport, entered: entered, gate: gate, closed: &closed}, nil
+	}
+
+	srv := newListenTestManagerInactive(t, factory)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx) }()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("connection Close never started")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Start succeeded against a silent peer")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Start did not return while Close was blocked")
+	}
+
+	close(gate)
+	deadline := time.Now().Add(3 * time.Second)
+	for closed.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("connection was not closed after Close was released")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
