@@ -51,10 +51,14 @@ type PublicReplyLog struct {
 	// imageKeys holds one console preview key per image placeholder across the
 	// recorded texts, in order, so the final history entry can be paired.
 	imageKeys []string
-	// visibleFinal is the rendered text of the final being committed; it is set
-	// by CommitFinalVisible under the reply-log mutex.
-	visibleFinal string
+	// visibles runs parallel to texts: what the user actually saw for each
+	// recorded reply, used only to tell whether a final restates it. Replies
+	// whose rendering cannot be compared as plain text (media, mentions)
+	// hold uncomparableVisible and never match a final.
+	visibles []string
 }
+
+const uncomparableVisible = "\x00uncomparable"
 
 func NewPublicReplyLog(session *SessionContext, epoch uint64) *PublicReplyLog {
 	return &PublicReplyLog{session: session, epoch: epoch}
@@ -154,14 +158,25 @@ func (p *PublicReplyLog) Record(text string, compact func(live bool)) {
 // RecordWithImages is Record with one console preview key per image placeholder
 // in text ("" when unavailable).
 func (p *PublicReplyLog) RecordWithImages(text string, imageKeys []string, compact func(live bool)) {
+	p.RecordDelivery(text, text, imageKeys, compact)
+}
+
+// RecordDelivery is RecordWithImages for adapters whose history text differs
+// from what the user saw. visible is the rendered plain text of the delivery;
+// empty means it cannot be compared (media, mentions), so no final restates it.
+func (p *PublicReplyLog) RecordDelivery(text, visible string, imageKeys []string, compact func(live bool)) {
 	if strings.TrimSpace(text) == "" {
 		return
+	}
+	if visible == "" {
+		visible = uncomparableVisible
 	}
 	if p.session == nil {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if !p.closed {
 			p.texts = append(p.texts, text)
+			p.visibles = append(p.visibles, visible)
 		}
 		return
 	}
@@ -176,6 +191,7 @@ func (p *PublicReplyLog) RecordWithImages(text string, imageKeys []string, compa
 		if !p.closed {
 			p.ids = append(p.ids, id)
 			p.texts = append(p.texts, text)
+			p.visibles = append(p.visibles, visible)
 			p.imageKeys = append(p.imageKeys, alignImageKeys(text, imageKeys)...)
 		}
 		if compact != nil {
@@ -221,8 +237,22 @@ func (p *PublicReplyLog) CommitFinalVisible(text, visible string, interrupted bo
 	if p.session == nil {
 		return false
 	}
-	p.visibleFinal = visible
-	if p.finalAccepted || !p.commitFinalLocked(text, interrupted) {
+	if p.finalAccepted || !p.commitFinalLocked(text, interrupted, p.finalRepeatsRecorded(visible)) {
+		return false
+	}
+	p.finalAccepted = true
+	return true
+}
+
+// CommitDeliveredFinal archives text that is itself the recorded deliveries
+// (a turn whose only output was tool sends), so it always replaces them.
+func (p *PublicReplyLog) CommitDeliveredFinal(text string, interrupted bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.session == nil {
+		return false
+	}
+	if p.finalAccepted || !p.commitFinalLocked(text, interrupted, true) {
 		return false
 	}
 	p.finalAccepted = true
@@ -241,15 +271,16 @@ func (p *PublicReplyLog) CommitDelivered() {
 		defer p.mu.Unlock()
 		if !p.closed && p.finalID == 0 && len(p.texts) > 0 {
 			text := strings.Join(p.texts, "\n")
-			p.visibleFinal = text
-			if p.commitFinalLocked(text, false) {
+			if p.commitFinalLocked(text, false, true) {
 				p.fallbackText = text
 			}
 		}
 	})
 }
 
-func (p *PublicReplyLog) commitFinalLocked(text string, interrupted bool) bool {
+// replace reports whether text restates the recorded replies, in which case the
+// provisional entries give way to it.
+func (p *PublicReplyLog) commitFinalLocked(text string, interrupted, replace bool) bool {
 	p.session.mu.Lock()
 	defer p.session.unlockCheckpoint()
 	if p.epoch != 0 && p.session.epoch != p.epoch {
@@ -262,7 +293,7 @@ func (p *PublicReplyLog) commitFinalLocked(text string, interrupted bool) bool {
 	// them. A distinct final (e.g. a progress note sent before a sub-agent call,
 	// then the sub-agent's result) is a separate public message: the earlier
 	// text was really delivered and must stay in history.
-	if !interrupted && p.finalRepeatsRecorded(p.visibleFinal) {
+	if !interrupted && replace {
 		for _, id := range p.ids {
 			for i, seq := range p.session.historySeq {
 				if seq == id {
@@ -286,13 +317,16 @@ func (p *PublicReplyLog) commitFinalLocked(text string, interrupted bool) bool {
 	return true
 }
 
-// finalRepeatsRecorded reports whether text is exactly the recorded replies
-// joined, i.e. the final answer restates what was already delivered.
-func (p *PublicReplyLog) finalRepeatsRecorded(text string) bool {
+// finalRepeatsRecorded reports whether the final's visible text is exactly the
+// recorded replies' visible text joined, i.e. it restates what was delivered.
+func (p *PublicReplyLog) finalRepeatsRecorded(visible string) bool {
 	if len(p.texts) == 0 {
 		return true
 	}
-	return text == strings.Join(p.texts, "\n") || text == strings.Join(p.texts, "\n\n")
+	if visible == "" {
+		return false
+	}
+	return visible == strings.Join(p.visibles, "\n") || visible == strings.Join(p.visibles, "\n\n")
 }
 
 // imageKeysMatch reports whether the recorded keys pair with text's placeholders.

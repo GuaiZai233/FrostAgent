@@ -5891,12 +5891,13 @@ func TestOneBot_GroupCompact_EarlyReturn_OverlongInput_FinalizesStagedSlot(t *te
 	}
 }
 
-// runInterimThenFinalTurn drives one private turn: send_message delivers
-// interimText (ACKed ok), then the model's final reply is delivered and ACKed
-// with finalACK. It returns the session after the turn has had time to exit.
-func runInterimThenFinalTurn(t *testing.T, userID int64, messageID int32, interimText, finalContent string, finalACK map[string]any) *llm.SessionContext {
+// runInterimThenFinalTurn drives one private turn: send_message delivers the
+// interim messages (ACKed ok), then the model's final reply is delivered and
+// ACKed with finalACK. A nil finalACK means no final send is expected (an empty
+// or placeholder final). It returns the session after the turn had time to exit.
+func runInterimThenFinalTurn(t *testing.T, userID int64, messageID int32, interim []map[string]any, finalContent string, finalACK map[string]any) *llm.SessionContext {
 	t.Helper()
-	interimArgs, _ := json.Marshal(map[string]any{"messages": []map[string]any{{"type": "plain", "text": interimText}}})
+	interimArgs, _ := json.Marshal(map[string]any{"messages": interim})
 	mockLLM := &mockLLMProvider{
 		responses: []*core.ChatResponse{
 			{
@@ -5960,11 +5961,21 @@ func runInterimThenFinalTurn(t *testing.T, userID int64, messageID int32, interi
 	}
 
 	ack(readAction().Echo, map[string]any{"status": "ok", "retcode": 0})
-	ack(readAction().Echo, finalACK)
+	if finalACK != nil {
+		ack(readAction().Echo, finalACK)
+	}
 
 	// Give the turn time to exit (Finish runs on return) before inspecting history.
 	time.Sleep(300 * time.Millisecond)
 	return engine.SessionManager.GetOrCreate("private:" + strconv.FormatInt(userID, 10))
+}
+
+func plainChain(texts ...string) []map[string]any {
+	chain := make([]map[string]any, 0, len(texts))
+	for _, text := range texts {
+		chain = append(chain, map[string]any{"type": "plain", "text": text})
+	}
+	return chain
 }
 
 func assistantTexts(sess *llm.SessionContext) []string {
@@ -5978,10 +5989,12 @@ func assistantTexts(sess *llm.SessionContext) []string {
 	return texts
 }
 
+var okACK = map[string]any{"status": "ok", "retcode": 0}
+
 // The progress message was ACKed, the final reply was then rejected by the
 // platform: the progress stays in history and the rejected final never enters.
 func TestWS_SendMessage_InterimSurvivesRejectedFinal(t *testing.T) {
-	sess := runInterimThenFinalTurn(t, 112235, 1203, "正在处理中...", "最终回复被拒", map[string]any{
+	sess := runInterimThenFinalTurn(t, 112235, 1203, plainChain("正在处理中..."), "最终回复被拒", map[string]any{
 		"status": "failed", "retcode": 10004, "wording": "该群已开启全员禁言",
 	})
 	got := assistantTexts(sess)
@@ -5994,9 +6007,41 @@ func TestWS_SendMessage_InterimSurvivesRejectedFinal(t *testing.T) {
 // delivered is a restatement, so history keeps one entry rather than two.
 func TestWS_SendMessage_StructuredFinalRestatingInterimIsNotDuplicated(t *testing.T) {
 	const final = `{"messages":[{"type":"plain","text":"完成"}]}`
-	sess := runInterimThenFinalTurn(t, 112236, 1204, "完成", final, map[string]any{"status": "ok", "retcode": 0})
-	got := assistantTexts(sess)
-	if len(got) != 1 {
+	sess := runInterimThenFinalTurn(t, 112236, 1204, plainChain("完成"), final, okACK)
+	if got := assistantTexts(sess); len(got) != 1 {
 		t.Fatalf("assistant history=%q want one entry for the restated final", got)
+	}
+}
+
+// Adjacent plain components render without a separator, so "已"+"完成" is what the
+// user saw as "已完成". Comparison must use that rendering, not the history text.
+func TestWS_SendMessage_AdjacentPlainSegmentsCompareAsRendered(t *testing.T) {
+	cases := []struct {
+		name  string
+		final string
+		want  int
+	}{
+		{"same rendering is a restatement", `{"messages":[{"type":"plain","text":"已完成"}]}`, 1},
+		{"different rendering is a separate message", `{"messages":[{"type":"plain","text":"已 完成"}]}`, 2},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := runInterimThenFinalTurn(t, 112240+int64(i), 1210+int32(i), plainChain("已", "完成"), tc.final, okACK)
+			if got := assistantTexts(sess); len(got) != tc.want {
+				t.Fatalf("assistant history=%q want %d entries", got, tc.want)
+			}
+		})
+	}
+}
+
+// Only the tool delivery is archived when the final is empty. A tool that sent
+// literal OneBot-looking JSON as text must be archived once, verbatim, and not
+// re-rendered into a second entry.
+func TestWS_SendMessage_LiteralJSONDeliveryArchivedOnce(t *testing.T) {
+	const literal = `{"messages":[{"type":"plain","text":"示例"}]}`
+	sess := runInterimThenFinalTurn(t, 112245, 1215, plainChain(literal), "(empty)", nil)
+	got := assistantTexts(sess)
+	if len(got) != 1 || got[0] != literal {
+		t.Fatalf("assistant history=%q want exactly the delivered literal text once", got)
 	}
 }

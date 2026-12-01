@@ -1035,7 +1035,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		recordDelivery := func(messages []tools.Msg) {
 			deliveries.NoteConfirmed()
 			if deliveredReply := qqDeliveredText(messages); strings.TrimSpace(deliveredReply) != "" {
-				deliveries.RecordWithImages(deliveredReply, qqDeliveredImageKeys(messages), func(live bool) {
+				visibleReply, _ := plainVisibleText(messages)
+				deliveries.RecordDelivery(deliveredReply, visibleReply, qqDeliveredImageKeys(messages), func(live bool) {
 					if event.MessageType == "group" {
 						botName := engine.Getenv("BOT_NAME")
 						if botName == "" {
@@ -1129,10 +1130,18 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					return
 				}
 
-				// History keeps the raw final; only the rendered plain text decides
-				// whether it restates replies already delivered via send_message.
-				visibleText, _ := plainFinalReplyText(replyText)
-				if !deliveries.CommitFinalVisible(replyText, visibleText, turn.Interrupted()) {
+				// alreadyStaged marks the archive of the tool deliveries themselves
+				// (the model's own final was empty), which always replaces them.
+				// Otherwise history keeps the raw final and only its rendered plain
+				// text decides whether it restates the replies already delivered.
+				var committed bool
+				if alreadyStaged {
+					committed = deliveries.CommitDeliveredFinal(replyText, turn.Interrupted())
+				} else {
+					visibleText, _ := plainFinalReplyText(replyText)
+					committed = deliveries.CommitFinalVisible(replyText, visibleText, turn.Interrupted())
+				}
+				if !committed {
 					return
 				}
 				trimSessionHistory(tempChat, engine, session, routeScope)

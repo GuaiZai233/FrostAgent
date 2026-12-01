@@ -22,6 +22,14 @@ func plainFinalReplyText(final string) (string, bool) {
 	if len(messages) == 0 {
 		return final, true
 	}
+	return plainVisibleText(messages)
+}
+
+// plainVisibleText is the text the user sees for a plain-only message chain, as
+// the OneBot renderer joins it. Anything else (media, mentions, stickers) has no
+// comparable plain text. Both the delivered replies and a structured final are
+// compared through it, so equal on-screen text is recognized as a restatement.
+func plainVisibleText(messages []tools.Msg) (string, bool) {
 	for _, message := range messages {
 		// Do not inspect media paths or normalize quotes/mentions into plain text.
 		if message.Type != "plain" || message.IsSticker {

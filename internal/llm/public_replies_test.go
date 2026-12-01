@@ -477,3 +477,36 @@ func TestPublicReplyLogCommitFinalVisible(t *testing.T) {
 		})
 	}
 }
+
+// A delivered image whose history text is "[image]" must not be swallowed by a
+// later plain-text final that merely spells the same placeholder.
+func TestPublicReplyLogMediaDeliveryIsNotRestatedByPlainFinal(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:fixture-media")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.RecordDelivery("[image]", "", []string{syntheticKeyA}, nil)
+	const final = `{"messages":[{"type":"plain","text":"[image]"}]}`
+	if !log.CommitFinalVisible(final, "[image]", false) {
+		t.Fatal("final commit rejected")
+	}
+	log.Finish(false)
+	got := session.Snapshot()
+	if len(got) != 2 || got[0].Content != "[image]" || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) || len(got[1].ImageKeys) != 0 {
+		t.Fatalf("delivered image must keep its preview key: %+v", got)
+	}
+}
+
+// Archiving the deliveries themselves replaces them even when they are media
+// (no comparable plain text), without leaving a duplicate or losing the key.
+func TestPublicReplyLogCommitDeliveredFinalReplacesMedia(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:fixture-media-final")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.RecordDelivery("[image a.png]", "", []string{syntheticKeyA}, nil)
+	if !log.CommitDeliveredFinal(log.Text(), false) {
+		t.Fatal("delivered archive rejected")
+	}
+	log.Finish(false)
+	got := session.Snapshot()
+	if len(got) != 1 || got[0].Content != "[image a.png]" || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) {
+		t.Fatalf("history=%+v want one entry keeping the key", got)
+	}
+}
