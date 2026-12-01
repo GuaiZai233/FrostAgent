@@ -51,6 +51,9 @@ type PublicReplyLog struct {
 	// imageKeys holds one console preview key per image placeholder across the
 	// recorded texts, in order, so the final history entry can be paired.
 	imageKeys []string
+	// visibleFinal is the rendered text of the final being committed; it is set
+	// by CommitFinalVisible under the reply-log mutex.
+	visibleFinal string
 }
 
 func NewPublicReplyLog(session *SessionContext, epoch uint64) *PublicReplyLog {
@@ -205,11 +208,20 @@ func (p *PublicReplyLog) Text() string {
 // CommitDelivered already archived the same text. A distinct late final remains
 // a new public delivery and is appended without removing fallback history.
 func (p *PublicReplyLog) CommitFinal(text string, interrupted bool) bool {
+	return p.CommitFinalVisible(text, text, interrupted)
+}
+
+// CommitFinalVisible is CommitFinal for adapters whose history text differs from
+// what the user actually saw (e.g. a structured plain-text final). visible is
+// the rendered text used only to decide whether the final merely restates the
+// replies already delivered; empty means it cannot be compared, so it never does.
+func (p *PublicReplyLog) CommitFinalVisible(text, visible string, interrupted bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.session == nil {
 		return false
 	}
+	p.visibleFinal = visible
 	if p.finalAccepted || !p.commitFinalLocked(text, interrupted) {
 		return false
 	}
@@ -229,6 +241,7 @@ func (p *PublicReplyLog) CommitDelivered() {
 		defer p.mu.Unlock()
 		if !p.closed && p.finalID == 0 && len(p.texts) > 0 {
 			text := strings.Join(p.texts, "\n")
+			p.visibleFinal = text
 			if p.commitFinalLocked(text, false) {
 				p.fallbackText = text
 			}
@@ -249,7 +262,7 @@ func (p *PublicReplyLog) commitFinalLocked(text string, interrupted bool) bool {
 	// them. A distinct final (e.g. a progress note sent before a sub-agent call,
 	// then the sub-agent's result) is a separate public message: the earlier
 	// text was really delivered and must stay in history.
-	if !interrupted && p.finalRepeatsRecorded(text) {
+	if !interrupted && p.finalRepeatsRecorded(p.visibleFinal) {
 		for _, id := range p.ids {
 			for i, seq := range p.session.historySeq {
 				if seq == id {
@@ -294,25 +307,26 @@ func (p *PublicReplyLog) imageKeysMatch(text string) bool {
 
 // The caller holds both the reply-log and session mutexes.
 func (p *PublicReplyLog) applyImageKeysLocked(text string) {
-	if p.finalID != 0 && p.imageKeysMatch(text) {
-		p.session.setHistoryImageKeysLocked(p.finalID, p.imageKeys)
+	if p.finalID == 0 {
+		return
 	}
+	if p.imageKeysMatch(text) {
+		p.session.setHistoryImageKeysLocked(p.finalID, p.imageKeys)
+		return
+	}
+	// The final grew past the recorded replies (or was rewritten): keys borrowed
+	// by an earlier progress snapshot belong to the delivered entries only.
+	p.session.setHistoryImageKeysLocked(p.finalID, nil)
 }
 
-// Completed attempts preserve the existing final-answer history policy.
-// Interrupted attempts retain already delivered replies as shared facts.
+// Finish closes the attempt. Replies the platform already acknowledged are real
+// public facts, so they stay in history whether or not a final answer was
+// committed (e.g. the final send was rejected); only a committed final that
+// restates them replaces them, in commitFinalLocked.
 func (p *PublicReplyLog) Finish(interrupted bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
-		return
-	}
 	p.closed = true
-	if !interrupted && p.session != nil {
-		for _, id := range p.ids {
-			p.session.DropMessage(id)
-		}
-	}
 }
 
 // NoteConfirmed marks that the platform acknowledged a public send in this

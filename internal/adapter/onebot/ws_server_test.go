@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/parity"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/thinking"
 	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
@@ -5887,5 +5888,115 @@ func TestOneBot_GroupCompact_EarlyReturn_OverlongInput_FinalizesStagedSlot(t *te
 	}
 	if len(snap.Messages) != 1 || snap.Messages[0].MessageID != fmt.Sprintf("%d", wakeMsgID) {
 		t.Fatalf("期望快照中有 Alice 的消息，实际: %+v", snap.Messages)
+	}
+}
+
+// runInterimThenFinalTurn drives one private turn: send_message delivers
+// interimText (ACKed ok), then the model's final reply is delivered and ACKed
+// with finalACK. It returns the session after the turn has had time to exit.
+func runInterimThenFinalTurn(t *testing.T, userID int64, messageID int32, interimText, finalContent string, finalACK map[string]any) *llm.SessionContext {
+	t.Helper()
+	interimArgs, _ := json.Marshal(map[string]any{"messages": []map[string]any{{"type": "plain", "text": interimText}}})
+	mockLLM := &mockLLMProvider{
+		responses: []*core.ChatResponse{
+			{
+				Message: core.ChatMessage{
+					Role: core.RoleAssistant,
+					ToolCalls: []core.ToolCall{{
+						ID:       "call_interim_1",
+						Type:     "function",
+						Function: core.ToolCallFunction{Name: "send_message", Arguments: string(interimArgs)},
+					}},
+				},
+				Usage: &core.Usage{PromptTokens: 50, CompletionTokens: 20, TotalTokens: 70},
+			},
+			{
+				Message: core.ChatMessage{Role: core.RoleAssistant, Content: finalContent},
+				Usage:   &core.Usage{PromptTokens: 80, CompletionTokens: 30, TotalTokens: 110},
+			},
+		},
+	}
+	engine := newTestEngine(mockLLM)
+	engine.ToolRegistry["send_message"] = tools.SendMsgTool()
+	srv, wsURL := startReplyWSTestServer(t, engine)
+	t.Cleanup(srv.Close)
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("WebSocket 连接失败: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	event := model.OneBotEvent{
+		SelfID:      123456,
+		PostType:    "message",
+		MessageType: "private",
+		UserID:      userID,
+		MessageID:   messageID,
+		Message:     json.RawMessage(`[{"type":"text","data":{"text":"开始任务"}}]`),
+	}
+	eventBytes, _ := json.Marshal(event)
+	if err := conn.WriteMessage(websocket.TextMessage, eventBytes); err != nil {
+		t.Fatalf("发送事件失败: %v", err)
+	}
+
+	ack := func(echo string, body map[string]any) {
+		body["echo"] = echo
+		b, _ := json.Marshal(body)
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			t.Fatalf("发送 ACK 失败: %v", err)
+		}
+	}
+	readAction := func() model.OneBotAction {
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("读取 action 失败: %v", err)
+		}
+		var action model.OneBotAction
+		if err := json.Unmarshal(raw, &action); err != nil || action.Echo == "" {
+			t.Fatalf("解析 action 失败: err=%v raw=%s", err, raw)
+		}
+		return action
+	}
+
+	ack(readAction().Echo, map[string]any{"status": "ok", "retcode": 0})
+	ack(readAction().Echo, finalACK)
+
+	// Give the turn time to exit (Finish runs on return) before inspecting history.
+	time.Sleep(300 * time.Millisecond)
+	return engine.SessionManager.GetOrCreate("private:" + strconv.FormatInt(userID, 10))
+}
+
+func assistantTexts(sess *llm.SessionContext) []string {
+	var texts []string
+	for _, m := range sess.Snapshot() {
+		if m.Role == string(core.RoleAssistant) {
+			text, _ := m.Content.(string)
+			texts = append(texts, text)
+		}
+	}
+	return texts
+}
+
+// The progress message was ACKed, the final reply was then rejected by the
+// platform: the progress stays in history and the rejected final never enters.
+func TestWS_SendMessage_InterimSurvivesRejectedFinal(t *testing.T) {
+	sess := runInterimThenFinalTurn(t, 112235, 1203, "正在处理中...", "最终回复被拒", map[string]any{
+		"status": "failed", "retcode": 10004, "wording": "该群已开启全员禁言",
+	})
+	got := assistantTexts(sess)
+	if len(got) != 1 || got[0] != "正在处理中..." {
+		t.Fatalf("assistant history=%q want only the delivered progress message", got)
+	}
+}
+
+// A structured plain-text final that renders to exactly what send_message already
+// delivered is a restatement, so history keeps one entry rather than two.
+func TestWS_SendMessage_StructuredFinalRestatingInterimIsNotDuplicated(t *testing.T) {
+	const final = `{"messages":[{"type":"plain","text":"完成"}]}`
+	sess := runInterimThenFinalTurn(t, 112236, 1204, "完成", final, map[string]any{"status": "ok", "retcode": 0})
+	got := assistantTexts(sess)
+	if len(got) != 1 {
+		t.Fatalf("assistant history=%q want one entry for the restated final", got)
 	}
 }

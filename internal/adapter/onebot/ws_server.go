@@ -1129,7 +1129,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					return
 				}
 
-				if !deliveries.CommitFinal(replyText, turn.Interrupted()) {
+				// History keeps the raw final; only the rendered plain text decides
+				// whether it restates replies already delivered via send_message.
+				visibleText, _ := plainFinalReplyText(replyText)
+				if !deliveries.CommitFinalVisible(replyText, visibleText, turn.Interrupted()) {
 					return
 				}
 				trimSessionHistory(tempChat, engine, session, routeScope)

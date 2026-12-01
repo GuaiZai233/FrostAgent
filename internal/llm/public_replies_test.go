@@ -282,8 +282,11 @@ func TestPublicReplyLogCommitDelivered(t *testing.T) {
 					t.Fatal(err)
 				}
 				want = ""
-			case "no delivery", "ordinary cleanup":
+			case "no delivery":
 				want = ""
+			case "ordinary cleanup":
+				// No committed final (e.g. its send failed): the acknowledged
+				// reply is still a public fact and stays in history.
 			}
 			if phase != "ordinary cleanup" {
 				log.CommitDelivered()
@@ -422,5 +425,55 @@ func TestIsPlaceholderFinal(t *testing.T) {
 		if IsPlaceholderFinal(text) {
 			t.Fatalf("IsPlaceholderFinal(%q) = true, want false", text)
 		}
+	}
+}
+
+// A delivered reply survives an attempt that ends without a committed final
+// (for instance the final send was rejected by the platform).
+func TestPublicReplyLogFinishKeepsDeliveredRepliesWithoutFinal(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		session := NewSessionManager().GetOrCreate("private:fixture-finish")
+		log := NewPublicReplyLog(session, session.Epoch())
+		log.Record("progress note", nil)
+		log.Finish(interrupted)
+		got := session.Snapshot()
+		if len(got) != 1 || got[0].Content != "progress note" {
+			t.Fatalf("interrupted=%v history=%+v want the delivered progress note", interrupted, got)
+		}
+	}
+}
+
+// The visible rendering, not the raw history text, decides whether a final
+// restates what was already delivered; the raw text is what history keeps.
+func TestPublicReplyLogCommitFinalVisible(t *testing.T) {
+	const raw = `{"messages":[{"type":"plain","text":"done"}]}`
+	cases := []struct {
+		name    string
+		visible string
+		want    []string
+	}{
+		{"same visible text replaces", "done", []string{raw}},
+		{"uncomparable final keeps delivered", "", []string{"done", raw}},
+		{"different visible text keeps delivered", "other", []string{"done", raw}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := NewSessionManager().GetOrCreate("private:fixture-visible")
+			log := NewPublicReplyLog(session, session.Epoch())
+			log.Record("done", nil)
+			if !log.CommitFinalVisible(raw, tc.visible, false) {
+				t.Fatal("final commit rejected")
+			}
+			log.Finish(false)
+			got := session.Snapshot()
+			if len(got) != len(tc.want) {
+				t.Fatalf("history=%+v want %v", got, tc.want)
+			}
+			for i, text := range tc.want {
+				if got[i].Content != text {
+					t.Fatalf("history=%+v want %v", got, tc.want)
+				}
+			}
+		})
 	}
 }

@@ -99,3 +99,21 @@ func TestPublicReplyLogRejectsKeysForDifferentFinalText(t *testing.T) {
 		t.Fatalf("different text of equal placeholder count reused keys: %+v", got)
 	}
 }
+
+// Progress snapshots that first equal the delivered image placeholder and then
+// grow past it must not leave the image key on the final entry.
+func TestPublicReplyLogClearsBorrowedKeysWhenFinalGrows(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:synthetic-grow")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.RecordWithImages("[image a.png]", []string{syntheticKeyA}, nil)
+	log.RecordFinalProgress("[image a.png]", nil)
+	log.RecordFinalProgress("[image a.png]\n\nfinished", nil)
+	if !log.CommitFinal("[image a.png]\n\nfinished", false) {
+		t.Fatal("final commit rejected")
+	}
+	log.Finish(false)
+	got := session.Snapshot()
+	if len(got) != 2 || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) || len(got[1].ImageKeys) != 0 || got[1].Content != "[image a.png]\n\nfinished" {
+		t.Fatalf("only the delivered image entry may keep the key: %+v", got)
+	}
+}
