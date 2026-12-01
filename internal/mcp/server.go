@@ -295,10 +295,11 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 		return errors.New("server start was aborted or superseded")
 	}
 
-	client := officialmcp.NewClient(&officialmcp.Implementation{
+	impl := &officialmcp.Implementation{
 		Name:    "FrostAgent",
 		Version: "0.1.0",
-	}, &officialmcp.ClientOptions{
+	}
+	client := officialmcp.NewClient(impl, &officialmcp.ClientOptions{
 		ToolListChangedHandler: func(changedCtx context.Context, req *officialmcp.ToolListChangedRequest) {
 			notifiedSession, ok := req.GetSession().(*officialmcp.ClientSession)
 			if !ok || notifiedSession == nil {
@@ -323,6 +324,16 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 	connCh := make(chan connResult, 1)
 	go func() {
 		sess, err := client.Connect(reservation.lifecycleCtx, transport, nil)
+		if err != nil && strings.Contains(err.Error(), "subscriptions/listen") {
+			// Some stateful servers (e.g. GitHub's MCP endpoint) reject the
+			// SEP-2575 subscriptions/listen stream the SDK opens when a
+			// list-changed handler is set. Retry without subscribing; the
+			// catalog is then only synced at connect time.
+			if retryTransport, terr := s.createTransport(reservation.transportCfg); terr == nil {
+				plain := officialmcp.NewClient(impl, nil)
+				sess, err = plain.Connect(reservation.lifecycleCtx, retryTransport, nil)
+			}
+		}
 		connCh <- connResult{session: sess, err: err}
 	}()
 
