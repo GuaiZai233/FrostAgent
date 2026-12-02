@@ -2,6 +2,8 @@ package onebot
 
 import (
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -23,6 +25,51 @@ func plainFinalReplyText(final string) (string, bool) {
 		return final, true
 	}
 	return plainVisibleText(messages)
+}
+
+// outboundVisible is the canonical form of one outbound OneBot message for
+// restatement checks: the leading reply/@ decoration actually attached, then the
+// plain text actually sent (so mention spacing and decoration placement count).
+// Two messages are the same on screen only when these are equal. ok is false for
+// anything with media, stickers or other non-text content.
+func outboundVisible(message any) (string, bool) {
+	var segments []tools.OneBotSegment
+	switch m := message.(type) {
+	case string:
+		return strconv.Quote(m), true
+	case []tools.OneBotSegment:
+		segments = m
+	default:
+		return "", false
+	}
+	var decoration, body strings.Builder
+	inBody := false
+	for _, segment := range segments {
+		switch segment.Type {
+		case "reply", "at":
+			if inBody {
+				return "", false
+			}
+			key := "id"
+			if segment.Type == "at" {
+				key = "qq"
+			}
+			decoration.WriteString(segment.Type + "=" + strconv.Quote(fmt.Sprint(segment.Data[key])) + ";")
+		case "text":
+			text, ok := segment.Data["text"].(string)
+			if !ok {
+				return "", false
+			}
+			inBody = true
+			body.WriteString(text)
+		default:
+			return "", false
+		}
+	}
+	if !inBody {
+		return "", false
+	}
+	return decoration.String() + strconv.Quote(body.String()), true
 }
 
 // plainVisibleText is the text the user sees for a plain-only message chain, as
@@ -49,4 +96,12 @@ func plainVisibleText(messages []tools.Msg) (string, bool) {
 		body.WriteString(text)
 	}
 	return body.String(), true
+}
+
+// outboundMessageBody returns the "message" field of an action's params.
+func outboundMessageBody(params any) any {
+	if m, ok := params.(map[string]any); ok {
+		return m["message"]
+	}
+	return nil
 }

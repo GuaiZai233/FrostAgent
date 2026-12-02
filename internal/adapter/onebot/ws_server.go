@@ -982,6 +982,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		deliveries   *llm.PublicReplyLog
 	)
 	commitAssistantHistory := func(string, bool) {}
+	// finalVisible is the canonical rendering (outboundVisible) of the messages
+	// the final reply actually sent, "" when it has no comparable plain form.
+	var finalVisible string
 
 	owner, ownerType := memory.OwnerForPrivate(strconv.FormatInt(event.UserID, 10))
 	if event.MessageType == "group" {
@@ -1032,16 +1035,12 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			deliveries.Finish(turn.Interrupted())
 		}()
-		// comparable says whether the delivery reached the user in the same form a
-		// plain final would, so equal text means a restatement.
-		recordDelivery := func(messages []tools.Msg, comparable bool) {
+		// visible is the canonical rendering of the message the platform
+		// acknowledged ("" when not comparable), decoration included.
+		recordDelivery := func(messages []tools.Msg, visible string) {
 			deliveries.NoteConfirmed()
 			if deliveredReply := qqDeliveredText(messages); strings.TrimSpace(deliveredReply) != "" {
-				visibleReply := ""
-				if comparable {
-					visibleReply, _ = plainVisibleText(messages)
-				}
-				deliveries.RecordDelivery(deliveredReply, visibleReply, qqDeliveredImageKeys(messages), func(live bool) {
+				deliveries.RecordDelivery(deliveredReply, visible, qqDeliveredImageKeys(messages), func(live bool) {
 					if event.MessageType == "group" {
 						botName := engine.Getenv("BOT_NAME")
 						if botName == "" {
@@ -1121,12 +1120,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			conn.rememberActionMessageSession(ackResp, conn.historyKey(event))
 			conn.recordBotMessageRef(conn.historyKey(event), botAction, ackResp, true)
-			// A group final is wrapped with the configured reply/@ decoration. A
-			// delivery sent without it (decoration off, or a specific quote) is a
-			// differently rendered message even when its text is identical.
-			undecorated := toolOutput.SuppressAutoMention || (toolOutput.UseFrostAgentDecoration != nil && !*toolOutput.UseFrostAgentDecoration)
-			decorationDiffers := event.MessageType == "group" && undecorated && groupDecorationEnabled(engine)
-			recordDelivery(toolOutput.Messages, !decorationDiffers)
+			visible, _ := outboundVisible(oneBotSegments)
+			recordDelivery(toolOutput.Messages, visible)
 			return nil
 		}
 
@@ -1148,8 +1143,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				if alreadyStaged {
 					committed = deliveries.CommitDeliveredFinal(replyText, turn.Interrupted())
 				} else {
-					visibleText, _ := plainFinalReplyText(replyText)
-					committed = deliveries.CommitFinalVisible(replyText, visibleText, turn.Interrupted())
+					committed = deliveries.CommitFinalVisible(replyText, finalVisible, turn.Interrupted())
 				}
 				if !committed {
 					return
@@ -1281,7 +1275,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			InstanceID:         engine.InstanceID,
 			SendHook:           sendHook,
 			RefreshPrompt:      refreshPrompt,
-			PlatformActionHook: conn.qqActionHookFor(origin, event, turn, func(messages []tools.Msg) { recordDelivery(messages, false) }, engine),
+			PlatformActionHook: conn.qqActionHookSent(origin, event, turn, recordDelivery, engine),
 			FinalReplyText:     plainFinalReplyText,
 			CanReplyToMessage: func(messageID string) bool {
 				mid, ok := numericMessageID(messageID)
@@ -1604,6 +1598,11 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			return
 		}
 		if len(oneBotSegments) > 0 {
+			visibleSegments := oneBotSegments
+			if event.MessageType == "group" {
+				visibleSegments = wrapGroupReply(visibleSegments, event, engine.Scope)
+			}
+			finalVisible, _ = outboundVisible(visibleSegments)
 			if receiptText != "" {
 				oneBotSegments = append(oneBotSegments, tools.OneBotSegment{
 					Type: "text",
@@ -1657,7 +1656,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				actions = append(actions, model.OneBotAction{Action: action, Params: map[string]any{type1: id, "message": body}, Echo: echo, TempChat: origin})
 			}
 		}
-		var delivered []string
+		var delivered, deliveredVisible []string
+		visibleKnown := true
 		completed := false
 		defer func() {
 			if !completed && len(delivered) > 0 && tempChat == nil {
@@ -1681,6 +1681,11 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			conn.recordBotMessageRef(conn.historyKey(event), partAction, ackResp, false)
 			if index < len(replyParts) {
 				delivered = append(delivered, replyParts[index])
+				if visible, ok := outboundVisible(outboundMessageBody(partAction.Params)); ok {
+					deliveredVisible = append(deliveredVisible, visible)
+				} else {
+					visibleKnown = false
+				}
 				deliveries.RecordFinalProgress(strings.Join(delivered, "\n\n"), turn)
 			}
 			if !conn.mock && (strings.TrimSpace(replyText) != "" || receiptText != "") {
@@ -1692,6 +1697,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 		if err == nil {
 			completed = true
+			if len(finalMessages) == 0 && visibleKnown {
+				finalVisible = strings.Join(deliveredVisible, "\n")
+			}
 			// 只有平台确认发送成功 (status == "ok", retcode == 0) 后才提交 assistant 历史与记忆
 			commitAssistantHistory(replyText, false)
 		} else {
@@ -1963,12 +1971,6 @@ func wrapGroupReply(base []tools.OneBotSegment, event model.OneBotEvent, scopes 
 	enableReply := scope.Getenv("ENABLE_REPLY_IN_GROUP_MSG") == "true"
 	enableAt := scope.Getenv("ENABLE_AT_IN_GROUP_MSG") == "true"
 	return parity.WrapGroupReplyOneBot(base, int64(event.MessageID), event.UserID, enableReply, enableAt)
-}
-
-// groupDecorationEnabled reports whether group replies currently get the
-// configured reply/@ wrapping (see wrapGroupReply).
-func groupDecorationEnabled(engine *llm.Engine) bool {
-	return engine.Getenv("ENABLE_AT_IN_GROUP_MSG") == "true" || engine.Getenv("ENABLE_REPLY_IN_GROUP_MSG") == "true"
 }
 
 func buildChatMessagesFromEvent(event model.OneBotEvent, engine *llm.Engine) []llm.ChatMessage {

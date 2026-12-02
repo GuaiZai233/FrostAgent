@@ -332,7 +332,7 @@ func (p *PublicReplyLog) finalRepeatsRecorded(visible string) bool {
 	if visible == "" || p.hasUncomparableDelivery() {
 		return false
 	}
-	return visible == strings.Join(p.visibles, "\n") || visible == strings.Join(p.visibles, "\n\n")
+	return visible == strings.Join(p.visibles, "\n")
 }
 
 // imageKeysMatch reports whether the recorded keys pair with text's placeholders.

@@ -1,0 +1,334 @@
+package onebot
+
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/tools"
+	"github.com/gorilla/websocket"
+)
+
+// scriptedTurn describes one conversation turn: the model calls each tool in
+// order (one provider round per call) and then answers with finalContent.
+type scriptedTurn struct {
+	event        model.OneBotEvent
+	toolCalls    []core.ToolCall
+	finalContent string
+	// wantSends is the exact number of send actions the turn must emit.
+	wantSends int
+	// acks overrides the platform response of a send, by zero-based index.
+	acks map[int]map[string]any
+	// afterSend runs once the send at index has been acknowledged.
+	afterSend func(index int)
+}
+
+type scriptedResult struct {
+	session *llm.SessionContext
+	sent    []model.OneBotAction
+}
+
+// runScriptedTurn drives the turn over a real WebSocket, bounds every read, and
+// returns only after the turn has ended, so history is final when inspected.
+func runScriptedTurn(t *testing.T, spec scriptedTurn) scriptedResult {
+	t.Helper()
+	responses := make([]*core.ChatResponse, 0, len(spec.toolCalls)+1)
+	for _, call := range spec.toolCalls {
+		responses = append(responses, &core.ChatResponse{
+			Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{call}},
+			Usage:   &core.Usage{PromptTokens: 50, CompletionTokens: 20, TotalTokens: 70},
+		})
+	}
+	responses = append(responses, &core.ChatResponse{
+		Message: core.ChatMessage{Role: core.RoleAssistant, Content: spec.finalContent},
+		Usage:   &core.Usage{PromptTokens: 80, CompletionTokens: 30, TotalTokens: 110},
+	})
+	engine := newTestEngine(&mockLLMProvider{responses: responses})
+	engine.ToolRegistry["send_message"] = tools.SendMsgTool()
+	engine.ToolRegistry["qq_extend_messages"] = tools.QQTool()
+	srv, wsURL := startReplyWSTestServer(t, engine)
+	t.Cleanup(srv.Close)
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("WebSocket 连接失败: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	event := spec.event
+	event.PostType = "message"
+	eventBytes, _ := json.Marshal(event)
+	if err := conn.WriteMessage(websocket.TextMessage, eventBytes); err != nil {
+		t.Fatalf("发送事件失败: %v", err)
+	}
+
+	var sent []model.OneBotAction
+	deadline := time.Now().Add(10 * time.Second)
+	for len(sent) < spec.wantSends {
+		conn.SetReadDeadline(deadline)
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("读取 action 失败(已发送 %d/%d 条): %v", len(sent), spec.wantSends, err)
+		}
+		var action model.OneBotAction
+		if err := json.Unmarshal(raw, &action); err != nil || action.Echo == "" {
+			t.Fatalf("解析 action 失败: err=%v raw=%s", err, raw)
+		}
+		response := map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 9000 + len(sent)}}
+		index := -1
+		switch action.Action {
+		case "get_group_info":
+			response["data"] = map[string]any{"group_id": event.GroupID, "group_name": "归档测试群"}
+		default:
+			index = len(sent)
+			sent = append(sent, action)
+			for key, value := range spec.acks[index] {
+				response[key] = value
+			}
+		}
+		response["echo"] = action.Echo
+		body, _ := json.Marshal(response)
+		if err := conn.WriteMessage(websocket.TextMessage, body); err != nil {
+			t.Fatalf("发送 ACK 失败: %v", err)
+		}
+		if index >= 0 && spec.afterSend != nil {
+			spec.afterSend(index)
+		}
+	}
+
+	key := "private:" + strconv.FormatInt(event.UserID, 10)
+	if event.MessageType == "group" {
+		key = "group:" + strconv.FormatInt(event.GroupID, 10)
+	}
+	session := engine.SessionManager.GetOrCreate(key)
+	waitTurnEnd(t, session)
+
+	// The server writes every send before the turn ends, so an unexpected extra
+	// send is already readable here.
+	conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	if _, raw, err := conn.ReadMessage(); err == nil {
+		var extra model.OneBotAction
+		_ = json.Unmarshal(raw, &extra)
+		if extra.Action != "get_group_info" {
+			t.Fatalf("多余的发送: %s", raw)
+		}
+	}
+	return scriptedResult{session: session, sent: sent}
+}
+
+// waitTurnEnd returns once every turn already queued on the session has fully
+// finished, which is after the turn's history commit.
+func waitTurnEnd(t *testing.T, session *llm.SessionContext) {
+	t.Helper()
+	turn := session.ReserveTurn()
+	defer turn.Done()
+	done := make(chan struct{})
+	go func() {
+		turn.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("回合没有在期限内结束")
+	}
+}
+
+func toolCall(id, name string, arguments map[string]any) core.ToolCall {
+	encoded, _ := json.Marshal(arguments)
+	return core.ToolCall{ID: id, Type: "function", Function: core.ToolCallFunction{Name: name, Arguments: string(encoded)}}
+}
+
+// runInterimThenFinalTurn drives one private turn: send_message delivers the
+// interim messages (ACKed ok), then the model's final reply is delivered and
+// ACKed with finalACK. A nil finalACK means no final send is expected (an empty
+// or placeholder final).
+func runInterimThenFinalTurn(t *testing.T, userID int64, messageID int32, interim []map[string]any, finalContent string, finalACK map[string]any) *llm.SessionContext {
+	t.Helper()
+	spec := scriptedTurn{
+		event: model.OneBotEvent{
+			SelfID: 123456, MessageType: "private", UserID: userID, MessageID: messageID,
+			Message: json.RawMessage(`[{"type":"text","data":{"text":"开始任务"}}]`),
+		},
+		toolCalls:    []core.ToolCall{toolCall("call_interim_1", "send_message", map[string]any{"messages": interim})},
+		finalContent: finalContent,
+		wantSends:    1,
+	}
+	if finalACK != nil {
+		spec.wantSends = 2
+		spec.acks = map[int]map[string]any{1: finalACK}
+	}
+	return runScriptedTurn(t, spec).session
+}
+
+func groupEvent(base int64, text string) model.OneBotEvent {
+	return model.OneBotEvent{
+		SelfID: base, MessageType: "group", GroupID: base + 1, UserID: base + 2, MessageID: int32(base + 3),
+		Message: json.RawMessage(fmt.Sprintf(`[{"type":"at","data":{"qq":"%d"}},{"type":"text","data":{"text":%q}}]`, base, text)),
+	}
+}
+
+// bodyOf returns the decoration and text of one outbound message.
+func bodyOf(t *testing.T, action model.OneBotAction) (decoration []string, text string) {
+	t.Helper()
+	params, _ := action.Params.(map[string]any)
+	switch message := params["message"].(type) {
+	case string:
+		return nil, message
+	case []any:
+		for _, item := range message {
+			segment, _ := item.(map[string]any)
+			data, _ := segment["data"].(map[string]any)
+			switch segment["type"] {
+			case "reply":
+				decoration = append(decoration, fmt.Sprintf("reply:%v", data["id"]))
+			case "at":
+				decoration = append(decoration, fmt.Sprintf("at:%v", data["qq"]))
+			case "text":
+				text += fmt.Sprint(data["text"])
+			}
+		}
+		return decoration, text
+	}
+	t.Fatalf("意外的消息体: %#v", params["message"])
+	return nil, ""
+}
+
+// A plain message sent through qq_extend_messages is a delivery like any other:
+// a final that renders the same text restates it, so history keeps one entry.
+func TestWS_QQExtendPlainDeliveryRestatedByFinalIsNotDuplicated(t *testing.T) {
+	result := runScriptedTurn(t, scriptedTurn{
+		event: model.OneBotEvent{
+			SelfID: 123456, MessageType: "private", UserID: 113001, MessageID: 2001,
+			Message: json.RawMessage(`[{"type":"text","data":{"text":"开始任务"}}]`),
+		},
+		toolCalls: []core.ToolCall{toolCall("call_qq_1", "qq_extend_messages", map[string]any{
+			"action":    "send",
+			"arguments": map[string]any{"messages": plainChain("完成")},
+		})},
+		finalContent: "完成",
+		wantSends:    2,
+	})
+	for i, action := range result.sent {
+		if _, text := bodyOf(t, action); text != "完成" {
+			t.Fatalf("send %d text=%q", i, text)
+		}
+	}
+	if got := assistantTexts(result.session); len(got) != 1 {
+		t.Fatalf("assistant history=%q want one entry for the restated final", got)
+	}
+}
+
+// Group auto-@ with split replies: the tool sends an @-decorated A and then a
+// bare B, and the final is the same two messages (@A, bare B). It is a
+// restatement, so history keeps the final once instead of three entries.
+func TestWS_GroupSplitFinalMatchingDecoratedAndBareDeliveries(t *testing.T) {
+	t.Setenv("ENABLE_AT_IN_GROUP_MSG", "true")
+	t.Setenv("ENABLE_MULTI_SEGMENT_REPLY", "true")
+	event := groupEvent(710000, "开始")
+	result := runScriptedTurn(t, scriptedTurn{
+		event: event,
+		toolCalls: []core.ToolCall{
+			toolCall("call_g_1", "send_message", map[string]any{"messages": plainChain("甲")}),
+			toolCall("call_g_2", "send_message", map[string]any{"messages": plainChain("乙"), "use_frostagent_decoration": false}),
+		},
+		finalContent: "甲\n\n乙",
+		wantSends:    4,
+	})
+	at := "at:" + strconv.FormatInt(event.UserID, 10)
+	want := []struct {
+		decoration string
+		text       string
+	}{{at, " 甲"}, {"", "乙"}, {at, " 甲"}, {"", "乙"}}
+	for i, action := range result.sent {
+		decoration, text := bodyOf(t, action)
+		got := ""
+		if len(decoration) > 0 {
+			got = decoration[0]
+		}
+		if got != want[i].decoration || text != want[i].text {
+			t.Fatalf("send %d decoration=%v text=%q want %+v", i, decoration, text, want[i])
+		}
+	}
+	if got := assistantTexts(result.session); len(got) != 1 || got[0] != "甲\n\n乙" {
+		t.Fatalf("assistant history=%q want the restated final once", got)
+	}
+}
+
+// Decoration is hot-reloadable: when it is switched off between a delivery's ACK
+// and the final, the final renders differently from what was delivered and both
+// messages stay in history.
+func TestWS_GroupDecorationToggledBeforeFinalKeepsBoth(t *testing.T) {
+	t.Setenv("ENABLE_AT_IN_GROUP_MSG", "true")
+	event := groupEvent(711000, "开始")
+	result := runScriptedTurn(t, scriptedTurn{
+		event:        event,
+		toolCalls:    []core.ToolCall{toolCall("call_h_1", "send_message", map[string]any{"messages": plainChain("好的")})},
+		finalContent: "好的",
+		wantSends:    2,
+		afterSend: func(index int) {
+			if index == 0 {
+				t.Setenv("ENABLE_AT_IN_GROUP_MSG", "false")
+			}
+		},
+	})
+	if decoration, _ := bodyOf(t, result.sent[0]); len(decoration) == 0 {
+		t.Fatalf("first delivery should carry the @ decoration: %+v", result.sent[0])
+	}
+	if decoration, text := bodyOf(t, result.sent[1]); len(decoration) != 0 || text != "好的" {
+		t.Fatalf("final should be bare after the toggle: decoration=%v text=%q", decoration, text)
+	}
+	if got := assistantTexts(result.session); len(got) != 2 {
+		t.Fatalf("assistant history=%q want both messages kept", got)
+	}
+}
+
+// A delivery sent without decoration and a decorated final with the same text
+// are different on screen: history keeps both.
+func TestWS_GroupUndecoratedDeliveryIsNotRestatedByDecoratedFinal(t *testing.T) {
+	t.Setenv("ENABLE_AT_IN_GROUP_MSG", "true")
+	event := groupEvent(712000, "开始")
+	result := runScriptedTurn(t, scriptedTurn{
+		event: event,
+		toolCalls: []core.ToolCall{
+			toolCall("call_u_1", "send_message", map[string]any{"messages": plainChain("好的"), "use_frostagent_decoration": false}),
+		},
+		finalContent: "好的",
+		wantSends:    2,
+	})
+	if decoration, _ := bodyOf(t, result.sent[0]); len(decoration) != 0 {
+		t.Fatalf("delivery must be bare: %v", decoration)
+	}
+	if decoration, _ := bodyOf(t, result.sent[1]); len(decoration) != 1 || decoration[0] != "at:"+strconv.FormatInt(event.UserID, 10) {
+		t.Fatalf("final must @ the sender: %v", decoration)
+	}
+	if got := assistantTexts(result.session); len(got) != 2 {
+		t.Fatalf("assistant history=%q want both messages kept", got)
+	}
+}
+
+// After an @ the platform text is normalized to one separating space, so
+// "你好" and "  你好" render identically and the final restates the delivery.
+func TestWS_GroupMentionSpacingComparesAsRendered(t *testing.T) {
+	t.Setenv("ENABLE_AT_IN_GROUP_MSG", "true")
+	event := groupEvent(713000, "开始")
+	result := runScriptedTurn(t, scriptedTurn{
+		event:        event,
+		toolCalls:    []core.ToolCall{toolCall("call_s_1", "send_message", map[string]any{"messages": plainChain("你好")})},
+		finalContent: "  你好",
+		wantSends:    2,
+	})
+	first, firstText := bodyOf(t, result.sent[0])
+	second, secondText := bodyOf(t, result.sent[1])
+	if len(first) != 1 || len(second) != 1 || firstText != " 你好" || secondText != " 你好" {
+		t.Fatalf("both messages should render identically: %v %q / %v %q", first, firstText, second, secondText)
+	}
+	if got := assistantTexts(result.session); len(got) != 1 {
+		t.Fatalf("assistant history=%q want one entry for the restated final", got)
+	}
+}
