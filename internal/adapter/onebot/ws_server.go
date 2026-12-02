@@ -1553,11 +1553,20 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					acknowledged = append(acknowledged, m)
 				}
 				// A billing receipt is not model output: a message made only of it
-				// is ignored, one that mixes it with the reply cannot be compared.
+				// is ignored, and one that carries it after the reply is compared
+				// without it.
 				switch {
 				case receiptOnly && withReceipt:
-				case visible == nil || withReceipt:
+				case visible == nil:
 					nativeVisibleKnown = false
+				case withReceipt:
+					if !strings.HasSuffix(visible.Text, receiptText) {
+						nativeVisibleKnown = false
+						break
+					}
+					trimmed := *visible
+					trimmed.Text = strings.TrimSuffix(trimmed.Text, receiptText)
+					nativeVisible = append(nativeVisible, trimmed)
 				default:
 					nativeVisible = append(nativeVisible, *visible)
 				}

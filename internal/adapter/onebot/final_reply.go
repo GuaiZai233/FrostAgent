@@ -37,12 +37,13 @@ func outboundVisible(message any) (llm.RenderedReply, bool) {
 	var segments []tools.OneBotSegment
 	switch m := message.(type) {
 	case string:
-		// A string body is parsed as CQ codes, so a literal code is a face or
-		// image on screen rather than text.
-		if strings.Contains(m, "[CQ:") {
+		// A string body is parsed as CQ codes: a real code is a face or image on
+		// screen, while escaped entities are literal text. Text that merely looks
+		// like the start of a code (no complete token) stays plain.
+		if historyCQCode.MatchString(m) {
 			return llm.RenderedReply{}, false
 		}
-		return llm.RenderedReply{Text: m}, true
+		return llm.RenderedReply{Text: historyCQTextEscape.Replace(m)}, true
 	case []tools.OneBotSegment:
 		segments = m
 	default:

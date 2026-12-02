@@ -440,3 +440,58 @@ func TestWS_UnsplitFinalJoiningDeliveriesIsARestatement(t *testing.T) {
 		})
 	}
 }
+
+// Text that only resembles the start of a CQ code never forms a token, so it
+// renders the same whether it is sent as a text segment or as a string final.
+func TestWS_IncompleteCQTextRestatedByPlainFinal(t *testing.T) {
+	const text = "The tag starts with [CQ:"
+	result := runScriptedTurn(t, scriptedTurn{
+		event:        privateEvent(113501, 2501),
+		toolCalls:    []core.ToolCall{toolCall("call_i_1", "send_message", map[string]any{"messages": plainChain(text)})},
+		finalContent: text,
+		wantSends:    2,
+	})
+	for i, action := range result.sent {
+		if _, got := bodyOf(t, action); got != text {
+			t.Fatalf("send %d text=%q", i, got)
+		}
+	}
+	if got := assistantTexts(result.session); len(got) != 1 {
+		t.Fatalf("assistant history=%q want one entry for the restated final", got)
+	}
+}
+
+// Native QQ finals with billing on: the receipt rides in the same acknowledged
+// message but is not model output, so a final restating the delivery is one
+// entry exactly as with billing off.
+func TestWS_NativeFinalWithBillingReceiptRestatesDelivery(t *testing.T) {
+	for i, billed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(billed), func(t *testing.T) {
+			alcyone, _ := mockAlcyoneBillingServer(t)
+			defer alcyone.Close()
+			result := runScriptedTurn(t, scriptedTurn{
+				event:        privateEvent(113601+int64(i), 2601+int32(i)),
+				toolCalls:    []core.ToolCall{toolCall("call_nb_1", "send_message", map[string]any{"messages": plainChain("done")})},
+				finalContent: `{"messages":[{"type":"plain","text":"done","name":"x"}]}`,
+				wantSends:    2,
+				prepare: func(engine *llm.Engine) {
+					if !billed {
+						return
+					}
+					engine.BillingClient = billing.NewClient(alcyone.URL, "test-token", 2*time.Second)
+					engine.BillingConfig = billing.Config{
+						Enabled: true, BaseURL: alcyone.URL, Timeout: 2 * time.Second,
+						MaxOutputTokens: 2048, SafetyMultiplier: 1.2, ModelName: "deepseek-chat",
+					}
+				},
+			})
+			_, text := bodyOf(t, result.sent[1])
+			if billed != (text != "done") || !strings.HasPrefix(text, "done") {
+				t.Fatalf("billed=%v final text=%q", billed, text)
+			}
+			if got := assistantTexts(result.session); len(got) != 1 {
+				t.Fatalf("assistant history=%q want one entry for the restated final", got)
+			}
+		})
+	}
+}
