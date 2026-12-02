@@ -274,8 +274,7 @@ func fitSubagentReport(report llm.SubagentReport, limit int) llm.SubagentReport 
 			cut--
 		}
 		report.Report = report.Report[:cut] + llm.SubagentTruncationNotice(report.WorkDir != "", report.Resumable)
-		if report.Status == llm.SubagentStatusOK && report.WorkDir == "" {
-			// Without a work directory the cut text is the only copy.
+		if report.Status == llm.SubagentStatusOK {
 			report.Status = llm.SubagentStatusPartial
 		}
 	}

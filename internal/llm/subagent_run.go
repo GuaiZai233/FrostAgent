@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -303,7 +304,14 @@ const subagentFinalTurnNotice = "【运行时提示】步数预算已用完，�
 const (
 	subagentCallNotStarted = "未执行：子Agent运行被中断，该工具没有启动。"
 	subagentCallUnknown    = "Interrupted while executing: outcome unknown. Side effects may already have occurred. Do not repeat this operation automatically; verify its status first."
+	// subagentTruncatedCallsSkipped answers every call of a reply that hit
+	// the output token limit.
+	subagentTruncatedCallsSkipped = "未执行：上一条回复达到了模型输出长度上限，工具调用可能不完整，本批调用均未执行。请缩小单次输出（例如分多次写入文件）后重新调用。"
 )
+
+// errSubagentToolUnavailable reports that a tool was disabled after its
+// arguments were reviewed but before it started.
+var errSubagentToolUnavailable = errors.New("subagent tool became unavailable before it started")
 
 func messageText(content any) string {
 	switch v := content.(type) {
@@ -518,7 +526,7 @@ loop:
 
 		var reservationID string
 		if billingActive {
-			reservation, err := e.reserveLLMCall(ctx, runCtx, model, reqMsgs, reqTools, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
+			reservation, err := e.reserveSubagentCall(ctx, runCtx, model, reqMsgs, reqTools, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
 			if err != nil {
 				if runCanceled(parent) {
 					return report, context.Canceled
@@ -581,15 +589,25 @@ loop:
 		if currentText != "" {
 			lastText = currentText
 		}
-		// A forced final answer never dispatches its calls, so it is handled
-		// as a final answer even when settlement failed.
-		if commitErr != nil && len(assistant.ToolCalls) > 0 && !finalTurn {
+		// The answer is final when the request forced it or declared no tools:
+		// either way its calls are never dispatched, so they are handled as a
+		// final answer even when settlement failed.
+		forcedFinal := finalTurn || len(reqTools) == 0
+		if commitErr != nil && len(assistant.ToolCalls) > 0 && !forcedFinal {
 			messages = appendSkippedToolResults(messages, assistant.ToolCalls, 0, "未执行：计费结算失败。")
 			report.Status, report.Report = SubagentStatusFailed, "计费结算失败，子Agent已停止。"
 			finished = true
 			break
 		}
-		if len(assistant.ToolCalls) == 0 || finalTurn {
+		if resp.OutputTruncated && len(assistant.ToolCalls) > 0 && !forcedFinal {
+			// The output limit may have cut the batch short, so none of it runs.
+			messages = appendSkippedToolResults(messages, assistant.ToolCalls, 0, subagentTruncatedCallsSkipped)
+			for _, tc := range assistant.ToolCalls {
+				report.Steps = append(report.Steps, SubagentStep{Tool: tc.Function.Name, Error: "skipped: output truncated"})
+			}
+			continue
+		}
+		if len(assistant.ToolCalls) == 0 || forcedFinal {
 			pendingFinal = len(messages) - 1
 			if len(assistant.ToolCalls) > 0 {
 				// The skipped calls never ran and their arguments were never
@@ -694,8 +712,7 @@ loop:
 	}
 	if len(report.Report) > SubagentReportLimit {
 		report.Report = truncateUTF8(report.Report, SubagentReportLimit, SubagentTruncationNotice(report.WorkDir != "", keep))
-		if report.Status == SubagentStatusOK && report.WorkDir == "" {
-			// Without a work directory the cut text is the only copy.
+		if report.Status == SubagentStatusOK {
 			report.Status = SubagentStatusPartial
 		}
 	}
@@ -703,6 +720,54 @@ loop:
 		fmt.Sprintf("【子Agent结束】agent=%s run=%s status=%s iterations=%d steps=%d tokens=%d", def.Name, report.RunID, report.Status, report.Iterations, len(report.Steps), report.TotalTokens),
 		"【子Agent结束】"+def.Name+" "+report.Status, runCtx.SessionID)
 	return report, nil
+}
+
+// reserveSubagentCall reserves one billed subagent call without stranding a
+// hold on cancellation. The reservation request itself is not canceled (it is
+// bounded by the billing timeout), so the billing service never creates a hold
+// whose ID the run did not see. The run stops waiting when ctx ends; a
+// reservation that arrives after that is released in the background.
+func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, model string, msgs []core.ChatMessage, tools []core.Tool, label string) (llmReservation, error) {
+	type reserved struct {
+		reservation llmReservation
+		err         error
+	}
+	state := runCtx.Billing
+	state.beginCall()
+	done := make(chan reserved, 1)
+	// claimed decides once who owns the result: the waiting run, or the
+	// background release after the run gave up.
+	var claimed atomic.Bool
+	go func() {
+		defer state.endCall()
+		reservation, err := e.reserveLLMCall(context.WithoutCancel(ctx), runCtx, model, msgs, tools, label)
+		if claimed.CompareAndSwap(false, true) {
+			done <- reserved{reservation, err}
+			return
+		}
+		if err != nil || reservation.ID == "" {
+			return
+		}
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout)
+		defer cancel()
+		if released, releaseErr := e.BillingClient.ReleaseLLM(bctx, reservation.ID, billing.ReasonRequestCancelled); releaseErr != nil {
+			e.Log().Error(logs.SYSTEM, fmt.Sprintf("释放预扣款失败 (%s): %v", reservation.ID, releaseErr))
+		} else if released != nil {
+			state.setBalance(released.BalanceMinor, false)
+		}
+	}()
+	select {
+	case value := <-done:
+		return value.reservation, value.err
+	case <-ctx.Done():
+		if claimed.CompareAndSwap(false, true) {
+			return llmReservation{}, ctx.Err()
+		}
+		// The result was already handed over; chatAndSettle releases it if
+		// the run is canceled.
+		value := <-done
+		return value.reservation, value.err
+	}
 }
 
 // gateSubagentReport runs the final report through the tool result security
@@ -834,7 +899,19 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolCallLog(name, args), "【子Agent调用工具】"+name, runCtx.SessionID)
 
 	markStarted()
-	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: args}})
+	// The archive write before the start can be slow; a tool disabled during
+	// it must not start afterwards.
+	stillAvailable := func() error {
+		if _, current := resolve(); current[name] == nil {
+			return errSubagentToolUnavailable
+		}
+		return nil
+	}
+	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: args}}, stillAvailable)
+	if errors.Is(err, errSubagentToolUnavailable) {
+		_, executors = resolve()
+		return unavailable(executors)
+	}
 	if errors.Is(err, errToolHistoryStorage) {
 		step.Error = "tool history storage failed"
 		return "", step, err
@@ -882,18 +959,19 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	return content, step, nil
 }
 
-// SubagentTruncationNotice is appended to a report cut for length. It only
-// points at the work directory when there is one; otherwise it tells the
-// caller how to get the rest, or that the rest is lost.
+// SubagentTruncationNotice is appended to a report cut for length. A cut
+// report is always incomplete: the work directory only proves the directory
+// exists, not that the cut text was saved there. The notice tells the caller
+// how to get the rest, or that the rest is lost.
 func SubagentTruncationNotice(hasWorkDir, resumable bool) string {
-	switch {
-	case hasWorkDir:
-		return "\n...(子Agent汇报过长，已截断；完整产物请查看工作目录)"
-	case resumable:
-		return "\n...(子Agent汇报过长，已截断，结果不完整。本次没有工作目录：请用 resume_run_id 继续该运行，让子Agent只输出剩余部分)"
-	default:
-		return "\n...(子Agent汇报过长，已截断，结果不完整，且无法取回剩余部分)"
+	files := ""
+	if hasWorkDir {
+		files = "；子Agent已写入工作目录的文件不受影响"
 	}
+	if resumable {
+		return "\n...(子Agent汇报过长，已截断，结果不完整。请用 resume_run_id 继续该运行，让子Agent只输出剩余部分" + files + ")"
+	}
+	return "\n...(子Agent汇报过长，已截断，结果不完整，且无法取回剩余部分" + files + ")"
 }
 
 // flattenToolHistory rewrites native tool calls and results as plain text for

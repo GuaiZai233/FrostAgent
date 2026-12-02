@@ -3,9 +3,11 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,5 +168,131 @@ func TestRunSubagentProviderTruncatedReportIsPartial(t *testing.T) {
 	report, err := engine.RunSubagent(subagentCtx("s1", "u1"), subagent.Coder, SubagentTask{Task: "x"})
 	if err != nil || report.Status != SubagentStatusPartial || !strings.HasPrefix(report.Report, "写到一半") || !strings.Contains(report.Report, "输出长度上限") {
 		t.Fatalf("report = %+v err = %v", report, err)
+	}
+}
+
+func TestRunSubagentTruncatedToolCallsAreNotDispatched(t *testing.T) {
+	provider := &scriptedSubagentProvider{reply: func(_ context.Context, call int, _ core.ChatRequest) (*core.ChatResponse, error) {
+		if call == 0 {
+			resp := toolCallResponse("c1", subagent.ToolExecuteCommand, `{"command":"rm -rf build"}`)
+			resp.OutputTruncated = true
+			return resp, nil
+		}
+		return textResponse("done"), nil
+	}}
+	engine, command := newSubagentTestEngine(provider, &recordingSandbox{})
+	report, err := engine.RunSubagent(subagentCtx("s1", "u1"), subagent.Coder, SubagentTask{Task: "x"})
+	if err != nil || report.Status != SubagentStatusOK || len(command.sessions) != 0 {
+		t.Fatalf("report = %+v err = %v executed = %d", report, err, len(command.sessions))
+	}
+	if len(report.Steps) != 1 || report.Steps[0].OK {
+		t.Fatalf("steps = %+v", report.Steps)
+	}
+	if !transcriptContains(provider.requestAt(1).Messages, "输出长度上限") {
+		t.Fatal("the model was not told why its calls were skipped")
+	}
+}
+
+func TestRunSubagentToolLessReplyDropsStrayCalls(t *testing.T) {
+	for name, failCommit := range map[string]bool{"settled": false, "settlement failed": true} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/commit") {
+					if failCommit {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "res_t", Status: billing.StatusCommitted, BalanceMinor: 4900}})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "res_t", Decision: billing.DecisionReserved, Status: billing.StatusReserved, BalanceMinor: 5000}})
+			}))
+			defer server.Close()
+			provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+				resp := toolCallResponse("stray", subagent.ToolExecuteCommand, `{"command":"SECRETARGS"}`)
+				resp.Message.Content = "代码如下"
+				return resp, nil
+			}}
+			engine, _ := newSubagentTestEngine(provider, nil)
+			engine.SandboxBackend = nil
+			engine.ToolRegistry = map[string]ToolExecutor{}
+			engine.BillingClient = billing.NewClient(server.URL, "test-token", 2*time.Second)
+			engine.BillingConfig = billing.Config{Enabled: true, Timeout: 2 * time.Second, MaxOutputTokens: 256, SafetyMultiplier: 1.2}
+			ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", ActorUserID: "u1", Billing: &BillingRunState{ExternalID: "10001", BillingActive: true}})
+			report, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "x"})
+			if err != nil || report.Status != SubagentStatusOK || report.Report != "代码如下" || len(provider.requestAt(0).Tools) != 0 {
+				t.Fatalf("report = %+v err = %v", report, err)
+			}
+			for _, msg := range savedTranscript(t, engine) {
+				if len(msg.ToolCalls) > 0 || strings.Contains(messageText(msg.Content), "SECRETARGS") {
+					t.Fatalf("stray call from a tool-less reply was checkpointed: %+v", msg)
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteRecordedToolChecksReadinessAfterArchiveWrite(t *testing.T) {
+	e, ctx, _ := historyEngine(t)
+	tool := newToggleTool("fixture_tool")
+	errGone := errors.New("disabled")
+	ready := func() error {
+		// Disabled while the initial archive record was being written.
+		tool.enabled.Store(false)
+		return errGone
+	}
+	if _, err := e.executeRecordedTool(ctx, tool, ToolCall{Function: ToolCallFunction{Name: tool.Name(), Arguments: `{}`}}, ready); !errors.Is(err, errGone) {
+		t.Fatalf("err = %v", err)
+	}
+	if tool.runs.Load() != 0 {
+		t.Fatal("tool started after it was disabled")
+	}
+}
+
+func TestRunSubagentReleasesReservationThatArrivesAfterTimeout(t *testing.T) {
+	var released atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/release") {
+			released.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "res_late", Status: billing.StatusReleased, BalanceMinor: 5000}})
+			return
+		}
+		// The hold is created, but the answer arrives after the run gave up.
+		time.Sleep(400 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "res_late", Decision: billing.DecisionReserved, Status: billing.StatusReserved, BalanceMinor: 4000}})
+	}))
+	defer server.Close()
+	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse("unreachable"), nil
+	}}
+	engine, _ := newSubagentTestEngine(provider, &recordingSandbox{})
+	engine.SubagentRunTimeout = 100 * time.Millisecond
+	engine.BillingClient = billing.NewClient(server.URL, "test-token", 5*time.Second)
+	engine.BillingConfig = billing.Config{Enabled: true, Timeout: 5 * time.Second, MaxOutputTokens: 256, SafetyMultiplier: 1.2}
+	state := &BillingRunState{ExternalID: "10001", BillingActive: true}
+	ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", Billing: state})
+	start := time.Now()
+	report, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "x"})
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("run waited for the reservation: %s", elapsed)
+	}
+	if err != nil || report.Status != SubagentStatusPartial || provider.calls() != 0 {
+		t.Fatalf("report = %+v err = %v calls = %d", report, err, provider.calls())
+	}
+	if !state.Wait(context.Background()) || released.Load() != 1 {
+		t.Fatalf("late reservation released %d times, want 1", released.Load())
+	}
+}
+
+func TestRunSubagentClippedReportWithWorkDirIsPartial(t *testing.T) {
+	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse(strings.Repeat("代码", SubagentReportLimit)), nil
+	}}
+	engine, _ := newSubagentTestEngine(provider, &recordingSandbox{})
+	report, err := engine.RunSubagent(subagentCtx("s1", "u1"), subagent.Coder, SubagentTask{Task: "x"})
+	if err != nil || report.WorkDir == "" || report.Status != SubagentStatusPartial || !strings.Contains(report.Report, "resume_run_id") {
+		t.Fatalf("status = %s workdir = %q tail = %q err = %v", report.Status, report.WorkDir, report.Report[max(0, len(report.Report)-200):], err)
 	}
 }
