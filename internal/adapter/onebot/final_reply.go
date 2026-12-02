@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
@@ -27,20 +28,25 @@ func plainFinalReplyText(final string) (string, bool) {
 	return plainVisibleText(messages)
 }
 
-// outboundVisible is the canonical form of one outbound OneBot message for
+// outboundVisible is the rendered form of one outbound OneBot message for
 // restatement checks: the leading reply/@ decoration actually attached, then the
 // plain text actually sent (so mention spacing and decoration placement count).
 // Two messages are the same on screen only when these are equal. ok is false for
 // anything with media, stickers or other non-text content.
-func outboundVisible(message any) (string, bool) {
+func outboundVisible(message any) (llm.RenderedReply, bool) {
 	var segments []tools.OneBotSegment
 	switch m := message.(type) {
 	case string:
-		return strconv.Quote(m), true
+		// A string body is parsed as CQ codes, so a literal code is a face or
+		// image on screen rather than text.
+		if strings.Contains(m, "[CQ:") {
+			return llm.RenderedReply{}, false
+		}
+		return llm.RenderedReply{Text: m}, true
 	case []tools.OneBotSegment:
 		segments = m
 	default:
-		return "", false
+		return llm.RenderedReply{}, false
 	}
 	var decoration, body strings.Builder
 	inBody := false
@@ -48,7 +54,7 @@ func outboundVisible(message any) (string, bool) {
 		switch segment.Type {
 		case "reply", "at":
 			if inBody {
-				return "", false
+				return llm.RenderedReply{}, false
 			}
 			key := "id"
 			if segment.Type == "at" {
@@ -58,18 +64,18 @@ func outboundVisible(message any) (string, bool) {
 		case "text":
 			text, ok := segment.Data["text"].(string)
 			if !ok {
-				return "", false
+				return llm.RenderedReply{}, false
 			}
 			inBody = true
 			body.WriteString(text)
 		default:
-			return "", false
+			return llm.RenderedReply{}, false
 		}
 	}
 	if !inBody {
-		return "", false
+		return llm.RenderedReply{}, false
 	}
-	return decoration.String() + strconv.Quote(body.String()), true
+	return llm.RenderedReply{Decoration: decoration.String(), Text: body.String()}, true
 }
 
 // plainVisibleText is the text the user sees for a plain-only message chain, as

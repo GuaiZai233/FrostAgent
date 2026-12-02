@@ -125,11 +125,11 @@ func TestPublicReplyLogPlainTextFinalDoesNotBorrowImageKey(t *testing.T) {
 	for _, withProgress := range []bool{false, true} {
 		session := NewSessionManager().GetOrCreate("private:synthetic-literal")
 		log := NewPublicReplyLog(session, session.Epoch())
-		log.RecordDelivery("[image a.png]", "", []string{syntheticKeyA}, nil)
+		log.RecordDelivery("[image a.png]", nil, []string{syntheticKeyA}, nil)
 		if withProgress {
 			log.RecordFinalProgress("[image a.png]", nil)
 		}
-		if !log.CommitFinalVisible("[image a.png]", "[image a.png]", false) {
+		if !log.CommitFinalVisible("[image a.png]", rendered("[image a.png]"), false) {
 			t.Fatalf("withProgress=%v: final commit rejected", withProgress)
 		}
 		log.Finish(false)

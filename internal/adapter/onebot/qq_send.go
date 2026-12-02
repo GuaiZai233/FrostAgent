@@ -117,13 +117,13 @@ func (c *wsConnection) qqActionHookFor(origin *model.TempChatOrigin, event model
 	if delivered == nil {
 		return c.qqActionHookSent(origin, event, turn, nil, engine)
 	}
-	return c.qqActionHookSent(origin, event, turn, func(messages []tools.Msg, _ string) { delivered(messages) }, engine)
+	return c.qqActionHookSent(origin, event, turn, func(messages []tools.Msg, _ *llm.RenderedReply) { delivered(messages) }, engine)
 }
 
 // qqActionHookSent is qqActionHookFor whose delivery callback also receives the
-// canonical rendering (see outboundVisible) of the OneBot message that was
-// actually acknowledged, or "" when it has no comparable plain rendering.
-func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg, string), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
+// rendering (see outboundVisible) of the OneBot message that was actually
+// acknowledged, or nil when it has no comparable plain rendering.
+func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg, *llm.RenderedReply), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
 	return func(ctx context.Context, raw string) (core.PlatformActionResult, error) {
 		var request tools.QQRequest
 		if err := json.Unmarshal([]byte(raw), &request); err != nil {
@@ -254,7 +254,10 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, event mode
 						recordQQTargetDelivery(engine, targetSession, targetEpoch, messages)
 					}
 				} else if delivered != nil {
-					visible, _ := outboundVisible(lastSent)
+					var visible *llm.RenderedReply
+					if rendered, ok := outboundVisible(lastSent); ok {
+						visible = &rendered
+					}
 					delivered(messages, visible)
 				}
 			},

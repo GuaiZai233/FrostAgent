@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
@@ -26,6 +28,8 @@ type scriptedTurn struct {
 	acks map[int]map[string]any
 	// afterSend runs once the send at index has been acknowledged.
 	afterSend func(index int)
+	// prepare adjusts the engine before the turn starts.
+	prepare func(*llm.Engine)
 }
 
 type scriptedResult struct {
@@ -51,6 +55,9 @@ func runScriptedTurn(t *testing.T, spec scriptedTurn) scriptedResult {
 	engine := newTestEngine(&mockLLMProvider{responses: responses})
 	engine.ToolRegistry["send_message"] = tools.SendMsgTool()
 	engine.ToolRegistry["qq_extend_messages"] = tools.QQTool()
+	if spec.prepare != nil {
+		spec.prepare(engine)
+	}
 	srv, wsURL := startReplyWSTestServer(t, engine)
 	t.Cleanup(srv.Close)
 
@@ -106,7 +113,7 @@ func runScriptedTurn(t *testing.T, spec scriptedTurn) scriptedResult {
 		key = "group:" + strconv.FormatInt(event.GroupID, 10)
 	}
 	session := engine.SessionManager.GetOrCreate(key)
-	waitTurnEnd(t, session)
+	waitTurnEnd(t, session, event.UserID)
 
 	// The server writes every send before the turn ends, so an unexpected extra
 	// send is already readable here.
@@ -121,11 +128,12 @@ func runScriptedTurn(t *testing.T, spec scriptedTurn) scriptedResult {
 	return scriptedResult{session: session, sent: sent}
 }
 
-// waitTurnEnd returns once every turn already queued on the session has fully
-// finished, which is after the turn's history commit.
-func waitTurnEnd(t *testing.T, session *llm.SessionContext) {
+// waitTurnEnd returns once every turn already queued in the sender's lane (where
+// the adapter reserves real messages) has fully finished, which is after the
+// turn's history commit. The waiter is queued without interrupting anything.
+func waitTurnEnd(t *testing.T, session *llm.SessionContext, userID int64) {
 	t.Helper()
-	turn := session.ReserveTurn()
+	turn := session.ReserveSequenceTurn("sender:"+strconv.FormatInt(userID, 10), false, false)
 	defer turn.Done()
 	done := make(chan struct{})
 	go func() {
@@ -330,5 +338,105 @@ func TestWS_GroupMentionSpacingComparesAsRendered(t *testing.T) {
 	}
 	if got := assistantTexts(result.session); len(got) != 1 {
 		t.Fatalf("assistant history=%q want one entry for the restated final", got)
+	}
+}
+
+func privateEvent(userID int64, messageID int32) model.OneBotEvent {
+	return model.OneBotEvent{
+		SelfID: 123456, MessageType: "private", UserID: userID, MessageID: messageID,
+		Message: json.RawMessage(`[{"type":"text","data":{"text":"开始任务"}}]`),
+	}
+}
+
+// A literal CQ code in an explicit text segment is shown as text, but the same
+// string as an ordinary final is parsed by the platform into a face: different
+// on screen, so both stay in history.
+func TestWS_LiteralCQTextDeliveryIsNotRestatedByPlainFinal(t *testing.T) {
+	const code = "[CQ:face,id=178]"
+	result := runScriptedTurn(t, scriptedTurn{
+		event: privateEvent(113101, 2101),
+		toolCalls: []core.ToolCall{toolCall("call_cq_1", "qq_extend_messages", map[string]any{
+			"action":    "send",
+			"arguments": map[string]any{"messages": plainChain(code)},
+		})},
+		finalContent: code,
+		wantSends:    2,
+	})
+	if _, text := bodyOf(t, result.sent[0]); text != code {
+		t.Fatalf("delivery should carry the literal text, got %q", text)
+	}
+	if got := assistantTexts(result.session); len(got) != 2 {
+		t.Fatalf("assistant history=%q want both messages kept", got)
+	}
+}
+
+// The billing receipt rides on the final but is not model output, so plain and
+// structured finals that restate a delivery are treated alike.
+func TestWS_BillingReceiptDoesNotDefeatRestatement(t *testing.T) {
+	for i, final := range []string{"完成", `{"messages":[{"type":"plain","text":"完成"}]}`} {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			alcyone, _ := mockAlcyoneBillingServer(t)
+			defer alcyone.Close()
+			result := runScriptedTurn(t, scriptedTurn{
+				event:        privateEvent(113201+int64(i), 2201+int32(i)),
+				toolCalls:    []core.ToolCall{toolCall("call_b_1", "send_message", map[string]any{"messages": plainChain("完成")})},
+				finalContent: final,
+				wantSends:    2,
+				prepare: func(engine *llm.Engine) {
+					engine.BillingClient = billing.NewClient(alcyone.URL, "test-token", 2*time.Second)
+					engine.BillingConfig = billing.Config{
+						Enabled: true, BaseURL: alcyone.URL, Timeout: 2 * time.Second,
+						MaxOutputTokens: 2048, SafetyMultiplier: 1.2, ModelName: "deepseek-chat",
+					}
+				},
+			})
+			if _, text := bodyOf(t, result.sent[1]); !strings.HasPrefix(text, "完成") || text == "完成" {
+				t.Fatalf("final should carry the billing receipt, got %q", text)
+			}
+			if got := assistantTexts(result.session); len(got) != 1 {
+				t.Fatalf("assistant history=%q want one entry for the restated final", got)
+			}
+		})
+	}
+}
+
+// A structured plain final that needs native QQ delivery is sent through the
+// same path as any other final, and what it rendered still decides whether it
+// restates the delivery.
+func TestWS_NativeFinalRestatingDeliveryIsNotDuplicated(t *testing.T) {
+	result := runScriptedTurn(t, scriptedTurn{
+		event:        privateEvent(113301, 2301),
+		toolCalls:    []core.ToolCall{toolCall("call_n_1", "send_message", map[string]any{"messages": plainChain("done")})},
+		finalContent: `{"messages":[{"type":"plain","text":"done","name":"x"}]}`,
+		wantSends:    2,
+	})
+	for i, action := range result.sent {
+		if _, text := bodyOf(t, action); text != "done" {
+			t.Fatalf("send %d text=%q", i, text)
+		}
+	}
+	if got := assistantTexts(result.session); len(got) != 1 {
+		t.Fatalf("assistant history=%q want one entry for the restated final", got)
+	}
+}
+
+// Contract: an unsplit final that is the delivered texts joined by one or two
+// newlines restates them.
+func TestWS_UnsplitFinalJoiningDeliveriesIsARestatement(t *testing.T) {
+	for i, final := range []string{"甲\n乙", "甲\n\n乙"} {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			result := runScriptedTurn(t, scriptedTurn{
+				event: privateEvent(113401+int64(i), 2401+int32(i)),
+				toolCalls: []core.ToolCall{
+					toolCall("call_m_1", "send_message", map[string]any{"messages": plainChain("甲")}),
+					toolCall("call_m_2", "send_message", map[string]any{"messages": plainChain("乙")}),
+				},
+				finalContent: final,
+				wantSends:    3,
+			})
+			if got := assistantTexts(result.session); len(got) != 1 || got[0] != final {
+				t.Fatalf("assistant history=%q want the joined final once", got)
+			}
+		})
 	}
 }

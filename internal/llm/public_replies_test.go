@@ -449,12 +449,12 @@ func TestPublicReplyLogCommitFinalVisible(t *testing.T) {
 	const raw = `{"messages":[{"type":"plain","text":"done"}]}`
 	cases := []struct {
 		name    string
-		visible string
+		visible []RenderedReply
 		want    []string
 	}{
-		{"same visible text replaces", "done", []string{raw}},
-		{"uncomparable final keeps delivered", "", []string{"done", raw}},
-		{"different visible text keeps delivered", "other", []string{"done", raw}},
+		{"same visible text replaces", rendered("done"), []string{raw}},
+		{"uncomparable final keeps delivered", nil, []string{"done", raw}},
+		{"different visible text keeps delivered", rendered("other"), []string{"done", raw}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -483,9 +483,9 @@ func TestPublicReplyLogCommitFinalVisible(t *testing.T) {
 func TestPublicReplyLogMediaDeliveryIsNotRestatedByPlainFinal(t *testing.T) {
 	session := NewSessionManager().GetOrCreate("private:fixture-media")
 	log := NewPublicReplyLog(session, session.Epoch())
-	log.RecordDelivery("[image]", "", []string{syntheticKeyA}, nil)
+	log.RecordDelivery("[image]", nil, []string{syntheticKeyA}, nil)
 	const final = `{"messages":[{"type":"plain","text":"[image]"}]}`
-	if !log.CommitFinalVisible(final, "[image]", false) {
+	if !log.CommitFinalVisible(final, rendered("[image]"), false) {
 		t.Fatal("final commit rejected")
 	}
 	log.Finish(false)
@@ -500,7 +500,7 @@ func TestPublicReplyLogMediaDeliveryIsNotRestatedByPlainFinal(t *testing.T) {
 func TestPublicReplyLogCommitDeliveredFinalReplacesMedia(t *testing.T) {
 	session := NewSessionManager().GetOrCreate("private:fixture-media-final")
 	log := NewPublicReplyLog(session, session.Epoch())
-	log.RecordDelivery("[image a.png]", "", []string{syntheticKeyA}, nil)
+	log.RecordDelivery("[image a.png]", nil, []string{syntheticKeyA}, nil)
 	if !log.CommitDeliveredFinal(log.Text(), false) {
 		t.Fatal("delivered archive rejected")
 	}
@@ -517,14 +517,57 @@ func TestPublicReplyLogCommitDeliveredFinalReplacesMedia(t *testing.T) {
 func TestPublicReplyLogVisibleTextCannotCollideWithMediaMarker(t *testing.T) {
 	session := NewSessionManager().GetOrCreate("private:fixture-marker")
 	log := NewPublicReplyLog(session, session.Epoch())
-	log.RecordDelivery("[image a.png]", "", []string{syntheticKeyA}, nil)
+	log.RecordDelivery("[image a.png]", nil, []string{syntheticKeyA}, nil)
 	const spoof = "\x00uncomparable"
-	if !log.CommitFinalVisible(spoof, spoof, false) {
+	if !log.CommitFinalVisible(spoof, rendered(spoof), false) {
 		t.Fatal("final commit rejected")
 	}
 	log.Finish(false)
 	got := session.Snapshot()
 	if len(got) != 2 || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) {
 		t.Fatalf("image delivery and its key must survive a colliding final: %+v", got)
+	}
+}
+
+func rendered(text string) []RenderedReply { return []RenderedReply{{Text: text}} }
+
+// An unsplit final that is the delivered texts joined by one or two newlines, with
+// the same decoration they carried, restates them; a different decoration, or a
+// different split, does not.
+func TestPublicReplyLogMergedFinalContract(t *testing.T) {
+	at := "at=\"1\";"
+	cases := []struct {
+		name       string
+		deliveries []RenderedReply
+		final      []RenderedReply
+		wantLen    int
+	}{
+		{"joined by one newline", []RenderedReply{{Text: "A"}, {Text: "B"}}, []RenderedReply{{Text: "A\nB"}}, 1},
+		{"joined by blank line", []RenderedReply{{Text: "A"}, {Text: "B"}}, []RenderedReply{{Text: "A\n\nB"}}, 1},
+		{"same decoration", []RenderedReply{{Decoration: at, Text: "A"}, {Decoration: at, Text: "B"}}, []RenderedReply{{Decoration: at, Text: "A\n\nB"}}, 1},
+		{"different decoration keeps both", []RenderedReply{{Text: "A"}, {Text: "B"}}, []RenderedReply{{Decoration: at, Text: "A\n\nB"}}, 3},
+		{"same message sequence", []RenderedReply{{Decoration: at, Text: "A"}, {Text: "B"}}, []RenderedReply{{Decoration: at, Text: "A"}, {Text: "B"}}, 1},
+		{"different split keeps both", []RenderedReply{{Text: "A"}, {Text: "B"}}, []RenderedReply{{Text: "A"}, {Text: "C"}}, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := NewSessionManager().GetOrCreate("private:fixture-merged")
+			log := NewPublicReplyLog(session, session.Epoch())
+			for _, d := range tc.deliveries {
+				d := d
+				log.RecordDelivery(d.Text, &d, nil, nil)
+			}
+			var texts []string
+			for _, f := range tc.final {
+				texts = append(texts, f.Text)
+			}
+			if !log.CommitFinalVisible(strings.Join(texts, "\n\n"), tc.final, false) {
+				t.Fatal("final commit rejected")
+			}
+			log.Finish(false)
+			if got := session.Snapshot(); len(got) != tc.wantLen {
+				t.Fatalf("history=%+v want %d entries", got, tc.wantLen)
+			}
+		})
 	}
 }
