@@ -131,7 +131,6 @@ function createChatPage(container: HTMLElement): () => void {
               <span id="connection-status-text">${getStatusText(connectionStatus)}</span>
             </span>
           </div>
-          <p class="text-xs text-muted mt-1">同一实例切页保留对话；切换实例、刷新或关闭页面后清除，不写入历史记录。</p>
         </div>
         <div class="flex items-center gap-2 flex-wrap">
           <button class="btn btn-outline btn-sm" id="btn-reconnect" type="button" title="重新连接会重置模型上下文，保留屏幕记录">

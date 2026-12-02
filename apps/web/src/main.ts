@@ -52,9 +52,6 @@ const mountMemoryPage = lazyMount(() =>
 const mountMCPPage = lazyMount(() =>
   import('./pages/mcp').then(({ mountMCPPage }) => mountMCPPage),
 );
-const mountActionsCatPage = lazyMount(() =>
-  import('./pages/actionscat').then(({ mountActionsCatPage }) => mountActionsCatPage),
-);
 
 const mountSkillsPage = lazyMount(() =>
   import('./pages/skills').then(({ mountSkillsPage }) => mountSkillsPage),
@@ -76,7 +73,6 @@ const navItems = [
   { path: '/stickers', label: '表情包摘取', iconName: 'sticker' },
   { path: '/mcp', label: 'MCP服务器', iconName: 'server' },
   { path: '/skills', label: 'Skills', iconName: 'sparkles' },
-  { path: '/actionscat', label: 'ActionsCat', iconName: 'play' },
   { path: '/chat', label: '直接对话', iconName: 'bot' },
   { path: '/logs', label: '日志查询', iconName: 'receipt_long' },
   { path: '/security', label: '安全控制', iconName: 'lock' },
@@ -332,7 +328,6 @@ function initAppShell(): void {
     '/connections',
     '/dialogue',
     '/mcp',
-    '/actionscat',
     '/settings/backend',
     '/settings/behavior',
     '/settings/backup',
@@ -342,7 +337,6 @@ function initAppShell(): void {
     mountConnectionsPage,
     mountDialoguePage,
     mountMCPPage,
-    mountActionsCatPage,
     mountBackendSettingsPage,
     mountBackendSettingsPage,
     mountBackupRestorePage,
