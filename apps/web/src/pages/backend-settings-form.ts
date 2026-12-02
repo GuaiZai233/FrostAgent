@@ -4,7 +4,7 @@ import { dedicatedSettingKeys, settingFields } from './backend-setting-fields';
 
 const groupOrder = [
   '对话与上下文', '聊天记录', '记忆与压缩', '模型与智能体', '适配器',
-  '网络与连接', '安全与权限', '计费', '沙箱', 'ActionsCat',
+  '网络与连接', '安全与权限', '计费', '沙箱',
 ];
 
 export function renderBackendSettingsForm(

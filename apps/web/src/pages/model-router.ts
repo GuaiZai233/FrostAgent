@@ -229,10 +229,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
     container.innerHTML = `
       <div class="page-container fade-in">
         <header class="page-header">
-          <div>
-            <h1 class="page-title">模型路由器</h1>
-            <p class="text-xs text-muted">供应商、密钥和模型由所有实例共享，发布后立即作用于所有实例；默认路由与群覆盖仅作用于当前实例。${api.hasInstance ? '' : '请先选择实例以配置路由。'}</p>
-          </div>
+          <div>${api.hasInstance ? '' : '<p class="text-xs text-muted">请先选择实例以配置路由。</p>'}</div>
           <div class="flex items-center gap-2 flex-wrap">
             <button class="btn btn-outline btn-sm" id="router-discard" ${busy ? 'disabled' : ''}>放弃改动</button>
             <button class="btn btn-primary btn-sm" id="router-publish" ${busy ? 'disabled' : ''}>${icon('play', 'w-3.5 h-3.5')} 发布配置</button>
@@ -287,7 +284,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
   function renderEndpoints(): string {
     return `
       <div class="flex items-center justify-between gap-3 mb-3">
-        <div><h2 class="text-base font-semibold">共享模型供应商</h2><p class="text-xs text-muted">一个 Endpoint 可以承载多个模型；空 Key 表示无鉴权。</p></div>
+        <div><p class="text-xs text-muted">模型提供商所有实例共享</p></div>
         <button class="btn btn-primary btn-sm" id="add-endpoint">${icon('plus', 'w-3.5 h-3.5')} 新增 Endpoint</button>
       </div>
       <div class="card table-card overflow-hidden">
@@ -317,8 +314,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
 
   function renderModels(): string {
     return `
-      <div class="flex items-center justify-between gap-3 mb-3">
-        <div><h2 class="text-base font-semibold">Models</h2><p class="text-xs text-muted">模型名称可手工填写，也可以从 Endpoint 获取建议。</p></div>
+      <div class="flex items-center justify-end gap-3 mb-3">
         <button class="btn btn-primary btn-sm" id="add-model" ${draft.endpoints.length ? '' : 'disabled'}>${icon('plus', 'w-3.5 h-3.5')} 新增 Model</button>
       </div>
       <div class="card table-card overflow-hidden"><div class="table-container"><table class="table">
@@ -346,7 +342,6 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
 
   function renderGlobalBindings(): string {
     return `
-      <div class="mb-3"><h2 class="text-base font-semibold">实例默认模型</h2><p class="text-xs text-muted">私聊和没有群级 diff 的群使用这些默认值。</p></div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(19rem,1fr));gap:.75rem">
         ${workloads.map((workload) => {
           const binding = bindingFor(draft.globalBindings, workload.value);
@@ -389,8 +384,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
 
   function renderGroups(): string {
     return `
-      <div class="flex items-center justify-between gap-3 mb-3">
-        <div><h2 class="text-base font-semibold">群级覆盖</h2><p class="text-xs text-muted">仅保存相对于实例默认配置的差异；群列表入口同时复用会话页检查。</p></div>
+      <div class="flex items-center justify-end gap-3 mb-3">
         <button class="btn btn-primary btn-sm" id="add-group">${icon('plus', 'w-3.5 h-3.5')} 手动添加</button>
       </div>
       <div class="card table-card overflow-hidden"><div class="table-container"><table class="table">

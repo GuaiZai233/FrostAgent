@@ -22,7 +22,6 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
   let systemPromptLoadSeq = 0;
   let loading = false;
   let dialogues: DialogueItem[] = [];
-  let filePath = '当前实例 · 数据库存储';
   let promptPreview = '';
   let searchQuery = '';
   let viewMode: 'visual' | 'raw' = 'visual';
@@ -34,10 +33,7 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
     <div class="page-container fade-in">
       <header class="flex items-center justify-between gap-4 flex-wrap pb-1">
         <div>
-          <div class="flex items-center gap-2">
-            <h1 class="page-title">人格设定</h1>
-            <span class="badge badge-outline text-xs font-mono" id="dialogue-filepath">${escapeHtml(filePath)}</span>
-          </div>
+          <h1 class="page-title">人格设定</h1>
         </div>
         <div class="flex items-center gap-2 flex-wrap">
           <div class="tabs">
@@ -73,7 +69,7 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
           </label>
           <label class="flex flex-col gap-1.5 text-xs font-semibold">唤醒别名
             <input id="persona-bot-aliases" class="input text-sm" type="text" placeholder="多个名称用英文逗号分隔" disabled />
-            <span class="text-xs font-normal text-muted-foreground">名称或别名忽略英文字母大小写和空格；纯英文名称按整词匹配</span>
+            <span class="text-xs font-normal text-muted-foreground">忽略英文字母大小写和空格</span>
           </label>
         </div>
         <div class="flex justify-end"><button id="persona-identity-save" type="button" class="btn btn-primary btn-sm" disabled>保存名称与别名</button></div>
@@ -179,7 +175,6 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
   const systemPromptEditBtn = container.querySelector<HTMLButtonElement>('#system-prompt-edit-btn')!;
   const systemPromptCancelBtn = container.querySelector<HTMLButtonElement>('#system-prompt-cancel-btn')!;
   const systemPromptSaveBtn = container.querySelector<HTMLButtonElement>('#system-prompt-save-btn')!;
-  const filepathEl = container.querySelector<HTMLElement>('#dialogue-filepath')!;
   const modeVisualBtn = container.querySelector<HTMLButtonElement>('#mode-visual-btn')!;
   const modeRawBtn = container.querySelector<HTMLButtonElement>('#mode-raw-btn')!;
   const visualContainer = container.querySelector<HTMLElement>('#visual-mode-container')!;
@@ -313,8 +308,6 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
       if (isUnmounted) return;
       dialogues = resp.dialogues || [];
       promptPreview = resp.promptPreview || '（无提示词预览）';
-      filePath = resp.filePath || '当前实例 · 数据库存储';
-      filepathEl.textContent = filePath;
       promptPreviewContent.textContent = promptPreview;
     } catch (err) {
       if (isUnmounted) return;

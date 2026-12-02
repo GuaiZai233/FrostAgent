@@ -81,7 +81,6 @@ export function mountLogsPage(
           </div>
           <button type="submit" class="btn btn-outline btn-sm">${icon('search', 'w-3.5 h-3.5')}<span>定位错误</span></button>
         </form>
-        <p class="text-xs text-muted mt-2">在所选实例和日志来源中定位；实例日志跨重启保留；已清理或超出预算淘汰的日志无法查询。Control Plane 日志只保留在内存。</p>
       </section>
 
       <div class="form-group" style="width: 14rem;">
@@ -237,7 +236,7 @@ export function mountLogsPage(
       const health = await api.getPersistenceHealth();
       if (isUnmounted || instanceState.logSource !== 'instance') return;
       const mib = (value: number) => (value / 1048576).toFixed(1);
-      status.textContent = `本地日志 ${mib(health.logs.used_bytes)} / ${mib(health.logs.budget_bytes)} MiB · ${health.logs.entries} 条 · 超限清理最旧记录${health.logs.error ? ` · ${health.logs.error}` : ''}`;
+      status.textContent = `${mib(health.logs.used_bytes)} / ${mib(health.logs.budget_bytes)} MiB | ${health.logs.entries} 条${health.logs.error ? ` | ${health.logs.error}` : ''}`;
     } catch { if (!isUnmounted) status.textContent = '持久化状态暂时无法读取'; }
   }
 
