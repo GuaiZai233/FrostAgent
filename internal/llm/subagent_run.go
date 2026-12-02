@@ -98,6 +98,13 @@ func (e *Engine) SubagentRouteError(runCtx RunContext) error {
 	return err
 }
 
+// ReportSubagentFailure logs an internal subagent failure, such as a
+// recovered panic, and returns a log reference that is safe to show the main
+// model.
+func (e *Engine) ReportSubagentFailure(runCtx RunContext, err error) string {
+	return e.Log().ReportError(logs.TOOL, "子Agent内部错误", err, runCtx.SessionID)
+}
+
 func (e *Engine) subagentRouteSnapshot(runCtx RunContext) *modelrouter.Snapshot {
 	if runCtx.RouteSnapshot != nil {
 		return runCtx.RouteSnapshot
@@ -198,21 +205,48 @@ func (e *Engine) subagentTools(def subagent.Definition, runCtx RunContext, sandb
 		if tempChatToolBlocked(name, runCtx.TempChat) {
 			continue
 		}
-		tool, ok := e.SubagentTools[name]
-		if ok {
-			if availability, has := tool.(interface{ IsEnabled() bool }); has && !availability.IsEnabled() {
-				continue
-			}
-		} else if tool, ok = e.findToolExecutor(name); !ok {
+		if _, dup := executors[name]; dup {
 			continue
 		}
-		if _, dup := executors[name]; dup {
+		tool, ok := e.subagentToolExecutor(name)
+		if !ok {
 			continue
 		}
 		executors[name] = tool
 		defs = append(defs, core.Tool{Name: tool.Name(), Description: tool.Description(), Parameters: tool.Parameters()})
 	}
 	return defs, executors
+}
+
+// subagentToolExecutor resolves one tool. The instance-level DISABLED_TOOLS
+// switch applies to subagent-only tools as well as shared ones.
+func (e *Engine) subagentToolExecutor(name string) (ToolExecutor, bool) {
+	tool, ok := e.SubagentTools[name]
+	if !ok {
+		return e.findToolExecutor(name)
+	}
+	if !e.ToolEnabled(name) {
+		return nil, false
+	}
+	if availability, has := tool.(interface{ IsEnabled() bool }); has && !availability.IsEnabled() {
+		return nil, false
+	}
+	return tool, true
+}
+
+// subagentToolsSupported reports whether the subagent route accepts tool
+// definitions. A route whose capabilities are known and omit "tools" runs in
+// text-only mode; unknown capabilities are treated like the dialogue loop
+// treats them, which always offers tools.
+func (e *Engine) subagentToolsSupported(runCtx RunContext) bool {
+	if e.ModelRouter == nil {
+		return true
+	}
+	target, err := e.subagentRouteSnapshot(runCtx).Resolve(modelrouter.WorkloadSubagent, runCtx.RouteScope)
+	if err != nil || len(target.Capabilities) == 0 {
+		return true
+	}
+	return target.HasCapability("tools")
 }
 
 func subagentRunFacts(runID, workDir string, sandboxReady bool, maxIterations int) string {
@@ -341,6 +375,9 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	}
 
 	storable := hasRunCtx && strings.TrimSpace(runCtx.SessionID) != "" && !runCtx.Mock && runCtx.TempChat == nil
+	// The epoch is read once: a checkpoint is stamped with the epoch the run
+	// started in, so a reset at any later point leaves it unresumable.
+	originEpoch := e.sessionEpoch(runCtx.SessionID)
 	var messages []core.ChatMessage
 	resumeID := strings.TrimSpace(task.ResumeRunID)
 	resumed := resumeID != ""
@@ -348,7 +385,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		if !storable {
 			return fail("当前会话不支持继续子Agent运行，请重新发起任务。")
 		}
-		saved, ok := e.subagentRuns.take(runCtx.SessionID, runCtx.ActorUserID, resumeID, def.Name, e.sessionEpoch(runCtx.SessionID), time.Now())
+		saved, ok := e.subagentRuns.take(runCtx.SessionID, runCtx.ActorUserID, resumeID, def.Name, originEpoch, time.Now())
 		if !ok {
 			return fail("找不到可继续的子Agent运行 %s（可能已过期、已被继续过、会话已重置、属于其他用户或其他子Agent），请重新发起任务。", resumeID)
 		}
@@ -361,7 +398,15 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
 	defer cancel()
 
-	sandboxReady := e.prepareSubagentWorkDir(ctx, runCtx, subagentWorkDir(report.RunID))
+	// A text-only route gets neither tools nor a sandbox.
+	toolsAllowed := e.subagentToolsSupported(runCtx)
+	sandboxReady := toolsAllowed && e.prepareSubagentWorkDir(ctx, runCtx, subagentWorkDir(report.RunID))
+	resolveTools := func() ([]core.Tool, map[string]ToolExecutor) {
+		if !toolsAllowed {
+			return nil, map[string]ToolExecutor{}
+		}
+		return e.subagentTools(def, runCtx, sandboxReady)
+	}
 	if sandboxReady {
 		report.WorkDir = subagentWorkDir(report.RunID)
 	}
@@ -380,7 +425,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	keep := storable
 	started := make(map[string]bool)
 	defer func() {
-		if !keep || e.subagentEpochStale(runCtx) {
+		if !keep || e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
 			return
 		}
 		messages = closeSubagentToolCalls(messages, started)
@@ -388,12 +433,12 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 			runID:    report.RunID,
 			agent:    def.Name,
 			owner:    runCtx.ActorUserID,
-			epoch:    e.sessionEpoch(runCtx.SessionID),
+			epoch:    originEpoch,
 			messages: messages,
 		}, time.Now())
 	}()
 
-	tools, _ := e.subagentTools(def, runCtx, sandboxReady)
+	tools, _ := resolveTools()
 	e.Log().InfoWithConsoleSummary(logs.TOOL,
 		fmt.Sprintf("【子Agent开始】agent=%s run=%s resumed=%t sandbox=%t tools=%d", def.Name, report.RunID, resumed, sandboxReady, len(tools)),
 		"【子Agent开始】"+def.Name, runCtx.SessionID)
@@ -424,7 +469,7 @@ loop:
 			break
 		}
 
-		tools, _ = e.subagentTools(def, runCtx, sandboxReady)
+		tools, _ = resolveTools()
 		finalTurn := i == maxIterations-1 && len(tools) > 0
 		reqMsgs, reqTools := messages, tools
 		if finalTurn {
@@ -521,10 +566,10 @@ loop:
 				timedOut = true
 				break loop
 			}
-			// Re-resolve right before dispatch so a tool disabled while the
-			// model was thinking is not executed.
-			_, executors := e.subagentTools(def, runCtx, sandboxReady)
-			content, step, fatal := e.runSubagentTool(ctx, runCtx, executors, tc, func() { started[tc.ID] = true })
+			// runSubagentTool re-resolves the tool before and after the
+			// argument review, so a tool disabled while the model was
+			// thinking or under review is not executed.
+			content, step, fatal := e.runSubagentTool(ctx, runCtx, resolveTools, report.WorkDir, tc, func() { started[tc.ID] = true })
 			if fatal != nil {
 				if runCanceled(parent) {
 					return report, context.Canceled
@@ -565,10 +610,17 @@ loop:
 	if strings.TrimSpace(report.Report) == "" {
 		report.Report = "（子Agent没有给出文字汇报）"
 	}
-	report.Report = truncateUTF8(report.Report, SubagentReportLimit, "\n...(子Agent汇报过长，已截断；完整产物请查看工作目录)")
-	if !e.gateSubagentReport(runCtx, &report) {
+	// Gate the complete report: the checkpoint keeps the full assistant
+	// message, so inspecting only the displayed prefix would let an unchecked
+	// suffix back in on resume. The run deadline may already have passed, so
+	// the check is bounded by the parent run instead.
+	if !e.gateSubagentReport(parent, runCtx, &report) {
 		keep = false
 	}
+	if runCanceled(parent) {
+		return report, context.Canceled
+	}
+	report.Report = truncateUTF8(report.Report, SubagentReportLimit, "\n...(子Agent汇报过长，已截断；完整产物请查看工作目录)")
 	e.Log().InfoWithConsoleSummary(logs.TOOL,
 		fmt.Sprintf("【子Agent结束】agent=%s run=%s status=%s iterations=%d steps=%d tokens=%d", def.Name, report.RunID, report.Status, report.Iterations, len(report.Steps), report.TotalTokens),
 		"【子Agent结束】"+def.Name+" "+report.Status, runCtx.SessionID)
@@ -579,8 +631,8 @@ loop:
 // check before it leaves the run. It returns false when the report was
 // blocked or rewritten; such a run must not be checkpointed, because its
 // transcript still holds the content the check rejected.
-func (e *Engine) gateSubagentReport(runCtx RunContext, report *SubagentReport) bool {
-	blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, report.Report, SubagentToolName)
+func (e *Engine) gateSubagentReport(ctx context.Context, runCtx RunContext, report *SubagentReport) bool {
+	blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, report.Report, SubagentToolName)
 	if !blocked && decision.Action != security.WatchdogFilter {
 		return true
 	}
@@ -655,15 +707,26 @@ func (e *Engine) subagentEpochStale(runCtx RunContext) bool {
 // is called just before the tool starts. A non-nil error stops the run: it is
 // either the context error of an interrupted call or a tool history storage
 // failure.
-func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, executors map[string]ToolExecutor, tc core.ToolCall, markStarted func()) (string, SubagentStep, error) {
+func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve func() ([]core.Tool, map[string]ToolExecutor), workDir string, tc core.ToolCall, markStarted func()) (string, SubagentStep, error) {
 	name := tc.Function.Name
 	step := SubagentStep{Tool: name}
-	tool, ok := executors[name]
-	if !ok {
+	unavailable := func(executors map[string]ToolExecutor) (string, SubagentStep, error) {
 		step.Error = "tool not available"
 		return fmt.Sprintf("工具 %s 不存在或子Agent无权使用。可用工具：%s", name, strings.Join(executorNames(executors), ", ")), step, nil
 	}
-	if blocked, decision := e.securityEvaluate(runCtx, security.StageToolArgument, security.SourceToolArgument, tc.Function.Arguments, name); blocked || decision.Action == security.WatchdogFilter {
+	_, executors := resolve()
+	if _, ok := executors[name]; !ok {
+		return unavailable(executors)
+	}
+	args := tc.Function.Arguments
+	if name == subagent.ToolExecuteCommand {
+		args = withDefaultCwd(args, workDir)
+	}
+	if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolArgument, security.SourceToolArgument, args, name); blocked || decision.Action == security.WatchdogFilter {
+		if err := ctx.Err(); err != nil {
+			// The review was cut short by the run deadline or cancellation.
+			return "", step, err
+		}
 		step.Error = "blocked by security review"
 		if decision.IsFailure {
 			return security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，该工具调用已被阻止", decision, runCtx.SessionID), step, nil
@@ -671,13 +734,18 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, executo
 		return security.ReportRejection(e.Log(), "安全审查拦截：该工具调用已被阻止", decision, runCtx.SessionID), step, nil
 	}
 	if err := ctx.Err(); err != nil {
-		// The security review can outlast the run deadline.
 		return "", step, err
 	}
-	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolCallLog(name, tc.Function.Arguments), "【子Agent调用工具】"+name, runCtx.SessionID)
+	// The tool may have been disabled while its arguments were under review.
+	_, executors = resolve()
+	tool, ok := executors[name]
+	if !ok {
+		return unavailable(executors)
+	}
+	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolCallLog(name, args), "【子Agent调用工具】"+name, runCtx.SessionID)
 
 	markStarted()
-	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: tc.Function.Arguments}})
+	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: args}})
 	if errors.Is(err, errToolHistoryStorage) {
 		step.Error = "tool history storage failed"
 		return "", step, err
@@ -700,7 +768,7 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, executo
 		content = truncateUTF8(content, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
 	}
 	restricted := err != nil
-	if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, content, name); blocked || decision.Action == security.WatchdogFilter {
+	if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, content, name); blocked || decision.Action == security.WatchdogFilter {
 		step.OK = false
 		step.Error = "result isolated by security review"
 		restricted = true
@@ -723,6 +791,29 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, executo
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolResultLog(name, content), "【子Agent工具结果】...", runCtx.SessionID)
 	return content, step, nil
+}
+
+// withDefaultCwd points an execute_command call without a cwd at the run's
+// work directory, so parallel runs using relative paths do not write into the
+// shared /sandbox root. Arguments that are not a JSON object are left alone;
+// the tool rejects them itself.
+func withDefaultCwd(args, workDir string) string {
+	if workDir == "" {
+		return args
+	}
+	var params map[string]any
+	if err := json.Unmarshal([]byte(args), &params); err != nil || params == nil {
+		return args
+	}
+	if cwd, _ := params["cwd"].(string); strings.TrimSpace(cwd) != "" {
+		return args
+	}
+	params["cwd"] = workDir
+	out, err := json.Marshal(params)
+	if err != nil {
+		return args
+	}
+	return string(out)
 }
 
 // commandSucceeded reads an execute_command result. Success needs a decoded

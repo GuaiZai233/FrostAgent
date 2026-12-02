@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -30,6 +31,14 @@ func runPrincipal(run RunContext) (security.Principal, error) {
 }
 
 func (e *Engine) securityEvaluate(run RunContext, stage security.WatchdogStage, source security.WatchdogSource, content, tool string) (bool, security.WatchdogDecision) {
+	return e.securityEvaluateContext(e.Context(), run, stage, source, content, tool)
+}
+
+// securityEvaluateContext is securityEvaluate with the classifier call bound
+// to ctx. Callers with their own deadline, such as subagent runs, use it so a
+// slow classifier cannot hold them past that deadline. A cut-short review
+// fails closed like any other classifier failure.
+func (e *Engine) securityEvaluateContext(ctx context.Context, run RunContext, stage security.WatchdogStage, source security.WatchdogSource, content, tool string) (bool, security.WatchdogDecision) {
 	if e.Security == nil {
 		return false, security.WatchdogDecision{}
 	}
@@ -102,7 +111,7 @@ func (e *Engine) securityEvaluate(run RunContext, stage security.WatchdogStage, 
 			Instance: instance, Session: run.SessionID, Tool: tool,
 		})
 	} else {
-		decision = e.Security.Watchdog.EvaluateWithContext(e.Context(), p, stage, source, content, security.AuditEvent{
+		decision = e.Security.Watchdog.EvaluateWithContext(ctx, p, stage, source, content, security.AuditEvent{
 			Instance: instance, Session: run.SessionID, Tool: tool,
 		})
 	}

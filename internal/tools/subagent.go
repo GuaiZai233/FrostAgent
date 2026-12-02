@@ -23,6 +23,7 @@ const (
 // subagentRunner is the part of *llm.Engine that use_subagent needs.
 type subagentRunner interface {
 	SubagentRouteError(llm.RunContext) error
+	ReportSubagentFailure(llm.RunContext, error) string
 	RunSubagent(context.Context, subagent.Definition, llm.SubagentTask) (llm.SubagentReport, error)
 }
 
@@ -47,6 +48,7 @@ func subagentDescription() string {
 	fmt.Fprintf(&b, "- 一次可以传入多个互不依赖的任务（最多 %d 个），它们会并行执行。\n", subagentMaxTasks)
 	b.WriteString("- 子Agent看不到对话历史：task 和 context 要写清楚需求、约束和相关文件路径。\n")
 	b.WriteString("- 要在之前的结果上继续修改，把那次结果的 run_id 作为 resume_run_id 传入（同一子Agent），不必重新粘贴代码。\n")
+	fmt.Fprintf(&b, "- 如果上一次委派被打断、没有拿到 run_id，可以把 resume_run_id 设为 %q，继续本会话中该子Agent最近保存的一次运行。\n", llm.SubagentResumeLatest)
 	b.WriteString("可用子Agent：")
 	for _, def := range subagent.All() {
 		b.WriteString("\n- ")
@@ -89,7 +91,7 @@ func subagentParameters() map[string]any {
 						},
 						"resume_run_id": map[string]any{
 							"type":        "string",
-							"description": "可选：继续之前某次运行（填写其 run_id）",
+							"description": "可选：继续之前某次运行（填写其 run_id；没有 run_id 时填 latest 继续最近一次）",
 						},
 					},
 					"required": []string{"agent", "task"},
@@ -179,6 +181,7 @@ type subagentOutcome struct {
 func runSubagentTasks(ctx context.Context, runner subagentRunner, tasks []subagentTaskArgs) []subagentOutcome {
 	outcomes := make([]subagentOutcome, len(tasks))
 	slots := make(chan struct{}, subagentMaxParallel)
+	runCtx, _ := llm.RunContextFromContext(ctx)
 	var wg sync.WaitGroup
 	for i, task := range tasks {
 		def, _ := subagent.Lookup(task.Agent)
@@ -187,10 +190,12 @@ func runSubagentTasks(ctx context.Context, runner subagentRunner, tasks []subage
 			defer wg.Done()
 			defer func() {
 				if recovered := recover(); recovered != nil {
+					// The panic value can carry internal details; the main
+					// model only gets a log reference.
 					outcomes[i] = subagentOutcome{report: llm.SubagentReport{
 						Agent:  def.Name,
 						Status: llm.SubagentStatusFailed,
-						Report: fmt.Sprintf("子Agent内部错误：%v", recovered),
+						Report: runner.ReportSubagentFailure(runCtx, fmt.Errorf("panic: %v", recovered)),
 					}}
 				}
 			}()

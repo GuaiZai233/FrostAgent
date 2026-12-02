@@ -101,7 +101,7 @@ func (e *Engine) reserveLLMCall(ctx context.Context, runCtx RunContext, modelNam
 		if errors.Is(err, billing.ErrInsufficientFunds) {
 			e.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%s] 雪花余额不足，停止思考循环 (%s)", runCtx.Billing.ExternalID, label))
 			var balMinor int64 = 0
-			if cCtx, cCancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout); cCancel != nil {
+			if cCtx, cCancel := context.WithTimeout(ctx, e.BillingConfig.Timeout); cCancel != nil {
 				if bRes, bErr := e.BillingClient.Balance(cCtx, runCtx.Billing.Platform, runCtx.Billing.ExternalID); bErr == nil && bRes != nil {
 					balMinor = bRes.BalanceMinor
 				}
@@ -113,14 +113,26 @@ func (e *Engine) reserveLLMCall(ctx context.Context, runCtx RunContext, modelNam
 		return llmReservation{}, &billingReserveError{msg: fmt.Sprintf("Alcyone 计费服务预扣款失败 (fail-closed, %s)", label), cause: err}
 	}
 
+	if res == nil {
+		return llmReservation{}, &billingReserveError{msg: fmt.Sprintf("Alcyone 计费服务返回了空的预扣款结果 (fail-closed, %s)", label), cause: errors.New("empty reservation result")}
+	}
 	if res.Decision == billing.DecisionInsufficient {
 		e.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%s] 雪花余额不足 (%d minor)，停止思考循环 (%s)", runCtx.Billing.ExternalID, res.BalanceMinor, label))
 		return llmReservation{Insufficient: true, BalanceMinor: res.BalanceMinor}, nil
 	}
 
+	// Only an explicit welcome grant or a reservation that can be settled
+	// lets the call proceed. Anything else would run the model unbilled.
 	var reservation llmReservation
-	if res.Decision == billing.DecisionReserved {
+	switch {
+	case res.Decision == billing.DecisionWelcome:
+	case res.Decision == billing.DecisionReserved && strings.TrimSpace(res.ReservationID) != "":
 		reservation.ID = res.ReservationID
+	default:
+		return llmReservation{}, &billingReserveError{
+			msg:   fmt.Sprintf("Alcyone 计费服务返回了无效的预扣款结果 (fail-closed, %s)", label),
+			cause: fmt.Errorf("decision=%q reservation_id=%q", res.Decision, res.ReservationID),
+		}
 	}
 	runCtx.Billing.setBalance(res.BalanceMinor, res.Decision == billing.DecisionWelcome)
 	return reservation, nil

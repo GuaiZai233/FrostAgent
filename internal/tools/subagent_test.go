@@ -24,6 +24,10 @@ type fakeSubagentRunner struct {
 
 func (f *fakeSubagentRunner) SubagentRouteError(llm.RunContext) error { return f.routeErr }
 
+func (f *fakeSubagentRunner) ReportSubagentFailure(llm.RunContext, error) string {
+	return "[FrostAgent 错误] 子Agent内部错误 (Ref_ID: fixture)"
+}
+
 func (f *fakeSubagentRunner) RunSubagent(ctx context.Context, def subagent.Definition, task llm.SubagentTask) (llm.SubagentReport, error) {
 	f.mu.Lock()
 	f.tasks = append(f.tasks, task)
@@ -127,8 +131,11 @@ func TestSubAgentToolIsolatesFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	results := decodeSubagentResult(t, out)
-	if results[0].Status != llm.SubagentStatusFailed || !strings.Contains(results[0].Report, "broken subagent") {
+	if results[0].Status != llm.SubagentStatusFailed || !strings.Contains(results[0].Report, "Ref_ID") {
 		t.Fatalf("panic not turned into a failed report: %+v", results[0])
+	}
+	if strings.Contains(results[0].Report, "broken subagent") {
+		t.Fatalf("panic text leaked to the main model: %q", results[0].Report)
 	}
 	if results[1].Status != llm.SubagentStatusOK {
 		t.Fatalf("healthy task affected by the failing one: %+v", results[1])

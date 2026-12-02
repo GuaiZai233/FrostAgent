@@ -90,6 +90,11 @@ func (s *subagentRunStore) put(session string, run subagentSavedRun, now time.Ti
 	return true
 }
 
+// SubagentResumeLatest as a resume ID selects the most recent saved run of
+// the same agent and owner in the session. It lets the main model continue a
+// delegation that was interrupted before its run ID was returned.
+const SubagentResumeLatest = "latest"
+
 // take removes and returns a run when the session, session epoch, owner and
 // agent match. A run can be resumed by one task at a time; it is stored again
 // when that task finishes.
@@ -97,8 +102,10 @@ func (s *subagentRunStore) take(session, owner, runID, agent string, epoch uint6
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
-	for i, run := range s.runs {
-		if run.session == session && run.runID == runID && run.owner == owner && run.agent == agent && run.epoch == epoch {
+	// Newest first, so SubagentResumeLatest picks the most recent match.
+	for i := len(s.runs) - 1; i >= 0; i-- {
+		run := s.runs[i]
+		if run.session == session && (run.runID == runID || runID == SubagentResumeLatest) && run.owner == owner && run.agent == agent && run.epoch == epoch {
 			s.runs = append(s.runs[:i], s.runs[i+1:]...)
 			return run, true
 		}
