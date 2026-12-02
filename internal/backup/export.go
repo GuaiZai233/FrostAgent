@@ -109,14 +109,9 @@ func ExportSummaries(db *storage.DB, instanceID string) (Summaries, error) {
 	return result, err
 }
 
-func ExportStickers(db *storage.DB, instanceID, imageDir string) (Stickers, error) {
-	result := Stickers{FormatVersion: FormatVersion}
-	store, err := sticker.NewSQLStore(db, instanceID, imageDir)
-	if err != nil {
-		return result, err
-	}
-	result.Entries = store.List()
-	return result, nil
+func ExportStickers(db *storage.DB, instanceID string) (Stickers, error) {
+	entries, err := sticker.ListSQLMetadata(db, instanceID)
+	return Stickers{FormatVersion: FormatVersion, Entries: entries}, err
 }
 
 func publicURL(raw string) string {

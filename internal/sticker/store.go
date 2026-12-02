@@ -48,6 +48,15 @@ func NewSQLStore(db *storage.DB, instanceID, dir string) (*Store, error) {
 	return s, nil
 }
 
+// ListSQLMetadata returns persisted entries without opening or creating sticker files.
+func ListSQLMetadata(db *storage.DB, instanceID string) ([]Entry, error) {
+	s := &Store{db: db, instanceID: instanceID}
+	if err := s.loadSQL(); err != nil {
+		return nil, err
+	}
+	return s.List(), nil
+}
+
 func NewStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("create sticker dir: %w", err)

@@ -22,19 +22,31 @@ import (
 // BuildInstanceZIP returns a self-contained backup without creating a server
 // side archive. Sticker bytes are separate members, never embedded in JSON.
 func BuildInstanceZIP(db *storage.DB, instanceID, imageDir string, checkpoints ...[]sessionstate.Record) ([]byte, error) {
-	var archive []byte
+	var data *instanceZIPData
 	err := db.ReadSnapshot(context.Background(), func(snapshot *storage.DB) error {
 		var err error
-		archive, err = buildInstanceZIPSnapshot(snapshot, instanceID, imageDir, checkpoints...)
+		data, err = collectInstanceZIPData(snapshot, instanceID, checkpoints...)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return archive, nil
+	// Encoding, compression and file I/O must not hold the SQL connection.
+	return data.build(imageDir)
 }
 
-func buildInstanceZIPSnapshot(db *storage.DB, instanceID, imageDir string, checkpoints ...[]sessionstate.Record) ([]byte, error) {
+type zipJSONMember struct {
+	name string
+	data any
+}
+
+type instanceZIPData struct {
+	members  []zipJSONMember
+	sessions SessionStates
+	stickers []sticker.Entry
+}
+
+func collectInstanceZIPData(db *storage.DB, instanceID string, checkpoints ...[]sessionstate.Record) (*instanceZIPData, error) {
 	if err := db.RequireNativeSchema(context.Background(), "export a complete instance backup"); err != nil {
 		return nil, err
 	}
@@ -54,7 +66,7 @@ func buildInstanceZIPSnapshot(db *storage.DB, instanceID, imageDir string, check
 	if err != nil {
 		return nil, err
 	}
-	stickers, err := ExportStickers(db, instanceID, imageDir)
+	stickers, err := ExportStickers(db, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +85,6 @@ func buildInstanceZIPSnapshot(db *storage.DB, instanceID, imageDir string, check
 	if err != nil {
 		return nil, err
 	}
-	var buffer bytes.Buffer
 	history, err := ExportChatHistory(db, instanceID)
 	if err != nil {
 		return nil, err
@@ -86,7 +97,6 @@ func buildInstanceZIPSnapshot(db *storage.DB, instanceID, imageDir string, check
 	if err != nil {
 		return nil, err
 	}
-	writer := zip.NewWriter(&buffer)
 	sessions, err := ExportSessionStates(db, instanceID)
 	if err != nil {
 		return nil, err
@@ -94,19 +104,12 @@ func buildInstanceZIPSnapshot(db *storage.DB, instanceID, imageDir string, check
 	if len(checkpoints) > 0 {
 		sessions.Records = checkpoints[0]
 	}
-	if err := ValidateSessionStates(sessions); err != nil {
-		return nil, err
-	}
-	budget := zipBudget{limit: MaxInstanceZIPBytes}
 	var schema, minimum int
 	if err := db.SQL.QueryRow(`SELECT version, min_compatible_version FROM schema_meta WHERE id=1`).Scan(&schema, &minimum); err != nil {
 		return nil, err
 	}
 	manifest := Manifest{DatabaseSchemaVersion: schema, DatabaseMinimumCompatibleVersion: minimum, ApplicationVersion: buildinfo.DisplayVersion(), FormatVersion: FormatVersion, Kind: "instance", InstanceName: instanceName, ExportedAt: time.Now().UTC(), SecretNotice: SecretNotice}
-	for _, file := range []struct {
-		name string
-		data any
-	}{
+	return &instanceZIPData{sessions: sessions, stickers: stickers.Entries, members: []zipJSONMember{
 		{"manifest.json", manifest},
 		{"modules.json", ModulePayloads{ProtocolVersion: storage.ModulePayloadProtocol, Records: modules}},
 		{"setting.json", settings},
@@ -119,13 +122,23 @@ func buildInstanceZIPSnapshot(db *storage.DB, instanceID, imageDir string, check
 		{"tool_history.json", toolHistory},
 		{"group_summaries.json", summaries},
 		{"sticker/metadata.json", stickers},
-	} {
+	}}, nil
+}
+
+func (data *instanceZIPData) build(imageDir string) ([]byte, error) {
+	if err := ValidateSessionStates(data.sessions); err != nil {
+		return nil, err
+	}
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+	budget := zipBudget{limit: MaxInstanceZIPBytes}
+	for _, file := range data.members {
 		if err := addJSON(writer, &budget, file.name, file.data); err != nil {
 			writer.Close()
 			return nil, err
 		}
 	}
-	if err := addStickerFiles(writer, &budget, stickers.Entries, imageDir); err != nil {
+	if err := addStickerFiles(writer, &budget, data.stickers, imageDir); err != nil {
 		writer.Close()
 		return nil, err
 	}
@@ -139,7 +152,7 @@ func buildInstanceZIPSnapshot(db *storage.DB, instanceID, imageDir string, check
 }
 
 func BuildStickerZIP(db *storage.DB, instanceID, imageDir string) ([]byte, error) {
-	stickers, err := ExportStickers(db, instanceID, imageDir)
+	stickers, err := ExportStickers(db, instanceID)
 	if err != nil {
 		return nil, err
 	}

@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
+
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
-	"io"
-	"strings"
 )
 
 const MaxInstanceZIPBytes = 512 << 20
@@ -64,6 +65,25 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 		if err != nil {
 			return decoded, err
 		}
+		if name == "modules.json" {
+			limit := int64(remaining) + 1
+			limited := &io.LimitedReader{R: stream, N: limit}
+			records, err := decodeModulePayloads(limited, storage.MaxModulePayloadRecords, storage.MaxModulePayloadTotalBytes)
+			closeErr := stream.Close()
+			if limited.N == 0 {
+				return decoded, fmt.Errorf("instance ZIP expands beyond size limit")
+			}
+			if err != nil {
+				return decoded, fmt.Errorf("decode modules.json: %w", err)
+			}
+			if closeErr != nil {
+				return decoded, closeErr
+			}
+			total += uint64(limit - limited.N)
+			files[name] = nil // Mark the streamed member as seen.
+			decoded.Modules = records
+			continue
+		}
 		data, err := io.ReadAll(io.LimitReader(stream, int64(remaining)+1))
 		closeErr := stream.Close()
 		if err != nil {
@@ -104,24 +124,6 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 			return decoded, err
 		}
 		decoded.Skills = validated
-	}
-	if data, ok := files["modules.json"]; ok {
-		var modules ModulePayloads
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&modules); err != nil {
-			return decoded, fmt.Errorf("decode modules.json: %w", err)
-		}
-		if err := decoder.Decode(new(any)); err != io.EOF {
-			return decoded, fmt.Errorf("modules.json contains trailing content")
-		}
-		if modules.ProtocolVersion != storage.ModulePayloadProtocol {
-			return decoded, fmt.Errorf("unsupported module payload protocol %d", modules.ProtocolVersion)
-		}
-		if err := storage.ValidateModulePayloads(modules.Records); err != nil {
-			return decoded, err
-		}
-		decoded.Modules = modules.Records
 	}
 	if data, ok := files["tool_history.json"]; ok {
 		decoded.ToolHistory = &ToolHistory{}
