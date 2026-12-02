@@ -115,6 +115,11 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 			return decoded, err
 		}
 	}
+	if decoded.Manifest.DatabaseSchemaVersion >= storage.ModulePayloadSchemaVersion {
+		if _, present := files["modules.json"]; !present {
+			return decoded, fmt.Errorf("required ZIP member %q is missing", "modules.json")
+		}
+	}
 	if data, ok := files["skills.json"]; ok {
 		if err := decodeMember("skills.json", data, &decoded.Skills); err != nil {
 			return decoded, err

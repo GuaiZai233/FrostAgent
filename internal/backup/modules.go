@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,7 +16,27 @@ type ModulePayloads struct {
 	Records         []storage.ModulePayload `json:"records"`
 }
 
+func modulePayloadMemberLimit(maxRecords, maxTotalBytes int) int64 {
+	// Besides base64 data, allow padding per record, up to 384 identifier
+	// characters, the digest, keys, JSON escapes and whitespace. The final
+	// allowance covers the envelope itself.
+	const recordOverhead = 4 << 10
+	const envelopeOverhead = 4 << 10
+	return int64(base64.StdEncoding.EncodedLen(maxTotalBytes)) + int64(maxRecords)*recordOverhead + envelopeOverhead
+}
+
 func decodeModulePayloads(reader io.Reader, maxRecords, maxTotalBytes int) ([]storage.ModulePayload, error) {
+	// The JSON decoder can buffer a full token before returning it. Bound its
+	// input independently of the ZIP budget and the decoded record quotas.
+	limited := &io.LimitedReader{R: reader, N: modulePayloadMemberLimit(maxRecords, maxTotalBytes) + 1}
+	records, err := decodeModuleEnvelope(limited, maxRecords, maxTotalBytes)
+	if limited.N == 0 {
+		return nil, fmt.Errorf("module ZIP member exceeds size limit")
+	}
+	return records, err
+}
+
+func decodeModuleEnvelope(reader io.Reader, maxRecords, maxTotalBytes int) ([]storage.ModulePayload, error) {
 	decoder := json.NewDecoder(reader)
 	var modules ModulePayloads
 	err := decodeModuleObject(decoder, "module payload envelope", func(field string) error {
@@ -44,6 +65,9 @@ func decodeModulePayloads(reader io.Reader, maxRecords, maxTotalBytes int) ([]st
 	if modules.ProtocolVersion != storage.ModulePayloadProtocol {
 		return nil, fmt.Errorf("unsupported module payload protocol %d", modules.ProtocolVersion)
 	}
+	if modules.Records == nil {
+		return nil, fmt.Errorf("missing field %q in module payload envelope", "records")
+	}
 	return modules.Records, nil
 }
 
@@ -51,10 +75,6 @@ func decodeModuleRecords(decoder *json.Decoder, maxRecords, remainingBytes int) 
 	start, err := decoder.Token()
 	if err != nil {
 		return nil, err
-	}
-	// Older decoding treated a null or absent records field as a nil slice.
-	if start == nil {
-		return nil, nil
 	}
 	if start != json.Delim('[') {
 		return nil, fmt.Errorf("expected module payload records array")

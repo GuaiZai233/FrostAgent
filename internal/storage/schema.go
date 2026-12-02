@@ -258,7 +258,7 @@ func (d *DB) createSchema(ctx context.Context) error {
 	for _, statement := range schemaStatements {
 		retired := false
 		for _, table := range v1RetiredTables {
-			if strings.HasPrefix(statement, "CREATE TABLE "+table+" (") {
+			if strings.HasPrefix(statement, "CREATE TABLE "+table.name+" (") {
 				retired = true
 				break
 			}

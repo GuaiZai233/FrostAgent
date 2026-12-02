@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -103,7 +104,9 @@ func TestModuleZIPStrictJSON(t *testing.T) {
 		{"duplicate protocol", `{"protocol_version":2,"protocol_version":1,"records":[]}`, `duplicate field "protocol_version"`},
 		{"invalid record before duplicate array", `{"protocol_version":1,"records":[null],"records":[]}`, `module payload record`},
 		{"duplicate records both valid", `{"protocol_version":1,"records":[],"records":[]}`, `duplicate field "records"`},
-		{"escaped duplicate", `{"protocol_version":1,"records":[],"records":[]}`, `duplicate field "records"`},
+		{"escaped duplicate", `{"protocol_version":1,"records":[],"\u0072ecords":[]}`, `duplicate field "records"`},
+		{"null records", withRecords(`null`), `expected module payload records array`},
+		{"omitted records", `{"protocol_version":1}`, `missing field "records"`},
 		{"envelope alias", `{"PROTOCOL_VERSION":1,"records":[]}`, `unknown field "PROTOCOL_VERSION"`},
 		{"envelope alias after exact key", `{"protocol_version":1,"Records":[]}`, `unknown field "Records"`},
 		{"duplicate record key", withRecords(`[{"data":"YQ==",` + record[1:] + `]`), `duplicate field "data"`},
@@ -123,21 +126,19 @@ func TestModuleZIPStrictJSON(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, member string
-		wantNil      bool
 		wantCount    int
 	}{
-		{"canonical empty array", withRecords(`[]`), false, 0},
-		{"legacy null records", withRecords(`null`), true, 0},
-		{"legacy omitted records", `{"protocol_version":1}`, true, 0},
-		{"records before protocol", `{"records":[` + record + `],"protocol_version":1} `, false, 1},
+		{"canonical empty array", withRecords(`[]`), 0},
+		{"records before protocol", `{"records":[` + record + `],"protocol_version":1} `, 1},
+		{"escaped field name and empty data", `{"\u0072ecords":[` + strings.Replace(record, `"data":null`, `"data":""`, 1) + `],"protocol_version":1}`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			decoded, err := DecodeInstanceZIP(replaceModuleMember(t, archive, []byte(tc.member)))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(decoded.Modules) != tc.wantCount || (decoded.Modules == nil) != tc.wantNil {
-				t.Fatalf("got modules %#v, want count %d and nil %t", decoded.Modules, tc.wantCount, tc.wantNil)
+			if decoded.Modules == nil || len(decoded.Modules) != tc.wantCount {
+				t.Fatalf("got modules %#v, want non-nil slice with %d records", decoded.Modules, tc.wantCount)
 			}
 		})
 	}
@@ -175,6 +176,44 @@ func TestModulePayloadsCheckQuotasBeforeDecodingLaterRecords(t *testing.T) {
 	records, err := decodeModulePayloads(strings.NewReader(prefix+both+`]}`), 2, 3)
 	if err != nil || len(records) != 2 {
 		t.Fatalf("got %d records and error %v at exact record and decoded byte limits", len(records), err)
+	}
+}
+
+func TestModulePayloadsBoundMemberBeforeDecodingFields(t *testing.T) {
+	const records, dataBytes = 2, 128
+	const envelope = `{"protocol_version":1,"records":[`
+	for _, tc := range []struct{ name, prefix, suffix string }{
+		{"payload data", envelope + `{"data":"`, `"}]}`},
+		{"record ID", envelope + `{"record_id":"`, `"}]}`},
+		{"envelope key", `{"`, `":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const oversized = 1 << 20
+			field := strings.NewReader(strings.Repeat("A", oversized))
+			reader := io.MultiReader(strings.NewReader(tc.prefix), field, strings.NewReader(tc.suffix))
+			decoded, err := decodeModulePayloads(reader, records, dataBytes)
+			if consumed := oversized - field.Len(); consumed > 16<<10 {
+				t.Errorf("decoder consumed %d bytes of an oversized field", consumed)
+			}
+			if decoded != nil || err == nil || !strings.Contains(err.Error(), "module ZIP member exceeds size limit") {
+				t.Fatalf("got %d records and error %v, want member size error", len(decoded), err)
+			}
+		})
+	}
+}
+
+func TestModulePayloadsMemberLimitBoundary(t *testing.T) {
+	const envelope = `{"protocol_version":1,"records":[]}`
+	const records, dataBytes = 2, 128
+	limit := int(modulePayloadMemberLimit(records, dataBytes))
+	member := envelope + strings.Repeat(" ", limit-len(envelope))
+	decoded, err := decodeModulePayloads(strings.NewReader(member), records, dataBytes)
+	if err != nil || decoded == nil || len(decoded) != 0 {
+		t.Fatalf("exact member limit: got %v, %v", decoded, err)
+	}
+	if _, err := decodeModulePayloads(strings.NewReader(member+" "), records, dataBytes); err == nil ||
+		!strings.Contains(err.Error(), "module ZIP member exceeds size limit") {
+		t.Fatalf("one byte over member limit: got %v", err)
 	}
 }
 

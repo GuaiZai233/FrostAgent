@@ -11,7 +11,7 @@ import (
 func (d *DB) validateEmbeddingCacheLayout(ctx context.Context, q schemaReader) error {
 	for _, contract := range []struct{ table, columns string }{
 		{"memory_embedding_scopes", "instance_id=text scope_type=text platform=text group_id=text owner=text fingerprint=text source_hash=text"},
-		{"memory_embeddings", "instance_id=text scope_type=text platform=text group_id=text owner=text memory_id=text content_hash=text dimensions=integer embedding=vector"},
+		{"memory_embeddings", "instance_id=text scope_type=text platform=text group_id=text owner=text memory_id=text content_hash=text dimensions=integer"},
 	} {
 		var exists bool
 		if err := q.QueryRowContext(ctx, `SELECT pg_catalog.to_regclass($1) IS NOT NULL`, contract.table).Scan(&exists); err != nil {
@@ -27,37 +27,65 @@ func (d *DB) validateEmbeddingCacheLayout(ctx context.Context, q schemaReader) e
 			return err
 		}
 		if contract.table == "memory_embeddings" {
-			var nativeVector bool
-			// Resolve the extension-owned type by OID, not its display name or
-			// search_path. Fixed vector dimensions would reject a model change.
-			if err := q.QueryRowContext(ctx, `SELECT EXISTS (
-				SELECT 1 FROM pg_catalog.pg_attribute a
-				JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-				JOIN pg_catalog.pg_depend dep ON dep.classid = 'pg_catalog.pg_type'::regclass
-					AND dep.objid = t.oid AND dep.refclassid = 'pg_catalog.pg_extension'::regclass AND dep.deptype = 'e'
-				JOIN pg_catalog.pg_extension e ON e.oid = dep.refobjid
-				WHERE a.attrelid = pg_catalog.to_regclass('memory_embeddings') AND a.attname = 'embedding'
-				AND NOT a.attisdropped AND a.atttypmod = -1 AND t.typname = 'vector' AND e.extname = 'vector'
-			)`).Scan(&nativeVector); err != nil {
+			if err := validateVectorCacheLayout(ctx, q, columns, contract.columns); err != nil {
 				return err
 			}
-			if !nativeVector {
-				return fmt.Errorf("table memory_embeddings column embedding requires the native pgvector type without fixed dimensions")
-			}
-			for i := range columns {
-				if columns[i].name == "embedding" {
-					// Normalize only after checking type identity; qualified type
-					// names can contain spaces and depend on the current path.
-					columns[i].kind = "vector"
-				}
-			}
-		}
-		if err := matchColumnLayout(contract.table, columns, contract.columns); err != nil {
+		} else if err := matchColumnLayout(contract.table, columns, contract.columns); err != nil {
 			return err
 		}
 		if err := d.validateWriterConstraints(ctx, q, contract.table, columns); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func validateVectorCacheLayout(ctx context.Context, q schemaReader, columns []schemaColumn, remainingLayout string) error {
+	for i := range columns {
+		if columns[i].name != "embedding" {
+			continue
+		}
+		var nativeVector bool
+		// Resolve the extension-owned type by OID, not its display name or
+		// search_path. Fixed vector dimensions would reject a model change.
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_attribute a
+			JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+			JOIN pg_catalog.pg_depend dep ON dep.classid = 'pg_catalog.pg_type'::regclass
+				AND dep.objid = t.oid AND dep.refclassid = 'pg_catalog.pg_extension'::regclass AND dep.deptype = 'e'
+			JOIN pg_catalog.pg_extension e ON e.oid = dep.refobjid
+			WHERE a.attrelid = pg_catalog.to_regclass('memory_embeddings') AND a.attname = 'embedding'
+			AND NOT a.attisdropped AND a.atttypmod = -1 AND t.typname = 'vector' AND e.extname = 'vector'
+		)`).Scan(&nativeVector); err != nil {
+			return err
+		}
+		if !nativeVector {
+			return fmt.Errorf("table memory_embeddings column embedding requires the native pgvector type without fixed dimensions")
+		}
+		// Qualified type names depend on the search path and can contain spaces.
+		columns[i].kind = "vector"
+		return matchColumnLayout("memory_embeddings", columns, remainingLayout+" embedding=vector")
+	}
+
+	if err := matchColumnLayout("memory_embeddings", columns, remainingLayout); err != nil {
+		return err
+	}
+	// DROP EXTENSION vector CASCADE leaves a dropped attribute in the ninth
+	// slot of the native cache. Do not treat an arbitrary eight-column table
+	// (or a manual column drop with pgvector still enabled) as that remnant.
+	var remnant bool
+	if err := q.QueryRowContext(ctx, `SELECT NOT EXISTS (
+		SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector'
+	) AND EXISTS (
+		SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+		WHERE c.oid = pg_catalog.to_regclass('memory_embeddings')
+		AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relispartition
+		AND c.relnatts = 9 AND a.attnum = 9 AND a.attisdropped
+	)`).Scan(&remnant); err != nil {
+		return err
+	}
+	if !remnant {
+		return fmt.Errorf("table memory_embeddings is missing the native pgvector column embedding")
 	}
 	return nil
 }

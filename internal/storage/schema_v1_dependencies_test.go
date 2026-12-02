@@ -10,8 +10,9 @@ import (
 func TestV1CleanupProtectsSQLitePrefixedExtension(t *testing.T) {
 	_, _, db := compatibilityDatabase(t, SQLite)
 	prepareOldSchema(t, db, 21)
-	compatibilityExec(t, db, `CREATE TABLE endpoint_ids(id TEXT PRIMARY KEY)`)
-	compatibilityExec(t, db, `INSERT INTO endpoint_ids VALUES ('synthetic-endpoint')`)
+	compatibilityExec(t, db, `INSERT INTO instances(id,name,created_at) VALUES ('synthetic-parent','Synthetic parent','now')`)
+	compatibilityExec(t, db, `CREATE TABLE endpoint_ids(id TEXT PRIMARY KEY,instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE)`)
+	compatibilityExec(t, db, `INSERT INTO endpoint_ids VALUES ('synthetic-endpoint','synthetic-parent')`)
 	compatibilityExec(t, db, `CREATE TABLE sqliteExtension(endpoint_id TEXT NOT NULL REFERENCES endpoint_ids(id) ON DELETE CASCADE)`)
 	compatibilityExec(t, db, `INSERT INTO sqliteExtension VALUES ('synthetic-endpoint')`)
 
@@ -42,6 +43,62 @@ func TestV1CleanupAllowsSQLiteShorthandForeignKey(t *testing.T) {
 	if err := db.SQL.QueryRow(`SELECT instance_id FROM future_extension`).Scan(&instanceID); err != nil || instanceID != "synthetic-parent" {
 		t.Fatalf("extension data changed: %q, %v", instanceID, err)
 	}
+}
+
+func TestV1CleanupProtectsUnrecognizedRetiredTable(t *testing.T) {
+	for _, backend := range []Backend{SQLite, Postgres} {
+		t.Run(string(backend), func(t *testing.T) {
+			_, _, db := compatibilityDatabase(t, backend)
+			prepareOldSchema(t, db, 21)
+			compatibilityExec(t, db, `CREATE TABLE models(module_state TEXT NOT NULL)`)
+			compatibilityExec(t, db, `INSERT INTO models VALUES ('preserve me')`)
+
+			err := db.applyMigration(context.Background(), migrations[len(migrations)-1])
+			if err == nil || !strings.Contains(err.Error(), "models") || !strings.Contains(err.Error(), "columns") {
+				t.Errorf("cleanup did not identify the unrecognized models table: %v", err)
+			}
+			var state string
+			if err := db.SQL.QueryRow(`SELECT module_state FROM models`).Scan(&state); err != nil || state != "preserve me" {
+				t.Errorf("unrecognized table data changed: %q, %v", state, err)
+			}
+			assertCompatibilityVersions(t, db, 21, 21)
+		})
+	}
+}
+
+func TestV1CleanupProtectsPostgresPartitionedRetiredName(t *testing.T) {
+	_, _, db := compatibilityDatabase(t, Postgres)
+	prepareOldSchema(t, db, 21)
+	compatibilityExec(t, db, `CREATE TABLE endpoint_ids(id TEXT PRIMARY KEY,instance_id TEXT NOT NULL) PARTITION BY LIST(id)`)
+	compatibilityExec(t, db, `CREATE TABLE endpoint_partition PARTITION OF endpoint_ids FOR VALUES IN ('synthetic-endpoint')`)
+	compatibilityExec(t, db, `INSERT INTO endpoint_ids VALUES ('synthetic-endpoint','preserve me')`)
+
+	err := db.applyMigration(context.Background(), migrations[len(migrations)-1])
+	if err == nil || !strings.Contains(err.Error(), "endpoint_ids") || !strings.Contains(err.Error(), "ordinary retired table") {
+		t.Errorf("cleanup did not identify the partitioned endpoint_ids table: %v", err)
+	}
+	var state string
+	if err := db.SQL.QueryRow(`SELECT instance_id FROM endpoint_partition`).Scan(&state); err != nil || state != "preserve me" {
+		t.Errorf("partition data changed: %q, %v", state, err)
+	}
+	assertCompatibilityVersions(t, db, 21, 21)
+}
+
+func TestV1CleanupProtectsSQLiteGeneratedColumns(t *testing.T) {
+	_, _, db := compatibilityDatabase(t, SQLite)
+	prepareOldSchema(t, db, 21)
+	compatibilityExec(t, db, `CREATE TABLE endpoint_ids(id TEXT PRIMARY KEY,instance_id TEXT NOT NULL, module_state TEXT AS (id || instance_id))`)
+	compatibilityExec(t, db, `INSERT INTO endpoint_ids(id,instance_id) VALUES ('preserve',' me')`)
+
+	err := db.applyMigration(context.Background(), migrations[len(migrations)-1])
+	if err == nil || !strings.Contains(err.Error(), "endpoint_ids") || !strings.Contains(err.Error(), "columns") {
+		t.Errorf("cleanup did not identify the unknown generated column: %v", err)
+	}
+	var state string
+	if err := db.SQL.QueryRow(`SELECT module_state FROM endpoint_ids`).Scan(&state); err != nil || state != "preserve me" {
+		t.Errorf("generated column data changed: %q, %v", state, err)
+	}
+	assertCompatibilityVersions(t, db, 21, 21)
 }
 
 func TestV1CleanupLeavesPostgresFallbackTablesAlone(t *testing.T) {
@@ -77,6 +134,44 @@ func TestV1CleanupLeavesPostgresFallbackTablesAlone(t *testing.T) {
 		if err := unrelated.QueryRow(`SELECT value FROM ` + table).Scan(&marker); err != nil || marker != "preserve me" {
 			t.Fatalf("fallback table %s was changed: %q, %v", table, marker, err)
 		}
+	}
+}
+
+func TestV1CleanupUsesPostgresMetadataSchema(t *testing.T) {
+	root, config, db := compatibilityDatabase(t, Postgres)
+	prepareOldSchema(t, db, 21)
+	var active string
+	if err := db.SQL.QueryRow(`SELECT current_schema()`).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	first, empty := compatibilityModuleSchema(t, config, active+`.empty"Schema`)
+	compatibilityExec(t, db, `CREATE TABLE endpoint_ids(id TEXT PRIMARY KEY,instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE)`)
+	// The v22 migration must also create the new module table in the metadata schema.
+	compatibilityClose(t, db)
+	dsn, err := url.Parse(config.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := dsn.Query()
+	query.Set("search_path", `"`+strings.ReplaceAll(first, `"`, `""`)+`",`+active)
+	dsn.RawQuery = query.Encode()
+	config.DSN = dsn.String()
+	db = compatibilityReopen(t, root, config)
+	assertCompatibilityVersions(t, db, 22, 22)
+
+	var current, moduleSchema string
+	var retiredExists bool
+	if err := db.SQL.QueryRow(`SELECT current_schema(), n.nspname, pg_catalog.to_regclass('endpoint_ids') IS NOT NULL
+		FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+		WHERE c.oid=pg_catalog.to_regclass('module_payloads')`).Scan(&current, &moduleSchema, &retiredExists); err != nil {
+		t.Fatal(err)
+	}
+	if current != first || moduleSchema != active || retiredExists {
+		t.Fatalf("current schema = %q, module schema = %q, retired table exists = %v", current, moduleSchema, retiredExists)
+	}
+	var tables int
+	if err := empty.QueryRow(`SELECT COUNT(*) FROM pg_catalog.pg_tables WHERE schemaname=current_schema()`).Scan(&tables); err != nil || tables != 0 {
+		t.Fatalf("first search path schema changed: tables=%d, error=%v", tables, err)
 	}
 }
 

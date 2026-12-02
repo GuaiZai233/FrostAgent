@@ -65,6 +65,9 @@ func OpenWithConfig(ctx context.Context, dataDir string, config Config) (*DB, er
 		if err := os.MkdirAll(filepath.Dir(dsn), 0700); err != nil {
 			return nil, fmt.Errorf("create database directory: %w", err)
 		}
+		// These settings are connection-local. Apply them to replacements too,
+		// including after discarding a connection that failed snapshot cleanup.
+		dsn += "?_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)"
 	case Postgres:
 		driver = "pgx"
 		if dsn == "" {
@@ -108,11 +111,9 @@ func OpenWithConfig(ctx context.Context, dataDir string, config Config) (*DB, er
 	}
 	db := &DB{SQL: conn, Backend: backend}
 	if backend == SQLite {
-		for _, pragma := range []string{"PRAGMA foreign_keys = ON", "PRAGMA journal_mode = WAL", "PRAGMA busy_timeout = 10000"} {
-			if _, err = conn.ExecContext(ctx, pragma); err != nil {
-				conn.Close()
-				return nil, fmt.Errorf("configure SQLite: %w", err)
-			}
+		if _, err = conn.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("configure SQLite: %w", err)
 		}
 	}
 	if err = db.initSchema(ctx); err != nil {
