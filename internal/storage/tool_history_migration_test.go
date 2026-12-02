@@ -23,6 +23,10 @@ func TestToolHistoryMigrationPreservesV17(t *testing.T) {
 			if err := db.SQL.QueryRow(`SELECT content FROM chat_history WHERE id='fixture-message'`).Scan(&body); err != nil || body != "original" {
 				t.Fatalf("chat original changed: %q %v", body, err)
 			}
+			var model, description string
+			if err := db.SQL.QueryRow(`SELECT model, image_description FROM chat_history WHERE id='fixture-message'`).Scan(&model, &description); err != nil || model != "" || description != "" {
+				t.Fatalf("migrated chat row should have empty model data: %q %q %v", model, description, err)
+			}
 			if err := db.validateFutureLayout(context.Background(), db.SQL); err != nil {
 				t.Fatal(err)
 			}

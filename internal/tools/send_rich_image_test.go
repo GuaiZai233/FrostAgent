@@ -59,6 +59,34 @@ func TestSendRichImageProducesInlineImageAction(t *testing.T) {
 	}
 }
 
+func TestSendRichImageAcceptsNumericWidthForms(t *testing.T) {
+	tool := SendRichImageTool(nil)
+	for _, width := range []string{`"640"`, `640`, `640.0`} {
+		args := `{"format":"markdown","content":"x","width":` + width + `}`
+		result, err := tool.executeResult(richImageContext(llm.RunContext{SessionID: "s"}), args)
+		if err != nil {
+			t.Fatalf("width %s: %v", width, err)
+		}
+		var request QQRequest
+		if err := json.Unmarshal([]byte(result.PlatformActionPayload), &request); err != nil {
+			t.Fatal(err)
+		}
+		path := request.Arguments.Messages[0].Path
+		t.Cleanup(func() { _ = os.Remove(path) })
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if img.Bounds().Dx() != 1280 {
+			t.Fatalf("width %s: got PNG width %d, want 1280", width, img.Bounds().Dx())
+		}
+	}
+}
+
 func TestSendRichImageRejectsUnavailableContexts(t *testing.T) {
 	tool := SendRichImageTool(nil)
 	args := `{"format":"markdown","content":"hi"}`
@@ -84,6 +112,8 @@ func TestSendRichImageValidatesInput(t *testing.T) {
 		"empty content": `{"format":"markdown","content":" "}`,
 		"bad svg":       `{"format":"svg","content":"not svg"}`,
 		"bad width":     `{"format":"markdown","content":"x","width":10}`,
+		"text width":    `{"format":"markdown","content":"x","width":"wide"}`,
+		"float width":   `{"format":"markdown","content":"x","width":800.5}`,
 	} {
 		result, err := tool.executeResult(ctx, args)
 		if err == nil {

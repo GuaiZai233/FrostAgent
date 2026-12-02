@@ -52,7 +52,7 @@ func (a *Adapter) SendAwareness(ctx context.Context, target llm.AwarenessTarget,
 	if target.Kind == "group" {
 		action, key = "send_group_msg", "group_id"
 	}
-	botAction := model.OneBotAction{Action: action, Params: map[string]any{key: id, "message": segments}}
+	botAction := model.OneBotAction{Action: action, Params: map[string]any{key: id, "message": segments}, Model: target.Model}
 	response, err := conn.sendActionAndWaitTurn(botAction, actionACKTimeout(conn.Scope), turn)
 	if err == nil {
 		sessionID := fmt.Sprintf("private:%d", id)

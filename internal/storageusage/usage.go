@@ -59,7 +59,7 @@ type table struct {
 }
 
 var tables = []table{
-	{name: "chat_history", category: CategoryChat, columns: []string{"id", "platform", "message_type", "target_id", "message_id", "sender_id", "sender_name", "role", "content", "search_text", "reply_to", "delivery_status"}},
+	{name: "chat_history", category: CategoryChat, columns: []string{"id", "platform", "message_type", "target_id", "message_id", "sender_id", "sender_name", "role", "content", "search_text", "reply_to", "delivery_status", "model", "image_description"}},
 	{name: "session_states", category: CategoryChat, columns: []string{"session_id", "payload"}},
 	// size is the decoded image length written by the image store; data is
 	// Base64 text and is deliberately not scanned.
