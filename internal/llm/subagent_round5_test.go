@@ -319,30 +319,6 @@ func TestRunSubagentTruncatedPartialCallLeavesNoNativeToolBlock(t *testing.T) {
 	}
 }
 
-func TestRunSubagentPrincipalLockedDuringArchiveWriteBlocksStart(t *testing.T) {
-	e, ctx, _ := historyEngine(t)
-	e.Security = security.NewController(t.TempDir())
-	tool := newToggleTool(subagent.ToolExecuteCommand)
-	e.SubagentTools = map[string]ToolExecutor{subagent.ToolExecuteCommand: tool}
-	run := mustRun(ctx)
-	run.SessionID = "s1"
-	// The principal is locked after the arguments were reviewed.
-	principal, perr := runPrincipal(run)
-	if perr != nil {
-		t.Fatal(perr)
-	}
-	if err := e.Security.Lock(principal, "test"); err != nil {
-		t.Fatal(err)
-	}
-	content, step, err := e.runSubagentTool(WithRunContext(ctx, run), run,
-		func() ([]core.Tool, map[string]ToolExecutor) { return nil, e.SubagentTools },
-		"", core.ToolCall{ID: "c1", Type: "function", Function: core.ToolCallFunction{Name: subagent.ToolExecuteCommand, Arguments: `{"command":"true"}`}},
-		func() {}, func(string) {})
-	if err != nil || tool.runs.Load() != 0 || step.OK || content == "" {
-		t.Fatalf("content = %q step = %+v err = %v runs = %d", content, step, err, tool.runs.Load())
-	}
-}
-
 func TestRunSubagentClippedReportWithOversizedCheckpointIsNotResumable(t *testing.T) {
 	big := strings.Repeat("x", 60<<10)
 	provider := &scriptedSubagentProvider{reply: func(_ context.Context, call int, _ core.ChatRequest) (*core.ChatResponse, error) {
@@ -357,5 +333,118 @@ func TestRunSubagentClippedReportWithOversizedCheckpointIsNotResumable(t *testin
 	report, err := engine.RunSubagent(subagentCtx("s1", "u1"), subagent.Coder, SubagentTask{Task: "x"})
 	if err != nil || report.Resumable || report.Status != SubagentStatusPartial || strings.Contains(report.Report, "resume_run_id") {
 		t.Fatalf("resumable = %t status = %s tail = %q err = %v", report.Resumable, report.Status, report.Report[max(0, len(report.Report)-160):], err)
+	}
+}
+
+func TestRunSubagentPrincipalLockedAfterArgumentReviewBlocksStart(t *testing.T) {
+	e, ctx, _ := historyEngine(t)
+	tool := newToggleTool(subagent.ToolExecuteCommand)
+	e.SubagentTools = map[string]ToolExecutor{subagent.ToolExecuteCommand: tool}
+	run := mustRun(ctx)
+	run.SessionID = "s1"
+	principal, err := runPrincipal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aggressiveSecurity(e, t, func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+		if input.Stage == security.StageToolArgument {
+			// Locked after the access check, while the arguments are reviewed.
+			if err := e.Security.Lock(principal, "test"); err != nil {
+				t.Error(err)
+			}
+		}
+		return passResult()
+	})
+	started := false
+	content, step, err := e.runSubagentTool(WithRunContext(ctx, run), run,
+		func() ([]core.Tool, map[string]ToolExecutor) { return nil, e.SubagentTools },
+		"", core.ToolCall{ID: "c1", Type: "function", Function: core.ToolCallFunction{Name: subagent.ToolExecuteCommand, Arguments: `{"command":"true"}`}},
+		func() { started = true }, func(string) {})
+	if err != nil || tool.runs.Load() != 0 || started || step.OK || content == "" {
+		t.Fatalf("content = %q step = %+v err = %v runs = %d started = %t", content, step, err, tool.runs.Load(), started)
+	}
+}
+
+func TestRunSubagentSettlementFailureStoresTruncatedCallAsText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/commit") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "res_s", Decision: billing.DecisionReserved, Status: billing.StatusReserved, BalanceMinor: 5000}})
+	}))
+	defer server.Close()
+	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+		resp := toolCallResponse("", subagent.ToolExecuteCommand, `{"command":"ec`)
+		resp.OutputTruncated = true
+		return resp, nil
+	}}
+	engine, command := newSubagentTestEngine(provider, &recordingSandbox{})
+	engine.BillingClient = billing.NewClient(server.URL, "test-token", 2*time.Second)
+	engine.BillingConfig = billing.Config{Enabled: true, Timeout: 2 * time.Second, MaxOutputTokens: 256, SafetyMultiplier: 1.2}
+	ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", ActorUserID: "u1", Billing: &BillingRunState{ExternalID: "10001", BillingActive: true}})
+	report, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "x"})
+	if err != nil || report.Status != SubagentStatusFailed || len(command.sessions) != 0 {
+		t.Fatalf("report = %+v err = %v", report, err)
+	}
+	for _, msg := range savedTranscript(t, engine) {
+		if len(msg.ToolCalls) > 0 || msg.Role == core.RoleTool {
+			t.Fatalf("incomplete call was checkpointed natively: %+v", msg)
+		}
+	}
+}
+
+func TestRunSubagentLockDuringReservationSkipsModelCallAndReleasesHold(t *testing.T) {
+	var released atomic.Int32
+	var engine *Engine
+	principal, err := security.NewPrincipal("qq", "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/release") {
+			released.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "res_l", Status: billing.StatusReleased, BalanceMinor: 5000}})
+			return
+		}
+		// An administrator locks the user while the hold is being created.
+		_ = engine.Security.Lock(principal, "test")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "res_l", Decision: billing.DecisionReserved, Status: billing.StatusReserved, BalanceMinor: 4000}})
+	}))
+	defer server.Close()
+	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse("must not be called"), nil
+	}}
+	engine, _ = newSubagentTestEngine(provider, &recordingSandbox{})
+	engine.Security = security.NewController(t.TempDir())
+	engine.BillingClient = billing.NewClient(server.URL, "test-token", 2*time.Second)
+	engine.BillingConfig = billing.Config{Enabled: true, Timeout: 2 * time.Second, MaxOutputTokens: 256, SafetyMultiplier: 1.2}
+	ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", ActorPlatform: "qq", ActorUserID: "u1", Billing: &BillingRunState{ExternalID: "10001", BillingActive: true}})
+	report, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "x"})
+	if err != nil || report.Status != SubagentStatusFailed || provider.calls() != 0 || released.Load() != 1 {
+		t.Fatalf("report = %+v err = %v calls = %d released = %d", report, err, provider.calls(), released.Load())
+	}
+}
+
+func TestRunSubagentLockedPrincipalNeverTouchesSandbox(t *testing.T) {
+	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse("must not be called"), nil
+	}}
+	box := &recordingSandbox{}
+	engine, _ := newSubagentTestEngine(provider, box)
+	engine.Security = security.NewController(t.TempDir())
+	principal, err := security.NewPrincipal("qq", "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Security.Lock(principal, "test"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", ActorPlatform: "qq", ActorUserID: "u1"})
+	report, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "x"})
+	if err != nil || report.Status != SubagentStatusFailed || len(box.commands) != 0 || provider.calls() != 0 {
+		t.Fatalf("report = %+v err = %v commands = %d calls = %d", report, err, len(box.commands), provider.calls())
 	}
 }

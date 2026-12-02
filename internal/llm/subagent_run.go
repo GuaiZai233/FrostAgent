@@ -430,6 +430,11 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
 	defer cancel()
 
+	// Checked before the sandbox is touched: a delegation that was queued
+	// behind others may start after the principal was locked.
+	if err := e.securityAccess(runCtx); err != nil {
+		return fail("安全控制已阻止本次子Agent运行。")
+	}
 	// A text-only route gets neither tools nor a sandbox.
 	toolsAllowed := e.subagentToolsSupported(runCtx)
 	sandboxReady := toolsAllowed && e.prepareSubagentWorkDir(ctx, runCtx, subagentWorkDir(report.RunID))
@@ -551,6 +556,16 @@ loop:
 				break
 			}
 			reservationID = reservation.ID
+			// The principal may have been locked while the reservation was
+			// pending; no model call (and no charge) happens after that.
+			if err := e.securityAccess(runCtx); err != nil {
+				e.releaseReservation(reservationID, runCtx.Billing, billing.ReasonRequestCancelled)
+				keep = false
+				report.Status = SubagentStatusFailed
+				report.Report = "安全控制已阻止本次子Agent运行。"
+				finished = true
+				break
+			}
 		}
 
 		chatReq := core.ChatRequest{
@@ -598,7 +613,12 @@ loop:
 		// final answer even when settlement failed.
 		forcedFinal := finalTurn || len(reqTools) == 0
 		if commitErr != nil && len(assistant.ToolCalls) > 0 && !forcedFinal {
-			messages = appendSkippedToolResults(messages, assistant.ToolCalls, 0, "未执行：计费结算失败。")
+			// The run stops here, so the calls are stored as text: they may be
+			// incomplete (a truncated reply) and were never reviewed.
+			messages[len(messages)-1] = core.ChatMessage{Role: core.RoleAssistant, Content: currentText}
+			if currentText == "" {
+				messages = messages[:len(messages)-1]
+			}
 			report.Status, report.Report = SubagentStatusFailed, "计费结算失败，子Agent已停止。"
 			finished = true
 			break
@@ -759,13 +779,7 @@ func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, mod
 		if err != nil || reservation.ID == "" {
 			return
 		}
-		bctx, cancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout)
-		defer cancel()
-		if released, releaseErr := e.BillingClient.ReleaseLLM(bctx, reservation.ID, billing.ReasonRequestCancelled); releaseErr != nil {
-			e.Log().Error(logs.SYSTEM, fmt.Sprintf("释放预扣款失败 (%s): %v", reservation.ID, releaseErr))
-		} else if released != nil {
-			state.setBalance(released.BalanceMinor, false)
-		}
+		e.releaseReservation(reservation.ID, state, billing.ReasonRequestCancelled)
 	}()
 	select {
 	case value := <-done:
@@ -778,6 +792,18 @@ func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, mod
 		// the run is canceled.
 		value := <-done
 		return value.reservation, value.err
+	}
+}
+
+// releaseReservation returns an unused hold to the user. The request is not
+// bound to the run, which may already be canceled.
+func (e *Engine) releaseReservation(reservationID string, state *BillingRunState, reason string) {
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout)
+	defer cancel()
+	if released, err := e.BillingClient.ReleaseLLM(bctx, reservationID, reason); err != nil {
+		e.Log().Error(logs.SYSTEM, fmt.Sprintf("释放预扣款失败 (%s): %v", reservationID, err))
+	} else if released != nil {
+		state.setBalance(released.BalanceMinor, false)
 	}
 }
 
@@ -909,17 +935,17 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolCallLog(name, args), "【子Agent调用工具】"+name, runCtx.SessionID)
 
-	markStarted()
-	// The archive write before the start can be slow; a tool disabled during
-	// it must not start afterwards.
+	// The archive write before the start can be slow; a tool disabled or a
+	// principal locked during it must not start afterwards. The call counts as
+	// started only once these checks pass.
 	stillAvailable := func() error {
-		// The principal may have been locked while the record was written.
 		if err := e.securityAccess(runCtx); err != nil {
 			return errSubagentAccessRevoked
 		}
 		if _, current := resolve(); current[name] == nil {
 			return errSubagentToolUnavailable
 		}
+		markStarted()
 		return nil
 	}
 	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: args}}, stillAvailable)
