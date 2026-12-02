@@ -271,17 +271,22 @@ func TestPublicReplyLogCommitDelivered(t *testing.T) {
 				log.Record("confirmed reply", nil)
 			}
 			want := "confirmed reply"
+			var wantAll []string
 			switch phase {
 			case "already final":
 				log.CommitFinal("different final", false)
-				want = "different final"
+				// The distinct final is a separate message; the delivered one stays.
+				wantAll = []string{"confirmed reply", "different final"}
 			case "reset":
 				if err := session.ResetSession(nil); err != nil {
 					t.Fatal(err)
 				}
 				want = ""
-			case "no delivery", "ordinary cleanup":
+			case "no delivery":
 				want = ""
+			case "ordinary cleanup":
+				// No committed final (e.g. its send failed): the acknowledged
+				// reply is still a public fact and stays in history.
 			}
 			if phase != "ordinary cleanup" {
 				log.CommitDelivered()
@@ -292,7 +297,16 @@ func TestPublicReplyLogCommitDelivered(t *testing.T) {
 				t.Fatal("stale final callback admitted after reset")
 			}
 			got := session.Snapshot()
-			if want == "" {
+			if wantAll != nil {
+				if len(got) != len(wantAll) {
+					t.Fatalf("history=%+v want %v", got, wantAll)
+				}
+				for i, text := range wantAll {
+					if got[i].Content != text {
+						t.Fatalf("history=%+v want %v", got, wantAll)
+					}
+				}
+			} else if want == "" {
 				if len(got) != 0 {
 					t.Fatalf("unexpected history: %+v", got)
 				}
@@ -300,6 +314,21 @@ func TestPublicReplyLogCommitDelivered(t *testing.T) {
 				t.Fatalf("history=%+v want one %q", got, want)
 			}
 		})
+	}
+}
+
+// A progress message delivered before a sub-agent call is a real public reply;
+// the distinct final answer must not erase it from history.
+func TestPublicReplyLogKeepsInterimReplyBeforeDistinctFinal(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:fixture-interim")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.Record("assigned the sub-agent", nil)
+	if !log.CommitFinal("the sub-agent returned: hello", false) {
+		t.Fatal("final commit rejected")
+	}
+	got := session.Snapshot()
+	if len(got) != 2 || got[0].Content != "assigned the sub-agent" || got[1].Content != "the sub-agent returned: hello" {
+		t.Fatalf("history=%+v want interim then final", got)
 	}
 }
 
@@ -396,5 +425,149 @@ func TestIsPlaceholderFinal(t *testing.T) {
 		if IsPlaceholderFinal(text) {
 			t.Fatalf("IsPlaceholderFinal(%q) = true, want false", text)
 		}
+	}
+}
+
+// A delivered reply survives an attempt that ends without a committed final
+// (for instance the final send was rejected by the platform).
+func TestPublicReplyLogFinishKeepsDeliveredRepliesWithoutFinal(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		session := NewSessionManager().GetOrCreate("private:fixture-finish")
+		log := NewPublicReplyLog(session, session.Epoch())
+		log.Record("progress note", nil)
+		log.Finish(interrupted)
+		got := session.Snapshot()
+		if len(got) != 1 || got[0].Content != "progress note" {
+			t.Fatalf("interrupted=%v history=%+v want the delivered progress note", interrupted, got)
+		}
+	}
+}
+
+// The visible rendering, not the raw history text, decides whether a final
+// restates what was already delivered; the raw text is what history keeps.
+func TestPublicReplyLogCommitFinalVisible(t *testing.T) {
+	const raw = `{"messages":[{"type":"plain","text":"done"}]}`
+	cases := []struct {
+		name    string
+		visible []RenderedReply
+		want    []string
+	}{
+		{"same visible text replaces", rendered("done"), []string{raw}},
+		{"uncomparable final keeps delivered", nil, []string{"done", raw}},
+		{"different visible text keeps delivered", rendered("other"), []string{"done", raw}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := NewSessionManager().GetOrCreate("private:fixture-visible")
+			log := NewPublicReplyLog(session, session.Epoch())
+			log.Record("done", nil)
+			if !log.CommitFinalVisible(raw, tc.visible, false) {
+				t.Fatal("final commit rejected")
+			}
+			log.Finish(false)
+			got := session.Snapshot()
+			if len(got) != len(tc.want) {
+				t.Fatalf("history=%+v want %v", got, tc.want)
+			}
+			for i, text := range tc.want {
+				if got[i].Content != text {
+					t.Fatalf("history=%+v want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// A delivered image whose history text is "[image]" must not be swallowed by a
+// later plain-text final that merely spells the same placeholder.
+func TestPublicReplyLogMediaDeliveryIsNotRestatedByPlainFinal(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:fixture-media")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.RecordDelivery("[image]", nil, []string{syntheticKeyA}, nil)
+	const final = `{"messages":[{"type":"plain","text":"[image]"}]}`
+	if !log.CommitFinalVisible(final, rendered("[image]"), false) {
+		t.Fatal("final commit rejected")
+	}
+	log.Finish(false)
+	got := session.Snapshot()
+	if len(got) != 2 || got[0].Content != "[image]" || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) || len(got[1].ImageKeys) != 0 {
+		t.Fatalf("delivered image must keep its preview key: %+v", got)
+	}
+}
+
+// Archiving the deliveries themselves replaces them even when they are media
+// (no comparable plain text), without leaving a duplicate or losing the key.
+func TestPublicReplyLogCommitDeliveredFinalReplacesMedia(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:fixture-media-final")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.RecordDelivery("[image a.png]", nil, []string{syntheticKeyA}, nil)
+	if !log.CommitDeliveredFinal(log.Text(), false) {
+		t.Fatal("delivered archive rejected")
+	}
+	log.Finish(false)
+	got := session.Snapshot()
+	if len(got) != 1 || got[0].Content != "[image a.png]" || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) {
+		t.Fatalf("history=%+v want one entry keeping the key", got)
+	}
+}
+
+// Neither a final's visible text nor a flagged delivery can collide with an
+// internal marker: a final whose text happens to be NUL-prefixed still must not
+// replace a media delivery.
+func TestPublicReplyLogVisibleTextCannotCollideWithMediaMarker(t *testing.T) {
+	session := NewSessionManager().GetOrCreate("private:fixture-marker")
+	log := NewPublicReplyLog(session, session.Epoch())
+	log.RecordDelivery("[image a.png]", nil, []string{syntheticKeyA}, nil)
+	const spoof = "\x00uncomparable"
+	if !log.CommitFinalVisible(spoof, rendered(spoof), false) {
+		t.Fatal("final commit rejected")
+	}
+	log.Finish(false)
+	got := session.Snapshot()
+	if len(got) != 2 || !reflect.DeepEqual(got[0].ImageKeys, []string{syntheticKeyA}) {
+		t.Fatalf("image delivery and its key must survive a colliding final: %+v", got)
+	}
+}
+
+func rendered(text string) []RenderedReply { return []RenderedReply{{Text: text}} }
+
+// An unsplit final that is the delivered texts joined by one or two newlines, with
+// the same decoration they carried, restates them; a different decoration, or a
+// different split, does not.
+func TestPublicReplyLogMergedFinalContract(t *testing.T) {
+	at := "at=\"1\";"
+	cases := []struct {
+		name       string
+		deliveries []RenderedReply
+		final      []RenderedReply
+		wantLen    int
+	}{
+		{"joined by one newline", []RenderedReply{{Text: "A"}, {Text: "B"}}, []RenderedReply{{Text: "A\nB"}}, 1},
+		{"joined by blank line", []RenderedReply{{Text: "A"}, {Text: "B"}}, []RenderedReply{{Text: "A\n\nB"}}, 1},
+		{"same decoration", []RenderedReply{{Decoration: at, Text: "A"}, {Decoration: at, Text: "B"}}, []RenderedReply{{Decoration: at, Text: "A\n\nB"}}, 1},
+		{"different decoration keeps both", []RenderedReply{{Text: "A"}, {Text: "B"}}, []RenderedReply{{Decoration: at, Text: "A\n\nB"}}, 3},
+		{"same message sequence", []RenderedReply{{Decoration: at, Text: "A"}, {Text: "B"}}, []RenderedReply{{Decoration: at, Text: "A"}, {Text: "B"}}, 1},
+		{"different split keeps both", []RenderedReply{{Text: "A"}, {Text: "B"}}, []RenderedReply{{Text: "A"}, {Text: "C"}}, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := NewSessionManager().GetOrCreate("private:fixture-merged")
+			log := NewPublicReplyLog(session, session.Epoch())
+			for _, d := range tc.deliveries {
+				d := d
+				log.RecordDelivery(d.Text, &d, nil, nil)
+			}
+			var texts []string
+			for _, f := range tc.final {
+				texts = append(texts, f.Text)
+			}
+			if !log.CommitFinalVisible(strings.Join(texts, "\n\n"), tc.final, false) {
+				t.Fatal("final commit rejected")
+			}
+			log.Finish(false)
+			if got := session.Snapshot(); len(got) != tc.wantLen {
+				t.Fatalf("history=%+v want %d entries", got, tc.wantLen)
+			}
+		})
 	}
 }

@@ -51,7 +51,7 @@ func TestFutureModuleInstanceLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.db.SQL.Exec(m.db.Bind(`UPDATE schema_meta SET version=?,min_compatible_version=20`), storage.SchemaVersion+3); err != nil {
+	if _, err := m.db.SQL.Exec(m.db.Bind(`UPDATE schema_meta SET version=?,min_compatible_version=22`), storage.SchemaVersion+3); err != nil {
 		t.Fatal(err)
 	}
 	archive, err := m.InstanceZIP(source.ID)

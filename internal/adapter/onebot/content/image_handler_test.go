@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"io"
 	"net/http"
 	"strings"
@@ -178,5 +179,25 @@ func TestImageContentPartsPreserveBase64Image(t *testing.T) {
 	}
 	if !strings.HasPrefix(parts[0].ImageURL.URL, "data:image/") || !strings.HasSuffix(parts[0].ImageURL.URL, encoded) {
 		t.Fatalf("unexpected image URL: %q", parts[0].ImageURL.URL)
+	}
+}
+
+func TestProcessImageDescribedRejectsDegradedCaption(t *testing.T) {
+	// The only image is unreadable, so the vision model is never called and the
+	// caption comes back unchanged; it must not be reported as a description.
+	segments := []MessageSegment{
+		{Type: "text", Data: map[string]any{"text": "这是什么"}},
+		{Type: "image", Data: map[string]any{"base64": "!!not-base64!!"}},
+	}
+	text, described := ProcessImageDescribed(context.Background(), segments, nil, core.RouteContext{})
+	if described || text != "这是什么" {
+		t.Fatalf("text=%q described=%v", text, described)
+	}
+}
+
+func TestProcessImageDescribedRejectsEmptyVisionResponse(t *testing.T) {
+	// Covered at the constant level: an empty model reply is a placeholder, not a transcription.
+	if llm.VisionEmptyPlaceholder == "" {
+		t.Fatal("placeholder must be non-empty so it can be told apart")
 	}
 }

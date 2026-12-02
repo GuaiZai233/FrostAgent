@@ -175,9 +175,10 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 // Updating this contract requires auditing the reader AND writer paths.
 var compatibleCoreColumns = map[string]string{
 	"module_payloads":       "instance_id=text module_id=text record_id=text format_version=integer payload_base64=text sha256=text requires_rebind=integer",
+	"session_images":        "instance_id=text key=text content_type=text size=bigint data=text created_at=bigint last_used_at=bigint",
 	"session_states":        "instance_id=text session_id=text revision=bigint payload=text",
 	"tool_history":          "instance_id=text ref_id=text platform=text message_type=text target_id=text source_message_id=text occurred_at=bigint record_json=text",
-	"chat_history":          "instance_id=text id=text platform=text message_type=text target_id=text message_id=text sender_id=text sender_name=text role=text content=text search_text=text reply_to=text occurred_at=bigint delivery_status=text",
+	"chat_history":          "instance_id=text id=text platform=text message_type=text target_id=text message_id=text sender_id=text sender_name=text role=text content=text search_text=text reply_to=text occurred_at=bigint delivery_status=text model=text image_description=text",
 	"access_records":        "principal_key=text platform=text user_id=text state=text reason=text locked_at=text updated_at=text strike_times_json=text last_blocked_hash=text last_blocked_at=text",
 	"counters":              "key=text value=bigint",
 	"dialogues":             "instance_id=text position=integer id=text user_text=text preferred=text",
@@ -315,6 +316,7 @@ func (d *DB) validateLegacyComputerUse(ctx context.Context, q schemaReader) erro
 	oldColumns := legacyCoreColumns()
 	delete(oldColumns, "chat_history")
 	delete(oldColumns, "session_states")
+	delete(oldColumns, "session_images")
 	delete(oldColumns, "tool_history")
 	oldColumns["provider_endpoints"] = strings.TrimSuffix(oldColumns["provider_endpoints"], " api_format=text")
 	return d.validateLayout(ctx, q, oldColumns)

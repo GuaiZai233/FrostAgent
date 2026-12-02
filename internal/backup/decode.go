@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
@@ -89,13 +91,13 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 		{"memory.json", &decoded.Memories}, {"group_summaries.json", &decoded.Summaries},
 		{"sticker/metadata.json", &decoded.Stickers},
 	} {
-		if err := json.Unmarshal(files[item.name], item.value); err != nil {
-			return decoded, fmt.Errorf("decode %s: %w", item.name, err)
+		if err := decodeMember(item.name, files[item.name], item.value); err != nil {
+			return decoded, err
 		}
 	}
 	if data, ok := files["skills.json"]; ok {
-		if err := json.Unmarshal(data, &decoded.Skills); err != nil {
-			return decoded, fmt.Errorf("decode skills.json: %w", err)
+		if err := decodeMember("skills.json", data, &decoded.Skills); err != nil {
+			return decoded, err
 		}
 		validated, err := skills.ValidatePackages(decoded.Skills)
 		if err != nil {
@@ -123,8 +125,8 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 	}
 	if data, ok := files["tool_history.json"]; ok {
 		decoded.ToolHistory = &ToolHistory{}
-		if err := json.Unmarshal(data, decoded.ToolHistory); err != nil {
-			return decoded, fmt.Errorf("decode tool_history.json: %w", err)
+		if err := decodeMember("tool_history.json", data, decoded.ToolHistory); err != nil {
+			return decoded, err
 		}
 		if err := ValidateToolHistory(*decoded.ToolHistory); err != nil {
 			return decoded, err
@@ -132,8 +134,8 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 	}
 	if data, ok := files["chat_history.json"]; ok {
 		decoded.ChatHistory = &ChatHistory{}
-		if err := json.Unmarshal(data, decoded.ChatHistory); err != nil {
-			return decoded, fmt.Errorf("decode chat_history.json: %w", err)
+		if err := decodeMember("chat_history.json", data, decoded.ChatHistory); err != nil {
+			return decoded, err
 		}
 		if err := ValidateChatHistory(*decoded.ChatHistory); err != nil {
 			return decoded, err
@@ -141,7 +143,7 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 	}
 	if data, ok := files["session_states.json"]; ok {
 		decoded.Sessions = &SessionStates{}
-		if err := json.Unmarshal(data, decoded.Sessions); err != nil {
+		if err := decodeMember("session_states.json", data, decoded.Sessions); err != nil {
 			return decoded, err
 		}
 		if err := ValidateSessionStates(*decoded.Sessions); err != nil {
@@ -150,13 +152,8 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 	}
 	if data, ok := files["computer_use.json"]; ok {
 		var metadata ComputerUse
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&metadata); err != nil {
-			return decoded, fmt.Errorf("decode computer_use.json: %w", err)
-		}
-		if err := decoder.Decode(new(any)); err != io.EOF {
-			return decoded, fmt.Errorf("computer_use.json contains trailing content")
+		if err := decodeMember("computer_use.json", data, &metadata); err != nil {
+			return decoded, err
 		}
 		if err := ValidateComputerUse(metadata); err != nil {
 			return decoded, err
@@ -165,8 +162,8 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 	}
 	if data, ok := files["token_usage.json"]; ok {
 		decoded.TokenUsage = &tokenusage.Snapshot{}
-		if err := json.Unmarshal(data, decoded.TokenUsage); err != nil {
-			return decoded, fmt.Errorf("decode token_usage.json: %w", err)
+		if err := decodeMember("token_usage.json", data, decoded.TokenUsage); err != nil {
+			return decoded, err
 		}
 		if err := tokenusage.Validate(*decoded.TokenUsage); err != nil {
 			return decoded, err
@@ -200,5 +197,106 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 	if len(decoded.Images) != len(decoded.Stickers.Entries) {
 		return decoded, fmt.Errorf("ZIP contains unreferenced sticker images")
 	}
+	if err := ValidateSummaries(decoded.Summaries); err != nil {
+		return decoded, err
+	}
+	if err := ValidateStickers(decoded.Stickers, decoded.Images); err != nil {
+		return decoded, err
+	}
+	if err := memory.ValidateSnapshot(memorySnapshot(decoded.Memories)); err != nil {
+		return decoded, err
+	}
 	return decoded, nil
+}
+
+// decodeMember decodes one archive member strictly. Restore cannot yet keep
+// fields this backend does not model, so it refuses the archive and names the
+// member and field instead of reporting a lossy restore as success.
+func decodeMember(name string, data []byte, value any) error {
+	data, err := dropRetiredFields(name, data)
+	if errors.Is(err, errTrailingContent) {
+		return fmt.Errorf("%s contains trailing content", name)
+	}
+	if err != nil {
+		return fmt.Errorf("decode %s: %w", name, err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		if field, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+			return fmt.Errorf("%s contains field %s that this backend cannot preserve; restore it with a version that supports the field", name, field)
+		}
+		return fmt.Errorf("decode %s: %w", name, err)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return fmt.Errorf("%s contains trailing content", name)
+	}
+	return nil
+}
+
+var errTrailingContent = errors.New("trailing content")
+
+// retiredFields lists keys that released versions exported and the current
+// model retired on purpose, so discarding them loses no supported data. Paths
+// use "[]" for every array element. Anything not listed here is refused.
+var retiredFields = map[string][]string{
+	// Memory visibility labels have no effect since scope-only recall (#334).
+	"memory.json": {
+		"private_entries[].visibility",
+		"private_merge_archives[].sources[].visibility",
+		"groups[].entries[].visibility",
+		"groups[].merge_archives[].sources[].visibility",
+	},
+}
+
+func dropRetiredFields(name string, data []byte) ([]byte, error) {
+	paths := retiredFields[name]
+	if len(paths) == 0 {
+		return data, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var document any
+	if err := decoder.Decode(&document); err != nil {
+		return nil, err
+	}
+	// Rewriting keeps only the first value, so trailing content must be
+	// rejected here; the strict decode afterwards sees only the rewrite.
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, errTrailingContent
+	}
+	removed := false
+	for _, path := range paths {
+		dropPath(document, strings.Split(path, "."), &removed)
+	}
+	if !removed {
+		return data, nil
+	}
+	return json.Marshal(document)
+}
+
+// dropPath deletes the key named by the last segment wherever the earlier
+// segments lead, setting *removed when it deletes anything. A segment ending
+// in "[]" descends into every element of that array.
+func dropPath(node any, segments []string, removed *bool) {
+	object, ok := node.(map[string]any)
+	if !ok || len(segments) == 0 {
+		return
+	}
+	key, each := strings.CutSuffix(segments[0], "[]")
+	if len(segments) == 1 {
+		if _, exists := object[key]; exists && !each {
+			delete(object, key)
+			*removed = true
+		}
+		return
+	}
+	if !each {
+		dropPath(object[key], segments[1:], removed)
+		return
+	}
+	items, _ := object[key].([]any)
+	for _, item := range items {
+		dropPath(item, segments[1:], removed)
+	}
 }

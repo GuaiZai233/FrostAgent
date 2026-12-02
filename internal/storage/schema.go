@@ -201,7 +201,9 @@ var migrations = []migration{
 	{version: 17, statements: chatHistorySchema},
 	{version: 18, statements: toolHistorySchema},
 	{version: 19, statements: sessionStateSchema},
-	{version: 20, statements: v1CleanupSchema},
+	{version: 20, statements: sessionImageSchema},
+	{version: 21, statements: chatHistoryModelMediaSchema},
+	{version: v1BaselineVersion, statements: v1CleanupSchema},
 }
 
 func (d *DB) initSchema(ctx context.Context) error {
@@ -275,7 +277,7 @@ func (d *DB) createSchema(ctx context.Context) error {
 			minimumCompatible = max(minimumCompatible, step.version)
 		}
 		for _, statement := range step.statements {
-			if step.version == 20 {
+			if step.version == v1BaselineVersion {
 				continue // Fresh databases never contain retired structures.
 			}
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
@@ -318,7 +320,7 @@ func (d *DB) applyMigration(ctx context.Context, step migration) error {
 	if err := validateCompatibility(version, minimumCompatible); err != nil {
 		return err
 	}
-	if step.version == 20 {
+	if step.version == v1BaselineVersion {
 		if err := d.validateV1Cleanup(ctx, tx); err != nil {
 			return err
 		}
@@ -343,7 +345,7 @@ func (d *DB) applyMigration(ctx context.Context, step migration) error {
 			return err
 		}
 	}
-	if step.version == 20 {
+	if step.version == v1BaselineVersion {
 		if err := createModulePayloads(ctx, tx); err != nil {
 			return err
 		}

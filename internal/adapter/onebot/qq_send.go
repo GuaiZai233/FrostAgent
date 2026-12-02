@@ -16,8 +16,10 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -41,14 +43,25 @@ func nativeQQFinal(messages []tools.Msg) bool {
 func qqDeliveredText(messages []tools.Msg) string {
 	var texts []string
 	for _, m := range messages {
+		if fragment, ok := qqDeliveredFragment(m); ok {
+			texts = append(texts, fragment)
+		}
+	}
+	return strings.TrimSpace(strings.Join(texts, " "))
+}
+
+// qqDeliveredFragment is the history text one delivered component contributes.
+func qqDeliveredFragment(m tools.Msg) (string, bool) {
+	{
 		switch m.Type {
 		case "plain":
-			texts = append(texts, m.Text)
+			return m.Text, true
 		case "quote", "mention_specific":
+			return "", false
 		case "mention_user":
-			texts = append(texts, "[@"+m.MentionUserID+"]")
+			return "[@" + m.MentionUserID + "]", true
 		case "mention_all":
-			texts = append(texts, "[@all]")
+			return "[@all]", true
 		default:
 			label := m.Type
 			if m.Data != nil {
@@ -65,10 +78,9 @@ func qqDeliveredText(messages []tools.Msg) string {
 			if m.Name != "" {
 				label += " " + m.Name
 			}
-			texts = append(texts, "["+label+"]")
+			return "[" + label + "]", true
 		}
 	}
-	return strings.TrimSpace(strings.Join(texts, " "))
 }
 
 type qqItemResult struct {
@@ -91,9 +103,33 @@ type qqSender struct {
 	confirmed   func(oneBotAPIResponse, []tools.Msg)
 	decorate    func([]tools.OneBotSegment) []tools.OneBotSegment
 	sandboxFile func(string, int64) ([]byte, error)
+	// retainImage keeps delivered image bytes for console hover previews.
+	retainImage func(key string, data []byte)
 }
 
 func (c *wsConnection) qqActionHook(event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
+	return c.qqActionHookFor(nil, event, turn, delivered, engine)
+}
+
+// qqActionHookFor is qqActionHook for a run that may be a temporary
+// conversation: every action it sends carries origin.
+func (c *wsConnection) qqActionHookFor(origin *model.TempChatOrigin, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
+	return c.qqActionHookForModel(origin, "", event, turn, delivered, engine)
+}
+
+// qqActionHookForModel also tags every sent action with the dialogue model that
+// generated it, for the chat archive. Empty means locally generated.
+func (c *wsConnection) qqActionHookForModel(origin *model.TempChatOrigin, modelName string, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
+	if delivered == nil {
+		return c.qqActionHookSent(origin, modelName, event, turn, nil, engine)
+	}
+	return c.qqActionHookSent(origin, modelName, event, turn, func(messages []tools.Msg, _ *llm.RenderedReply) { delivered(messages) }, engine)
+}
+
+// qqActionHookSent is qqActionHookForModel whose delivery callback also receives
+// the rendering (see outboundVisible) of the OneBot message that was actually
+// acknowledged, or nil when it has no comparable plain rendering.
+func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName string, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg, *llm.RenderedReply), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
 	return func(ctx context.Context, raw string) (core.PlatformActionResult, error) {
 		var request tools.QQRequest
 		if err := json.Unmarshal([]byte(raw), &request); err != nil {
@@ -164,7 +200,15 @@ func (c *wsConnection) qqActionHook(event model.OneBotEvent, turn *llm.SessionTu
 				return core.PlatformActionResult{}, err
 			}
 		}
+		// lastSent is the message body of the latest acknowledged send; confirmed
+		// runs right after the send (or its fallback) that produced it.
+		var lastSent any
 		sender := qqSender{event: destination,
+			retainImage: func(key string, data []byte) {
+				if engine != nil {
+					runtimescope.First([]*runtimescope.Scope{engine.Scope}).Log().PutSessionImage(key, data)
+				}
+			},
 			sandboxFile: func(name string, limit int64) ([]byte, error) {
 				if turn.Interrupted() {
 					return nil, context.Canceled
@@ -188,11 +232,18 @@ func (c *wsConnection) qqActionHook(event model.OneBotEvent, turn *llm.SessionTu
 				if external && targetSession.Epoch() != targetEpoch {
 					return oneBotAPIResponse{Status: "failed", RetCode: 403}, fmt.Errorf("目标群会话已重置，未发送")
 				}
+				action.TempChat = origin
+				action.Model = modelName
 				timeout := actionACKTimeout(c.Scope)
 				if strings.HasPrefix(action.Action, "upload_") && timeout == defaultActionACKTimeout {
 					timeout = 120 * time.Second
 				}
-				return c.sendActionAndWaitTurn(action, timeout, turn)
+				response, err := c.sendActionAndWaitTurn(action, timeout, turn)
+				if err == nil {
+					c.recordBotMessageRef(sessionID, action, response, true)
+					lastSent = outboundMessageBody(action.Params)
+				}
+				return response, err
 			},
 			reference: func(id string) bool {
 				mid, ok := numericMessageID(id)
@@ -205,9 +256,16 @@ func (c *wsConnection) qqActionHook(event model.OneBotEvent, turn *llm.SessionTu
 			confirmed: func(response oneBotAPIResponse, messages []tools.Msg) {
 				c.rememberActionMessageSession(response, sessionID)
 				if external {
-					recordQQTargetDelivery(engine, targetSession, targetEpoch, messages)
+					// The target group's next normal turn must not see a temporary reply.
+					if origin == nil {
+						recordQQTargetDelivery(engine, targetSession, targetEpoch, messages)
+					}
 				} else if delivered != nil {
-					delivered(messages)
+					var visible *llm.RenderedReply
+					if rendered, ok := outboundVisible(lastSent); ok {
+						visible = &rendered
+					}
+					delivered(messages, visible)
 				}
 			},
 			decorate: func(segments []tools.OneBotSegment) []tools.OneBotSegment {
@@ -246,7 +304,8 @@ func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epo
 		return
 	}
 	session.WithEpochCommit(epoch, func() {
-		session.AddMessageAtEpoch(core.ChatMessage{Role: core.RoleAssistant, Content: text}, epoch)
+		id := session.AddMessageAtEpoch(core.ChatMessage{Role: core.RoleAssistant, Content: text}, epoch)
+		session.SetHistoryImageKeys(id, qqDeliveredImageKeys(messages))
 		name := engine.Getenv("BOT_NAME")
 		if name == "" {
 			name = defaultBotName
@@ -255,7 +314,7 @@ func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epo
 		if engine.GroupCompactor != nil {
 			maxBuffer = engine.GroupCompactor.MaxBufferSize()
 		}
-		session.AppendGroupCompactMessage(llm.GroupCompactMessage{Role: "assistant", Sender: name, Content: text, Time: time.Now().Format("15:04:05")}, maxBuffer)
+		session.AppendGroupCompactMessage(llm.GroupCompactMessage{Role: "assistant", Sender: name, Content: text, Time: llm.FormatMessageTime(time.Now()), ImageKeys: qqDeliveredImageKeys(messages)}, maxBuffer)
 	})
 	engine.TrimSession(session)
 }
@@ -624,6 +683,13 @@ func (s qqSender) prepare(messages []tools.Msg) ([]qqSendPart, error) {
 				inlineBudget -= qqInlineSize(source)
 				m.Thumb = source
 			}
+			if m.Type == "image" && s.retainImage != nil {
+				if data := qqInlineImageBytes(m.URL); len(data) > 0 {
+					key := logs.SessionImageKey(string(data))
+					s.retainImage(key, data)
+					part.messages[i].ImageKey = key
+				}
+			}
 			wireMessages[i] = m
 		}
 		segments, err := tools.BuildOneBotMessage(wireMessages)
@@ -932,4 +998,57 @@ func qqInlineFileLimit(path string, limit int64) (string, error) {
 		return "", fmt.Errorf("inline media exceeds 30 MiB or is empty")
 	}
 	return "base64://" + base64.StdEncoding.EncodeToString(data), nil
+}
+
+// qqInlineImageBytes decodes an inline base64 image source ("base64://" or a
+// base64 data URI); other sources yield nil.
+func qqInlineImageBytes(source string) []byte {
+	encoded := ""
+	switch {
+	case strings.HasPrefix(source, "base64://"):
+		encoded = strings.TrimPrefix(source, "base64://")
+	case strings.HasPrefix(source, "data:"):
+		comma := strings.IndexByte(source, ',')
+		if comma < 0 || !strings.Contains(strings.ToLower(source[:comma]), ";base64") {
+			return nil
+		}
+		encoded = source[comma+1:]
+	default:
+		return nil
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+// qqDeliveredImageKeys lists, in order, the preview key of each delivered image
+// component (one per "[image ...]" placeholder in qqDeliveredText), or nil when
+// no image has a key.
+func qqDeliveredImageKeys(messages []tools.Msg) []string {
+	var keys []string
+	found := false
+	for _, m := range messages {
+		fragment, ok := qqDeliveredFragment(m)
+		if !ok {
+			continue
+		}
+		// One entry per placeholder the fragment shows. Only a real image
+		// component owns its key; literal "[图片]" typed in plain text, or any
+		// other look-alike, gets "" so it can never borrow another image.
+		count := llm.CountImagePlaceholders(fragment)
+		if m.Type == "image" && count == 1 {
+			keys = append(keys, m.ImageKey)
+			found = found || m.ImageKey != ""
+			continue
+		}
+		for i := 0; i < count; i++ {
+			keys = append(keys, "")
+		}
+	}
+	if !found {
+		return nil
+	}
+	return keys
 }

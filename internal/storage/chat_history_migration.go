@@ -11,3 +11,10 @@ var chatHistorySchema = []string{
 	)`,
 	`CREATE INDEX chat_history_conversation_idx ON chat_history(instance_id, platform, message_type, target_id, occurred_at DESC, id DESC)`,
 }
+
+// chatHistoryModelMediaSchema adds the reply model and vision transcription.
+// Existing rows keep empty values, which readers treat as "not recorded".
+var chatHistoryModelMediaSchema = []string{
+	`ALTER TABLE chat_history ADD COLUMN model TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE chat_history ADD COLUMN image_description TEXT NOT NULL DEFAULT ''`,
+}

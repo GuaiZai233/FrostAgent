@@ -16,7 +16,9 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/replyformat"
 )
 
-type AwarenessTarget struct{ SessionID, Platform, Kind, ID, AdapterID string }
+// Model is the dialogue model pinned for this run; it is local metadata for the
+// sender and is empty until Trigger resolves it.
+type AwarenessTarget struct{ SessionID, Platform, Kind, ID, AdapterID, Model string }
 type AwarenessSender func(context.Context, AwarenessTarget, []proactive.AwarenessMessage, *SessionTurn) error
 
 // AwarenessService belongs to one runtime activation. Configuration is durable;
@@ -255,6 +257,15 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 	session.Unlock()
 	prompt += "\n" + fmt.Sprintf("当前时间：%s。上次会话活动时间：%s。当前会话：%s。没有触发消息，不要引用或自动艾特上一位发言者。", time.Now().Format(time.RFC3339), lastActive.Format(time.RFC3339), target.SessionID)
 	messages = append(messages, ChatMessage{Role: "system", Content: prompt})
+	// Pin one route snapshot so the archived model is the one that generated.
+	var routeSnapshot *modelrouter.Snapshot
+	dialogueModel := ""
+	if e.ModelRouter != nil {
+		routeSnapshot = e.ModelRouter.Snapshot()
+		if t, err := routeSnapshot.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{Platform: target.Platform, GroupID: groupID}); err == nil {
+			dialogueModel = t.UpstreamModel
+		}
+	}
 	sendMessages := func(parts []proactive.AwarenessMessage) error {
 		if ctx.Err() != nil || turn.Interrupted() || session.Epoch() != epoch || !s.allowed(target) {
 			return context.Canceled
@@ -264,7 +275,9 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 				return fmt.Errorf("主动感知只能艾特当前群中已知的成员")
 			}
 		}
-		if err := send(ctx, target, parts, turn); err != nil {
+		sendTarget := target
+		sendTarget.Model = dialogueModel
+		if err := send(ctx, sendTarget, parts, turn); err != nil {
 			return err
 		}
 		var text strings.Builder
@@ -293,7 +306,7 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 	result := e.RunMessagesWithContext(messages, RunContext{
 		Context: ctx, Turn: turn, Epoch: epoch, SessionID: target.SessionID, Owner: owner, OwnerType: ownerType,
 		ActorUserID: actor, ActorPlatform: actorPlatform, AdapterID: target.AdapterID, InstanceID: e.InstanceID,
-		RouteScope: modelrouter.Scope{Platform: target.Platform, GroupID: groupID}, Proactive: true, Awareness: true,
+		RouteScope: modelrouter.Scope{Platform: target.Platform, GroupID: groupID}, Proactive: true, Awareness: true, RouteSnapshot: routeSnapshot,
 		SendHook: func(args string) error {
 			parts, err := proactive.ParseAwarenessMessages(args)
 			if err != nil {

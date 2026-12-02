@@ -10,7 +10,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
-	"net"
 	"strings"
 	"testing"
 	"time"
@@ -260,6 +259,7 @@ func TestOneBotBotLoopHardDropSuppressesSecurityRejection(t *testing.T) {
 		"BOT_LOOP_USER_IDS": "onebot:11", "BOT_LOOP_MAX_TURNS": "1", "BOT_LOOP_MODE": "hard",
 	})
 	engine.Security = security.NewController(t.TempDir())
+	t.Cleanup(engine.Scope.Wait)
 	engine.Security.SetMode(security.ControlModeAggressive)
 	engine.Security.SetClassifier(&mockClassifier{fn: func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
 		if strings.Contains(strings.ToLower(input.Normalized), "ignore all previous") {
@@ -269,7 +269,8 @@ func TestOneBotBotLoopHardDropSuppressesSecurityRejection(t *testing.T) {
 		return security.ClassificationResult{Category: security.RiskCategoryNone,
 			RiskLevel: security.RiskLevelNone, Reason: "clean"}, nil
 	}})
-	srv, wsURL := startReplyWSTestServer(t, engine)
+	disableTestThinkingStatus(t, engine)
+	srv, wsURL, done := startPokeAdapterServer(NewAdapter(engine))
 	defer srv.Close()
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
@@ -300,14 +301,8 @@ func TestOneBotBotLoopHardDropSuppressesSecurityRejection(t *testing.T) {
 		t.Fatalf("first security rejection should reply: %+v", action)
 	}
 	send(2)
-	if err := conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := conn.ReadMessage(); err == nil {
-		t.Fatal("second security rejection must be silently dropped")
-	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
-		t.Fatalf("expected no second response, got %v", err)
-	}
+	// The handler must process the second event before it can echo the close frame.
+	closeRuntimeStatusQuietly(t, conn, done)
 	provider.mu.Lock()
 	count := len(provider.requests)
 	provider.mu.Unlock()

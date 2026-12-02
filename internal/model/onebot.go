@@ -37,10 +37,27 @@ type OneBotEvent struct {
 	// message segment array or a plain string.
 	Messages  json.RawMessage `json:"messages,omitempty"`
 	MessageID int32           `json:"message_id,omitempty"`
+	// HistoryID is the chat archive row of this inbound message, set locally once
+	// it was collected so later stages can annotate exactly that row.
+	HistoryID string `json:"-"`
 }
 
 type OneBotAction struct {
 	Action string      `json:"action"`
 	Params interface{} `json:"params,omitempty"`
 	Echo   string      `json:"echo,omitempty"`
+	// TempChat is local metadata, never sent to the platform. It marks an action
+	// produced by a /tempchat run, whose messages stay out of the chat archive and
+	// are recorded with the context that run disabled.
+	TempChat *TempChatOrigin `json:"-"`
+	// Model is local archive metadata: the dialogue model that generated this
+	// message, resolved from the snapshot pinned when the turn started. Empty for
+	// locally formatted receipts. It is never sent to the platform.
+	Model string `json:"-"`
+}
+
+// TempChatOrigin describes which context a /tempchat run disabled.
+type TempChatOrigin struct {
+	NoPersonality bool
+	NoMemory      bool
 }

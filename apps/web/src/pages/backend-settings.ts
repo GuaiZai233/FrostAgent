@@ -7,6 +7,7 @@ const globalKeys = new Set([
   'ALCYONE_SERVICE_TOKEN',
   'ALCYONE_TIMEOUT',
   'SANDBOX_ENABLED',
+  'SANDBOX_ALLOW_NETWORK',
   'SANDBOX_BASE_URL',
   'SANDBOX_AUTH_TOKEN',
   'SANDBOX_SESSION_NAMESPACE',
@@ -63,13 +64,8 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
         </div>
       </div>
       <header class="flex items-center justify-between gap-4 flex-wrap pb-1">
-        <div class="flex items-center gap-2.5">
-          <a href="#/settings" class="btn btn-ghost btn-icon-sm" title="返回设置" style="text-decoration: none;">
-            ${icon('arrow_left', 'w-4 h-4')}
-          </a>
-          <div>
-            <h1 class="page-title">Bot 服务端设置</h1>
-          </div>
+        <div class="min-w-0">
+          <h2 class="settings-subpage-title">Bot 服务端设置</h2>
         </div>
         <div class="flex items-center gap-2">
           <a class="btn btn-outline btn-sm" href="/api/instances/${instanceState.selected!.id}/backup/settings" download="setting.json">下载设置备份</a>

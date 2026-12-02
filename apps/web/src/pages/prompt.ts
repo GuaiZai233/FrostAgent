@@ -13,6 +13,8 @@ import {
   DEFAULT_BOT_NAME,
   renderPromptInspector,
   buildInspectorDataFromSessionContext,
+  mergeSessionToolActivity,
+  sessionToolActivitySourceIds,
   type ParsedPrompt,
 } from '../components/prompt-inspector';
 
@@ -59,8 +61,8 @@ export function mountPromptPage(container: HTMLElement, api = createInstanceAPI(
     <div class="page-container fade-in">
       <header class="flex items-center justify-between gap-4 flex-wrap pb-1">
         <div>
-          <h1 class="page-title">会话与 Prompt 检查</h1>
-<p id="session-persistence-health" class="text-xs text-muted" role="status">会话快照跨重启恢复；历史原文不会自动补入上下文。</p>
+          <h1 class="page-title">会话</h1>
+          <p id="session-persistence-health" class="text-xs text-muted" role="status"></p>
         </div>
         <div class="flex items-center gap-2 flex-wrap">
           ${instanceID ? `<a class="btn btn-outline btn-sm" href="/api/instances/${escapeHtml(instanceID)}/backup/summaries" download="group_summaries.json">下载群摘要备份</a>` : ''}
@@ -126,7 +128,7 @@ export function mountPromptPage(container: HTMLElement, api = createInstanceAPI(
     if (!status) return;
     status.textContent = health.sessions.error || (health.sessions.pending > 0
       ? `会话已保存本地快照，${health.sessions.pending} 个会话等待提交数据库。`
-      : '会话快照跨重启恢复；历史原文不会自动补入上下文。');
+      : '');
   }).catch(() => {
     const status = container.querySelector<HTMLElement>('#session-persistence-health');
     if (status) status.textContent = '会话持久化状态暂时无法读取';
@@ -372,7 +374,27 @@ export function mountPromptPage(container: HTMLElement, api = createInstanceAPI(
       if (selectedSession?.sessionId === sessionId && typeof resp.runningSummary === 'string') {
         selectedSession.groupSummary = resp.runningSummary;
       }
-      const parsed = buildInspectorDataFromSessionContext(resp, botName);
+      let parsed = buildInspectorDataFromSessionContext(resp, botName);
+      // Tool calls are archived outside the session history; list the ones for the
+      // displayed messages. They are supplementary, so a failure keeps the timeline.
+      if (typeof api.getSessionToolActivity === 'function') {
+        const sourceIds = sessionToolActivitySourceIds(parsed).slice(-200);
+        if (sourceIds.length) {
+          try {
+            const activity = await api.getSessionToolActivity(sessionId, sourceIds);
+            parsed = mergeSessionToolActivity(parsed, activity.activities.map((item) => ({
+              sourceMessageId: item.sourceMessageId,
+              entries: item.entries.map((entry) => ({ refId: entry.refId, tool: entry.tool })),
+              total: item.total,
+            })));
+          } catch {
+            /* Older servers lack this RPC; show the timeline without tool cards. */
+          }
+        }
+      }
+      // The archive call may settle (or fail) after the user moved on or left the
+      // page, so every outcome passes this guard before touching the DOM.
+      if (isUnmounted || requestSeq !== sessionContextRequestSeq || sessionId !== selectedSessionId) return;
       renderInspector(parsed, `会话上下文预览 (${sessionId})`, selectedSession?.sessionId === sessionId ? selectedSession : undefined);
     } catch (err) {
       if (isUnmounted || requestSeq !== sessionContextRequestSeq || sessionId !== selectedSessionId) return;

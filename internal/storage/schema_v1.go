@@ -6,9 +6,12 @@ import (
 	"strings"
 )
 
-// v20 is the v1 relational baseline. Removal of these inactive legacy values
-// was explicitly approved without archival. Active provider data was migrated
-// by v11; never copy the stale provider archives back over the active catalog.
+// v1BaselineVersion is the v1 relational baseline. Removal of these inactive
+// legacy values was explicitly approved without archival. Active provider data
+// was migrated by v11; never copy the stale provider archives back over the
+// active catalog.
+const v1BaselineVersion = 22
+
 var v1CleanupSchema = []string{
 	`DROP TABLE IF EXISTS models`,
 	`DROP TABLE IF EXISTS model_endpoints`,

@@ -15,6 +15,7 @@ for (const testFile of [
   'chat-navigation.test.ts',
   'overview-enhancements.test.ts',
   'token-usage.test.ts',
+  'storage-usage.test.ts',
   'overview-page.test.ts',
   'balance-query-page.test.ts',
   'qq-extend-config.test.ts',
@@ -30,6 +31,7 @@ for (const testFile of [
   'model-capability-policy.test.ts',
   'mcp-presets-page.test.ts',
   'prompt-merge.test.ts',
+  'message-time.test.ts',
   'tool-activity.test.ts',
   'group-model-config.test.ts',
   'prompt-page.test.ts',
@@ -47,6 +49,8 @@ for (const testFile of [
   'storage-settings-page.test.ts',
   'authenticated-resources.test.ts',
   'access-credentials-page.test.ts',
+  'management-auth-notice.test.ts',
+  'settings-page.test.ts',
 ]) {
   const result = await build({
     entryPoints: [resolve('tests', testFile)],

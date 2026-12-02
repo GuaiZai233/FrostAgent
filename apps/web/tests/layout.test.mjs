@@ -108,10 +108,18 @@ assert.match(
 
 assert.doesNotMatch(overview, /instanceWebSocketURL|copyToClipboard|data-copy-url/, 'connection addresses belong on the connection page');
 assert.match(main, /path: '\/overview'[^\n]+\n\s*\{ path: '\/connections', label: '连接'/, 'connection navigation must immediately follow overview');
+const settingsTabs = await readFile(
+  new URL('../src/pages/settings-tabs.ts', import.meta.url),
+  'utf8',
+);
 const guardedPaths = main.match(/const guardedPaths = \[([\s\S]*?)\];/)?.[1] || '';
-for (const path of ['/connections', '/dialogue', '/mcp', '/actionscat', '/settings/backend', '/settings/behavior', '/settings/backup', '/settings/commands']) {
+for (const path of ['/connections', '/dialogue', '/mcp']) {
   assert.ok(guardedPaths.includes(`'${path}'`), `${path} must require a selected instance`);
 }
+assert.match(settingsTabs, /key:\s*'backend'[^}]*requiresInstance:\s*true/);
+assert.match(settingsTabs, /key:\s*'commands'[^}]*requiresInstance:\s*true/);
+assert.match(settingsTabs, /key:\s*'backup'[^}]*requiresInstance:\s*false/);
+assert.equal(main.includes('/actionscat'), false, 'ActionsCat entry must stay hidden in the frontend');
 for (const path of ['/overview', '/prompt', '/sessions', '/memory', '/stickers', '/chat']) {
   assert.ok(!guardedPaths.includes(`'${path}'`), `${path} must retain its framework without an instance`);
 }
@@ -123,13 +131,33 @@ assert.match(connections, /copyToClipboard\(address\)/, 'connection addresses mu
 
 assert.match(
   chat,
-  /<h1 class="page-title">直接对话<\/h1>[\s\S]*?<p class="text-xs text-muted mt-1">同一实例切页保留对话；切换实例、刷新或关闭页面后清除，不写入历史记录。<\/p>/,
-  'direct chat must show the ephemeral-mode subtitle below its title',
+  /<h1 class="page-title">直接对话<\/h1>/,
+  'direct chat must render its page title',
+);
+assert.equal(
+  chat.includes('同一实例切页保留对话；切换实例、刷新或关闭页面后清除，不写入历史记录。'),
+  false,
+  'direct chat must not render the removed ephemeral-mode subtitle',
 );
 assert.equal(
   chat.includes('断电全丢模式 (Mock Adapter)'),
   false,
   'direct chat must not render the redundant ephemeral-mode info card',
+);
+assert.match(
+  chat,
+  /id="chat-empty-state"[\s\S]*?id="btn-connect-ws"[\s\S]*?点击连接 WebSocket/,
+  'direct chat must render the centered connect WebSocket button inside the empty chat area',
+);
+assert.match(
+  components,
+  /\.btn-primary:disabled,\s*\.btn-primary:disabled:hover\s*{[^}]*background-color:\s*var\(--muted\);/,
+  'disabled primary buttons must render in muted gray without hover override',
+);
+assert.match(
+  components,
+  /\.input:disabled,\s*\.select:disabled,\s*\.textarea:disabled\s*{[^}]*background-color:\s*var\(--muted\);/,
+  'disabled textareas must render in muted gray',
 );
 
 for (const removedSampleToken of [
@@ -190,6 +218,11 @@ const knownSettings = settingsService.match(/var knownEnvVars = map\[string\]env
 assert.doesNotMatch(knownSettings, /^\s*"(?:CODER_API_KEY|UPSTREAM_API_KEY|MAX_CONTEXT_CHARS|ALLOW_REMOTE_MCP_MANAGEMENT|ENABLE_ONEBOT_ADAPTER|ENABLE_ASTRBOT_ADAPTER|BRAIN_PATH|DIALOGUE_PATH|ONEBOT_WS_PATH|ASTRBOT_WS_PATH)":/m);
 const dedicatedSettings = settingFields.match(/export const dedicatedSettingKeys = new Set\(\[([\s\S]*?)\]\);/)?.[1] ?? '';
 for (const [, key] of knownSettings.matchAll(/^\s*"([A-Z_]+)":/gm)) {
+  // Retained for config compatibility, but cannot disable HTTP authentication.
+  if (key === 'MCP_ENFORCE_LOCAL_TOKEN') {
+    assert.doesNotMatch(settingFields, /MCP_ENFORCE_LOCAL_TOKEN: \{/);
+    continue;
+  }
   if (['DIALOGUE_PATH', 'BRAIN_PATH', 'ONEBOT_WS_PATH', 'ASTRBOT_WS_PATH'].includes(key)) continue;
   assert.ok(
     new RegExp(`\\b${key}: \\{`).test(settingFields) || dedicatedSettings.includes(`'${key}'`),

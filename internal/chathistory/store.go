@@ -19,7 +19,7 @@ func NewStore(db *storage.DB, instanceID string) *Store {
 	return &Store{db: db, instanceID: instanceID}
 }
 
-const recordColumns = `id, platform, message_type, target_id, message_id, sender_id, sender_name, role, content, reply_to, occurred_at, delivery_status`
+const recordColumns = `id, platform, message_type, target_id, message_id, sender_id, sender_name, role, content, reply_to, occurred_at, delivery_status, model, image_description`
 
 func (s *Store) Save(ctx context.Context, r Record) error {
 	return s.SaveTx(ctx, s.db.SQL, r)
@@ -34,10 +34,10 @@ func (s *Store) SaveTx(ctx context.Context, q interface {
 		return err
 	}
 	_, err := q.ExecContext(ctx, s.db.Bind(`INSERT INTO chat_history
-		(instance_id, `+recordColumns+`, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(instance_id, `+recordColumns+`, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (instance_id, id) DO NOTHING`), s.instanceID, r.ID, r.Platform, r.MessageType,
 		r.TargetID, r.MessageID, r.SenderID, r.SenderName, r.Role, r.Content, r.ReplyTo,
-		r.OccurredAt.UnixMilli(), r.DeliveryStatus, strings.ToLower(r.Content))
+		r.OccurredAt.UnixMilli(), r.DeliveryStatus, r.Model, r.ImageDescription, strings.ToLower(r.Content))
 	return err
 }
 
@@ -122,7 +122,7 @@ func readRecords(rows *sql.Rows) ([]Record, error) {
 	for rows.Next() {
 		var r Record
 		var occurred int64
-		if err := rows.Scan(&r.ID, &r.Platform, &r.MessageType, &r.TargetID, &r.MessageID, &r.SenderID, &r.SenderName, &r.Role, &r.Content, &r.ReplyTo, &occurred, &r.DeliveryStatus); err != nil {
+		if err := rows.Scan(&r.ID, &r.Platform, &r.MessageType, &r.TargetID, &r.MessageID, &r.SenderID, &r.SenderName, &r.Role, &r.Content, &r.ReplyTo, &occurred, &r.DeliveryStatus, &r.Model, &r.ImageDescription); err != nil {
 			return nil, err
 		}
 		r.OccurredAt = time.UnixMilli(occurred).UTC()
@@ -167,4 +167,21 @@ func Snippets(records []Record, keywords []string) []Hit {
 		result = append(result, hit)
 	}
 	return result
+}
+
+// SetImageDescription annotates an already archived user message. It never
+// inserts: a message that was not collected stays absent, so a later policy
+// change or a duplicate event cannot create or duplicate originals.
+func (s *Store) SetImageDescription(ctx context.Context, scope Scope, id, description string) error {
+	scope = scope.Canonical()
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if id == "" || len(description) > MaxContentBytes {
+		return fmt.Errorf("invalid chat history annotation")
+	}
+	_, err := s.db.SQL.ExecContext(ctx, s.db.Bind(`UPDATE chat_history SET image_description = ?
+		WHERE instance_id = ? AND id = ? AND platform = ? AND message_type = ? AND target_id = ? AND role = 'user'`),
+		description, s.instanceID, id, scope.Platform, scope.MessageType, scope.TargetID)
+	return err
 }

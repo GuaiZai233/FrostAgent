@@ -9,7 +9,7 @@ import { mountAccessCredentialsPage } from '../src/pages/access-credentials';
 import { mountSettingsPage } from '../src/pages/settings';
 
 const { JSDOM } = createRequire(resolve('package.json'))('jsdom');
-const dom = new JSDOM('<body><main id="root"></main></body>', { url: 'https://panel.example/#/settings/credentials' });
+const dom = new JSDOM('<body><main id="root"></main></body>', { url: 'https://panel.example/#/settings?tab=credentials' });
 const originals = {
   window: globalThis.window, document: globalThis.document, localStorage: globalThis.localStorage,
   fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, Event: globalThis.Event,
@@ -27,20 +27,21 @@ try {
   instanceState.select(null);
   globalThis.fetch = async () => { throw new Error('credentials page must not require an authenticated API'); };
   cleanup = mountSettingsPage(root);
-  const entry = root.querySelector<HTMLAnchorElement>('a[href="#/settings/credentials"]');
+  const entry = root.querySelector<HTMLAnchorElement>('a[href="#/settings?tab=credentials"]');
   assert.ok(entry, 'Settings must have a separate credentials entry without an instance');
-  assert.equal(entry.querySelector('h2')?.textContent, '访问凭据');
-  assert.ok(root.querySelector('a[href="#/settings/frontend"]'), 'appearance entry must stay separate');
+  assert.equal(entry.querySelector('.settings-nav-label')?.textContent, '访问凭据');
+  assert.ok(root.querySelector('a[href="#/settings?tab=frontend"]'), 'appearance entry must stay separate');
   cleanup();
 
   const existing = 'synthetic-legacy-credential';
   localStorage.setItem('frostagent_control_token', existing);
   cleanup = mountAccessCredentialsPage(root);
-  assert.equal(root.querySelector('h1')?.textContent, '访问凭据');
-  assert.ok(root.querySelector('a[href="#/settings"]'), 'new page must link back to Settings');
+  assert.equal(root.querySelector('h2')?.textContent, '访问凭据');
   assert.equal(input().value, existing, 'existing browser credentials need no migration');
   assert.equal(input().type, 'password');
-  assert.match(root.querySelector('#control-token-status')!.textContent!, /已配置/);
+  assert.match(root.querySelector('#control-token-status')!.textContent!, /已保存.*尚未验证/);
+  assert.match(root.textContent!, /所有管理访问（包括本机浏览器）/);
+  assert.match(root.textContent!, /FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN/);
   assert.equal(root.querySelector('[data-mode]'), null, 'credentials must not include appearance controls');
   assert.ok(!root.innerHTML.includes(existing), 'credential must not be interpolated into HTML');
   button('toggle-token-visibility').click();
@@ -102,7 +103,7 @@ try {
   localStorage.setItem('frostagent_control_token', existing);
   const { mountFrontendSettingsPage } = await import('../src/pages/frontend-settings');
   cleanup = mountFrontendSettingsPage(root);
-  assert.equal(root.querySelector('h1')?.textContent, '网页端外观设置');
+  assert.equal(root.querySelector('h2')?.textContent, '网页端外观设置');
   assert.equal(root.querySelectorAll('[data-mode]').length, 3);
   assert.equal(root.querySelector('#control-token-input'), null, 'appearance page must no longer contain credentials');
   for (const mode of ['dark', 'light', 'system']) {
@@ -112,13 +113,13 @@ try {
   }
 
   const main = readFileSync('src/main.ts', 'utf8');
-  assert.match(main, /router\.register\('\/settings\/credentials', '访问凭据', mountAccessCredentialsPage\)/);
-  const guarded = main.match(/const guardedPaths = \[([\s\S]*?)\];/)?.[1];
-  assert.ok(guarded);
-  assert.ok(!guarded.includes('/settings/credentials'), 'credentials route must work before choosing an instance');
+  assert.match(main, /router\.register\('\/settings', '系统设置', mountSettingsPage\)/);
+  assert.match(main, /router\.registerRedirect\(resolveSettingsRedirect\)/);
+  const tabsSource = readFileSync('src/pages/settings-tabs.ts', 'utf8');
+  assert.match(tabsSource, /key:\s*'credentials'[^}]*requiresInstance:\s*false/, 'credentials tab must work before choosing an instance');
   const mcp = readFileSync('src/pages/mcp.ts', 'utf8');
-  assert.match(mcp, /href="#\/settings\/credentials"/);
-  assert.doesNotMatch(mcp, /#\/settings\/frontend/);
+  assert.match(mcp, /href="#\/settings\?tab=credentials"/);
+  assert.doesNotMatch(mcp, /#\/settings\/frontend|#\/settings\?tab=frontend/);
   const appearance = readFileSync('src/pages/frontend-settings.ts', 'utf8');
   assert.doesNotMatch(appearance, /getControlToken|setControlToken|访问凭据/);
 } finally {

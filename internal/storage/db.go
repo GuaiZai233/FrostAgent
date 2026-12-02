@@ -16,10 +16,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 20
+const SchemaVersion = 22
 
 // SupportedSchemaVersion includes the additive layout understood by this build.
-const SupportedSchemaVersion = 20
+const SupportedSchemaVersion = 22
 
 type Backend string
 

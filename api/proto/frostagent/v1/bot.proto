@@ -16,7 +16,9 @@ service BotStatusService {
   rpc GetSessions(GetSessionsRequest) returns (GetSessionsResponse);
   rpc GetSessionContext(GetSessionContextRequest) returns (GetSessionContextResponse);
   rpc GetSessionHistory(GetSessionHistoryRequest) returns (GetSessionHistoryResponse);
+  rpc ListSessionTools(ListSessionToolsRequest) returns (ListSessionToolsResponse);
   rpc GetToolHistoryEntry(GetToolHistoryEntryRequest) returns (GetToolHistoryEntryResponse);
+  rpc GetSessionToolActivity(GetSessionToolActivityRequest) returns (GetSessionToolActivityResponse);
   rpc DeleteGroupSummary(DeleteGroupSummaryRequest) returns (DeleteGroupSummaryResponse);
 }
 
@@ -113,10 +115,12 @@ message GetOverviewResponse {
   repeated ToolInfo tools = 8;
   string ws_listen_addr = 9;
   TokenUsageOverview token_usage = 10;
+  StorageUsageOverview storage_usage = 11;
 }
 
 message GetSessionsRequest {
   Pagination pagination = 1;
+  string platform = 2;
 }
 
 message GetSessionsResponse {
@@ -136,6 +140,7 @@ message DeleteGroupSummaryResponse {
 message GetSessionContextRequest {
   string session_id = 1;
   int32 recent_limit = 2;
+  optional bool include_prompt = 3;
 }
 
 // Browses committed chat originals; independent of compact/context retention.
@@ -158,15 +163,47 @@ message SessionChatRecord {
   string occurred_at = 7;
   string reply_to = 8;
   string delivery_status = 9;
+  // Dialogue model that produced an assistant reply; empty when it was not recorded.
+  string model = 10;
+  // Vision model transcription of the message images, when one was produced.
+  string image_description = 11;
 }
 
 message GetSessionHistoryResponse {
   repeated SessionChatRecord records = 1;
   string next_page_token = 2;
+  ArchiveCoverage coverage = 3;
+}
+
+// Lists archived tool calls for messages shown in one session timeline. Only
+// call metadata is returned; arguments and results load through
+// GetToolHistoryEntry when a card is expanded.
+message GetSessionToolActivityRequest {
+  string session_id = 1;
+  // Source message IDs of the timeline items currently displayed (at most 200).
+  repeated string source_message_ids = 2;
+}
+
+message SessionToolActivityEntry {
+  string ref_id = 1;
+  string tool = 2;
+}
+
+message SessionToolActivity {
+  string source_message_id = 1;
+  // Newest calls of the source message, oldest first (at most 10).
+  repeated SessionToolActivityEntry entries = 2;
+  // Exact number of archived calls of the source message.
+  int32 total = 3;
+}
+
+message GetSessionToolActivityResponse {
+  repeated SessionToolActivity activities = 1;
 }
 
 message GetToolHistoryEntryRequest {
   string ref_id = 1;
+  string session_id = 4;
   // Only result inspection requests the original result; arguments-only
   // expansion never transfers it.
   bool include_result = 2;
@@ -180,17 +217,27 @@ message GetToolHistoryEntryResponse {
   string tool = 2;
   string arguments_raw = 3;
   bool arguments_available = 4;
-  // Execution or result review is incomplete; the inspector may retry later.
+  // Execution is still running with no output archived yet; the inspector may retry later.
   bool arguments_pending = 5;
-  // One bounded page of the original execution result, visible under the same
-  // review rules as arguments. Present only when include_result was requested,
-  // and in that mode arguments_raw is omitted.
+  // One bounded page of the original execution result, visible to the
+  // authenticated inspector even when quarantined from the model. Present only
+  // when include_result was requested, and in that mode arguments_raw is omitted.
   string result_raw = 6;
   bool result_available = 7;
   int32 result_offset = 8;
   int32 result_total_chars = 9;
   bool result_has_more = 10;
   int32 result_next_offset = 11;
+  // True when model-side read_tool_history shields the raw call details.
+  bool restricted = 12;
+  // Archive lifecycle state: "running", "executed" (awaiting review/delivery or interrupted), or "complete".
+  string state = 13;
+  // Recorded Go execution error, sent only when include_result=true and offset=0.
+  string error_raw = 14;
+  // Raw MCP envelope when restricted or errored, sent only when include_result=true and offset=0.
+  string mcp_result_raw = 15;
+  // Model-visible summary when restricted, sent only when include_result=true and offset=0.
+  string model_result_raw = 16;
 }
 
 message SummaryGroupInfoProto {
@@ -213,6 +260,12 @@ message GroupMessageInfoProto {
   string time = 6;
   // Internal tool timeline annotation, distinct from a delivered assistant reply.
   string tool_history_run_id = 7;
+  // Per image placeholder in content, a log-image key for hover previews (empty when unavailable).
+  repeated string image_hashes = 8;
+  // Vision model transcription of the images in this message (empty when not transcribed).
+  string image_description = 9;
+  // Media model transcription of audio/video in this message (empty when not transcribed).
+  string media_description = 10;
 }
 
 message SessionHistoryMessageProto {
@@ -257,6 +310,18 @@ message TokenUsageModule {
   TokenUsageCounter cache_hits = 7;
 }
 
+message StorageUsageItem {
+  // chat | images | stickers | memory | other
+  string category = 1;
+  int64 bytes = 2;
+}
+
+message StorageUsageOverview {
+  bool available = 1;
+  repeated StorageUsageItem items = 2;
+  int64 total_bytes = 3;
+}
+
 message TokenUsageOverview {
   repeated TokenUsageModule modules = 1;
   bool incomplete = 2;
@@ -276,4 +341,25 @@ message FetchQuotaConfigResponse {
   string quota_display_type = 5;
   string custom_currency_symbol = 6;
   double custom_currency_exchange_rate = 7;
+}
+
+message ArchiveCoverage {
+ string since = 1;
+ string until = 2;
+ int64 count = 3;
+ string status = 4;
+}
+message ListSessionToolsRequest { string session_id = 1; int32 limit = 2; }
+message SessionToolRecord {
+ string ref_id = 1;
+ string run_id = 2;
+ string tool = 3;
+ string state = 4;
+ string result_summary = 5;
+ string occurred_at = 6;
+ bool restricted = 7;
+}
+message ListSessionToolsResponse {
+ repeated SessionToolRecord calls = 1;
+ ArchiveCoverage coverage = 2;
 }

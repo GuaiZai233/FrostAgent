@@ -25,19 +25,39 @@ type Recorder struct {
 }
 
 func NewRecorder(store *Store, getenv func(string) string, report func(string)) *Recorder {
-	return &Recorder{Store: store, getenv: getenv, report: report, write: store.Save,
+	return &Recorder{Store: store, getenv: getenv, report: report, write: func(ctx context.Context, record Record) error {
+		if record.annotateOnly {
+			return store.SetImageDescription(ctx, record.Scope, record.ID, record.ImageDescription)
+		}
+		return store.Save(ctx, record)
+	},
 		queue: make(chan Record, 64), warnings: map[string]time.Time{}}
 }
 
 // Record performs no disk or network I/O. The collection policy is checked
 // before content enters the bounded queue, including messages with no reply.
 func (r *Recorder) Record(record Record) bool {
+	_, ok := r.RecordWithID(record)
+	return ok
+}
+
+// RecordID is the archive ID a platform-identified message is stored under.
+func RecordID(scope Scope, role, messageID string) string {
+	scope = scope.Canonical()
+	identity, _ := json.Marshal([]string{scope.Platform, scope.MessageType, scope.TargetID, role, messageID})
+	hash := sha256.Sum256(identity)
+	return hex.EncodeToString(hash[:])
+}
+
+// RecordWithID is Record that also reports the archive ID the row was queued
+// under, so a later annotation can address exactly this row.
+func (r *Recorder) RecordWithID(record Record) (string, bool) {
 	if r == nil {
-		return false
+		return "", false
 	}
 	record.Scope = record.Scope.Canonical()
 	if !RecordingAllowed(r.getenv, record.Scope) {
-		return false
+		return "", false
 	}
 	if record.OccurredAt.IsZero() {
 		record.OccurredAt = time.Now().UTC()
@@ -46,15 +66,30 @@ func (r *Recorder) Record(record Record) bool {
 		if record.MessageID == "" {
 			record.ID = uuid.NewString()
 		} else {
-			identity, _ := json.Marshal([]string{record.Platform, record.MessageType, record.TargetID, record.Role, record.MessageID})
-			hash := sha256.Sum256(identity)
-			record.ID = hex.EncodeToString(hash[:])
+			record.ID = RecordID(record.Scope, record.Role, record.MessageID)
 		}
 	}
 	if record.Validate() != nil {
 		r.warn("聊天档案记录无效或超过 1 MiB，已跳过；聊天继续。")
+		return "", false
+	}
+	if !r.enqueue(record) {
+		return "", false
+	}
+	return record.ID, true
+}
+
+// AttachImageDescription queues an update of one already collected user row.
+// It deliberately skips the collection policy: it can only touch a row that
+// policy admitted earlier and never creates one.
+func (r *Recorder) AttachImageDescription(scope Scope, id, description string) bool {
+	if r == nil || id == "" || description == "" || len(description) > MaxContentBytes || scope.Canonical().Validate() != nil {
 		return false
 	}
+	return r.enqueue(Record{Scope: scope.Canonical(), ID: id, ImageDescription: description, annotateOnly: true})
+}
+
+func (r *Recorder) enqueue(record Record) bool {
 	r.mu.Lock()
 	if r.stopped {
 		r.mu.Unlock()
@@ -171,4 +206,10 @@ func (r *Recorder) Flush(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Allowed reports whether the collection policy admits a conversation, so
+// callers can skip expensive rendering for messages that would be dropped.
+func (r *Recorder) Allowed(scope Scope) bool {
+	return r != nil && RecordingAllowed(r.getenv, scope.Canonical())
 }

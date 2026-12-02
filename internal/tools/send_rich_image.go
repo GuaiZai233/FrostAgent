@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,8 +31,8 @@ const (
 func SendRichImageTool(getenv func(string) string) Tool {
 	return Tool{
 		name: SendRichImageToolName,
-		description: "Render content into a PNG image and send it to the active conversation. Use it when plain text cannot express the answer well: math derivations and formulas, tables, structured notes, code listings, or diagrams of abstract concepts. " +
-			"format=markdown: CommonMark with tables, strikethrough, lists, quotes and fenced code. Math uses LaTeX between $...$ (inline) or $$...$$ (block). Supported math: + - = <, fractions (\\frac, \\binom), roots (\\sqrt, \\sqrt[n]{}), superscripts and subscripts, \\sum \\prod \\int \\lim with limits, Greek letters, common operators and relations, \\left...\\right, \\text{}, \\mathbf{}, \\mathbb{}, accents (\\hat \\bar \\vec \\overline \\tilde \\dot), and matrix, pmatrix, bmatrix, vmatrix, cases, aligned environments (rows end with \\\\, cells split with &). Unsupported commands are shown as source text instead of failing. " +
+		description: "Render content into a PNG image and send it to the active conversation. Call this tool when the user asks about a specific math problem or coding issue, asks you to discuss a viewpoint in detail, or when the output would exceed 200 characters. Use it when plain text cannot express the answer well: math derivations and formulas, tables, structured notes, code listings, or diagrams of abstract concepts. 推荐一旦遇到代码或数学公式等，优先调用此工具，避免直接输出被后端分隔逻辑错误解析造成歧义。 " +
+			"format=markdown: CommonMark with tables, strikethrough, lists, quotes and fenced code. Math supports a subset of LaTeX, using $...$ for inline math and $$...$$ for display math. Common formulas, matrices, cases, and aligned equations are supported. Unsupported commands are displayed as literal source text. " +
 			"format=svg: a complete <svg> with a viewBox, for diagrams, flowcharts, graphs and layouts. Use inline presentation attributes (fill, stroke, font-size, text-anchor) on shapes and <text>; CSS <style>, classes, scripts, external images and <foreignObject> are not supported. HTML is not supported. " +
 			"The image is sent as one message; keep text in the normal reply short and do not repeat the image content. Content that renders too tall must be split across several calls.",
 		parameter: map[string]any{
@@ -69,10 +70,10 @@ func SendRichImageTool(getenv func(string) string) Tool {
 				return textResult(""), fmt.Errorf("send_rich_image 需要当前活动的 OneBot 会话")
 			}
 			var input struct {
-				Format  string `json:"format"`
-				Content string `json:"content"`
-				Theme   string `json:"theme"`
-				Width   int    `json:"width"`
+				Format  string     `json:"format"`
+				Content string     `json:"content"`
+				Theme   string     `json:"theme"`
+				Width   lenientInt `json:"width"`
 			}
 			decoder := json.NewDecoder(strings.NewReader(args))
 			decoder.DisallowUnknownFields()
@@ -93,7 +94,7 @@ func SendRichImageTool(getenv func(string) string) Tool {
 				Format:  input.Format,
 				Content: input.Content,
 				Theme:   richimage.EffectiveTheme(mode, input.Theme, time.Now()),
-				Width:   input.Width,
+				Width:   int(input.Width),
 				// Fonts are a deployment-level setting, read from the process environment.
 				FontPath: strings.TrimSpace(os.Getenv(richimage.FontEnvKey)),
 				FontDir:  strings.TrimSpace(os.Getenv(richimage.FontDirEnvKey)),
@@ -141,4 +142,28 @@ func writeRichImage(data []byte) (string, error) {
 		return "", fmt.Errorf("无法写入临时图片: %w", err)
 	}
 	return file.Name(), nil
+}
+
+// lenientInt decodes an integer that models sometimes send as a JSON string
+// ("800") or as an integral float (800.0). Non-integral values stay errors.
+type lenientInt int
+
+func (n *lenientInt) UnmarshalJSON(data []byte) error {
+	text := strings.TrimSpace(string(data))
+	if text == "null" {
+		return nil
+	}
+	if unquoted, err := strconv.Unquote(text); err == nil {
+		text = strings.TrimSpace(unquoted)
+	}
+	if v, err := strconv.Atoi(text); err == nil {
+		*n = lenientInt(v)
+		return nil
+	}
+	f, err := strconv.ParseFloat(text, 64)
+	if err != nil || f != float64(int(f)) {
+		return fmt.Errorf("cannot parse %s as an integer", string(data))
+	}
+	*n = lenientInt(int(f))
+	return nil
 }

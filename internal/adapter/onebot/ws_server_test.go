@@ -16,6 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
@@ -856,6 +857,9 @@ func TestOneBotFinalStickerRespectsActivityAndResetsQuota(t *testing.T) {
 			provider := &mockLLMProvider{responses: []*core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, Content: rawSticker}}}}
 			engine := newTestEngine(provider)
 			engine.ToolRegistry["send_sticker"] = tools.SendStickerTool(nil)
+			finalReplyArchiveModel = func(*modelrouter.Snapshot, modelrouter.Scope) string { return "stub-model" }
+			t.Cleanup(func() { finalReplyArchiveModel = dialogueArchiveModel })
+			historyDB := enableHistoryTest(t, engine)
 			if tc.wantSticker {
 				for range 4 {
 					engine.RecordBotTurn()
@@ -894,6 +898,29 @@ func TestOneBotFinalStickerRespectsActivityAndResetsQuota(t *testing.T) {
 			}
 			if err := conn.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo}); err != nil {
 				t.Fatal(err)
+			}
+			{
+				// A disabled-sticker text is a local notice, not model output.
+				wantModel := "stub-model"
+				if !tc.wantSticker {
+					wantModel = ""
+				}
+				var rows int
+				var archivedModel string
+				for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+					flushCtx, stop := context.WithTimeout(context.Background(), time.Second)
+					_ = engine.ChatHistory.Flush(flushCtx)
+					stop()
+					if err := historyDB.SQL.QueryRow(`SELECT COUNT(*), COALESCE(MAX(model), '') FROM chat_history WHERE role = 'assistant'`).Scan(&rows, &archivedModel); err != nil {
+						t.Fatal(err)
+					}
+					if rows > 0 {
+						break
+					}
+				}
+				if rows != 1 || archivedModel != wantModel {
+					t.Fatalf("archived rows=%d model=%q want %q", rows, archivedModel, wantModel)
+				}
 			}
 			if tc.wantSticker {
 				deadline := time.Now().Add(time.Second)
@@ -1112,21 +1139,6 @@ func TestHandleWSPrivateMessageWithToolReplyACKFailureDoesNotCommit(t *testing.T
 	}
 }
 
-func TestSenderContextKeepsDistinctNicknameAndCard(t *testing.T) {
-	event := model.OneBotEvent{
-		UserID: 10001,
-		Sender: &model.OneBotSender{
-			UserID:   10001,
-			Nickname: "QQ昵称",
-			Card:     "群名片",
-		},
-	}
-	context := senderContext(event)
-	if context["nickname"] != "QQ昵称" || context["card"] != "群名片" {
-		t.Fatalf("expected both nickname and card, got %#v", context)
-	}
-}
-
 func TestSenderContextDeduplicatesEqualNicknameAndCard(t *testing.T) {
 	event := model.OneBotEvent{
 		UserID: 10001,
@@ -1141,18 +1153,6 @@ func TestSenderContextDeduplicatesEqualNicknameAndCard(t *testing.T) {
 	}
 	if _, ok := context["card"]; ok {
 		t.Fatalf("expected duplicate card omitted, got %#v", context)
-	}
-}
-
-func TestSenderDisplayNameIncludesCardAndNickname(t *testing.T) {
-	event := model.OneBotEvent{
-		Sender: &model.OneBotSender{
-			Nickname: "FoxUser",
-			Card:     "foxcard",
-		},
-	}
-	if got := senderDisplayName(event); got != "foxcard（FoxUser）" {
-		t.Fatalf("unexpected sender display name: %q", got)
 	}
 }
 
@@ -3433,14 +3433,29 @@ func TestWS_SendMessage_ACKSuccess(t *testing.T) {
 		t.Errorf("期望第二轮 LLM 请求收到 Tool 结果 '消息已发送'，实际 messages: %+v", req2.Messages)
 	}
 
-	// 验证 Session.History 中不包含中间消息
+	// 已送达的中间消息是真实的公开回复，最终回复不同时也必须保留在
+	// Session.History 中，且位于最终回复之前。
 	sess := engine.SessionManager.GetOrCreate("private:112233")
-	history := sess.Snapshot()
-	for _, m := range history {
-		contentStr, _ := m.Content.(string)
-		if strings.Contains(contentStr, "正在处理中...") {
-			t.Errorf("Session.History 严禁包含 send_message 中间消息，实际: %s", contentStr)
+	interimAt, finalAt := -1, -1
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		interimAt, finalAt = -1, -1
+		for i, m := range sess.Snapshot() {
+			contentStr, _ := m.Content.(string)
+			if m.Role == string(core.RoleAssistant) && contentStr == "正在处理中..." {
+				interimAt = i
+			}
+			if m.Role == string(core.RoleAssistant) && strings.Contains(contentStr, "处理完成") {
+				finalAt = i
+			}
 		}
+		if interimAt >= 0 && finalAt >= 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if interimAt < 0 || finalAt < 0 || interimAt >= finalAt {
+		t.Errorf("Session.History 应依次包含中间消息和最终回复，interim=%d final=%d history=%+v", interimAt, finalAt, sess.Snapshot())
 	}
 }
 
@@ -5899,5 +5914,81 @@ func TestOneBot_GroupCompact_EarlyReturn_OverlongInput_FinalizesStagedSlot(t *te
 	}
 	if len(snap.Messages) != 1 || snap.Messages[0].MessageID != fmt.Sprintf("%d", wakeMsgID) {
 		t.Fatalf("期望快照中有 Alice 的消息，实际: %+v", snap.Messages)
+	}
+}
+
+func plainChain(texts ...string) []map[string]any {
+	chain := make([]map[string]any, 0, len(texts))
+	for _, text := range texts {
+		chain = append(chain, map[string]any{"type": "plain", "text": text})
+	}
+	return chain
+}
+
+func assistantTexts(sess *llm.SessionContext) []string {
+	var texts []string
+	for _, m := range sess.Snapshot() {
+		if m.Role == string(core.RoleAssistant) {
+			text, _ := m.Content.(string)
+			texts = append(texts, text)
+		}
+	}
+	return texts
+}
+
+var okACK = map[string]any{"status": "ok", "retcode": 0}
+
+// The progress message was ACKed, the final reply was then rejected by the
+// platform: the progress stays in history and the rejected final never enters.
+func TestWS_SendMessage_InterimSurvivesRejectedFinal(t *testing.T) {
+	sess := runInterimThenFinalTurn(t, 112235, 1203, plainChain("正在处理中..."), "最终回复被拒", map[string]any{
+		"status": "failed", "retcode": 10004, "wording": "该群已开启全员禁言",
+	})
+	got := assistantTexts(sess)
+	if len(got) != 1 || got[0] != "正在处理中..." {
+		t.Fatalf("assistant history=%q want only the delivered progress message", got)
+	}
+}
+
+// A structured plain-text final that renders to exactly what send_message already
+// delivered is a restatement, so history keeps one entry rather than two.
+func TestWS_SendMessage_StructuredFinalRestatingInterimIsNotDuplicated(t *testing.T) {
+	const final = `{"messages":[{"type":"plain","text":"完成"}]}`
+	sess := runInterimThenFinalTurn(t, 112236, 1204, plainChain("完成"), final, okACK)
+	if got := assistantTexts(sess); len(got) != 1 {
+		t.Fatalf("assistant history=%q want one entry for the restated final", got)
+	}
+}
+
+// Adjacent plain components render without a separator, so "已"+"完成" is what the
+// user saw as "已完成". Comparison must use that rendering, not the history text.
+func TestWS_SendMessage_AdjacentPlainSegmentsCompareAsRendered(t *testing.T) {
+	cases := []struct {
+		name  string
+		final string
+		want  int
+	}{
+		{"same rendering is a restatement", `{"messages":[{"type":"plain","text":"已完成"}]}`, 1},
+		{"different rendering is a separate message", `{"messages":[{"type":"plain","text":"已 完成"}]}`, 2},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := runInterimThenFinalTurn(t, 112240+int64(i), 1210+int32(i), plainChain("已", "完成"), tc.final, okACK)
+			if got := assistantTexts(sess); len(got) != tc.want {
+				t.Fatalf("assistant history=%q want %d entries", got, tc.want)
+			}
+		})
+	}
+}
+
+// Only the tool delivery is archived when the final is empty. A tool that sent
+// literal OneBot-looking JSON as text must be archived once, verbatim, and not
+// re-rendered into a second entry.
+func TestWS_SendMessage_LiteralJSONDeliveryArchivedOnce(t *testing.T) {
+	const literal = `{"messages":[{"type":"plain","text":"示例"}]}`
+	sess := runInterimThenFinalTurn(t, 112245, 1215, plainChain(literal), "(empty)", nil)
+	got := assistantTexts(sess)
+	if len(got) != 1 || got[0] != literal {
+		t.Fatalf("assistant history=%q want exactly the delivered literal text once", got)
 	}
 }

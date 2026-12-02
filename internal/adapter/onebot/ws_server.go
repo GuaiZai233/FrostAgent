@@ -29,6 +29,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
+	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 
 	"github.com/gorilla/websocket"
@@ -286,8 +287,11 @@ func processEvent(conn *wsConnection, event model.OneBotEvent, engine *llm.Engin
 	var notice string
 	var routing EventRouting
 	var botLoopSoft bool
+	var tempChat *llm.TempChat
 	for _, arg := range args {
 		switch v := arg.(type) {
+		case *llm.TempChat:
+			tempChat = v
 		case string:
 			notice = v
 		case bool:
@@ -309,7 +313,7 @@ func processEvent(conn *wsConnection, event model.OneBotEvent, engine *llm.Engin
 				event.GroupID,
 				event.UserID,
 				senderDisplayName(event),
-				string(event.Message),
+				redactInlineMediaForLog(event.Message),
 			),
 		)
 		// 群聊被真实 @ 或名称/别名提及时触发对话（总开关；未设置视为启用）。
@@ -338,8 +342,8 @@ func processEvent(conn *wsConnection, event model.OneBotEvent, engine *llm.Engin
 				}
 			}
 		}
-		responseContext := buildResponseContext(event, wakeSignals, replyContext.MentionsBot)
-		reply("send_group_msg", "group_id", strconv.FormatInt(event.GroupID, 10), "echo_agent_req_001", event, engine, conn, replyContext, responseContext, routeSnapshot, startEpoch, turn, wakeSignals, botLoopSoft, notice)
+		responseContext := buildResponseContext(event, wakeSignals, replyContext.MentionsBot, conn.tempChatQuoteGuidance(event, replyContext))
+		reply("send_group_msg", "group_id", strconv.FormatInt(event.GroupID, 10), "echo_agent_req_001", event, engine, conn, replyContext, responseContext, routeSnapshot, startEpoch, turn, wakeSignals, botLoopSoft, tempChat, notice)
 
 	} else if event.MessageType == "private" {
 		engine.Log().Info(
@@ -348,7 +352,7 @@ func processEvent(conn *wsConnection, event model.OneBotEvent, engine *llm.Engin
 				"收到用户 [%d/%s] 的私聊消息: %s",
 				event.UserID,
 				senderDisplayName(event),
-				string(event.Message),
+				redactInlineMediaForLog(event.Message),
 			),
 		)
 		replyContext := conn.lookupReplyContext(event)
@@ -360,20 +364,37 @@ func processEvent(conn *wsConnection, event model.OneBotEvent, engine *llm.Engin
 				}
 			}
 		}
-		responseContext := buildResponseContext(event, GroupWakeSignals{}, false)
-		reply("send_private_msg", "user_id", strconv.FormatInt(event.UserID, 10), "echo_private_001", event, engine, conn, replyContext, responseContext, routeSnapshot, startEpoch, turn, GroupWakeSignals{}, botLoopSoft, notice)
+		responseContext := buildResponseContext(event, GroupWakeSignals{}, false, conn.tempChatQuoteGuidance(event, replyContext))
+		reply("send_private_msg", "user_id", strconv.FormatInt(event.UserID, 10), "echo_private_001", event, engine, conn, replyContext, responseContext, routeSnapshot, startEpoch, turn, GroupWakeSignals{}, botLoopSoft, tempChat, notice)
 	}
 }
 
 // reply records terminal silence without sending or batching memory.
-func reply(action string, type1 string, id string, echo string, event model.OneBotEvent, engine *llm.Engine, conn *wsConnection, replyContext resolvedReplyContext, responseContext string, routeSnapshot *modelrouter.Snapshot, startEpoch uint64, turn *llm.SessionTurn, wakeSignals GroupWakeSignals, botLoopSoft bool, warningNotice ...string) {
+func reply(action string, type1 string, id string, echo string, event model.OneBotEvent, engine *llm.Engine, conn *wsConnection, replyContext resolvedReplyContext, responseContext string, routeSnapshot *modelrouter.Snapshot, startEpoch uint64, turn *llm.SessionTurn, wakeSignals GroupWakeSignals, botLoopSoft bool, tempChat *llm.TempChat, warningNotice ...string) {
 	var billingReported atomic.Bool
+	origin := tempChatOrigin(tempChat)
+	// A temporary run reserves no SessionTurn, so it keeps its own billing ledger
+	// for the early-exit receipt fallback.
+	var tempBilling *llm.BillingRunState
+	// Error and notice replies of a temporary conversation stay out of the archive too.
+	sendDirectReply := func(action, type1, id, echo string, event model.OneBotEvent, conn *wsConnection, text string, turns ...*llm.SessionTurn) {
+		sendDirectReplyFor(origin, action, type1, id, echo, event, conn, text, turns...)
+	}
 	defer func() {
 		if engine == nil || conn == nil || billingReported.Load() {
 			return
 		}
-		if receipt := turn.UnreportedReceipt(engine); receipt != "" {
-			_, _ = conn.sendActionAndWaitTurn(model.OneBotAction{Action: action, Params: map[string]any{type1: id, "message": receipt}, Echo: echo}, actionACKTimeout(conn.Scope), turn)
+		receipt := turn.UnreportedReceipt(engine)
+		if receipt == "" && tempBilling != nil {
+			receipt = engine.UnreportedBillingReceipt(engine.Context(), tempBilling)
+		}
+		if receipt != "" {
+			receiptAction := model.OneBotAction{Action: action, Params: map[string]any{type1: id, "message": receipt}, Echo: echo, TempChat: origin}
+			response, err := conn.sendActionAndWaitTurn(receiptAction, actionACKTimeout(conn.Scope), turn)
+			if err == nil && origin != nil {
+				// Temporary messages are all marked, so a quote of this one is recognised.
+				conn.recordBotMessageRef(conn.historyKey(event), receiptAction, response, false)
+			}
 		}
 	}()
 	if conn != nil && conn.mock && conn.isClosed() {
@@ -404,6 +425,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	if segments == nil {
 		segments = []content.MessageSegment{}
 	}
+	segments = conn.resolveLocalImageSegments(segments)
 
 	userText := extractUserText(segments, event.Message, engine.Scope)
 	memoryText := userText
@@ -437,6 +459,32 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 	noVisionGuidance := (currentHasImage || replyHasImage) && !visionEnabled && !dialogueSupportsVision && !forceStickerSilence
 
+	// Audio and video follow the image routing: transcribe with the media
+	// workload when it is configured, otherwise send the media natively to a
+	// dialogue model that advertises the capability. Media bytes stay in this
+	// turn's memory only and are never persisted.
+	currentHasMedia := content.ContainsMedia(segments)
+	replyHasMedia := false
+	for _, quote := range quoteNodes {
+		if content.ContainsMedia(quote.Segments) {
+			replyHasMedia = true
+			break
+		}
+	}
+	mediaEnabled := engine != nil && engine.MediaProvider != nil && !forceStickerSilence
+	if mediaEnabled && routeSnapshot != nil {
+		mediaEnabled = !routeSnapshot.IsDisabled(modelrouter.WorkloadMedia, routeScope)
+	}
+	var directMediaKinds inboundMediaKinds
+	if !mediaEnabled && !forceStickerSilence {
+		directMediaKinds = dialogueModelMediaKinds(engine, routeSnapshot, routeScope)
+	}
+	mediaBudget := newInboundMediaBudget()
+	var mediaGuidance string
+	if (currentHasMedia || replyHasMedia) && !mediaEnabled && !directMediaKinds.any() && !forceStickerSilence {
+		mediaGuidance = parity.NoMediaGuidance
+	}
+
 	if engine != nil && engine.SessionManager != nil {
 		if sessCore, ok := engine.SessionManager.Get(conn.historyKey(event)); ok {
 			if sess, isSess := sessCore.(*llm.SessionContext); isSess && sess.Epoch() != startEpoch {
@@ -446,7 +494,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 
 	// Fast-fail once before downloading or processing either current or quoted images.
-	if visionEnabled && (currentHasImage || replyHasImage) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
+	if ((visionEnabled && (currentHasImage || replyHasImage)) || (mediaEnabled && (currentHasMedia || replyHasMedia))) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
 		bCtx, bCancel := context.WithTimeout(runtimescope.WithContext(engine.Context(), engine.Scope), engine.BillingConfig.Timeout)
 		bal, err := engine.BillingClient.Balance(bCtx, "qq", strconv.FormatInt(event.UserID, 10))
 		bCancel()
@@ -469,7 +517,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	// Backend silence keeps the original marker for history and memory buffering.
 	if currentHasImage && !forceStickerSilence {
 		if visionEnabled {
-			imageDesc := content.ProcessImage(routeCtx, segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
+			imageDesc, imageDescribed := content.ProcessImageDescribed(routeCtx, segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
 			if imageDesc != "" {
 				if engine != nil && engine.Security != nil {
 					principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
@@ -492,6 +540,11 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if imageDesc != "" {
 				memoryImageDescription = imageDesc
+				// The archive row was written before vision ran; annotate that row
+				// with the vetted transcription. A degraded caption is not one.
+				if imageDescribed && tempChat == nil {
+					conn.attachHistoryImageDescription(event.HistoryID, event, imageDesc)
+				}
 				if turn != nil {
 					turn.StagedGuard().SetImageDescription(imageDesc)
 				}
@@ -504,7 +557,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if !content.IsContainImage(quote.Segments) {
 				continue
 			}
-			imageDesc := content.ProcessImage(routeCtx, quote.Segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
+			imageDesc, imageDescribed := content.ProcessImageDescribed(routeCtx, quote.Segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
 			if imageDesc != "" {
 				if engine != nil && engine.Security != nil {
 					principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
@@ -527,6 +580,84 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if imageDesc != "" {
 				quote.addImageDescription(imageDesc, engine.Scope)
+				// Credit the originally archived image, only inside this session and only
+				// when this very event was admitted by the collection policy at inbound time.
+				if imageDescribed && tempChat == nil && quote.SessionID == conn.historyKey(event) {
+					conn.attachQuotedHistoryImageDescription(event, quote.MessageID, imageDesc)
+				}
+			}
+		}
+	}
+
+	var memoryMediaDescription string
+	mediaRoute := core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID}
+	vetMediaDescription := func(description, subject string) string {
+		if description == "" || engine == nil || engine.Security == nil {
+			return description
+		}
+		principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
+		if pErr != nil {
+			return description
+		}
+		decision := evalCtx(principal, security.SourceMediaResult, description, security.AuditEvent{
+			Instance: engine.InstanceID,
+			Session:  conn.historyKey(event),
+		})
+		switch {
+		case decision.IsFailure:
+			engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("%s音视频转述因安全审查服务异常被隔离剔除: %s", subject, decision.SafeSummary))
+			return ""
+		case decision.Action == security.WatchdogFilter || decision.Action == security.WatchdogBlock:
+			engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("%s音视频转述包含风险内容，已被脱敏替换: category=%s eval_id=%s", subject, decision.Classification.Category, decision.EvaluationID))
+			return decision.SanitizedContent
+		case decision.Action == security.WatchdogWarn && notice == "":
+			notice = decision.WarningNotice
+		}
+		return description
+	}
+	transcribeMedia := func(mediaSegments []content.MessageSegment, subject string) (string, int) {
+		parts, failed := conn.loadInboundMedia(routeCtx, event, mediaSegments, inboundMediaKinds{audio: true, video: true}, mediaBudget)
+		if len(parts) == 0 {
+			return "", failed
+		}
+		description := vetMediaDescription(llm.CallMediaModel(routeCtx, engine.MediaProvider, mediaRoute, content.SegmentsText(mediaSegments), parts), subject)
+		if description == "" {
+			failed += len(parts)
+		}
+		return description, failed
+	}
+	if currentHasMedia && !forceStickerSilence {
+		failed := 0
+		if mediaEnabled {
+			var description string
+			description, failed = transcribeMedia(segments, fmt.Sprintf("用户 [%d] 当前", event.UserID))
+			if description != "" {
+				memoryMediaDescription = description
+				if turn != nil {
+					turn.StagedGuard().SetMediaDescription(description)
+				}
+				userText = userText + " " + llm.MediaResultLabel + description
+			}
+		} else if directMediaKinds.any() {
+			var parts []core.ContentPart
+			parts, failed = conn.loadInboundMedia(routeCtx, event, segments, directMediaKinds, mediaBudget)
+			directImageParts = append(directImageParts, parts...)
+		}
+		if failed > 0 {
+			mediaGuidance = parity.MediaUnavailableGuidance
+		}
+	}
+	if mediaEnabled {
+		for _, quote := range quoteNodes {
+			if !content.ContainsMedia(quote.Segments) {
+				continue
+			}
+			description, failed := transcribeMedia(quote.Segments, "引用消息")
+			if description != "" {
+				quote.addMediaDescription(description, engine.Scope)
+			}
+			if failed > 0 && mediaGuidance == "" {
+				mediaGuidance = parity.MediaUnavailableGuidance
 			}
 		}
 	}
@@ -562,6 +693,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 	if noVisionGuidance {
 		contextMap["interaction_guidance"] = parity.NoVisionGuidance
+	}
+	if mediaGuidance != "" {
+		contextMap["media_guidance"] = mediaGuidance
 	}
 	if event.MessageType != "" {
 		contextMap["message_type"] = event.MessageType
@@ -608,9 +742,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 		var mentionOnly bool
 		if len(toolSegs) > 0 {
-			mentionOnly = parity.IsMentionOnlyOneBotSegments(event.MessageType == "group", event.SelfID, toolSegs, currentHasImage || replyHasImage || replyContext.Prompt != "", hasReply)
+			mentionOnly = parity.IsMentionOnlyOneBotSegments(event.MessageType == "group", event.SelfID, toolSegs, currentHasImage || replyHasImage || currentHasMedia || replyHasMedia || replyContext.Prompt != "", hasReply)
 		} else {
-			mentionOnly = parity.IsMentionOnlyOneBot(event.MessageType == "group", event.SelfID, IsMentionedBot(event), userText, currentHasImage || replyHasImage || replyContext.Prompt != "", hasReply)
+			mentionOnly = parity.IsMentionOnlyOneBot(event.MessageType == "group", event.SelfID, IsMentionedBot(event), userText, currentHasImage || replyHasImage || currentHasMedia || replyHasMedia || replyContext.Prompt != "", hasReply)
 		}
 		replyToBotMentionOnly = parity.IsReplyToBotMentionOnlyOneBotSegments(event.MessageType == "group", event.SelfID, toolSegs, currentHasImage, replyContext.SenderID)
 		contextMap["mention_only"] = mentionOnly
@@ -668,10 +802,15 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				}
 			}
 		}
+		if session != nil && tempChat != nil && startEpoch == 0 {
+			// No turn was reserved, so the session may not have existed when the
+			// event was routed. Pin the epoch the run actually starts from.
+			startEpoch = session.Epoch()
+		}
 		if session != nil && session.Epoch() != startEpoch {
 			return
 		}
-		if event.MessageType == "group" {
+		if event.MessageType == "group" && !(tempChat != nil && tempChat.NoMemory) {
 			limit := engine.GroupRawLimit()
 			maxChars := engine.GroupRawMaxChars()
 			var msgID string
@@ -699,7 +838,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	if event.MessageType == "group" {
 		requestPrompt += "\n\n<outbound_message_guidance>\n" + tools.NativeMentionGuidance + "\n</outbound_message_guidance>"
 	}
-	if session != nil {
+	if session != nil && tempChat == nil {
 		if deliveryFailure := session.TakeDeliveryFailure(); deliveryFailure != nil {
 			deliveryTag := deliveryFailure.FormatDeliveryContext()
 			if deliveryTag != "" {
@@ -800,9 +939,32 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					directImageParts = append(directImageParts, content.ImageContentParts(routeCtx, quote.Segments)...)
 				}
 			}
+			// Raw quoted media bypasses the text vetting above, so it is only
+			// forwarded when the quote passed unchanged.
+			if directMediaKinds.any() && vettedReply == originalReply {
+				for _, quote := range quoteNodes {
+					if !content.ContainsMedia(quote.Segments) {
+						continue
+					}
+					parts, failed := conn.loadInboundMedia(routeCtx, event, quote.Segments, directMediaKinds, mediaBudget)
+					directImageParts = append(directImageParts, parts...)
+					if failed > 0 && mediaGuidance == "" {
+						// system_context was already rendered; refresh it in place.
+						mediaGuidance = parity.MediaUnavailableGuidance
+						contextMap["media_guidance"] = mediaGuidance
+						refreshed, _ := json.Marshal(contextMap)
+						requestPrompt = strings.Replace(requestPrompt, string(contextBytes), string(refreshed), 1)
+						contextBytes = refreshed
+					}
+				}
+			}
 		}
 	}
-	requestPrompt += conn.prepareInboundFiles(turn.Context(), event, session, fileQuotes)
+	receivedFiles := conn.inboundFileTurn(event, session, fileQuotes)
+	// Proactive turns cannot call the import tool, so attachments are not offered.
+	if !wakeSignals.Proactive {
+		requestPrompt += receivedFiles.prompt()
+	}
 
 	if wakeSignals.Proactive {
 		if engine != nil {
@@ -830,6 +992,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		deliveries   *llm.PublicReplyLog
 	)
 	commitAssistantHistory := func(string, bool) {}
+	// finalVisible is the rendering (outboundVisible) of the messages the final
+	// reply actually sent, empty when it has no comparable plain form.
+	var finalVisible []llm.RenderedReply
 
 	owner, ownerType := memory.OwnerForPrivate(strconv.FormatInt(event.UserID, 10))
 	if event.MessageType == "group" {
@@ -852,22 +1017,40 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 		}
 
-		messages, billingState, inputID := session.PrepareTurnMessages(turn, durablePrompt, requestPrompt, billingState)
+		var messages []llm.ChatMessage
+		var inputID uint64
+		if tempChat != nil {
+			tempBilling = billingState
+			// Read-only snapshot: neither this prompt nor its reply reaches the session.
+			messages = session.EphemeralMessages(!tempChat.NoMemory, requestPrompt)
+		} else {
+			messages, billingState, inputID = session.PrepareTurnMessages(turn, durablePrompt, requestPrompt, billingState)
+			if event.MessageType != "group" {
+				// Group messages carry their keys in the group buffer instead.
+				session.SetHistoryImageKeys(inputID, retainEventImages(event, engine))
+			}
+		}
 		if len(messages) > 0 {
 			messages[len(messages)-1].Content = promptContentWithImages(requestPrompt, directImageParts)
 		}
 
-		deliveries = llm.NewPublicReplyLog(session, startEpoch)
+		if tempChat != nil {
+			deliveries = llm.NewTransientReplyLog()
+		} else {
+			deliveries = llm.NewPublicReplyLog(session, startEpoch)
+		}
 		defer func() {
 			if wakeSignals.Proactive {
 				deliveries.CommitDelivered()
 			}
 			deliveries.Finish(turn.Interrupted())
 		}()
-		recordDelivery := func(messages []tools.Msg) {
+		// visible is the rendering of the message the platform acknowledged
+		// (nil when not comparable), decoration included.
+		recordDelivery := func(messages []tools.Msg, visible *llm.RenderedReply) {
 			deliveries.NoteConfirmed()
 			if deliveredReply := qqDeliveredText(messages); strings.TrimSpace(deliveredReply) != "" {
-				deliveries.Record(deliveredReply, func(live bool) {
+				deliveries.RecordDelivery(deliveredReply, visible, qqDeliveredImageKeys(messages), func(live bool) {
 					if event.MessageType == "group" {
 						botName := engine.Getenv("BOT_NAME")
 						if botName == "" {
@@ -877,7 +1060,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 						if engine.GroupCompactor != nil {
 							maxBufferSize = engine.GroupCompactor.MaxBufferSize()
 						}
-						seq, _ := session.StageGroupCompactSlot(llm.GroupCompactMessage{Role: "assistant", Sender: botName, Content: deliveredReply, Time: time.Now().Format("15:04:05")}, maxBufferSize)
+						seq, _ := session.StageGroupCompactSlot(llm.GroupCompactMessage{Role: "assistant", Sender: botName, Content: deliveredReply, Time: llm.FormatMessageTime(time.Now()), ImageKeys: qqDeliveredImageKeys(messages)}, maxBufferSize)
 						if live && !wakeSignals.Proactive && turn != nil && turn.StagedGuard() != nil {
 							turn.StagedGuard().AddSequence(seq)
 						} else {
@@ -921,7 +1104,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					type1:     id,
 					"message": oneBotSegments,
 				},
-				Echo: echo,
+				Echo:     echo,
+				TempChat: origin,
+				Model:    dialogueArchiveModel(routeSnapshot, routeScope),
 			}
 			if turn.Interrupted() || (session != nil && session.Epoch() != startEpoch) {
 				return errors.New("会话已重置，取消发送中间消息")
@@ -945,24 +1130,39 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				return fmt.Errorf("%s", reason)
 			}
 			conn.rememberActionMessageSession(ackResp, conn.historyKey(event))
-			recordDelivery(toolOutput.Messages)
+			conn.recordBotMessageRef(conn.historyKey(event), botAction, ackResp, true)
+			var visible *llm.RenderedReply
+			if rendered, ok := outboundVisible(oneBotSegments); ok {
+				visible = &rendered
+			}
+			recordDelivery(toolOutput.Messages, visible)
 			return nil
 		}
 
 		commitAssistantHistory = func(replyText string, alreadyStaged bool) {
-			if session == nil {
+			if session == nil || tempChat != nil {
 				return
 			}
 			session.WithEpochCommit(startEpoch, func() {
 				if strings.TrimSpace(replyText) == "" {
-					engine.TrimSession(session, routeScope)
+					trimSessionHistory(tempChat, engine, session, routeScope)
 					return
 				}
 
-				if !deliveries.CommitFinal(replyText, turn.Interrupted()) {
+				// alreadyStaged marks the archive of the tool deliveries themselves
+				// (the model's own final was empty), which always replaces them.
+				// Otherwise history keeps the raw final and only its rendered plain
+				// text decides whether it restates the replies already delivered.
+				var committed bool
+				if alreadyStaged {
+					committed = deliveries.CommitDeliveredFinal(replyText, turn.Interrupted())
+				} else {
+					committed = deliveries.CommitFinalVisible(replyText, finalVisible, turn.Interrupted())
+				}
+				if !committed {
 					return
 				}
-				engine.TrimSession(session, routeScope)
+				trimSessionHistory(tempChat, engine, session, routeScope)
 
 				if event.MessageType == "group" {
 					var msgID string
@@ -989,7 +1189,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 								Role:    "assistant",
 								Sender:  botName,
 								Content: strings.TrimSpace(botReply),
-								Time:    time.Now().Format("15:04:05"),
+								Time:    llm.FormatMessageTime(time.Now()),
 							},
 							maxBufferSize,
 						)
@@ -1021,6 +1221,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 								Route:            core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
 								Message:          core.ChatMessage{Role: core.RoleUser, Content: memoryText},
 								ImageDescription: memoryImageDescription,
+								MediaDescription: memoryMediaDescription,
 								MessageID:        msgID,
 							},
 							{
@@ -1064,7 +1265,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		stopThinking := conn.startThinkingStatus(event, engine, turn)
 		defer stopThinking()
 		var refreshPrompt func(context.Context) (llm.PromptRefresh, error)
-		if event.MessageType == "group" && session != nil {
+		if event.MessageType == "group" && session != nil && tempChat == nil {
 			refreshPrompt = func(ctx context.Context) (llm.PromptRefresh, error) {
 				snapshot := session.SnapshotGroupContext(engine.GroupRawLimit(), engine.GroupRawMaxChars(), strconv.FormatInt(int64(event.MessageID), 10))
 				groupContext, notice, err := engine.GroupContextPrompt(ctx, llm.RunContext{SessionID: conn.historyKey(event), ActorPlatform: securityPlatform, ActorUserID: strconv.FormatInt(event.UserID, 10), Mock: conn.mock}, snapshot)
@@ -1074,20 +1275,21 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 		runResult = engine.RunMessagesWithContext(messages, llm.RunContext{
 			Turn:        turn,
+			TempChat:    tempChat,
 			Context:     runCtx,
 			Epoch:       startEpoch,
 			SessionID:   conn.historyKey(event),
 			Owner:       owner,
 			OwnerType:   ownerType,
 			ActorUserID: strconv.FormatInt(event.UserID, 10),
-			MemorySource: memory.GroupMessage{Content: memoryText, ImageDescription: memoryImageDescription,
+			MemorySource: memory.GroupMessage{Content: memoryText, ImageDescription: memoryImageDescription, MediaDescription: memoryMediaDescription,
 				MessageID: memoryMessageID, SenderID: strconv.FormatInt(event.UserID, 10)},
 			ActorPlatform:      securityPlatform,
 			AdapterID:          "onebot",
 			InstanceID:         engine.InstanceID,
 			SendHook:           sendHook,
 			RefreshPrompt:      refreshPrompt,
-			PlatformActionHook: conn.qqActionHook(event, turn, recordDelivery, engine),
+			PlatformActionHook: conn.qqActionHookSent(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),
 			FinalReplyText:     plainFinalReplyText,
 			CanReplyToMessage: func(messageID string) bool {
 				mid, ok := numericMessageID(messageID)
@@ -1100,6 +1302,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			LoadObservedImage: func(ctx context.Context, messageID string, imageIndex int) ([]byte, error) {
 				return conn.loadObservedImage(ctx, event, replyContext, segments, messageID, imageIndex)
 			},
+			ImportReceivedFile:    receivedFiles.importFile,
 			Billing:               billingState,
 			RouteScope:            routeScope,
 			RouteSnapshot:         routeSnapshot,
@@ -1128,7 +1331,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 
 		if runResult.Banned {
-			if session != nil {
+			if session != nil && tempChat == nil {
 				session.DropMessage(inputID)
 				if event.MessageType == "group" {
 					var msgID string
@@ -1172,13 +1375,13 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 
 		if wakeSignals.Proactive && (runResult.Error != nil || runResult.OutputBlocked) {
-			engine.TrimSession(session, routeScope)
+			trimSessionHistory(tempChat, engine, session, routeScope)
 			engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("OneBot: 主动回复执行异常或输出被拦截，静默丢弃: session=%s, err=%v, blocked=%v", conn.historyKey(event), runResult.Error, runResult.OutputBlocked))
 			return
 		}
 
 		if !conn.allowLLMErrorReply(runResult) {
-			engine.TrimSession(session, routeScope)
+			trimSessionHistory(tempChat, engine, session, routeScope)
 			if receiptText == "" {
 				return
 			}
@@ -1197,8 +1400,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if deliveries.Text() != "" {
 				deliveries.CommitDelivered()
 			}
-			engine.TrimSession(session, routeScope)
-			if event.MessageType == "group" && !runResult.Banned {
+			trimSessionHistory(tempChat, engine, session, routeScope)
+			if event.MessageType == "group" && !runResult.Banned && tempChat == nil {
 				var msgID string
 				if event.MessageID != 0 {
 					msgID = strconv.FormatInt(int64(event.MessageID), 10)
@@ -1218,7 +1421,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if spoken := deliveries.SpokeText(); spoken != "" {
 				silentRecord = spoken
 			}
-			if runResult.StaySilentCalled && !conn.mock && strings.TrimSpace(userText) != "" && !runResult.MemoryWritten {
+			if runResult.StaySilentCalled && !conn.mock && tempChat == nil && strings.TrimSpace(userText) != "" && !runResult.MemoryWritten {
 				if event.MessageType == "group" {
 					groupIDStr := strconv.FormatInt(event.GroupID, 10)
 					userIDStr := strconv.FormatInt(event.UserID, 10)
@@ -1238,6 +1441,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 							Route:            core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
 							Message:          core.ChatMessage{Role: core.RoleUser, Content: memoryText},
 							ImageDescription: memoryImageDescription,
+							MediaDescription: memoryMediaDescription,
 							MessageID:        msgID,
 						},
 						{
@@ -1293,8 +1497,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if deliveredText := deliveries.Text(); deliveredText != "" {
 				commitAssistantHistory(deliveredText, true)
 			} else {
-				engine.TrimSession(session, routeScope)
-				if event.MessageType == "group" && !runResult.Banned {
+				trimSessionHistory(tempChat, engine, session, routeScope)
+				if event.MessageType == "group" && !runResult.Banned && tempChat == nil {
 					var msgID string
 					if event.MessageID != 0 {
 						msgID = strconv.FormatInt(int64(event.MessageID), 10)
@@ -1324,11 +1528,13 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	// (Note: Terminal model output security inspection is centrally owned by llm.Engine at StageModelOutput).
 	var finalMessage any
 
+	localNotice := false
 	finalMessages, parseErr := parseFinalMessages(replyText)
 	if parseErr == nil {
 		for _, message := range finalMessages {
 			if (message.IsSticker || message.Type == "mface") && sticker.ActivityLevel(engine.Getenv(sticker.ActivityEnvKey)) == 0 {
 				replyText = "表情包发送功能已被禁用，请管理员在 FrostAgent 后端启用此功能。"
+				localNotice = true
 				finalMessages = nil
 				break
 			}
@@ -1337,22 +1543,59 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 		}
 	}
+	// Only text the model produced carries its model: failed runs, blocked
+	// output and a bare billing receipt are locally generated.
+	finalReplyModel := ""
+	if !localNotice && runResult.Error == nil && !runResult.LLMFailed && !runResult.OutputBlocked &&
+		(strings.TrimSpace(replyText) != "" || len(finalMessages) > 0) {
+		finalReplyModel = finalReplyArchiveModel(routeSnapshot, routeScope)
+	}
 	if !conn.mock && !wakeSignals.Proactive && nativeQQFinal(finalMessages) {
+		// The backend-appended receipt is the last message; identify it by that
+		// position, never by text, since the model may have written the same words.
+		receiptIndex := -1
 		if receiptText != "" {
 			finalMessages = append(finalMessages, tools.Msg{Type: "plain", Text: receiptText})
+			receiptIndex = len(finalMessages) - 1
 		}
 		request, _ := json.Marshal(tools.QQRequest{Action: "send", Arguments: tools.QQArguments{Messages: finalMessages}})
 		turn.AwaitDelivery(func() {
 			var acknowledged []tools.Msg
-			result, err := conn.qqActionHook(event, turn, func(messages []tools.Msg) {
+			var nativeVisible []llm.RenderedReply
+			nativeVisibleKnown := true
+			confirmedMessages := 0
+			result, err := conn.qqActionHookSent(origin, finalReplyModel, event, turn, func(messages []tools.Msg, visible *llm.RenderedReply) {
 				stickerSent := false
+				receiptOnly, withReceipt := true, false
 				for _, m := range messages {
 					stickerSent = stickerSent || m.IsSticker || m.Type == "mface"
-					if receiptText != "" && m.Type == "plain" && m.Text == receiptText {
+					position := confirmedMessages
+					confirmedMessages++
+					if position == receiptIndex {
 						billingReported.Store(true)
+						withReceipt = true
 						continue
 					}
+					receiptOnly = false
 					acknowledged = append(acknowledged, m)
+				}
+				// A billing receipt is not model output: a message made only of it
+				// is ignored, and one that carries it after the reply is compared
+				// without it.
+				switch {
+				case receiptOnly && withReceipt:
+				case visible == nil:
+					nativeVisibleKnown = false
+				case withReceipt:
+					if !strings.HasSuffix(visible.Text, receiptText) {
+						nativeVisibleKnown = false
+						break
+					}
+					trimmed := *visible
+					trimmed.Text = strings.TrimSuffix(trimmed.Text, receiptText)
+					nativeVisible = append(nativeVisible, trimmed)
+				default:
+					nativeVisible = append(nativeVisible, *visible)
 				}
 				engine.RecordBotMessage(stickerSent)
 				deliveries.RecordFinalProgress(qqDeliveredText(acknowledged), turn)
@@ -1362,6 +1605,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			_ = json.Unmarshal([]byte(result.Content), &status)
 			if err == nil && status.OK {
+				if nativeVisibleKnown {
+					finalVisible = nativeVisible
+				}
 				commitAssistantHistory(replyText, false)
 				return
 			}
@@ -1370,16 +1616,16 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				sendDirectReply(action, type1, id, echo, event, conn, errorReply, turn)
 				return
 			}
-			if len(acknowledged) > 0 {
-				recordPartialReply(session, engine, startEpoch, event.MessageType == "group", qqDeliveredText(acknowledged))
+			if len(acknowledged) > 0 && tempChat == nil {
+				recordPartialReply(session, engine, startEpoch, event.MessageType == "group", qqDeliveredText(acknowledged), qqDeliveredImageKeys(acknowledged)...)
 			}
-			if session != nil {
+			if session != nil && tempChat == nil {
 				reason := result.Content
 				if err != nil {
 					reason = err.Error()
 				}
 				session.SetDeliveryFailure(llm.DeliveryFailure{Platform: "onebot", Action: "qq.send", Wording: reason})
-				engine.TrimSession(session)
+				trimSessionHistory(tempChat, engine, session)
 			}
 		})
 		return
@@ -1391,7 +1637,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		if err := validateQuoteMessages(conn, finalMessages, conn.historyKey(event)); err != nil {
 			errorReply := engine.Log().ReportError(logs.WEBSOCKET, "引用消息校验失败", err, conn.historyKey(event))
 			if wakeSignals.Proactive {
-				engine.TrimSession(session, routeScope)
+				trimSessionHistory(tempChat, engine, session, routeScope)
 				return
 			}
 			sendDirectReply(action, type1, id, echo, event, conn, errorReply, turn)
@@ -1401,21 +1647,26 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		if buildErr != nil {
 			errorReply := engine.Log().ReportError(logs.WEBSOCKET, "组装消息失败", buildErr, conn.historyKey(event))
 			if wakeSignals.Proactive {
-				engine.TrimSession(session, routeScope)
+				trimSessionHistory(tempChat, engine, session, routeScope)
 				return
 			}
 			sendDirectReply(action, type1, id, echo, event, conn, errorReply, turn)
 			return
 		}
 		if len(oneBotSegments) > 0 {
+			// Decorate once, from a single read of the hot config, then append the
+			// receipt: the reply/@ prefix never depends on it.
+			if event.MessageType == "group" {
+				oneBotSegments = wrapGroupReply(oneBotSegments, event, engine.Scope)
+			}
+			if rendered, ok := outboundVisible(oneBotSegments); ok {
+				finalVisible = []llm.RenderedReply{rendered}
+			}
 			if receiptText != "" {
 				oneBotSegments = append(oneBotSegments, tools.OneBotSegment{
 					Type: "text",
 					Data: map[string]any{"text": "\n\n" + receiptText},
 				})
-			}
-			if event.MessageType == "group" {
-				oneBotSegments = wrapGroupReply(oneBotSegments, event, engine.Scope)
 			}
 			finalMessage = oneBotSegments
 		} else {
@@ -1434,7 +1685,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			type1:     id,
 			"message": finalMessage, // Use the processed finalMessage
 		},
-		Echo: echo,
+		Echo:     echo,
+		TempChat: origin,
+		Model:    finalReplyModel,
 	}
 
 	if turn.Interrupted() || (session != nil && session.Epoch() != startEpoch) {
@@ -1457,13 +1710,15 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 						body = wrapGroupReply(base, event, engine.Scope)
 					}
 				}
-				actions = append(actions, model.OneBotAction{Action: action, Params: map[string]any{type1: id, "message": body}, Echo: echo})
+				actions = append(actions, model.OneBotAction{Action: action, Params: map[string]any{type1: id, "message": body}, Echo: echo, TempChat: origin, Model: finalReplyModel})
 			}
 		}
 		var delivered []string
+		var deliveredVisible []llm.RenderedReply
+		visibleKnown := true
 		completed := false
 		defer func() {
-			if !completed && len(delivered) > 0 {
+			if !completed && len(delivered) > 0 && tempChat == nil {
 				recordPartialReply(session, engine, startEpoch, event.MessageType == "group", strings.Join(delivered, "\n\n"))
 			}
 		}()
@@ -1481,8 +1736,18 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				break
 			}
 			conn.rememberActionMessageSession(ackResp, conn.historyKey(event))
+			conn.recordBotMessageRef(conn.historyKey(event), partAction, ackResp, false)
 			if index < len(replyParts) {
 				delivered = append(delivered, replyParts[index])
+				if visible, ok := outboundVisible(outboundMessageBody(partAction.Params)); ok {
+					// The receipt rides on the last part but is not model output.
+					if receiptText != "" && index == len(replyParts)-1 {
+						visible.Text = strings.TrimSuffix(visible.Text, "\n\n"+receiptText)
+					}
+					deliveredVisible = append(deliveredVisible, visible)
+				} else {
+					visibleKnown = false
+				}
 				deliveries.RecordFinalProgress(strings.Join(delivered, "\n\n"), turn)
 			}
 			if !conn.mock && (strings.TrimSpace(replyText) != "" || receiptText != "") {
@@ -1494,12 +1759,15 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 		if err == nil {
 			completed = true
+			if len(finalMessages) == 0 && visibleKnown {
+				finalVisible = deliveredVisible
+			}
 			// 只有平台确认发送成功 (status == "ok", retcode == 0) 后才提交 assistant 历史与记忆
 			commitAssistantHistory(replyText, false)
 		} else {
 			// Do not record the failed suffix. The deferred callback preserves
 			// any acknowledged prefix without automatic memory extraction.
-			if event.MessageType == "group" && session != nil && len(delivered) == 0 {
+			if event.MessageType == "group" && session != nil && tempChat == nil && len(delivered) == 0 {
 				var msgID string
 				if event.MessageID != 0 {
 					msgID = strconv.FormatInt(int64(event.MessageID), 10)
@@ -1520,7 +1788,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if reason == "" {
 				reason = err.Error()
 			}
-			if session != nil {
+			if session != nil && tempChat == nil {
 				session.SetDeliveryFailure(llm.DeliveryFailure{
 					Platform: "onebot",
 					Action:   action,
@@ -1529,7 +1797,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					Wording:  reason,
 				})
 				if engine != nil {
-					engine.TrimSession(session, routeScope)
+					trimSessionHistory(tempChat, engine, session, routeScope)
 				}
 			}
 			engine.Log().Error(logs.WEBSOCKET, fmt.Sprintf("OneBot 消息未送达: action=%s retcode=%d reason=%s err=%v", action, ackResp.RetCode, reason, err))
@@ -1548,6 +1816,27 @@ func dialogueModelSupportsVision(engine *llm.Engine, snapshot *modelrouter.Snaps
 	return err == nil && target.HasCapability("vision")
 }
 
+// dialogueModelMediaKinds reports which media kinds the dialogue model accepts
+// natively according to its capability tags.
+func dialogueModelMediaKinds(engine *llm.Engine, snapshot *modelrouter.Snapshot, scope modelrouter.Scope) inboundMediaKinds {
+	if engine == nil || engine.ModelRouter == nil {
+		return inboundMediaKinds{}
+	}
+	if snapshot == nil {
+		snapshot = engine.ModelRouter.Snapshot()
+	}
+	target, err := snapshot.Resolve(modelrouter.WorkloadDialogue, scope)
+	if err != nil {
+		return inboundMediaKinds{}
+	}
+	// Capability tags are metadata; formats that cannot serialize audio/video
+	// must not be offered media they would reject.
+	if !api.Format(target.APIFormat).SupportsInlineMedia() {
+		return inboundMediaKinds{}
+	}
+	return inboundMediaKinds{audio: target.HasCapability("audio"), video: target.HasCapability("video")}
+}
+
 func promptContentWithImages(prompt string, images []core.ContentPart) any {
 	if len(images) == 0 {
 		return prompt
@@ -1559,6 +1848,12 @@ func promptContentWithImages(prompt string, images []core.ContentPart) any {
 }
 
 func sendDirectReply(action, type1, id, echo string, event model.OneBotEvent, conn *wsConnection, text string, turns ...*llm.SessionTurn) {
+	sendDirectReplyFor(nil, action, type1, id, echo, event, conn, text, turns...)
+}
+
+// sendDirectReplyFor sends a plain reply; origin marks it as belonging to a
+// temporary conversation, which keeps it out of the chat archive.
+func sendDirectReplyFor(origin *model.TempChatOrigin, action, type1, id, echo string, event model.OneBotEvent, conn *wsConnection, text string, turns ...*llm.SessionTurn) {
 	var turn *llm.SessionTurn
 	if len(turns) > 0 {
 		turn = turns[0]
@@ -1586,9 +1881,25 @@ func sendDirectReply(action, type1, id, echo string, event model.OneBotEvent, co
 			type1:     id,
 			"message": finalMessage,
 		},
-		Echo: echo,
+		Echo:     echo,
+		TempChat: origin,
 	}
 
+	if origin != nil {
+		// Temporary replies must stay findable by /msgid and by quote guidance, so
+		// the ACK carrying the message ID is awaited. Callers may be the read loop
+		// that delivers ACKs, so the wait cannot block them. These replies still
+		// skip the chat archive.
+		go func() {
+			response, err := conn.sendActionAndWaitTurn(botAction, actionACKTimeout(conn.Scope), turn)
+			if err != nil {
+				conn.Log().Error(logs.WEBSOCKET, fmt.Sprintf("发送直接回复失败: %v", err))
+				return
+			}
+			conn.recordBotMessageRef(conn.historyKey(event), botAction, response, false)
+		}()
+		return
+	}
 	actionBytes, _ := json.Marshal(botAction)
 	if err := conn.writeTurnMessage(websocket.TextMessage, actionBytes, turn); err != nil {
 		conn.Log().Error(logs.WEBSOCKET, fmt.Sprintf("发送直接回复失败: %v", err))
@@ -1617,7 +1928,8 @@ func captureGroupCompactText(event model.OneBotEvent, text string, engine *llm.E
 			SenderID:  strconv.FormatInt(event.UserID, 10),
 			Content:   strings.TrimSpace(text),
 			MessageID: msgID,
-			Time:      time.Now().Format("15:04:05"),
+			Time:      llm.FormatMessageTime(time.Now()),
+			ImageKeys: retainEventImages(event, engine),
 		},
 		maxBufferSize,
 	)
@@ -1663,7 +1975,8 @@ func stageGroupCompactText(event model.OneBotEvent, text string, engine *llm.Eng
 			SenderID:  strconv.FormatInt(event.UserID, 10),
 			Content:   strings.TrimSpace(text),
 			MessageID: msgID,
-			Time:      time.Now().Format("15:04:05"),
+			Time:      llm.FormatMessageTime(time.Now()),
+			ImageKeys: retainEventImages(event, engine),
 		},
 		maxBufferSize,
 		strconv.FormatInt(event.UserID, 10),
@@ -1845,4 +2158,13 @@ func validateQuoteMessages(conn *wsConnection, msgs []tools.Msg, sessionID strin
 		}
 	}
 	return nil
+}
+
+// trimSessionHistory trims shared history after a turn. A temporary conversation
+// never ran against it, so it must not trigger trimming or private compaction.
+func trimSessionHistory(tempChat *llm.TempChat, engine *llm.Engine, session *llm.SessionContext, routes ...modelrouter.Scope) {
+	if tempChat != nil {
+		return
+	}
+	engine.TrimSession(session, routes...)
 }

@@ -56,6 +56,7 @@ func TestInstanceZIPAfterSkillsV12Migration(t *testing.T) {
 		`ALTER TABLE dialogues ADD COLUMN scene TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE dialogues ADD COLUMN relation TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE memory_entries ADD COLUMN visibility TEXT NOT NULL DEFAULT ''`,
+		`DROP TABLE session_images`,
 		`DROP TABLE session_states`,
 		`DROP TABLE chat_history`,
 		`DROP TABLE tool_history`,

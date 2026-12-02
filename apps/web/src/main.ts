@@ -4,6 +4,7 @@ import { renderInstanceLabel } from './components/instance-label';
 import { mountInstanceRequired } from './components/instance-required';
 import logoURL from '../../../assets/logo.png';
 import { mountAuthenticatedResources } from './components/authenticated-resources';
+import { mountManagementAuthNotice } from './components/management-auth-notice';
 import './styles/app.css';
 import './styles/variables.css';
 import './styles/base.css';
@@ -18,31 +19,19 @@ import { lazyMount } from './lazy-page';
 import { mountOverviewPage } from './pages/overview';
 import { mountConnectionsPage } from './pages/connections';
 import { mountDialoguePage } from './pages/dialogue';
-import { mountPromptPage } from './pages/prompt';
 import { mountStickersPage } from './pages/stickers';
 import { mountChatPage } from './pages/chat';
 import { mountLogsPage } from './pages/logs';
 import { mountSettingsPage } from './pages/settings';
-import { mountStorageSettingsPage } from './pages/storage-settings';
-import { mountBackupRestorePage } from './pages/backup-restore';
-import { mountAccessCredentialsPage } from './pages/access-credentials';
-import { mountCommandSettingsPage } from './pages/command-settings';
-import { mountSecurityPage } from './pages/security';
+import { resolveSettingsRedirect } from './pages/settings-tabs';
 
-const mountBackendSettingsPage = lazyMount(() =>
-  import('./pages/backend-settings').then(
-    ({ mountBackendSettingsPage }) => mountBackendSettingsPage,
-  ),
-);
 const mountModelRouterPage = lazyMount(() =>
   import('./pages/model-router').then(
     ({ mountModelRouterPage }) => mountModelRouterPage,
   ),
 );
-const mountFrontendSettingsPage = lazyMount(() =>
-  import('./pages/frontend-settings').then(
-    ({ mountFrontendSettingsPage }) => mountFrontendSettingsPage,
-  ),
+const mountPromptPage = lazyMount(() =>
+  import('./pages/prompt').then(({ mountPromptPage }) => mountPromptPage),
 );
 const mountMemoryPage = lazyMount(() =>
   import('./pages/memory').then(({ mountMemoryPage }) => mountMemoryPage),
@@ -50,12 +39,12 @@ const mountMemoryPage = lazyMount(() =>
 const mountMCPPage = lazyMount(() =>
   import('./pages/mcp').then(({ mountMCPPage }) => mountMCPPage),
 );
-const mountActionsCatPage = lazyMount(() =>
-  import('./pages/actionscat').then(({ mountActionsCatPage }) => mountActionsCatPage),
-);
 
 const mountSkillsPage = lazyMount(() =>
   import('./pages/skills').then(({ mountSkillsPage }) => mountSkillsPage),
+);
+const mountSecurityPage = lazyMount(() =>
+  import('./pages/security').then(({ mountSecurityPage }) => mountSecurityPage),
 );
 
 // Initialize Theme
@@ -67,11 +56,10 @@ const navItems = [
   { path: '/model-router', label: '模型路由器', iconName: 'sliders' },
   { path: '/memory', label: '记忆管理', iconName: 'psychology' },
   { path: '/dialogue', label: '人格设定', iconName: 'chat' },
-  { path: '/prompt', label: '会话与 Prompt', iconName: 'sparkles' },
+  { path: '/prompt', label: '会话', iconName: 'message_square' },
   { path: '/stickers', label: '表情包摘取', iconName: 'sticker' },
   { path: '/mcp', label: 'MCP服务器', iconName: 'server' },
   { path: '/skills', label: 'Skills', iconName: 'sparkles' },
-  { path: '/actionscat', label: 'ActionsCat', iconName: 'play' },
   { path: '/chat', label: '直接对话', iconName: 'bot' },
   { path: '/logs', label: '日志查询', iconName: 'receipt_long' },
   { path: '/security', label: '安全控制', iconName: 'lock' },
@@ -190,12 +178,14 @@ function initAppShell(): void {
 
       <!-- Main Content Container -->
       <main class="main-content" id="main-content">
+        <div id="management-auth-notice"></div>
         <div id="page-content"></div>
       </main>
     </div>
   `;
 
   const pageContainer = document.getElementById('page-content');
+  mountManagementAuthNotice(document.getElementById('management-auth-notice')!);
   const drawer = document.getElementById('mobile-drawer');
   const backdrop = document.getElementById('drawer-backdrop');
   const menuBtn = document.getElementById('mobile-menu-btn');
@@ -285,37 +275,16 @@ function initAppShell(): void {
   // Register Routes
   router.register('/overview', '概览', mountOverviewPage);
   router.register('/connections', '连接', mountConnectionsPage);
-  router.register('/sessions', '会话与 Prompt', mountPromptPage);
+  router.register('/sessions', '会话', mountPromptPage);
   router.register('/memory', '记忆管理', mountMemoryPage);
   router.register('/dialogue', '人格设定', mountDialoguePage);
-  router.register('/prompt', '会话与 Prompt', mountPromptPage);
+  router.register('/prompt', '会话', mountPromptPage);
   router.register('/stickers', '表情包摘取', mountStickersPage);
   router.register('/chat', '直接对话', mountChatPage);
   router.register('/skills', 'Skills', mountSkillsPage);
   router.register('/logs', '日志查询', mountLogsPage);
   router.register('/settings', '系统设置', mountSettingsPage);
-  router.register('/settings/storage', '数据库设置', mountStorageSettingsPage);
-  router.register('/settings/credentials', '访问凭据', mountAccessCredentialsPage);
-  router.register(
-    '/settings/backend',
-    'Bot 服务端设置',
-    mountBackendSettingsPage,
-  );
-  router.register(
-    '/settings/behavior',
-    'Bot 行为设置',
-    mountBackendSettingsPage,
-  );
-  router.register(
-    '/settings/frontend',
-    '网页端外观设置',
-    mountFrontendSettingsPage,
-  );
-  router.register(
-    '/settings/commands',
-    '指令设置',
-    mountCommandSettingsPage,
-  );
+  router.registerRedirect(resolveSettingsRedirect);
   router.register('/model-router', '模型路由器', mountModelRouterPage);
   // Security is a control-plane page and must remain available without an instance.
   router.register('/security', '安全控制', mountSecurityPage);
@@ -325,21 +294,11 @@ function initAppShell(): void {
     '/connections',
     '/dialogue',
     '/mcp',
-    '/actionscat',
-    '/settings/backend',
-    '/settings/behavior',
-    '/settings/backup',
-    '/settings/commands',
   ];
   const mounts = [
     mountConnectionsPage,
     mountDialoguePage,
     mountMCPPage,
-    mountActionsCatPage,
-    mountBackendSettingsPage,
-    mountBackendSettingsPage,
-    mountBackupRestorePage,
-    mountCommandSettingsPage,
   ];
   guardedPaths.forEach((path, index) =>
     register(
@@ -362,6 +321,7 @@ function initAppShell(): void {
 // Start application
 document.addEventListener('DOMContentLoaded', () => {
   mountAuthenticatedResources();
+  void import('./components/image-hover-preview').then(({ mountImageHoverPreview }) => mountImageHoverPreview());
   initAppShell();
   void instanceState.restoreSelection().catch((error) => {
     console.warn('Failed to restore the selected instance:', error);

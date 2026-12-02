@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/envinject"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
@@ -283,5 +285,27 @@ func TestQQCrossSessionSQLWhitelistIgnoresInjectedEnvironment(t *testing.T) {
 	defer otherScope.Cancel()
 	if qqextend.ConfiguredTargets(otherScope) != "" {
 		t.Fatal("target whitelist leaked into another instance")
+	}
+}
+
+func TestQQActionHookArchivesSentActionModel(t *testing.T) {
+	c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse { return qqOK(301) })
+	engine := newTestEngine(nil)
+	engine.Scope = newTestScopeWithEnv(t, map[string]string{chathistory.GroupWhitelistKey: strconv.FormatInt(testGroupID, 10)})
+	db := enableHistoryTest(t, engine)
+	c.engine = engine
+	event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, GroupID: testGroupID, MessageType: "group", MessageID: 101}
+	raw, _ := json.Marshal(tools.QQRequest{Action: "send", Arguments: tools.QQArguments{Messages: []tools.Msg{{Type: "plain", Text: "native fixture"}}}})
+	if _, err := c.qqActionHookForModel(nil, "pinned-model", event, nil, nil, engine)(context.Background(), string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := engine.ChatHistory.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := db.SQL.QueryRow(`SELECT model FROM chat_history WHERE role = 'assistant'`).Scan(&got); err != nil || got != "pinned-model" {
+		t.Fatalf("archived model = %q err=%v", got, err)
 	}
 }

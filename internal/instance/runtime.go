@@ -27,6 +27,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/service/botstatus"
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
 	logsvc "github.com/GuaiZai233/FrostAgent/internal/service/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
 	mcpsvc "github.com/GuaiZai233/FrostAgent/internal/service/mcp"
 	memsvc "github.com/GuaiZai233/FrostAgent/internal/service/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/service/messages"
@@ -81,6 +82,9 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		}
 	}
 	scope := runtimescope.New(config, global, logger)
+	if db != nil {
+		logger.SetSessionImageBackend(sqlSessionImages{db: db, instanceID: instanceID, quota: SessionImageQuotaBytes})
+	}
 	scope.SetInstanceID(instanceID)
 	if !enabled {
 		scope.Cancel()
@@ -107,6 +111,7 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	routerManager.SetUsageStore(tokenUsage)
 	foregroundProvider := routerManager.Provider(modelrouter.WorkloadDialogue, false, 120*time.Second)
 	visionProvider := routerManager.Provider(modelrouter.WorkloadVision, false, 120*time.Second)
+	mediaProvider := routerManager.Provider(modelrouter.WorkloadMedia, false, 180*time.Second)
 	subagentProvider := routerManager.Provider(modelrouter.WorkloadSubagent, false, 120*time.Second)
 	memoryProvider := routerManager.Provider(modelrouter.WorkloadMemoryExtract, false, 120*time.Second)
 	memoryConfig := memory.DefaultConfig()
@@ -222,14 +227,20 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	if sandboxManager != nil {
 		dynamicSandbox = sandbox.NewDynamicBackend(func() sandbox.Config {
 			cfg := sandboxManager.Get()
+			cfg.PolicyOwner = cfg.Owner()
 			cfg.SessionNamespace = strings.TrimRight(cfg.SessionNamespace, "/") + "/" + instanceID
 			return cfg
 		}, func(cfg sandbox.Config) sandbox.Backend {
-			return codeinterpreter.New(cfg, codeinterpreter.WithLogger(logger))
+			return codeinterpreter.New(cfg, codeinterpreter.WithLogger(logger),
+				codeinterpreter.WithNetworkPolicy(func() bool { return sandboxManager.Get().AllowNetwork }))
 		})
 		commandTool := tools.ExecuteCommandTool(dynamicSandbox)
 		registry[commandTool.Name()] = commandTool
 	}
+	// Always registered: the adapter reports a disabled or unhealthy sandbox
+	// for each import instead of the model seeing an unknown tool.
+	importFileTool := tools.ImportReceivedFileTool()
+	registry[importFileTool.Name()] = importFileTool
 
 	// Initialize ActionsCat client & tools
 	actionsCatClient := actionscat.New(scope.Getenv)
@@ -287,7 +298,9 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		ToolRegistry:   executorMap,
 		Provider:       foregroundProvider,
 		VisionProvider: visionProvider,
+		MediaProvider:  mediaProvider,
 		TokenUsage:     tokenUsage,
+		StorageUsage:   storageusage.New(db, instanceID, filepath.Join(dir, "sticker"), filepath.Join(dir, "logs"), filepath.Join(dir, "session-checkpoints")),
 		ModelRouter:    routerManager,
 		ModelName:      "model-router",
 		SessionManager: sessionManager,
@@ -364,6 +377,11 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		}
 		_, err := db.EnsureEmbeddingStorage(ctx)
 		return err
+	}, func(ctx context.Context) error {
+		if _, err := routerManager.Snapshot().Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{}); err != nil {
+			return fmt.Errorf("embedding route is unavailable: %w", err)
+		}
+		return db.CheckEmbeddingPrerequisites(ctx)
 	})
 	mux.HandleFunc("/api/persistence", func(w http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodGet {
@@ -435,6 +453,12 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		BotName: func() string { return engine.Getenv("BOT_NAME") },
 		Aliases: func() []string { return strings.Split(engine.Getenv("BOT_ALIASES"), ",") },
 		Version: func() string { return engine.Version },
+		// /tempchat -np ignores the persona, so it must not learn the bot's name
+		// from this tool either.
+		HideIdentity: func(ctx context.Context) bool {
+			runContext, ok := llm.RunContextFromContext(ctx)
+			return ok && runContext.TempChat != nil && runContext.TempChat.NoPersonality
+		},
 		StartedAt: func() time.Time {
 			return engine.StartedAt
 		},
@@ -513,6 +537,9 @@ func (r *Runtime) StartEmbeddings() {
 
 func (r *Runtime) Stop() {
 	r.Scope.Cancel()
+	if r.Engine != nil {
+		r.Engine.StorageUsage.Close()
+	}
 	r.Onebot.CloseConnections()
 	r.Engine.GroupCompactor.StopTimers()
 	r.Scope.Wait()

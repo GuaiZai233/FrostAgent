@@ -2,6 +2,7 @@ package onebot
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,14 +72,48 @@ func (c *wsConnection) observeStickers(event model.OneBotEvent) {
 		return
 	}
 	messageID := strconv.FormatInt(int64(event.MessageID), 10)
-	observeStickerSources(
+	observeStickerSegments(
 		c.stealer,
 		c.generation,
 		historyKey(event),
 		messageID,
-		stickerSourcesFromSegments(ParseMessageSegments(event.Message)),
+		ParseMessageSegments(event.Message),
 		event.MessageType == "group",
 	)
+}
+
+func (c *wsConnection) resolveLocalImageSegments(segments []content.MessageSegment) []content.MessageSegment {
+	if c == nil || c.stealer == nil {
+		return segments
+	}
+	resolved := segments
+	copied := false
+	for index, segment := range segments {
+		if segment.Type != "image" && segment.Type != "mface" {
+			continue
+		}
+		if content.SegmentImageSource(segment) != "" {
+			continue
+		}
+		fileName, ok := segment.Data["file"].(string)
+		if !ok {
+			continue
+		}
+		data, found := c.stealer.ResolveLocalImage(fileName)
+		if !found {
+			continue
+		}
+		if !copied {
+			resolved = append([]content.MessageSegment(nil), segments...)
+			copied = true
+		}
+		resolved[index].Data = make(map[string]any)
+		for key, value := range segment.Data {
+			resolved[index].Data[key] = value
+		}
+		resolved[index].Data["base64"] = base64.StdEncoding.EncodeToString(data)
+	}
+	return resolved
 }
 
 func (a *Adapter) observeStickers(event model.OneBotEvent) {
@@ -98,12 +133,12 @@ func (a *Adapter) observeStickers(event model.OneBotEvent) {
 		scope = firstConn.generation
 	}
 	messageID := strconv.FormatInt(int64(event.MessageID), 10)
-	observeStickerSources(
+	observeStickerSegments(
 		a.stealer,
 		scope,
 		historyKey(event),
 		messageID,
-		stickerSourcesFromSegments(ParseMessageSegments(event.Message)),
+		ParseMessageSegments(event.Message),
 		event.MessageType == "group",
 	)
 }
@@ -393,7 +428,14 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		}
 		wsConn.rememberInboundFileNotice(event)
 		previousError := wsConn.takePreviousError(event)
-		wsConn.recordIncomingHistory(event)
+		// A temporary conversation never enters the chat archive.
+		var tempChat *tempChatRequest
+		if !wsConn.mock {
+			tempChat, _ = parseTempChatCommand(event)
+		}
+		if tempChat == nil {
+			event.HistoryID = wsConn.recordIncomingHistory(event)
+		}
 
 		if event.PostType == "notice" && !wsConn.mock && a.engine != nil && a.engine.GroupManager != nil {
 			groupIDStr := strconv.FormatInt(event.GroupID, 10)
@@ -438,6 +480,20 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		if handleRuntimeStatusCommand(wsConn, event, a.engine) {
 			continue
 		}
+		if handleMsgIDCommand(wsConn, event, a.engine) {
+			continue
+		}
+		var tempChatOptions *llm.TempChat
+		if tempChat != nil {
+			if tempChat.empty {
+				replyTempChatUsage(wsConn, event, a.engine)
+				continue
+			}
+			// Reserved commands above saw the raw message. From here on only the
+			// prompt remains, and it must not be mistaken for another command.
+			event = tempChat.event
+			tempChatOptions = &tempChat.options
+		}
 
 		var warningNotice string
 		var botLoopSoft bool
@@ -462,6 +518,10 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 				Derived:     true,
 				WakeSignals: DetectGroupWakeSignals(event, scope),
 			}
+			if tempChat != nil && event.MessageType == "group" {
+				// The command itself addresses the bot; never roll a proactive reply.
+				routing.WakeSignals = GroupWakeSignals{AtBot: true}
+			}
 			if a.engine != nil && a.engine.SessionManager != nil {
 				botLoopConfig = botloop.Parse(a.engine.Getenv, a.engine.Scope.BotLoopRevision())
 				if botLoopConfig.Enabled() {
@@ -472,12 +532,12 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 					)
 				}
 			}
-			if !wsConn.mock && handleAdminCommand(wsConn, event, a.engine, previousError) {
+			if !wsConn.mock && tempChat == nil && handleAdminCommand(wsConn, event, a.engine, previousError) {
 				botLoopObservation.Finish(false, botLoopConfig.Limit())
 				continue
 			}
 		}
-		canDispatch := !wsConn.mock && a.incomingDispatcher != nil && a.incomingDispatcher.IsEnabled() && a.incomingDispatcher.IsConfigured() &&
+		canDispatch := !wsConn.mock && tempChat == nil && a.incomingDispatcher != nil && a.incomingDispatcher.IsEnabled() && a.incomingDispatcher.IsConfigured() &&
 			event.PostType == "message" && (event.MessageType == "group" || event.MessageType == "private")
 		if a.engine != nil && a.engine.Security != nil && event.PostType == "message" &&
 			(isWoken(event, a.engine, routing) || canDispatch || hasInboundFiles(event)) {
@@ -492,9 +552,9 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 			}
 			var decision security.WatchdogDecision
 			if wsConn.mock {
-				decision = a.engine.Security.GateIngressDryRun(principal, string(event.Message), security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
+				decision = a.engine.Security.GateIngressDryRun(principal, redactInlineMediaForLog(event.Message), security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
 			} else {
-				decision = a.engine.Security.GateIngressWithContext(a.engine.Context(), principal, string(event.Message), security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
+				decision = a.engine.Security.GateIngressWithContext(a.engine.Context(), principal, redactInlineMediaForLog(event.Message), security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
 			}
 			if security.Blocks(decision.Action) {
 				directReply := shouldSendSecurityDirectReply(event, a.engine, routing)
@@ -513,7 +573,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 					logs.Warn(logs.SYSTEM, fmt.Sprintf("OneBot 请求因安全审查服务异常被拒绝: user=%d eval_id=%s", event.UserID, decision.EvaluationID))
 				} else {
 					logs.Warn(logs.SYSTEM, fmt.Sprintf("OneBot 消息被安全控制拦截: user=%d action=%s reason=%s eval_id=%s", event.UserID, decision.Action, decision.Reason, decision.EvaluationID))
-					if event.MessageType == "group" && decision.SanitizedContent != "" {
+					if event.MessageType == "group" && decision.SanitizedContent != "" && tempChat == nil {
 						captureGroupCompactText(event, decision.SanitizedContent, a.engine)
 					}
 				}
@@ -528,7 +588,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 						type1 = "group_id"
 						id = strconv.FormatInt(event.GroupID, 10)
 					}
-					sendDirectReply(action, type1, id, "echo_security_gate", event, wsConn, msg)
+					sendDirectReplyFor(tempChatOrigin(tempChatOptions), action, type1, id, "echo_security_gate", event, wsConn, msg)
 				}
 				continue
 			} else if decision.Action == security.WatchdogFilter && decision.SanitizedContent != "" {
@@ -620,7 +680,8 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		var turn *llm.SessionTurn
 		if a.engine != nil && a.engine.SessionManager != nil && event.PostType == "message" &&
 			(event.MessageType == "group" || event.MessageType == "private") {
-			if isWoken(event, a.engine, routing) {
+			// A temporary conversation reads the session but is never queued in it.
+			if tempChat == nil && isWoken(event, a.engine, routing) {
 				lane := "sender:" + strconv.FormatInt(event.UserID, 10)
 				proactiveTurn := routing.WakeSignals.Proactive
 				if proactiveTurn {
@@ -632,7 +693,8 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		}
 
 		if event.PostType == "message" && event.MessageType == "group" && !wsConn.mock {
-			if a.engine != nil && a.engine.GroupManager != nil {
+			// Member profiles and memory routes are memory: temporary runs leave them be.
+			if a.engine != nil && a.engine.GroupManager != nil && tempChat == nil {
 				groupIDStr := strconv.FormatInt(event.GroupID, 10)
 				userIDStr := strconv.FormatInt(event.UserID, 10)
 				if groupIDStr != "" && userIDStr != "" {
@@ -660,7 +722,9 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 					}
 				}
 			}
-			if isExplicitlyWoken(event, a.engine, routing) {
+			if tempChat != nil {
+				// Never buffered for group compaction.
+			} else if isExplicitlyWoken(event, a.engine, routing) {
 				guard := stageGroupCompactMessage(event, a.engine)
 				if turn != nil {
 					turn.AttachStagedGuard(guard)
@@ -670,7 +734,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 			}
 		}
 
-		if !wsConn.mock {
+		if !wsConn.mock && tempChat == nil {
 			if a.engine != nil && a.engine.Awareness != nil && event.PostType == "message" && (event.MessageType == "group" || event.MessageType == "private") {
 				id := strconv.FormatInt(event.UserID, 10)
 				if event.MessageType == "group" {
@@ -685,7 +749,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		wsConn.inFlight.Add(1)
 		if !a.engine.Go(func() {
 			defer wsConn.inFlight.Done()
-			processEvent(wsConn, event, a.engine, turn, routeSnapshot, warningNotice, routing, botLoopSoft)
+			processEvent(wsConn, event, a.engine, turn, routeSnapshot, warningNotice, routing, botLoopSoft, tempChatOptions)
 		}) {
 			wsConn.inFlight.Done()
 			if turn != nil {
@@ -702,27 +766,56 @@ func stickerSourcesFromSegments(segments []content.MessageSegment) []string {
 			(seg.Type != "image" || (!isStickerSubType(content.ImageSubType(seg.Data)) && !content.IsMarketFaceSegment(seg))) {
 			continue
 		}
-		if source := content.SegmentImageSource(seg); source != "" {
-			sources = append(sources, source)
-		}
+		sources = append(sources, content.SegmentImageSource(seg))
 	}
 	return sources
 }
 
-func observeStickerSources(
+type stickerAttachment struct {
+	source   string
+	fileName string
+}
+
+func stickerAttachmentsFromSegments(segments []content.MessageSegment) []stickerAttachment {
+	attachments := make([]stickerAttachment, 0)
+	for _, seg := range segments {
+		if seg.Type != "mface" &&
+			(seg.Type != "image" || (!isStickerSubType(content.ImageSubType(seg.Data)) && !content.IsMarketFaceSegment(seg))) {
+			continue
+		}
+		attachment := stickerAttachment{source: content.SegmentImageSource(seg)}
+		if attachment.source == "" {
+			attachment.fileName, _ = seg.Data["file"].(string)
+		}
+		attachments = append(attachments, attachment)
+	}
+	return attachments
+}
+
+func observeStickerSegments(
 	stealer *sticker.Stealer,
 	scope string,
 	sessionID string,
 	messageID string,
-	sources []string,
+	segments []content.MessageSegment,
 	autoCollect bool,
 ) {
-	for index, source := range sources {
+	for index, attachment := range stickerAttachmentsFromSegments(segments) {
 		var loader sticker.ImageLoader
 		if autoCollect {
-			source := source
+			attachment := attachment
 			loader = func(ctx context.Context) ([]byte, error) {
-				return sticker.LoadImageSource(ctx, source)
+				if attachment.source != "" {
+					return sticker.LoadImageSource(ctx, attachment.source)
+				}
+				if attachment.fileName == "" {
+					return nil, fmt.Errorf("表情包没有可读取的数据")
+				}
+				data, ok := stealer.ResolveLocalImage(attachment.fileName)
+				if !ok {
+					return nil, fmt.Errorf("本地表情库中不存在 %s", attachment.fileName)
+				}
+				return data, nil
 			}
 		}
 		stealer.ObserveScoped(
@@ -875,4 +968,17 @@ func silentIgnoreEvent(event model.OneBotEvent) bool {
 		}
 	}
 	return false
+}
+
+// RealConnectionCount excludes browser Direct Chat from platform diagnostics.
+func (a *Adapter) RealConnectionCount() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	count := 0
+	for conn := range a.conns {
+		if !conn.mock && !conn.closed.Load() {
+			count++
+		}
+	}
+	return count
 }

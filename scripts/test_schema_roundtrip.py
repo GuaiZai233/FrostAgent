@@ -66,7 +66,7 @@ def main():
             snapshot = database_snapshot(root)
 
             # Once upgraded, both historical binaries must fail closed and leave
-            # the Schema 20 database byte-for-byte logically unchanged.
+            # the upgraded v1 baseline database byte-for-byte logically unchanged.
             for old in (v15, v16):
                 run(old, "init", root, rejection="requires compatible schema")
                 if database_snapshot(root) != snapshot:

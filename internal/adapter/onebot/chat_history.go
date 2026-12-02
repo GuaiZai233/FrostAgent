@@ -9,9 +9,22 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 )
 
+// historyMessageText renders a message for compact display. Forward segments stay
+// placeholders, so read_forward pages keep their layer-by-layer contract.
 func historyMessageText(raw json.RawMessage) (string, string) {
+	return historyText(raw, false)
+}
+
+// historyArchiveText is the chat archive rendering, which also expands forwards
+// the platform embedded in the event.
+func historyArchiveText(raw json.RawMessage) (string, string) {
+	return historyText(raw, true)
+}
+
+func historyText(raw json.RawMessage, expandForward bool) (string, string) {
 	var message string
 	if json.Unmarshal(raw, &message) == nil {
 		return historyCQText(message)
@@ -27,6 +40,11 @@ func historyMessageText(raw json.RawMessage) (string, string) {
 			replyTo = fmt.Sprint(part.Data["id"])
 		case "at":
 			text.WriteString("[@" + fmt.Sprint(part.Data["qq"]) + "]")
+		case "forward":
+			text.WriteString("[forward]")
+			if expandForward {
+				text.WriteString(historyInlineForwardText(part.Data["content"]))
+			}
 		default:
 			text.WriteString("[" + part.Type + "]")
 		}
@@ -34,18 +52,23 @@ func historyMessageText(raw json.RawMessage) (string, string) {
 	return text.String(), replyTo
 }
 
-func (c *wsConnection) recordIncomingHistory(event model.OneBotEvent) {
+// recordIncomingHistory archives an inbound message and returns its archive ID,
+// or "" when it was not collected.
+func (c *wsConnection) recordIncomingHistory(event model.OneBotEvent) string {
 	if c.mock || c.engine == nil || c.engine.ChatHistory == nil || event.PostType != "message" {
-		return
+		return ""
 	}
 	if event.UserID <= 0 || (event.MessageType == "group" && event.GroupID <= 0) {
-		return
+		return ""
 	}
 	target := strconv.FormatInt(event.UserID, 10)
 	if event.MessageType == "group" {
 		target = strconv.FormatInt(event.GroupID, 10)
 	}
-	text, replyTo := historyMessageText(event.Message)
+	if !c.engine.ChatHistory.Allowed(historyEventScope(event)) {
+		return ""
+	}
+	text, replyTo := historyArchiveText(event.Message)
 	record := chathistory.Record{
 		Scope:    chathistory.Scope{Platform: "qq", MessageType: event.MessageType, TargetID: target},
 		SenderID: strconv.FormatInt(event.UserID, 10), Role: "user", Content: text,
@@ -63,11 +86,13 @@ func (c *wsConnection) recordIncomingHistory(event model.OneBotEvent) {
 			record.SenderName = event.Sender.Card
 		}
 	}
-	c.engine.ChatHistory.Record(record)
+	id, _ := c.engine.ChatHistory.RecordWithID(record)
+	return id
 }
 
 func (c *wsConnection) recordHistoryAction(action model.OneBotAction, response oneBotAPIResponse, status string) {
-	if c.mock || c.engine == nil || c.engine.ChatHistory == nil {
+	// A temporary conversation never enters the chat archive.
+	if c.mock || c.engine == nil || c.engine.ChatHistory == nil || action.TempChat != nil {
 		return
 	}
 	switch action.Action {
@@ -98,7 +123,7 @@ func (c *wsConnection) recordHistoryAction(action model.OneBotAction, response o
 	if params.AutoEscape && json.Unmarshal(params.Message, &literal) == nil {
 		text = literal
 	} else {
-		text, replyTo = historyMessageText(params.Message)
+		text, replyTo = historyArchiveText(params.Message)
 	}
 	if len(params.Messages) > 0 {
 		text += historyForwardText(params.Messages)
@@ -113,6 +138,7 @@ func (c *wsConnection) recordHistoryAction(action model.OneBotAction, response o
 		Scope:     chathistory.Scope{Platform: "qq", MessageType: kind, TargetID: target},
 		MessageID: historyRawID(result.MessageID), SenderName: c.engine.Getenv("BOT_NAME"),
 		Role: "assistant", Content: text, ReplyTo: replyTo, DeliveryStatus: status,
+		Model: action.Model,
 	})
 }
 
@@ -126,3 +152,55 @@ func historyRawID(raw json.RawMessage) string {
 	}
 	return string(raw)
 }
+
+func historyEventScope(event model.OneBotEvent) chathistory.Scope {
+	target := strconv.FormatInt(event.UserID, 10)
+	if event.MessageType == "group" {
+		target = strconv.FormatInt(event.GroupID, 10)
+	}
+	return chathistory.Scope{Platform: "qq", MessageType: event.MessageType, TargetID: target}
+}
+
+// attachHistoryImageDescription annotates one archived inbound row in this
+// event's own conversation. Rows that were never collected stay absent.
+func (c *wsConnection) attachHistoryImageDescription(id string, event model.OneBotEvent, description string) {
+	if c.mock || c.engine == nil || c.engine.ChatHistory == nil || id == "" || event.UserID <= 0 ||
+		(event.MessageType == "group" && event.GroupID <= 0) {
+		return
+	}
+	// Collection must still be admitted for this event: after a conversation is
+	// removed from the whitelist a later quote may not rewrite old rows.
+	scope := historyEventScope(event)
+	if c.engine.ChatHistory.Allowed(scope) {
+		c.engine.ChatHistory.AttachImageDescription(scope, id, description)
+	}
+}
+
+// dialogueArchiveModel names the dialogue model of the route snapshot pinned
+// when the turn started, so a route switch during generation cannot rewrite
+// which model produced an already generated reply.
+func dialogueArchiveModel(snapshot *modelrouter.Snapshot, scope modelrouter.Scope) string {
+	if snapshot == nil {
+		return ""
+	}
+	target, err := snapshot.Resolve(modelrouter.WorkloadDialogue, scope)
+	if err != nil {
+		return ""
+	}
+	return target.UpstreamModel
+}
+
+// attachQuotedHistoryImageDescription credits the originally archived image a
+// message quotes. Only an event the collection policy admitted at inbound time
+// may do so: a conversation that was not being collected when the quote
+// arrived must not rewrite old rows, even if collection resumed meanwhile.
+func (c *wsConnection) attachQuotedHistoryImageDescription(event model.OneBotEvent, quotedMessageID, description string) {
+	if event.HistoryID == "" || quotedMessageID == "" {
+		return
+	}
+	c.attachHistoryImageDescription(chathistory.RecordID(historyEventScope(event), "user", quotedMessageID), event, description)
+}
+
+// finalReplyArchiveModel resolves the model recorded for a final reply; tests
+// replace it to observe which sends carry a model.
+var finalReplyArchiveModel = dialogueArchiveModel

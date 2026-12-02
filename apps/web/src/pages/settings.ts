@@ -1,153 +1,212 @@
 import { icon } from '../components/icons';
-import { openQuickConfig } from '../components/instances';
+import { mountInstanceRequired } from '../components/instance-required';
 import { instanceState } from '../instance-state';
+import { lazyMount } from '../lazy-page';
+import type { PageMountFn } from '../router';
+import { mountAccessCredentialsPage } from './access-credentials';
+import { mountBackupRestorePage } from './backup-restore';
+import { mountCommandSettingsPage } from './command-settings';
+import {
+  SETTINGS_TABS,
+  getSettingsTabMeta,
+  parseSettingsTabFromHash,
+  resolveSettingsTabKey,
+  settingsTabHash,
+  type SettingsTabKey,
+} from './settings-tabs';
+import { mountStorageSettingsPage } from './storage-settings';
+
+const mountBackendSettingsPage = lazyMount(() =>
+  import('./backend-settings').then(
+    ({ mountBackendSettingsPage }) => mountBackendSettingsPage,
+  ),
+);
+
+const mountFrontendSettingsPage = lazyMount(() =>
+  import('./frontend-settings').then(
+    ({ mountFrontendSettingsPage }) => mountFrontendSettingsPage,
+  ),
+);
+
+const tabMounts: Record<SettingsTabKey, PageMountFn> = {
+  storage: mountStorageSettingsPage,
+  backup: mountBackupRestorePage,
+  backend: mountBackendSettingsPage,
+  frontend: mountFrontendSettingsPage,
+  credentials: mountAccessCredentialsPage,
+  commands: mountCommandSettingsPage,
+};
 
 export function mountSettingsPage(container: HTMLElement): () => void {
+  let unmounted = false;
+  let activeTab = parseSettingsTabFromHash(window.location.hash);
+  let subCleanup: (() => void) | null = null;
+  let scrollFrameId: number | null = null;
+
   container.innerHTML = `
-    <div class="page-container fade-in">
+    <div class="page-container settings-page fade-in">
       <header class="pb-1">
         <h1 class="page-title">系统设置</h1>
       </header>
 
-      <div class="flex flex-col gap-3" style="max-width: 42rem;">
-        <a
-          href="#/settings/storage"
-          class="card p-4 hover-bg transition-colors text-foreground"
-          style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1rem; text-decoration: none; width: 100%;"
-        >
-          <div style="display: flex; align-items: center; gap: 0.875rem; min-width: 0;">
-            <div class="flex items-center justify-center w-9 h-9 rounded-md bg-muted text-primary" style="flex-shrink: 0;">
-              ${icon('server', 'w-4 h-4')}
-            </div>
-            <div style="min-width: 0;">
-              <h2 class="text-sm font-semibold text-foreground">数据库设置</h2>
-              <p class="text-xs text-muted mt-0.5">选择 SQLite 或 PostgreSQL 并立即连接</p>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-left: auto; color: var(--muted-foreground);">
-            ${icon('chevron_right', 'w-4 h-4')}
-          </div>
-        </a>
-        <button
-          type="button"
-          id="settings-quick-config"
-          class="card p-4 hover-bg transition-colors text-foreground"
-          style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1rem; text-align: left; width: 100%; cursor: pointer;"
-          ${instanceState.selected ? '' : 'disabled'}
-        >
-          <div class="flex items-center gap-3.5 min-w-0">
-            <div class="flex items-center justify-center w-9 h-9 rounded-md bg-muted text-primary" style="flex-shrink: 0;">
-              ${icon('copy', 'w-4 h-4')}
-            </div>
-            <div class="min-w-0">
-              <h2 class="text-sm font-semibold text-foreground">快速配置</h2>
-              <p class="text-xs text-muted mt-0.5">${instanceState.selected ? '从其他实例复用配置，密钥及凭据来源不会复制' : '请先创建或选择实例'}</p>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-left: auto; color: var(--muted-foreground);">
-            ${icon('chevron_right', 'w-4 h-4')}
-          </div>
-        </button>
-        <a
-          href="#/settings/backup"
-          class="card p-4 hover-bg transition-colors text-foreground"
-          style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1rem; text-decoration: none; width: 100%;"
-        >
-          <div style="display: flex; align-items: center; gap: 0.875rem; min-width: 0;">
-            <div class="flex items-center justify-center w-9 h-9 rounded-md bg-muted text-primary" style="flex-shrink: 0;">
-              ${icon('download', 'w-4 h-4')}
-            </div>
-            <div style="min-width: 0;">
-              <h2 class="text-sm font-semibold text-foreground">备份与还原</h2>
-              <p class="text-xs text-muted mt-0.5">一键全量备份与各部分快速备份</p>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-left: auto; color: var(--muted-foreground);">
-            ${icon('chevron_right', 'w-4 h-4')}
-          </div>
-        </a>
-        <a
-          href="#/settings/backend"
-          class="card p-4 hover-bg transition-colors text-foreground"
-          style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1rem; text-decoration: none; width: 100%;"
-        >
-          <div style="display: flex; align-items: center; gap: 0.875rem; min-width: 0;">
-            <div class="flex items-center justify-center w-9 h-9 rounded-md bg-muted text-primary" style="flex-shrink: 0;">
-              ${icon('server', 'w-4 h-4')}
-            </div>
-            <div style="min-width: 0;">
-              <h2 class="text-sm font-semibold text-foreground">Bot 服务端设置</h2>
-              <p class="text-xs text-muted mt-0.5">修改数据库中的服务端设置、主动回复与群聊响应策略</p>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-left: auto; color: var(--muted-foreground);">
-            ${icon('chevron_right', 'w-4 h-4')}
-          </div>
-        </a>
+      <div class="settings-shell">
+        <nav class="settings-subnav" aria-label="系统设置导航">
+          ${SETTINGS_TABS.map(
+            (tab) => `
+            <a
+              href="${settingsTabHash(tab.key)}"
+              class="settings-nav-item ${tab.key === activeTab ? 'active' : ''}"
+              data-settings-tab="${tab.key}"
+              ${tab.key === activeTab ? 'aria-current="page"' : ''}
+            >
+              <span class="settings-nav-icon">${icon(tab.iconName, 'w-4 h-4')}</span>
+              <span class="settings-nav-label">${tab.label}</span>
+            </a>
+          `,
+          ).join('')}
+        </nav>
 
-        <a
-          href="#/settings/frontend"
-          class="card p-4 hover-bg transition-colors text-foreground"
-          style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1rem; text-decoration: none; width: 100%;"
-        >
-          <div style="display: flex; align-items: center; gap: 0.875rem; min-width: 0;">
-            <div class="flex items-center justify-center w-9 h-9 rounded-md bg-muted text-primary" style="flex-shrink: 0;">
-              ${icon('palette', 'w-4 h-4')}
-            </div>
-            <div style="min-width: 0;">
-              <h2 class="text-sm font-semibold text-foreground">网页端外观设置</h2>
-              <p class="text-xs text-muted mt-0.5">切换浅色、深色主题模式或跟随系统首选项</p>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-left: auto; color: var(--muted-foreground);">
-            ${icon('chevron_right', 'w-4 h-4')}
-          </div>
-        </a>
-
-        <a
-          href="#/settings/credentials"
-          class="card p-4 hover-bg transition-colors text-foreground"
-          style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1rem; text-decoration: none; width: 100%;"
-        >
-          <div style="display: flex; align-items: center; gap: 0.875rem; min-width: 0;">
-            <div class="flex items-center justify-center w-9 h-9 rounded-md bg-muted text-primary" style="flex-shrink: 0;">
-              ${icon('lock', 'w-4 h-4')}
-            </div>
-            <div style="min-width: 0;">
-              <h2 class="text-sm font-semibold text-foreground">访问凭据</h2>
-              <p class="text-xs text-muted mt-0.5">管理当前浏览器访问 API 和控制平面的凭据</p>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-left: auto; color: var(--muted-foreground);">
-            ${icon('chevron_right', 'w-4 h-4')}
-          </div>
-        </a>
-
-        <a
-          href="#/settings/commands"
-          class="card p-4 hover-bg transition-colors text-foreground"
-          style="display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1rem; text-decoration: none; width: 100%;"
-        >
-          <div style="display: flex; align-items: center; gap: 0.875rem; min-width: 0;">
-            <div class="flex items-center justify-center w-9 h-9 rounded-md bg-muted text-primary" style="flex-shrink: 0;">
-              ${icon('terminal', 'w-4 h-4')}
-            </div>
-            <div style="min-width: 0;">
-              <h2 class="text-sm font-semibold text-foreground">指令设置</h2>
-              <p class="text-xs text-muted mt-0.5">配置管理员消息指令前缀与查看指令示例</p>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-left: auto; color: var(--muted-foreground);">
-            ${icon('chevron_right', 'w-4 h-4')}
-          </div>
-        </a>
+        <section class="settings-content" id="settings-tab-content"></section>
       </div>
     </div>
   `;
 
-  container.querySelector('#settings-quick-config')?.addEventListener('click', () => {
-    void openQuickConfig();
+  const navEl = container.querySelector<HTMLElement>('.settings-subnav')!;
+  const contentEl = container.querySelector<HTMLElement>('#settings-tab-content')!;
+
+  const cleanupSubpage = () => {
+    if (!subCleanup) return;
+    const cleanup = subCleanup;
+    subCleanup = null;
+    try {
+      cleanup();
+    } catch (err) {
+      console.error('Settings tab cleanup error:', err);
+    }
+  };
+
+  const ensureActiveTabVisible = (activeItem: HTMLAnchorElement | null) => {
+    if (!activeItem || navEl.scrollWidth <= navEl.clientWidth) return;
+    const padding = 8;
+    if (activeItem.offsetParent === navEl) {
+      const itemLeft = activeItem.offsetLeft;
+      const itemRight = itemLeft + activeItem.offsetWidth;
+      const viewLeft = navEl.scrollLeft;
+      const viewRight = viewLeft + navEl.clientWidth;
+      if (itemLeft < viewLeft) {
+        navEl.scrollLeft = Math.max(0, itemLeft - padding);
+      } else if (itemRight > viewRight) {
+        const maxScrollLeft = Math.max(0, navEl.scrollWidth - navEl.clientWidth);
+        navEl.scrollLeft = Math.min(maxScrollLeft, itemRight - navEl.clientWidth + padding);
+      }
+      return;
+    }
+
+    const navRect = navEl.getBoundingClientRect();
+    const itemRect = activeItem.getBoundingClientRect();
+    const visibleLeft = navRect.left + navEl.clientLeft;
+    const visibleRight = visibleLeft + navEl.clientWidth;
+    if (visibleRight <= visibleLeft) return;
+    if (itemRect.left < visibleLeft) {
+      navEl.scrollLeft = Math.max(0, navEl.scrollLeft - (visibleLeft - itemRect.left) - padding);
+    } else if (itemRect.right > visibleRight) {
+      const maxScrollLeft = Math.max(0, navEl.scrollWidth - navEl.clientWidth);
+      navEl.scrollLeft = Math.min(
+        maxScrollLeft,
+        navEl.scrollLeft + (itemRect.right - visibleRight) + padding,
+      );
+    }
+  };
+
+  const scheduleActiveTabScroll = (activeItem: HTMLAnchorElement | null) => {
+    ensureActiveTabVisible(activeItem);
+    if (typeof window.requestAnimationFrame !== 'function') return;
+    if (scrollFrameId !== null && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(scrollFrameId);
+    }
+    scrollFrameId = window.requestAnimationFrame(() => {
+      scrollFrameId = null;
+      if (!unmounted) {
+        ensureActiveTabVisible(activeItem);
+      }
+    });
+  };
+
+  const syncNavActive = (tabKey: SettingsTabKey) => {
+    let activeItem: HTMLAnchorElement | null = null;
+    navEl.querySelectorAll<HTMLAnchorElement>('[data-settings-tab]').forEach((item) => {
+      const isCurrent = item.dataset.settingsTab === tabKey;
+      item.classList.toggle('active', isCurrent);
+      if (isCurrent) {
+        item.setAttribute('aria-current', 'page');
+        activeItem = item;
+      } else {
+        item.removeAttribute('aria-current');
+      }
+    });
+    scheduleActiveTabScroll(activeItem);
+  };
+
+  const mountTab = (tabKey: SettingsTabKey) => {
+    if (unmounted) return;
+    cleanupSubpage();
+    syncNavActive(tabKey);
+    contentEl.innerHTML = '';
+
+    const panel = document.createElement('div');
+    contentEl.appendChild(panel);
+
+    const meta = getSettingsTabMeta(tabKey);
+    if (meta.requiresInstance && !instanceState.selected) {
+      mountInstanceRequired(panel);
+      return;
+    }
+
+    const cleanup = tabMounts[meta.key](panel);
+    if (typeof cleanup === 'function') {
+      subCleanup = cleanup;
+    }
+  };
+
+  navEl.addEventListener('click', (event) => {
+    const link = (event.target as Element | null)?.closest<HTMLAnchorElement>('[data-settings-tab]');
+    if (!link) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    const nextTab = resolveSettingsTabKey(link.dataset.settingsTab);
+    const nextHash = settingsTabHash(nextTab);
+    if (nextTab === activeTab) {
+      if (window.location.hash !== nextHash) {
+        try {
+          window.history.replaceState(null, '', nextHash);
+        } catch {
+          // Ignore environments where replaceState is restricted.
+        }
+      }
+      return;
+    }
+    if (window.location.hash !== nextHash) {
+      try {
+        window.history.pushState(null, '', nextHash);
+      } catch {
+        window.location.hash = nextHash;
+        return;
+      }
+    }
+    activeTab = nextTab;
+    mountTab(nextTab);
   });
 
-  return () => {};
+  mountTab(activeTab);
+
+  return () => {
+    unmounted = true;
+    if (scrollFrameId !== null && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(scrollFrameId);
+      scrollFrameId = null;
+    }
+    cleanupSubpage();
+  };
 }

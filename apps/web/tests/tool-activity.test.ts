@@ -1,3 +1,4 @@
+import { formatMessageTime } from '../src/utils/formatters';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
@@ -7,8 +8,10 @@ import groupToolContextFixture from './fixtures/group-tool-context.json';
 import privateTimedContextFixture from './fixtures/private-timed-context.json';
 import {
   buildInspectorDataFromSessionContext,
+  mergeSessionToolActivity,
   parsePrompt,
   renderPromptInspector,
+  sessionToolActivitySourceIds,
 } from '../src/components/prompt-inspector';
 import {
   extractToolActivityBlock,
@@ -633,11 +636,11 @@ renderPromptInspector(
 );
 assert.equal(
   container.querySelector('.group-msg-row.is-user .msg-time')!.textContent,
-  '20:34:34',
+  formatMessageTime('2026-11-17 20:34:34'),
 );
 assert.equal(
   container.querySelector('.group-msg-row.is-assistant .msg-time')!.textContent,
-  '20:34:40',
+  formatMessageTime('2026-11-17 20:34:40'),
 );
 assert.equal(
   container.querySelector('.group-msg-row.is-user .msg-content')!.textContent,
@@ -893,7 +896,369 @@ assert.equal(
 );
 assert.equal(extractToolActivityBlock(finalTurn), undefined);
 
+// Session timeline: archived calls are listed by source message and merged next to it.
+{
+  const callA = 'fa_toolcall_550e8400-e29b-41d4-a716-446655440010';
+  const callB = 'fa_toolcall_550e8400-e29b-41d4-a716-446655440011';
+  const callC = 'fa_toolcall_550e8400-e29b-41d4-a716-446655440012';
+  const structured = (messageId: string, role: string, content: string) => ({
+    role, sender: '', senderId: '', content, messageId, time: '',
+  });
+  const groupPrompt = buildInspectorDataFromSessionContext({
+    sessionId: 'fixture:group:test_group',
+    platform: 'fixture',
+    summaryGroups: [{ summary: 's', structuredMessages: [structured('src-old', 'user', 'older question')] }],
+    recentStructuredMessages: [
+      structured('src-1', 'user', 'question'),
+      structured('', 'assistant', 'reply'),
+      structured('src-2', 'user', 'follow-up'),
+    ],
+  });
+  assert.deepEqual(sessionToolActivitySourceIds(groupPrompt), ['src-old', 'src-1', 'src-2']);
+
+  const merged = mergeSessionToolActivity(groupPrompt, [
+    { sourceMessageId: 'src-1', entries: [{ refId: callA, tool: 'memory' }, { refId: callB, tool: 'send_message' }] },
+    { sourceMessageId: 'src-old', entries: [{ refId: callC, tool: 'stay_silent' }], total: 14 },
+    { sourceMessageId: 'src-not-shown', entries: [{ refId: 'fa_toolcall_550e8400-e29b-41d4-a716-446655440013', tool: 'ghost' }] },
+  ]);
+  const recent = merged.recentMessages;
+  assert.equal(recent.length, 4, 'one card for src-1 only');
+  assert.equal(recent[0].id, 'src-1');
+  assert.deepEqual(
+    recent[1].toolActivity?.entries.map((entry) => [entry.tool, entry.refId]),
+    [['memory', callA], ['send_message', callB]],
+  );
+  assert.equal(recent[1].toolActivity?.sourceMessageId, 'src-1');
+  assert.equal(recent[1].role, 'assistant');
+  assert.equal(recent[2].content, 'reply', 'the delivered reply stays after the card');
+  const older = merged.summaryGroups[0].parsedMessages!;
+  assert.equal(older.length, 2, 'cards are also placed inside compacted batches');
+  assert.match(older[1].toolActivity?.placementHint ?? '', /另有 13 条较早记录未列出/);
+  assert.equal(groupPrompt.recentMessages.length, 3, 'the input prompt must not be mutated');
+  assert.equal(mergeSessionToolActivity(groupPrompt, []), groupPrompt);
+
+  // Calls already shown by pre-upgrade history notes are not repeated.
+  const withLegacy = buildInspectorDataFromSessionContext({
+    sessionId: 'fixture:group:test_group',
+    platform: 'fixture',
+    recentStructuredMessages: [structured('src-1', 'user', 'question'), structured('', 'assistant', current)],
+    history: [],
+  });
+  const deduped = mergeSessionToolActivity(withLegacy, [
+    { sourceMessageId: 'src-1', entries: [{ refId: originalRef, tool: 'send_message' }, { refId: callA, tool: 'memory' }] },
+  ]);
+  const cards = deduped.recentMessages.filter((message) => message.toolActivity);
+  assert.equal(cards.length, 1);
+  assert.deepEqual(
+    cards[0].toolActivity?.entries.map((entry) => entry.refId),
+    [callA],
+    'a call already on the timeline was duplicated',
+  );
+  assert.ok(deduped.recentMessages.some((message) => message.content === current), 'the pre-upgrade note must stay');
+
+  // When every listed call is already shown, nothing is inserted.
+  const allShown = mergeSessionToolActivity(withLegacy, [
+    { sourceMessageId: 'src-1', entries: [{ refId: originalRef, tool: 'send_message' }] },
+  ]);
+  assert.equal(allShown.recentMessages.filter((message) => message.toolActivity).length, 0);
+
+  // Private turns only carry the platform message ID inside their system_context envelope.
+  const envelope = (id: string) =>
+    `User Message: hello\n\n<system_context>\n${JSON.stringify({ message_id: id, user_id: 'fixture-user' })}\n</system_context>`;
+  const privatePrompt = buildInspectorDataFromSessionContext({
+    sessionId: 'fixture:private:test_user',
+    platform: 'fixture',
+    recentStructuredMessages: [structured('', 'user', envelope('private-src')), structured('', 'assistant', 'hi')],
+  });
+  assert.deepEqual(sessionToolActivitySourceIds(privatePrompt), ['private-src']);
+  const privateMerged = mergeSessionToolActivity(privatePrompt, [
+    { sourceMessageId: 'private-src', entries: [{ refId: callA, tool: 'memory' }] },
+  ]);
+  assert.equal(privateMerged.recentMessages.length, 3);
+  assert.equal(privateMerged.recentMessages[1].toolActivity?.entries[0].tool, 'memory');
+  assert.equal(privateMerged.recentMessages[2].content, 'hi');
+
+  // A malformed envelope simply has no source and gets no card.
+  const malformed = buildInspectorDataFromSessionContext({
+    sessionId: 'fixture:private:test_user',
+    platform: 'fixture',
+    recentStructuredMessages: [structured('', 'user', 'User Message: x\n\n<system_context>\n{broken\n</system_context>')],
+  });
+  assert.deepEqual(sessionToolActivitySourceIds(malformed), []);
+
+  container.innerHTML = '';
+  renderPromptInspector(container, merged, {});
+  assert.match(container.innerHTML, /tool-activity/);
+  assert.match(container.innerHTML, new RegExp(callA));
+  assert.match(container.innerHTML, /send_message/);
+}
+
+// Restricted and interrupted records remain inspectable in the admin panel with clear model-shielded notices.
+{
+  const mcpArgs = '{"url":"https://docs.volcengine.com/docs/ark/latest-model?lang=zh"}';
+  const mcpSummary = '[FrostAgent 错误] MCP 工具执行失败 (Ref_ID: 8b94e642-f4ba-4ea2-a58a-3447f4e956c6)';
+  const mcpEnvelope = '{"content":[{"type":"text","text":"extract_failed\\nUnable to extract content from the URL."}],"isError":true}';
+  cleanup = renderPromptInspector(container, data, {
+    loadToolArguments: async (refId, options) => {
+      if (!options?.includeResult) {
+        return { refId, tool: 'send_message', argumentsRaw: mcpArgs, argumentsAvailable: true, restricted: true, state: 'complete' };
+      }
+      return {
+        refId,
+        tool: 'send_message',
+        argumentsRaw: '',
+        argumentsAvailable: false,
+        resultRaw: mcpSummary,
+        resultAvailable: true,
+        restricted: true,
+        state: 'complete',
+        mcpResultRaw: mcpEnvelope,
+        modelResultRaw: `${mcpSummary}\n(ref_id: ${refId})`,
+      };
+    },
+  });
+
+  const restrictedArgs = container.querySelector(
+    `details[data-tool-ref="${originalRef}"]:not([data-tool-field])`,
+  ) as HTMLDetailsElement;
+  restrictedArgs.open = true;
+  await flush();
+  assert.equal(restrictedArgs.querySelector('pre')!.textContent, mcpArgs);
+  assert.match(restrictedArgs.querySelector('.tool-activity-notice')!.textContent!, /已对模型屏蔽/);
+
+  const restrictedRes = container.querySelector(
+    `details[data-tool-field="result"][data-tool-ref="${originalRef}"]`,
+  ) as HTMLDetailsElement;
+  restrictedRes.open = true;
+  await flush();
+  assert.equal(restrictedRes.querySelector('pre')!.textContent, mcpSummary);
+  assert.match(restrictedRes.querySelector('.tool-activity-notice')!.textContent!, /已对模型屏蔽/);
+  assert.match(restrictedRes.querySelector('.tool-activity-diagnostics')!.textContent!, /extract_failed/);
+  assert.doesNotMatch(
+    restrictedRes.querySelector('.tool-activity-diagnostics')!.textContent!,
+    /模型实际接收/,
+    'identical ref-suffixed model summary should not duplicate resultRaw',
+  );
+  cleanup();
+
+  cleanup = renderPromptInspector(container, data, {
+    loadToolArguments: async (refId, options) => ({
+      refId,
+      tool: 'send_message',
+      argumentsRaw: options?.includeResult ? '' : '<script>arg</script>',
+      argumentsAvailable: !options?.includeResult,
+      resultRaw: '',
+      resultAvailable: Boolean(options?.includeResult),
+      restricted: true,
+      state: 'complete',
+      errorRaw: options?.includeResult ? '<img src=x onerror=alert(1)>exec failed' : '',
+      modelResultRaw: options?.includeResult ? '[FrostAgent 错误] 工具执行失败 (Ref_ID: fixture-go-err)' : '',
+    }),
+  });
+  const goRes = container.querySelector(
+    `details[data-tool-field="result"][data-tool-ref="${originalRef}"]`,
+  ) as HTMLDetailsElement;
+  goRes.open = true;
+  await flush();
+  assert.match(goRes.querySelector('pre')!.textContent!, /详见下方原始详情/);
+  assert.match(goRes.querySelector('.tool-activity-diagnostics')!.textContent!, /exec failed/);
+  assert.match(goRes.querySelector('.tool-activity-diagnostics')!.textContent!, /模型实际接收/);
+  assert.equal(goRes.querySelector('img'), null, 'diagnostics must be text-escaped');
+  cleanup();
+
+  cleanup = renderPromptInspector(container, data, {
+    loadToolArguments: async (refId, options) => {
+      if (!options?.includeResult) {
+        return { refId, tool: 'send_message', argumentsRaw: queryArguments, argumentsAvailable: true, restricted: true, state: 'complete' };
+      }
+      const offset = options.resultOffset ?? 0;
+      return {
+        refId,
+        tool: 'send_message',
+        argumentsRaw: '',
+        argumentsAvailable: false,
+        resultRaw: offset === 0 ? '第一页原文 ' : '第二页原文',
+        resultAvailable: true,
+        resultHasMore: offset === 0,
+        resultNextOffset: offset === 0 ? 1 : 0,
+        restricted: true,
+        state: 'complete',
+        modelResultRaw: offset === 0 ? `安全审查拦截：外部工具结果已隔离\n(ref_id: ${refId})` : '',
+      };
+    },
+  });
+  const watchdogRes = container.querySelector(
+    `details[data-tool-field="result"][data-tool-ref="${originalRef}"]`,
+  ) as HTMLDetailsElement;
+  watchdogRes.open = true;
+  await flush();
+  assert.equal(watchdogRes.querySelector('pre')!.textContent, '第一页原文 ');
+  assert.match(watchdogRes.querySelector('.tool-activity-diagnostics')!.textContent!, /安全审查拦截/);
+  (watchdogRes.querySelector('.tool-activity-more') as HTMLButtonElement).click();
+  await flush();
+  assert.equal(watchdogRes.querySelector('pre')!.textContent, '第一页原文 第二页原文');
+  assert.match(watchdogRes.querySelector('.tool-activity-diagnostics')!.textContent!, /安全审查拦截/);
+  cleanup();
+
+  let execPhase: 'executed' | 'complete-pass' | 'complete-blocked' = 'executed';
+  let execLoads = 0;
+  cleanup = renderPromptInspector(container, data, {
+    loadToolArguments: async (refId, options) => {
+      execLoads++;
+      if (!options?.includeResult) {
+        return {
+          refId,
+          tool: 'send_message',
+          argumentsRaw: queryArguments,
+          argumentsAvailable: true,
+          restricted: execPhase !== 'complete-pass',
+          state: execPhase === 'executed' ? 'executed' : 'complete',
+        };
+      }
+      const offset = options.resultOffset ?? 0;
+      const pages = ['第一页执行原文 ', '第二页执行原文'];
+      return {
+        refId,
+        tool: 'send_message',
+        argumentsRaw: '',
+        argumentsAvailable: false,
+        resultRaw: pages[offset] ?? '',
+        resultAvailable: true,
+        resultHasMore: offset === 0,
+        resultNextOffset: offset === 0 ? 1 : 0,
+        restricted: execPhase !== 'complete-pass',
+        state: execPhase === 'executed' ? 'executed' : 'complete',
+        modelResultRaw:
+          execPhase === 'complete-blocked' && offset === 0
+            ? `安全审查拦截：外部工具结果已隔离\n(ref_id: ${refId})`
+            : '',
+      };
+    },
+  });
+
+  // Permanently executed (interrupted) records stay viewable, do not falsely claim interruption, and allow refresh without duplicating pages.
+  const execArgs = container.querySelector(
+    `details[data-tool-ref="${originalRef}"]:not([data-tool-field])`,
+  ) as HTMLDetailsElement;
+  execArgs.open = true;
+  await flush();
+  assert.equal(execArgs.querySelector('pre')!.textContent, queryArguments);
+  assert.equal(execArgs.dataset.argumentsState, 'executed');
+  assert.match(execArgs.querySelector('.tool-activity-notice')!.textContent!, /等待安全审查或最终结果确认/);
+  assert.doesNotMatch(execArgs.querySelector('.tool-activity-notice')!.textContent!, /调用在完成前被中断/);
+  const argsRefresh = execArgs.querySelector('.tool-activity-refresh') as HTMLButtonElement;
+  assert.equal(argsRefresh.hidden, false);
+
+  const execRes = container.querySelector(
+    `details[data-tool-field="result"][data-tool-ref="${originalRef}"]`,
+  ) as HTMLDetailsElement;
+  execRes.open = true;
+  await flush();
+  assert.equal(execRes.querySelector('pre')!.textContent, '第一页执行原文 ');
+  assert.equal(execRes.dataset.resultState, 'executed');
+  const resRefresh = execRes.querySelector('.tool-activity-refresh') as HTMLButtonElement;
+  assert.equal(resRefresh.hidden, false);
+  // Paging while executed loads page 2 without duplicating page 1; reopening refreshes cleanly.
+  (execRes.querySelector('.tool-activity-more') as HTMLButtonElement).click();
+  await flush();
+  assert.equal(execRes.querySelector('pre')!.textContent, '第一页执行原文 第二页执行原文');
+  assert.equal(resRefresh.hidden, false);
+  execRes.open = false;
+  await flush();
+  execRes.open = true;
+  await flush();
+  assert.equal(execRes.querySelector('pre')!.textContent, '第一页执行原文 ');
+  assert.equal(resRefresh.hidden, false);
+
+  // Transition executed -> complete (normal pass): refresh clears provisional notice and loads pages cleanly without duplicates.
+  execPhase = 'complete-pass';
+  argsRefresh.click();
+  await flush();
+  assert.equal(execArgs.dataset.argumentsState, 'loaded');
+  assert.equal(execArgs.querySelector<HTMLElement>('.tool-activity-notice')!.hidden, true);
+  assert.equal(argsRefresh.hidden, true);
+  resRefresh.click();
+  await flush();
+  assert.equal(execRes.dataset.resultState, 'loaded');
+  assert.equal(execRes.querySelector<HTMLElement>('.tool-activity-notice')!.hidden, true);
+  assert.equal(execRes.querySelector<HTMLElement>('.tool-activity-diagnostics')!.hidden, true);
+  assert.equal(resRefresh.hidden, true);
+  assert.equal(execRes.querySelector('pre')!.textContent, '第一页执行原文 ');
+  (execRes.querySelector('.tool-activity-more') as HTMLButtonElement).click();
+  await flush();
+  assert.equal(execRes.querySelector('pre')!.textContent, '第一页执行原文 第二页执行原文');
+  // Reopening a completed record stays cached.
+  const loadsBeforeReopen = execLoads;
+  execRes.open = false;
+  await flush();
+  execRes.open = true;
+  await flush();
+  assert.equal(execLoads, loadsBeforeReopen);
+  cleanup();
+
+  // Transition executed -> complete (watchdog blocked): notice and diagnostics update on re-open/refresh, and page 2 never duplicates.
+  execPhase = 'executed';
+  cleanup = renderPromptInspector(container, data, {
+    loadToolArguments: async (refId, options) => {
+      if (!options?.includeResult) {
+        return {
+          refId,
+          tool: 'send_message',
+          argumentsRaw: queryArguments,
+          argumentsAvailable: true,
+          restricted: true,
+          state: execPhase === 'executed' ? 'executed' : 'complete',
+        };
+      }
+      const offset = options.resultOffset ?? 0;
+      const pages = ['拦截第一页 ', '拦截第二页'];
+      return {
+        refId,
+        tool: 'send_message',
+        argumentsRaw: '',
+        argumentsAvailable: false,
+        resultRaw: pages[offset] ?? '',
+        resultAvailable: true,
+        resultHasMore: offset === 0,
+        resultNextOffset: offset === 0 ? 1 : 0,
+        restricted: true,
+        state: execPhase === 'executed' ? 'executed' : 'complete',
+        modelResultRaw:
+          execPhase === 'complete-blocked' && offset === 0
+            ? `安全审查拦截：外部工具结果已隔离\n(ref_id: ${refId})`
+            : '',
+      };
+    },
+  });
+  const transitionRes = container.querySelector(
+    `details[data-tool-field="result"][data-tool-ref="${originalRef}"]`,
+  ) as HTMLDetailsElement;
+  transitionRes.open = true;
+  await flush();
+  assert.match(transitionRes.querySelector('.tool-activity-notice')!.textContent!, /等待安全审查/);
+  assert.equal(transitionRes.querySelector<HTMLElement>('.tool-activity-diagnostics')!.hidden, true);
+  execPhase = 'complete-blocked';
+  // Even if offset > 0 observes complete first, refresh remains available until offset 0 updates notice & diagnostics.
+  (transitionRes.querySelector('.tool-activity-more') as HTMLButtonElement).click();
+  await flush();
+  assert.equal(transitionRes.querySelector('pre')!.textContent, '拦截第一页 拦截第二页');
+  assert.equal(transitionRes.dataset.resultState, 'executed');
+  const transitionRefresh = transitionRes.querySelector('.tool-activity-refresh') as HTMLButtonElement;
+  assert.equal(transitionRefresh.hidden, false);
+  transitionRefresh.click();
+  await flush();
+  assert.equal(transitionRes.dataset.resultState, 'loaded');
+  assert.equal(transitionRefresh.hidden, true);
+  assert.match(transitionRes.querySelector('.tool-activity-notice')!.textContent!, /模型调用 read_tool_history 无法读取/);
+  assert.match(transitionRes.querySelector('.tool-activity-diagnostics')!.textContent!, /安全审查拦截/);
+  assert.equal(transitionRes.querySelector('pre')!.textContent, '拦截第一页 ');
+  (transitionRes.querySelector('.tool-activity-more') as HTMLButtonElement).click();
+  await flush();
+  assert.equal(transitionRes.querySelector('pre')!.textContent, '拦截第一页 拦截第二页');
+  cleanup();
+}
+
 dom.window.close();
 process.stdout.write(
-  'PASS: distinct tool calls, historical reads, legacy records, native results, folding, escaping and trailing activity blocks\n',
+  'PASS: distinct tool calls, historical reads, legacy records, native results, folding, escaping, trailing activity blocks and session timeline merging\n',
 );

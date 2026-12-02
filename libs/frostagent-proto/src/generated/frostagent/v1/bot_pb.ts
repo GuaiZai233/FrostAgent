@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file frostagent/v1/bot.proto.
  */
 export const file_frostagent_v1_bot: GenFile = /*@__PURE__*/
-  fileDesc("Chdmcm9zdGFnZW50L3YxL2JvdC5wcm90bxINZnJvc3RhZ2VudC52MSIUChJHZXRPdmVydmlld1JlcXVlc3QiNgoVU2V0VG9vbEVuYWJsZWRSZXF1ZXN0EgwKBG5hbWUYASABKAkSDwoHZW5hYmxlZBgCIAEoCCIYChZTZXRUb29sRW5hYmxlZFJlc3BvbnNlIh4KHEdldEJhbGFuY2VRdWVyeUNvbmZpZ1JlcXVlc3QikAIKHVNhdmVCYWxhbmNlUXVlcnlDb25maWdSZXF1ZXN0EgwKBGN1cmwYASABKAkSDwoHYXBpX2tleRgCIAEoCRIVCg1jbGVhcl9hcGlfa2V5GAMgASgIEhMKC3Byb3ZpZGVyX2lkGAQgASgJEhYKDnF1b3RhX3Blcl91bml0GAUgASgBEg4KBm5ld2FwaRgGIAEoCBIZChF1c2RfZXhjaGFuZ2VfcmF0ZRgHIAEoARIaChJxdW90YV9kaXNwbGF5X3R5cGUYCCABKAkSHgoWY3VzdG9tX2N1cnJlbmN5X3N5bWJvbBgJIAEoCRIlCh1jdXN0b21fY3VycmVuY3lfZXhjaGFuZ2VfcmF0ZRgKIAEoASIgCh5DbGVhckJhbGFuY2VRdWVyeUNvbmZpZ1JlcXVlc3Qi+QEKHVRlc3RCYWxhbmNlUXVlcnlDb25maWdSZXF1ZXN0EgwKBGN1cmwYASABKAkSDwoHYXBpX2tleRgCIAEoCRITCgtwcm92aWRlcl9pZBgDIAEoCRIWCg5xdW90YV9wZXJfdW5pdBgEIAEoARIOCgZuZXdhcGkYBSABKAgSGQoRdXNkX2V4Y2hhbmdlX3JhdGUYBiABKAESGgoScXVvdGFfZGlzcGxheV90eXBlGAcgASgJEh4KFmN1c3RvbV9jdXJyZW5jeV9zeW1ib2wYCCABKAkSJQodY3VzdG9tX2N1cnJlbmN5X2V4Y2hhbmdlX3JhdGUYCSABKAEiPQoeVGVzdEJhbGFuY2VRdWVyeUNvbmZpZ1Jlc3BvbnNlEgoKAm9rGAEgASgIEg8KB21lc3NhZ2UYAiABKAkiuQIKGkJhbGFuY2VRdWVyeUNvbmZpZ1Jlc3BvbnNlEgwKBGN1cmwYASABKAkSGgoSYXBpX2tleV9jb25maWd1cmVkGAIgASgIEhMKC3Byb3ZpZGVyX2lkGAMgASgJEjYKCXByb3ZpZGVycxgEIAMoCzIjLmZyb3N0YWdlbnQudjEuQmFsYW5jZVF1ZXJ5UHJvdmlkZXISFgoOcXVvdGFfcGVyX3VuaXQYBSABKAESDgoGbmV3YXBpGAYgASgIEhkKEXVzZF9leGNoYW5nZV9yYXRlGAcgASgBEhoKEnF1b3RhX2Rpc3BsYXlfdHlwZRgIIAEoCRIeChZjdXN0b21fY3VycmVuY3lfc3ltYm9sGAkgASgJEiUKHWN1c3RvbV9jdXJyZW5jeV9leGNoYW5nZV9yYXRlGAogASgBIl0KFEJhbGFuY2VRdWVyeVByb3ZpZGVyEgoKAmlkGAEgASgJEhQKDGRpc3BsYXlfbmFtZRgCIAEoCRIRCglhdmFpbGFibGUYAyABKAgSEAoIYmFzZV91cmwYBCABKAkixAIKE0dldE92ZXJ2aWV3UmVzcG9uc2USEAoIYm90X25hbWUYASABKAkSDwoHdmVyc2lvbhgCIAEoCRIWCg51cHRpbWVfc2Vjb25kcxgDIAEoAxIgChh0b3RhbF9tZXNzYWdlc19wcm9jZXNzZWQYBCABKAMSFwoPYWN0aXZlX3Nlc3Npb25zGAUgASgFEhUKDWN1cnJlbnRfbW9kZWwYBiABKAkSKAoGc3RhdHVzGAcgASgOMhguZnJvc3RhZ2VudC52MS5Cb3RTdGF0dXMSJgoFdG9vbHMYCCADKAsyFy5mcm9zdGFnZW50LnYxLlRvb2xJbmZvEhYKDndzX2xpc3Rlbl9hZGRyGAkgASgJEjYKC3Rva2VuX3VzYWdlGAogASgLMiEuZnJvc3RhZ2VudC52MS5Ub2tlblVzYWdlT3ZlcnZpZXciQwoSR2V0U2Vzc2lvbnNSZXF1ZXN0Ei0KCnBhZ2luYXRpb24YASABKAsyGS5mcm9zdGFnZW50LnYxLlBhZ2luYXRpb24icgoTR2V0U2Vzc2lvbnNSZXNwb25zZRIsCghzZXNzaW9ucxgBIAMoCzIaLmZyb3N0YWdlbnQudjEuU2Vzc2lvbkluZm8SLQoKcGFnaW5hdGlvbhgCIAEoCzIZLmZyb3N0YWdlbnQudjEuUGFnaW5hdGlvbiIvChlEZWxldGVHcm91cFN1bW1hcnlSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkiPAoaRGVsZXRlR3JvdXBTdW1tYXJ5UmVzcG9uc2USDwoHc3VjY2VzcxgBIAEoCBINCgVlcnJvchgCIAEoCSJEChhHZXRTZXNzaW9uQ29udGV4dFJlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIUCgxyZWNlbnRfbGltaXQYAiABKAUidAoYR2V0U2Vzc2lvbkhpc3RvcnlSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSDQoFYWZ0ZXIYAiABKAkSDgoGYmVmb3JlGAMgASgJEhIKCnBhZ2VfdG9rZW4YBCABKAkSEQoJcGFnZV9zaXplGAUgASgFIroBChFTZXNzaW9uQ2hhdFJlY29yZBIKCgJpZBgBIAEoCRISCgptZXNzYWdlX2lkGAIgASgJEhEKCXNlbmRlcl9pZBgDIAEoCRITCgtzZW5kZXJfbmFtZRgEIAEoCRIMCgRyb2xlGAUgASgJEg8KB2NvbnRlbnQYBiABKAkSEwoLb2NjdXJyZWRfYXQYByABKAkSEAoIcmVwbHlfdG8YCCABKAkSFwoPZGVsaXZlcnlfc3RhdHVzGAkgASgJImcKGUdldFNlc3Npb25IaXN0b3J5UmVzcG9uc2USMQoHcmVjb3JkcxgBIAMoCzIgLmZyb3N0YWdlbnQudjEuU2Vzc2lvbkNoYXRSZWNvcmQSFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJIlsKGkdldFRvb2xIaXN0b3J5RW50cnlSZXF1ZXN0Eg4KBnJlZl9pZBgBIAEoCRIWCg5pbmNsdWRlX3Jlc3VsdBgCIAEoCBIVCg1yZXN1bHRfb2Zmc2V0GAMgASgFIqACChtHZXRUb29sSGlzdG9yeUVudHJ5UmVzcG9uc2USDgoGcmVmX2lkGAEgASgJEgwKBHRvb2wYAiABKAkSFQoNYXJndW1lbnRzX3JhdxgDIAEoCRIbChNhcmd1bWVudHNfYXZhaWxhYmxlGAQgASgIEhkKEWFyZ3VtZW50c19wZW5kaW5nGAUgASgIEhIKCnJlc3VsdF9yYXcYBiABKAkSGAoQcmVzdWx0X2F2YWlsYWJsZRgHIAEoCBIVCg1yZXN1bHRfb2Zmc2V0GAggASgFEhoKEnJlc3VsdF90b3RhbF9jaGFycxgJIAEoBRIXCg9yZXN1bHRfaGFzX21vcmUYCiABKAgSGgoScmVzdWx0X25leHRfb2Zmc2V0GAsgASgFIuwBChVTdW1tYXJ5R3JvdXBJbmZvUHJvdG8SDwoHc3VtbWFyeRgBIAEoCRITCgttZXNzYWdlX2lkcxgCIAMoCRIYChBzdGFydF9tZXNzYWdlX2lkGAMgASgJEhYKDmVuZF9tZXNzYWdlX2lkGAQgASgJEhMKC3N0YXJ0X2luZGV4GAUgASgFEhEKCWVuZF9pbmRleBgGIAEoBRIQCghtZXNzYWdlcxgHIAMoCRJBChNzdHJ1Y3R1cmVkX21lc3NhZ2VzGAggAygLMiQuZnJvc3RhZ2VudC52MS5Hcm91cE1lc3NhZ2VJbmZvUHJvdG8imAEKFUdyb3VwTWVzc2FnZUluZm9Qcm90bxIMCgRyb2xlGAEgASgJEg4KBnNlbmRlchgCIAEoCRIRCglzZW5kZXJfaWQYAyABKAkSDwoHY29udGVudBgEIAEoCRISCgptZXNzYWdlX2lkGAUgASgJEgwKBHRpbWUYBiABKAkSGwoTdG9vbF9oaXN0b3J5X3J1bl9pZBgHIAEoCSJYChpTZXNzaW9uSGlzdG9yeU1lc3NhZ2VQcm90bxIMCgRyb2xlGAEgASgJEg8KB2NvbnRlbnQYAiABKAkSGwoTdG9vbF9oaXN0b3J5X3J1bl9pZBgDIAEoCSLDAwoZR2V0U2Vzc2lvbkNvbnRleHRSZXNwb25zZRISCgpzZXNzaW9uX2lkGAEgASgJEhAKCHBsYXRmb3JtGAIgASgJEhcKD3J1bm5pbmdfc3VtbWFyeRgDIAEoCRIXCg9yZWNlbnRfbWVzc2FnZXMYBCADKAkSPAoOc3VtbWFyeV9ncm91cHMYBSADKAsyJC5mcm9zdGFnZW50LnYxLlN1bW1hcnlHcm91cEluZm9Qcm90bxI6CgdoaXN0b3J5GAYgAygLMikuZnJvc3RhZ2VudC52MS5TZXNzaW9uSGlzdG9yeU1lc3NhZ2VQcm90bxITCgtwcm9tcHRfdGV4dBgHIAEoCRIVCg1zeXN0ZW1fcHJvbXB0GAggASgJEg0KBW1vZGVsGAkgASgJEkgKGnJlY2VudF9zdHJ1Y3R1cmVkX21lc3NhZ2VzGAogAygLMiQuZnJvc3RhZ2VudC52MS5Hcm91cE1lc3NhZ2VJbmZvUHJvdG8SHgoWZ3JvdXBfY29tcGFjdF9kaXNhYmxlZBgLIAEoCBIbChNhY3R1YWxfcmVxdWVzdF9qc29uGAwgASgJEhIKCnJlcXVlc3RfYXQYDSABKAkiQAoRVG9rZW5Vc2FnZUNvdW50ZXISDQoFdmFsdWUYASABKAMSHAoUdW5lc3RpbWF0ZWRfcmVxdWVzdHMYAiABKAMisAIKEFRva2VuVXNhZ2VNb2R1bGUSDgoGbW9kdWxlGAEgASgJEhAKCHJlcXVlc3RzGAIgASgDEi8KBWlucHV0GAMgASgLMiAuZnJvc3RhZ2VudC52MS5Ub2tlblVzYWdlQ291bnRlchIwCgZvdXRwdXQYBCABKAsyIC5mcm9zdGFnZW50LnYxLlRva2VuVXNhZ2VDb3VudGVyEi8KBXRvdGFsGAUgASgLMiAuZnJvc3RhZ2VudC52MS5Ub2tlblVzYWdlQ291bnRlchIwCgZjYWNoZWQYBiABKAsyIC5mcm9zdGFnZW50LnYxLlRva2VuVXNhZ2VDb3VudGVyEjQKCmNhY2hlX2hpdHMYByABKAsyIC5mcm9zdGFnZW50LnYxLlRva2VuVXNhZ2VDb3VudGVyIm0KElRva2VuVXNhZ2VPdmVydmlldxIwCgdtb2R1bGVzGAEgAygLMh8uZnJvc3RhZ2VudC52MS5Ub2tlblVzYWdlTW9kdWxlEhIKCmluY29tcGxldGUYAiABKAgSEQoJYXZhaWxhYmxlGAMgASgIIicKF0ZldGNoUXVvdGFDb25maWdSZXF1ZXN0EgwKBGN1cmwYASABKAkizQEKGEZldGNoUXVvdGFDb25maWdSZXNwb25zZRIKCgJvaxgBIAEoCBIPCgdtZXNzYWdlGAIgASgJEhYKDnF1b3RhX3Blcl91bml0GAMgASgBEhkKEXVzZF9leGNoYW5nZV9yYXRlGAQgASgBEhoKEnF1b3RhX2Rpc3BsYXlfdHlwZRgFIAEoCRIeChZjdXN0b21fY3VycmVuY3lfc3ltYm9sGAYgASgJEiUKHWN1c3RvbV9jdXJyZW5jeV9leGNoYW5nZV9yYXRlGAcgASgBKooBCglCb3RTdGF0dXMSGgoWQk9UX1NUQVRVU19VTlNQRUNJRklFRBAAEhsKF0JPVF9TVEFUVVNfSU5JVElBTElaSU5HEAESFgoSQk9UX1NUQVRVU19SVU5OSU5HEAISFAoQQk9UX1NUQVRVU19FUlJPUhADEhYKEkJPVF9TVEFUVVNfU1RPUFBFRBAEMvsJChBCb3RTdGF0dXNTZXJ2aWNlElQKC0dldE92ZXJ2aWV3EiEuZnJvc3RhZ2VudC52MS5HZXRPdmVydmlld1JlcXVlc3QaIi5mcm9zdGFnZW50LnYxLkdldE92ZXJ2aWV3UmVzcG9uc2USXQoOU2V0VG9vbEVuYWJsZWQSJC5mcm9zdGFnZW50LnYxLlNldFRvb2xFbmFibGVkUmVxdWVzdBolLmZyb3N0YWdlbnQudjEuU2V0VG9vbEVuYWJsZWRSZXNwb25zZRJvChVHZXRCYWxhbmNlUXVlcnlDb25maWcSKy5mcm9zdGFnZW50LnYxLkdldEJhbGFuY2VRdWVyeUNvbmZpZ1JlcXVlc3QaKS5mcm9zdGFnZW50LnYxLkJhbGFuY2VRdWVyeUNvbmZpZ1Jlc3BvbnNlEnEKFlNhdmVCYWxhbmNlUXVlcnlDb25maWcSLC5mcm9zdGFnZW50LnYxLlNhdmVCYWxhbmNlUXVlcnlDb25maWdSZXF1ZXN0GikuZnJvc3RhZ2VudC52MS5CYWxhbmNlUXVlcnlDb25maWdSZXNwb25zZRJ1ChZUZXN0QmFsYW5jZVF1ZXJ5Q29uZmlnEiwuZnJvc3RhZ2VudC52MS5UZXN0QmFsYW5jZVF1ZXJ5Q29uZmlnUmVxdWVzdBotLmZyb3N0YWdlbnQudjEuVGVzdEJhbGFuY2VRdWVyeUNvbmZpZ1Jlc3BvbnNlEmMKEEZldGNoUXVvdGFDb25maWcSJi5mcm9zdGFnZW50LnYxLkZldGNoUXVvdGFDb25maWdSZXF1ZXN0GicuZnJvc3RhZ2VudC52MS5GZXRjaFF1b3RhQ29uZmlnUmVzcG9uc2UScwoXQ2xlYXJCYWxhbmNlUXVlcnlDb25maWcSLS5mcm9zdGFnZW50LnYxLkNsZWFyQmFsYW5jZVF1ZXJ5Q29uZmlnUmVxdWVzdBopLmZyb3N0YWdlbnQudjEuQmFsYW5jZVF1ZXJ5Q29uZmlnUmVzcG9uc2USVAoLR2V0U2Vzc2lvbnMSIS5mcm9zdGFnZW50LnYxLkdldFNlc3Npb25zUmVxdWVzdBoiLmZyb3N0YWdlbnQudjEuR2V0U2Vzc2lvbnNSZXNwb25zZRJmChFHZXRTZXNzaW9uQ29udGV4dBInLmZyb3N0YWdlbnQudjEuR2V0U2Vzc2lvbkNvbnRleHRSZXF1ZXN0GiguZnJvc3RhZ2VudC52MS5HZXRTZXNzaW9uQ29udGV4dFJlc3BvbnNlEmYKEUdldFNlc3Npb25IaXN0b3J5EicuZnJvc3RhZ2VudC52MS5HZXRTZXNzaW9uSGlzdG9yeVJlcXVlc3QaKC5mcm9zdGFnZW50LnYxLkdldFNlc3Npb25IaXN0b3J5UmVzcG9uc2USbAoTR2V0VG9vbEhpc3RvcnlFbnRyeRIpLmZyb3N0YWdlbnQudjEuR2V0VG9vbEhpc3RvcnlFbnRyeVJlcXVlc3QaKi5mcm9zdGFnZW50LnYxLkdldFRvb2xIaXN0b3J5RW50cnlSZXNwb25zZRJpChJEZWxldGVHcm91cFN1bW1hcnkSKC5mcm9zdGFnZW50LnYxLkRlbGV0ZUdyb3VwU3VtbWFyeVJlcXVlc3QaKS5mcm9zdGFnZW50LnYxLkRlbGV0ZUdyb3VwU3VtbWFyeVJlc3BvbnNlYgZwcm90bzM", [file_frostagent_v1_common]);
+  fileDesc("Chdmcm9zdGFnZW50L3YxL2JvdC5wcm90bxINZnJvc3RhZ2VudC52MSIUChJHZXRPdmVydmlld1JlcXVlc3QiNgoVU2V0VG9vbEVuYWJsZWRSZXF1ZXN0EgwKBG5hbWUYASABKAkSDwoHZW5hYmxlZBgCIAEoCCIYChZTZXRUb29sRW5hYmxlZFJlc3BvbnNlIh4KHEdldEJhbGFuY2VRdWVyeUNvbmZpZ1JlcXVlc3QikAIKHVNhdmVCYWxhbmNlUXVlcnlDb25maWdSZXF1ZXN0EgwKBGN1cmwYASABKAkSDwoHYXBpX2tleRgCIAEoCRIVCg1jbGVhcl9hcGlfa2V5GAMgASgIEhMKC3Byb3ZpZGVyX2lkGAQgASgJEhYKDnF1b3RhX3Blcl91bml0GAUgASgBEg4KBm5ld2FwaRgGIAEoCBIZChF1c2RfZXhjaGFuZ2VfcmF0ZRgHIAEoARIaChJxdW90YV9kaXNwbGF5X3R5cGUYCCABKAkSHgoWY3VzdG9tX2N1cnJlbmN5X3N5bWJvbBgJIAEoCRIlCh1jdXN0b21fY3VycmVuY3lfZXhjaGFuZ2VfcmF0ZRgKIAEoASIgCh5DbGVhckJhbGFuY2VRdWVyeUNvbmZpZ1JlcXVlc3Qi+QEKHVRlc3RCYWxhbmNlUXVlcnlDb25maWdSZXF1ZXN0EgwKBGN1cmwYASABKAkSDwoHYXBpX2tleRgCIAEoCRITCgtwcm92aWRlcl9pZBgDIAEoCRIWCg5xdW90YV9wZXJfdW5pdBgEIAEoARIOCgZuZXdhcGkYBSABKAgSGQoRdXNkX2V4Y2hhbmdlX3JhdGUYBiABKAESGgoScXVvdGFfZGlzcGxheV90eXBlGAcgASgJEh4KFmN1c3RvbV9jdXJyZW5jeV9zeW1ib2wYCCABKAkSJQodY3VzdG9tX2N1cnJlbmN5X2V4Y2hhbmdlX3JhdGUYCSABKAEiPQoeVGVzdEJhbGFuY2VRdWVyeUNvbmZpZ1Jlc3BvbnNlEgoKAm9rGAEgASgIEg8KB21lc3NhZ2UYAiABKAkiuQIKGkJhbGFuY2VRdWVyeUNvbmZpZ1Jlc3BvbnNlEgwKBGN1cmwYASABKAkSGgoSYXBpX2tleV9jb25maWd1cmVkGAIgASgIEhMKC3Byb3ZpZGVyX2lkGAMgASgJEjYKCXByb3ZpZGVycxgEIAMoCzIjLmZyb3N0YWdlbnQudjEuQmFsYW5jZVF1ZXJ5UHJvdmlkZXISFgoOcXVvdGFfcGVyX3VuaXQYBSABKAESDgoGbmV3YXBpGAYgASgIEhkKEXVzZF9leGNoYW5nZV9yYXRlGAcgASgBEhoKEnF1b3RhX2Rpc3BsYXlfdHlwZRgIIAEoCRIeChZjdXN0b21fY3VycmVuY3lfc3ltYm9sGAkgASgJEiUKHWN1c3RvbV9jdXJyZW5jeV9leGNoYW5nZV9yYXRlGAogASgBIl0KFEJhbGFuY2VRdWVyeVByb3ZpZGVyEgoKAmlkGAEgASgJEhQKDGRpc3BsYXlfbmFtZRgCIAEoCRIRCglhdmFpbGFibGUYAyABKAgSEAoIYmFzZV91cmwYBCABKAkigAMKE0dldE92ZXJ2aWV3UmVzcG9uc2USEAoIYm90X25hbWUYASABKAkSDwoHdmVyc2lvbhgCIAEoCRIWCg51cHRpbWVfc2Vjb25kcxgDIAEoAxIgChh0b3RhbF9tZXNzYWdlc19wcm9jZXNzZWQYBCABKAMSFwoPYWN0aXZlX3Nlc3Npb25zGAUgASgFEhUKDWN1cnJlbnRfbW9kZWwYBiABKAkSKAoGc3RhdHVzGAcgASgOMhguZnJvc3RhZ2VudC52MS5Cb3RTdGF0dXMSJgoFdG9vbHMYCCADKAsyFy5mcm9zdGFnZW50LnYxLlRvb2xJbmZvEhYKDndzX2xpc3Rlbl9hZGRyGAkgASgJEjYKC3Rva2VuX3VzYWdlGAogASgLMiEuZnJvc3RhZ2VudC52MS5Ub2tlblVzYWdlT3ZlcnZpZXcSOgoNc3RvcmFnZV91c2FnZRgLIAEoCzIjLmZyb3N0YWdlbnQudjEuU3RvcmFnZVVzYWdlT3ZlcnZpZXciVQoSR2V0U2Vzc2lvbnNSZXF1ZXN0Ei0KCnBhZ2luYXRpb24YASABKAsyGS5mcm9zdGFnZW50LnYxLlBhZ2luYXRpb24SEAoIcGxhdGZvcm0YAiABKAkicgoTR2V0U2Vzc2lvbnNSZXNwb25zZRIsCghzZXNzaW9ucxgBIAMoCzIaLmZyb3N0YWdlbnQudjEuU2Vzc2lvbkluZm8SLQoKcGFnaW5hdGlvbhgCIAEoCzIZLmZyb3N0YWdlbnQudjEuUGFnaW5hdGlvbiIvChlEZWxldGVHcm91cFN1bW1hcnlSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkiPAoaRGVsZXRlR3JvdXBTdW1tYXJ5UmVzcG9uc2USDwoHc3VjY2VzcxgBIAEoCBINCgVlcnJvchgCIAEoCSJ0ChhHZXRTZXNzaW9uQ29udGV4dFJlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIUCgxyZWNlbnRfbGltaXQYAiABKAUSGwoOaW5jbHVkZV9wcm9tcHQYAyABKAhIAIgBAUIRCg9faW5jbHVkZV9wcm9tcHQidAoYR2V0U2Vzc2lvbkhpc3RvcnlSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSDQoFYWZ0ZXIYAiABKAkSDgoGYmVmb3JlGAMgASgJEhIKCnBhZ2VfdG9rZW4YBCABKAkSEQoJcGFnZV9zaXplGAUgASgFIuQBChFTZXNzaW9uQ2hhdFJlY29yZBIKCgJpZBgBIAEoCRISCgptZXNzYWdlX2lkGAIgASgJEhEKCXNlbmRlcl9pZBgDIAEoCRITCgtzZW5kZXJfbmFtZRgEIAEoCRIMCgRyb2xlGAUgASgJEg8KB2NvbnRlbnQYBiABKAkSEwoLb2NjdXJyZWRfYXQYByABKAkSEAoIcmVwbHlfdG8YCCABKAkSFwoPZGVsaXZlcnlfc3RhdHVzGAkgASgJEg0KBW1vZGVsGAogASgJEhkKEWltYWdlX2Rlc2NyaXB0aW9uGAsgASgJIpkBChlHZXRTZXNzaW9uSGlzdG9yeVJlc3BvbnNlEjEKB3JlY29yZHMYASADKAsyIC5mcm9zdGFnZW50LnYxLlNlc3Npb25DaGF0UmVjb3JkEhcKD25leHRfcGFnZV90b2tlbhgCIAEoCRIwCghjb3ZlcmFnZRgDIAEoCzIeLmZyb3N0YWdlbnQudjEuQXJjaGl2ZUNvdmVyYWdlIk8KHUdldFNlc3Npb25Ub29sQWN0aXZpdHlSZXF1ZXN0EhIKCnNlc3Npb25faWQYASABKAkSGgoSc291cmNlX21lc3NhZ2VfaWRzGAIgAygJIjgKGFNlc3Npb25Ub29sQWN0aXZpdHlFbnRyeRIOCgZyZWZfaWQYASABKAkSDAoEdG9vbBgCIAEoCSJ5ChNTZXNzaW9uVG9vbEFjdGl2aXR5EhkKEXNvdXJjZV9tZXNzYWdlX2lkGAEgASgJEjgKB2VudHJpZXMYAiADKAsyJy5mcm9zdGFnZW50LnYxLlNlc3Npb25Ub29sQWN0aXZpdHlFbnRyeRINCgV0b3RhbBgDIAEoBSJYCh5HZXRTZXNzaW9uVG9vbEFjdGl2aXR5UmVzcG9uc2USNgoKYWN0aXZpdGllcxgBIAMoCzIiLmZyb3N0YWdlbnQudjEuU2Vzc2lvblRvb2xBY3Rpdml0eSJvChpHZXRUb29sSGlzdG9yeUVudHJ5UmVxdWVzdBIOCgZyZWZfaWQYASABKAkSEgoKc2Vzc2lvbl9pZBgEIAEoCRIWCg5pbmNsdWRlX3Jlc3VsdBgCIAEoCBIVCg1yZXN1bHRfb2Zmc2V0GAMgASgFIogDChtHZXRUb29sSGlzdG9yeUVudHJ5UmVzcG9uc2USDgoGcmVmX2lkGAEgASgJEgwKBHRvb2wYAiABKAkSFQoNYXJndW1lbnRzX3JhdxgDIAEoCRIbChNhcmd1bWVudHNfYXZhaWxhYmxlGAQgASgIEhkKEWFyZ3VtZW50c19wZW5kaW5nGAUgASgIEhIKCnJlc3VsdF9yYXcYBiABKAkSGAoQcmVzdWx0X2F2YWlsYWJsZRgHIAEoCBIVCg1yZXN1bHRfb2Zmc2V0GAggASgFEhoKEnJlc3VsdF90b3RhbF9jaGFycxgJIAEoBRIXCg9yZXN1bHRfaGFzX21vcmUYCiABKAgSGgoScmVzdWx0X25leHRfb2Zmc2V0GAsgASgFEhIKCnJlc3RyaWN0ZWQYDCABKAgSDQoFc3RhdGUYDSABKAkSEQoJZXJyb3JfcmF3GA4gASgJEhYKDm1jcF9yZXN1bHRfcmF3GA8gASgJEhgKEG1vZGVsX3Jlc3VsdF9yYXcYECABKAki7AEKFVN1bW1hcnlHcm91cEluZm9Qcm90bxIPCgdzdW1tYXJ5GAEgASgJEhMKC21lc3NhZ2VfaWRzGAIgAygJEhgKEHN0YXJ0X21lc3NhZ2VfaWQYAyABKAkSFgoOZW5kX21lc3NhZ2VfaWQYBCABKAkSEwoLc3RhcnRfaW5kZXgYBSABKAUSEQoJZW5kX2luZGV4GAYgASgFEhAKCG1lc3NhZ2VzGAcgAygJEkEKE3N0cnVjdHVyZWRfbWVzc2FnZXMYCCADKAsyJC5mcm9zdGFnZW50LnYxLkdyb3VwTWVzc2FnZUluZm9Qcm90byLkAQoVR3JvdXBNZXNzYWdlSW5mb1Byb3RvEgwKBHJvbGUYASABKAkSDgoGc2VuZGVyGAIgASgJEhEKCXNlbmRlcl9pZBgDIAEoCRIPCgdjb250ZW50GAQgASgJEhIKCm1lc3NhZ2VfaWQYBSABKAkSDAoEdGltZRgGIAEoCRIbChN0b29sX2hpc3RvcnlfcnVuX2lkGAcgASgJEhQKDGltYWdlX2hhc2hlcxgIIAMoCRIZChFpbWFnZV9kZXNjcmlwdGlvbhgJIAEoCRIZChFtZWRpYV9kZXNjcmlwdGlvbhgKIAEoCSJYChpTZXNzaW9uSGlzdG9yeU1lc3NhZ2VQcm90bxIMCgRyb2xlGAEgASgJEg8KB2NvbnRlbnQYAiABKAkSGwoTdG9vbF9oaXN0b3J5X3J1bl9pZBgDIAEoCSLDAwoZR2V0U2Vzc2lvbkNvbnRleHRSZXNwb25zZRISCgpzZXNzaW9uX2lkGAEgASgJEhAKCHBsYXRmb3JtGAIgASgJEhcKD3J1bm5pbmdfc3VtbWFyeRgDIAEoCRIXCg9yZWNlbnRfbWVzc2FnZXMYBCADKAkSPAoOc3VtbWFyeV9ncm91cHMYBSADKAsyJC5mcm9zdGFnZW50LnYxLlN1bW1hcnlHcm91cEluZm9Qcm90bxI6CgdoaXN0b3J5GAYgAygLMikuZnJvc3RhZ2VudC52MS5TZXNzaW9uSGlzdG9yeU1lc3NhZ2VQcm90bxITCgtwcm9tcHRfdGV4dBgHIAEoCRIVCg1zeXN0ZW1fcHJvbXB0GAggASgJEg0KBW1vZGVsGAkgASgJEkgKGnJlY2VudF9zdHJ1Y3R1cmVkX21lc3NhZ2VzGAogAygLMiQuZnJvc3RhZ2VudC52MS5Hcm91cE1lc3NhZ2VJbmZvUHJvdG8SHgoWZ3JvdXBfY29tcGFjdF9kaXNhYmxlZBgLIAEoCBIbChNhY3R1YWxfcmVxdWVzdF9qc29uGAwgASgJEhIKCnJlcXVlc3RfYXQYDSABKAkiQAoRVG9rZW5Vc2FnZUNvdW50ZXISDQoFdmFsdWUYASABKAMSHAoUdW5lc3RpbWF0ZWRfcmVxdWVzdHMYAiABKAMisAIKEFRva2VuVXNhZ2VNb2R1bGUSDgoGbW9kdWxlGAEgASgJEhAKCHJlcXVlc3RzGAIgASgDEi8KBWlucHV0GAMgASgLMiAuZnJvc3RhZ2VudC52MS5Ub2tlblVzYWdlQ291bnRlchIwCgZvdXRwdXQYBCABKAsyIC5mcm9zdGFnZW50LnYxLlRva2VuVXNhZ2VDb3VudGVyEi8KBXRvdGFsGAUgASgLMiAuZnJvc3RhZ2VudC52MS5Ub2tlblVzYWdlQ291bnRlchIwCgZjYWNoZWQYBiABKAsyIC5mcm9zdGFnZW50LnYxLlRva2VuVXNhZ2VDb3VudGVyEjQKCmNhY2hlX2hpdHMYByABKAsyIC5mcm9zdGFnZW50LnYxLlRva2VuVXNhZ2VDb3VudGVyIjMKEFN0b3JhZ2VVc2FnZUl0ZW0SEAoIY2F0ZWdvcnkYASABKAkSDQoFYnl0ZXMYAiABKAMibgoUU3RvcmFnZVVzYWdlT3ZlcnZpZXcSEQoJYXZhaWxhYmxlGAEgASgIEi4KBWl0ZW1zGAIgAygLMh8uZnJvc3RhZ2VudC52MS5TdG9yYWdlVXNhZ2VJdGVtEhMKC3RvdGFsX2J5dGVzGAMgASgDIm0KElRva2VuVXNhZ2VPdmVydmlldxIwCgdtb2R1bGVzGAEgAygLMh8uZnJvc3RhZ2VudC52MS5Ub2tlblVzYWdlTW9kdWxlEhIKCmluY29tcGxldGUYAiABKAgSEQoJYXZhaWxhYmxlGAMgASgIIicKF0ZldGNoUXVvdGFDb25maWdSZXF1ZXN0EgwKBGN1cmwYASABKAkizQEKGEZldGNoUXVvdGFDb25maWdSZXNwb25zZRIKCgJvaxgBIAEoCBIPCgdtZXNzYWdlGAIgASgJEhYKDnF1b3RhX3Blcl91bml0GAMgASgBEhkKEXVzZF9leGNoYW5nZV9yYXRlGAQgASgBEhoKEnF1b3RhX2Rpc3BsYXlfdHlwZRgFIAEoCRIeChZjdXN0b21fY3VycmVuY3lfc3ltYm9sGAYgASgJEiUKHWN1c3RvbV9jdXJyZW5jeV9leGNoYW5nZV9yYXRlGAcgASgBIk4KD0FyY2hpdmVDb3ZlcmFnZRINCgVzaW5jZRgBIAEoCRINCgV1bnRpbBgCIAEoCRINCgVjb3VudBgDIAEoAxIOCgZzdGF0dXMYBCABKAkiPAoXTGlzdFNlc3Npb25Ub29sc1JlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRINCgVsaW1pdBgCIAEoBSKRAQoRU2Vzc2lvblRvb2xSZWNvcmQSDgoGcmVmX2lkGAEgASgJEg4KBnJ1bl9pZBgCIAEoCRIMCgR0b29sGAMgASgJEg0KBXN0YXRlGAQgASgJEhYKDnJlc3VsdF9zdW1tYXJ5GAUgASgJEhMKC29jY3VycmVkX2F0GAYgASgJEhIKCnJlc3RyaWN0ZWQYByABKAgifQoYTGlzdFNlc3Npb25Ub29sc1Jlc3BvbnNlEi8KBWNhbGxzGAEgAygLMiAuZnJvc3RhZ2VudC52MS5TZXNzaW9uVG9vbFJlY29yZBIwCghjb3ZlcmFnZRgCIAEoCzIeLmZyb3N0YWdlbnQudjEuQXJjaGl2ZUNvdmVyYWdlKooBCglCb3RTdGF0dXMSGgoWQk9UX1NUQVRVU19VTlNQRUNJRklFRBAAEhsKF0JPVF9TVEFUVVNfSU5JVElBTElaSU5HEAESFgoSQk9UX1NUQVRVU19SVU5OSU5HEAISFAoQQk9UX1NUQVRVU19FUlJPUhADEhYKEkJPVF9TVEFUVVNfU1RPUFBFRBAEMtcLChBCb3RTdGF0dXNTZXJ2aWNlElQKC0dldE92ZXJ2aWV3EiEuZnJvc3RhZ2VudC52MS5HZXRPdmVydmlld1JlcXVlc3QaIi5mcm9zdGFnZW50LnYxLkdldE92ZXJ2aWV3UmVzcG9uc2USXQoOU2V0VG9vbEVuYWJsZWQSJC5mcm9zdGFnZW50LnYxLlNldFRvb2xFbmFibGVkUmVxdWVzdBolLmZyb3N0YWdlbnQudjEuU2V0VG9vbEVuYWJsZWRSZXNwb25zZRJvChVHZXRCYWxhbmNlUXVlcnlDb25maWcSKy5mcm9zdGFnZW50LnYxLkdldEJhbGFuY2VRdWVyeUNvbmZpZ1JlcXVlc3QaKS5mcm9zdGFnZW50LnYxLkJhbGFuY2VRdWVyeUNvbmZpZ1Jlc3BvbnNlEnEKFlNhdmVCYWxhbmNlUXVlcnlDb25maWcSLC5mcm9zdGFnZW50LnYxLlNhdmVCYWxhbmNlUXVlcnlDb25maWdSZXF1ZXN0GikuZnJvc3RhZ2VudC52MS5CYWxhbmNlUXVlcnlDb25maWdSZXNwb25zZRJ1ChZUZXN0QmFsYW5jZVF1ZXJ5Q29uZmlnEiwuZnJvc3RhZ2VudC52MS5UZXN0QmFsYW5jZVF1ZXJ5Q29uZmlnUmVxdWVzdBotLmZyb3N0YWdlbnQudjEuVGVzdEJhbGFuY2VRdWVyeUNvbmZpZ1Jlc3BvbnNlEmMKEEZldGNoUXVvdGFDb25maWcSJi5mcm9zdGFnZW50LnYxLkZldGNoUXVvdGFDb25maWdSZXF1ZXN0GicuZnJvc3RhZ2VudC52MS5GZXRjaFF1b3RhQ29uZmlnUmVzcG9uc2UScwoXQ2xlYXJCYWxhbmNlUXVlcnlDb25maWcSLS5mcm9zdGFnZW50LnYxLkNsZWFyQmFsYW5jZVF1ZXJ5Q29uZmlnUmVxdWVzdBopLmZyb3N0YWdlbnQudjEuQmFsYW5jZVF1ZXJ5Q29uZmlnUmVzcG9uc2USVAoLR2V0U2Vzc2lvbnMSIS5mcm9zdGFnZW50LnYxLkdldFNlc3Npb25zUmVxdWVzdBoiLmZyb3N0YWdlbnQudjEuR2V0U2Vzc2lvbnNSZXNwb25zZRJmChFHZXRTZXNzaW9uQ29udGV4dBInLmZyb3N0YWdlbnQudjEuR2V0U2Vzc2lvbkNvbnRleHRSZXF1ZXN0GiguZnJvc3RhZ2VudC52MS5HZXRTZXNzaW9uQ29udGV4dFJlc3BvbnNlEmYKEUdldFNlc3Npb25IaXN0b3J5EicuZnJvc3RhZ2VudC52MS5HZXRTZXNzaW9uSGlzdG9yeVJlcXVlc3QaKC5mcm9zdGFnZW50LnYxLkdldFNlc3Npb25IaXN0b3J5UmVzcG9uc2USYwoQTGlzdFNlc3Npb25Ub29scxImLmZyb3N0YWdlbnQudjEuTGlzdFNlc3Npb25Ub29sc1JlcXVlc3QaJy5mcm9zdGFnZW50LnYxLkxpc3RTZXNzaW9uVG9vbHNSZXNwb25zZRJsChNHZXRUb29sSGlzdG9yeUVudHJ5EikuZnJvc3RhZ2VudC52MS5HZXRUb29sSGlzdG9yeUVudHJ5UmVxdWVzdBoqLmZyb3N0YWdlbnQudjEuR2V0VG9vbEhpc3RvcnlFbnRyeVJlc3BvbnNlEnUKFkdldFNlc3Npb25Ub29sQWN0aXZpdHkSLC5mcm9zdGFnZW50LnYxLkdldFNlc3Npb25Ub29sQWN0aXZpdHlSZXF1ZXN0Gi0uZnJvc3RhZ2VudC52MS5HZXRTZXNzaW9uVG9vbEFjdGl2aXR5UmVzcG9uc2USaQoSRGVsZXRlR3JvdXBTdW1tYXJ5EiguZnJvc3RhZ2VudC52MS5EZWxldGVHcm91cFN1bW1hcnlSZXF1ZXN0GikuZnJvc3RhZ2VudC52MS5EZWxldGVHcm91cFN1bW1hcnlSZXNwb25zZWIGcHJvdG8z", [file_frostagent_v1_common]);
 
 /**
  * @generated from message frostagent.v1.GetOverviewRequest
@@ -397,6 +397,11 @@ export type GetOverviewResponse = Message<"frostagent.v1.GetOverviewResponse"> &
    * @generated from field: frostagent.v1.TokenUsageOverview token_usage = 10;
    */
   tokenUsage?: TokenUsageOverview | undefined;
+
+  /**
+   * @generated from field: frostagent.v1.StorageUsageOverview storage_usage = 11;
+   */
+  storageUsage?: StorageUsageOverview | undefined;
 };
 
 /**
@@ -414,6 +419,11 @@ export type GetSessionsRequest = Message<"frostagent.v1.GetSessionsRequest"> & {
    * @generated from field: frostagent.v1.Pagination pagination = 1;
    */
   pagination?: Pagination | undefined;
+
+  /**
+   * @generated from field: string platform = 2;
+   */
+  platform: string;
 };
 
 /**
@@ -497,6 +507,11 @@ export type GetSessionContextRequest = Message<"frostagent.v1.GetSessionContextR
    * @generated from field: int32 recent_limit = 2;
    */
   recentLimit: number;
+
+  /**
+   * @generated from field: optional bool include_prompt = 3;
+   */
+  includePrompt?: boolean | undefined;
 };
 
 /**
@@ -595,6 +610,20 @@ export type SessionChatRecord = Message<"frostagent.v1.SessionChatRecord"> & {
    * @generated from field: string delivery_status = 9;
    */
   deliveryStatus: string;
+
+  /**
+   * Dialogue model that produced an assistant reply; empty when it was not recorded.
+   *
+   * @generated from field: string model = 10;
+   */
+  model: string;
+
+  /**
+   * Vision model transcription of the message images, when one was produced.
+   *
+   * @generated from field: string image_description = 11;
+   */
+  imageDescription: string;
 };
 
 /**
@@ -617,6 +646,11 @@ export type GetSessionHistoryResponse = Message<"frostagent.v1.GetSessionHistory
    * @generated from field: string next_page_token = 2;
    */
   nextPageToken: string;
+
+  /**
+   * @generated from field: frostagent.v1.ArchiveCoverage coverage = 3;
+   */
+  coverage?: ArchiveCoverage | undefined;
 };
 
 /**
@@ -627,6 +661,104 @@ export const GetSessionHistoryResponseSchema: GenMessage<GetSessionHistoryRespon
   messageDesc(file_frostagent_v1_bot, 18);
 
 /**
+ * Lists archived tool calls for messages shown in one session timeline. Only
+ * call metadata is returned; arguments and results load through
+ * GetToolHistoryEntry when a card is expanded.
+ *
+ * @generated from message frostagent.v1.GetSessionToolActivityRequest
+ */
+export type GetSessionToolActivityRequest = Message<"frostagent.v1.GetSessionToolActivityRequest"> & {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId: string;
+
+  /**
+   * Source message IDs of the timeline items currently displayed (at most 200).
+   *
+   * @generated from field: repeated string source_message_ids = 2;
+   */
+  sourceMessageIds: string[];
+};
+
+/**
+ * Describes the message frostagent.v1.GetSessionToolActivityRequest.
+ * Use `create(GetSessionToolActivityRequestSchema)` to create a new message.
+ */
+export const GetSessionToolActivityRequestSchema: GenMessage<GetSessionToolActivityRequest> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 19);
+
+/**
+ * @generated from message frostagent.v1.SessionToolActivityEntry
+ */
+export type SessionToolActivityEntry = Message<"frostagent.v1.SessionToolActivityEntry"> & {
+  /**
+   * @generated from field: string ref_id = 1;
+   */
+  refId: string;
+
+  /**
+   * @generated from field: string tool = 2;
+   */
+  tool: string;
+};
+
+/**
+ * Describes the message frostagent.v1.SessionToolActivityEntry.
+ * Use `create(SessionToolActivityEntrySchema)` to create a new message.
+ */
+export const SessionToolActivityEntrySchema: GenMessage<SessionToolActivityEntry> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 20);
+
+/**
+ * @generated from message frostagent.v1.SessionToolActivity
+ */
+export type SessionToolActivity = Message<"frostagent.v1.SessionToolActivity"> & {
+  /**
+   * @generated from field: string source_message_id = 1;
+   */
+  sourceMessageId: string;
+
+  /**
+   * Newest calls of the source message, oldest first (at most 10).
+   *
+   * @generated from field: repeated frostagent.v1.SessionToolActivityEntry entries = 2;
+   */
+  entries: SessionToolActivityEntry[];
+
+  /**
+   * Exact number of archived calls of the source message.
+   *
+   * @generated from field: int32 total = 3;
+   */
+  total: number;
+};
+
+/**
+ * Describes the message frostagent.v1.SessionToolActivity.
+ * Use `create(SessionToolActivitySchema)` to create a new message.
+ */
+export const SessionToolActivitySchema: GenMessage<SessionToolActivity> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 21);
+
+/**
+ * @generated from message frostagent.v1.GetSessionToolActivityResponse
+ */
+export type GetSessionToolActivityResponse = Message<"frostagent.v1.GetSessionToolActivityResponse"> & {
+  /**
+   * @generated from field: repeated frostagent.v1.SessionToolActivity activities = 1;
+   */
+  activities: SessionToolActivity[];
+};
+
+/**
+ * Describes the message frostagent.v1.GetSessionToolActivityResponse.
+ * Use `create(GetSessionToolActivityResponseSchema)` to create a new message.
+ */
+export const GetSessionToolActivityResponseSchema: GenMessage<GetSessionToolActivityResponse> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 22);
+
+/**
  * @generated from message frostagent.v1.GetToolHistoryEntryRequest
  */
 export type GetToolHistoryEntryRequest = Message<"frostagent.v1.GetToolHistoryEntryRequest"> & {
@@ -634,6 +766,11 @@ export type GetToolHistoryEntryRequest = Message<"frostagent.v1.GetToolHistoryEn
    * @generated from field: string ref_id = 1;
    */
   refId: string;
+
+  /**
+   * @generated from field: string session_id = 4;
+   */
+  sessionId: string;
 
   /**
    * Only result inspection requests the original result; arguments-only
@@ -656,7 +793,7 @@ export type GetToolHistoryEntryRequest = Message<"frostagent.v1.GetToolHistoryEn
  * Use `create(GetToolHistoryEntryRequestSchema)` to create a new message.
  */
 export const GetToolHistoryEntryRequestSchema: GenMessage<GetToolHistoryEntryRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 19);
+  messageDesc(file_frostagent_v1_bot, 23);
 
 /**
  * Read-only inspector details for an archived call in the selected instance.
@@ -685,16 +822,16 @@ export type GetToolHistoryEntryResponse = Message<"frostagent.v1.GetToolHistoryE
   argumentsAvailable: boolean;
 
   /**
-   * Execution or result review is incomplete; the inspector may retry later.
+   * Execution is still running with no output archived yet; the inspector may retry later.
    *
    * @generated from field: bool arguments_pending = 5;
    */
   argumentsPending: boolean;
 
   /**
-   * One bounded page of the original execution result, visible under the same
-   * review rules as arguments. Present only when include_result was requested,
-   * and in that mode arguments_raw is omitted.
+   * One bounded page of the original execution result, visible to the
+   * authenticated inspector even when quarantined from the model. Present only
+   * when include_result was requested, and in that mode arguments_raw is omitted.
    *
    * @generated from field: string result_raw = 6;
    */
@@ -724,6 +861,41 @@ export type GetToolHistoryEntryResponse = Message<"frostagent.v1.GetToolHistoryE
    * @generated from field: int32 result_next_offset = 11;
    */
   resultNextOffset: number;
+
+  /**
+   * True when model-side read_tool_history shields the raw call details.
+   *
+   * @generated from field: bool restricted = 12;
+   */
+  restricted: boolean;
+
+  /**
+   * Archive lifecycle state: "running", "executed" (awaiting review/delivery or interrupted), or "complete".
+   *
+   * @generated from field: string state = 13;
+   */
+  state: string;
+
+  /**
+   * Recorded Go execution error, sent only when include_result=true and offset=0.
+   *
+   * @generated from field: string error_raw = 14;
+   */
+  errorRaw: string;
+
+  /**
+   * Raw MCP envelope when restricted or errored, sent only when include_result=true and offset=0.
+   *
+   * @generated from field: string mcp_result_raw = 15;
+   */
+  mcpResultRaw: string;
+
+  /**
+   * Model-visible summary when restricted, sent only when include_result=true and offset=0.
+   *
+   * @generated from field: string model_result_raw = 16;
+   */
+  modelResultRaw: string;
 };
 
 /**
@@ -731,7 +903,7 @@ export type GetToolHistoryEntryResponse = Message<"frostagent.v1.GetToolHistoryE
  * Use `create(GetToolHistoryEntryResponseSchema)` to create a new message.
  */
 export const GetToolHistoryEntryResponseSchema: GenMessage<GetToolHistoryEntryResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 20);
+  messageDesc(file_frostagent_v1_bot, 24);
 
 /**
  * @generated from message frostagent.v1.SummaryGroupInfoProto
@@ -783,7 +955,7 @@ export type SummaryGroupInfoProto = Message<"frostagent.v1.SummaryGroupInfoProto
  * Use `create(SummaryGroupInfoProtoSchema)` to create a new message.
  */
 export const SummaryGroupInfoProtoSchema: GenMessage<SummaryGroupInfoProto> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 21);
+  messageDesc(file_frostagent_v1_bot, 25);
 
 /**
  * @generated from message frostagent.v1.GroupMessageInfoProto
@@ -825,6 +997,27 @@ export type GroupMessageInfoProto = Message<"frostagent.v1.GroupMessageInfoProto
    * @generated from field: string tool_history_run_id = 7;
    */
   toolHistoryRunId: string;
+
+  /**
+   * Per image placeholder in content, a log-image key for hover previews (empty when unavailable).
+   *
+   * @generated from field: repeated string image_hashes = 8;
+   */
+  imageHashes: string[];
+
+  /**
+   * Vision model transcription of the images in this message (empty when not transcribed).
+   *
+   * @generated from field: string image_description = 9;
+   */
+  imageDescription: string;
+
+  /**
+   * Media model transcription of audio/video in this message (empty when not transcribed).
+   *
+   * @generated from field: string media_description = 10;
+   */
+  mediaDescription: string;
 };
 
 /**
@@ -832,7 +1025,7 @@ export type GroupMessageInfoProto = Message<"frostagent.v1.GroupMessageInfoProto
  * Use `create(GroupMessageInfoProtoSchema)` to create a new message.
  */
 export const GroupMessageInfoProtoSchema: GenMessage<GroupMessageInfoProto> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 22);
+  messageDesc(file_frostagent_v1_bot, 26);
 
 /**
  * @generated from message frostagent.v1.SessionHistoryMessageProto
@@ -859,7 +1052,7 @@ export type SessionHistoryMessageProto = Message<"frostagent.v1.SessionHistoryMe
  * Use `create(SessionHistoryMessageProtoSchema)` to create a new message.
  */
 export const SessionHistoryMessageProtoSchema: GenMessage<SessionHistoryMessageProto> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 23);
+  messageDesc(file_frostagent_v1_bot, 27);
 
 /**
  * @generated from message frostagent.v1.GetSessionContextResponse
@@ -943,7 +1136,7 @@ export type GetSessionContextResponse = Message<"frostagent.v1.GetSessionContext
  * Use `create(GetSessionContextResponseSchema)` to create a new message.
  */
 export const GetSessionContextResponseSchema: GenMessage<GetSessionContextResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 24);
+  messageDesc(file_frostagent_v1_bot, 28);
 
 /**
  * Known provider values are retained alongside calls whose value was omitted.
@@ -967,7 +1160,7 @@ export type TokenUsageCounter = Message<"frostagent.v1.TokenUsageCounter"> & {
  * Use `create(TokenUsageCounterSchema)` to create a new message.
  */
 export const TokenUsageCounterSchema: GenMessage<TokenUsageCounter> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 25);
+  messageDesc(file_frostagent_v1_bot, 29);
 
 /**
  * @generated from message frostagent.v1.TokenUsageModule
@@ -1014,7 +1207,58 @@ export type TokenUsageModule = Message<"frostagent.v1.TokenUsageModule"> & {
  * Use `create(TokenUsageModuleSchema)` to create a new message.
  */
 export const TokenUsageModuleSchema: GenMessage<TokenUsageModule> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 26);
+  messageDesc(file_frostagent_v1_bot, 30);
+
+/**
+ * @generated from message frostagent.v1.StorageUsageItem
+ */
+export type StorageUsageItem = Message<"frostagent.v1.StorageUsageItem"> & {
+  /**
+   * chat | images | stickers | memory | other
+   *
+   * @generated from field: string category = 1;
+   */
+  category: string;
+
+  /**
+   * @generated from field: int64 bytes = 2;
+   */
+  bytes: bigint;
+};
+
+/**
+ * Describes the message frostagent.v1.StorageUsageItem.
+ * Use `create(StorageUsageItemSchema)` to create a new message.
+ */
+export const StorageUsageItemSchema: GenMessage<StorageUsageItem> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 31);
+
+/**
+ * @generated from message frostagent.v1.StorageUsageOverview
+ */
+export type StorageUsageOverview = Message<"frostagent.v1.StorageUsageOverview"> & {
+  /**
+   * @generated from field: bool available = 1;
+   */
+  available: boolean;
+
+  /**
+   * @generated from field: repeated frostagent.v1.StorageUsageItem items = 2;
+   */
+  items: StorageUsageItem[];
+
+  /**
+   * @generated from field: int64 total_bytes = 3;
+   */
+  totalBytes: bigint;
+};
+
+/**
+ * Describes the message frostagent.v1.StorageUsageOverview.
+ * Use `create(StorageUsageOverviewSchema)` to create a new message.
+ */
+export const StorageUsageOverviewSchema: GenMessage<StorageUsageOverview> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 32);
 
 /**
  * @generated from message frostagent.v1.TokenUsageOverview
@@ -1041,7 +1285,7 @@ export type TokenUsageOverview = Message<"frostagent.v1.TokenUsageOverview"> & {
  * Use `create(TokenUsageOverviewSchema)` to create a new message.
  */
 export const TokenUsageOverviewSchema: GenMessage<TokenUsageOverview> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 27);
+  messageDesc(file_frostagent_v1_bot, 33);
 
 /**
  * @generated from message frostagent.v1.FetchQuotaConfigRequest
@@ -1060,7 +1304,7 @@ export type FetchQuotaConfigRequest = Message<"frostagent.v1.FetchQuotaConfigReq
  * Use `create(FetchQuotaConfigRequestSchema)` to create a new message.
  */
 export const FetchQuotaConfigRequestSchema: GenMessage<FetchQuotaConfigRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 28);
+  messageDesc(file_frostagent_v1_bot, 34);
 
 /**
  * @generated from message frostagent.v1.FetchQuotaConfigResponse
@@ -1107,7 +1351,130 @@ export type FetchQuotaConfigResponse = Message<"frostagent.v1.FetchQuotaConfigRe
  * Use `create(FetchQuotaConfigResponseSchema)` to create a new message.
  */
 export const FetchQuotaConfigResponseSchema: GenMessage<FetchQuotaConfigResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_bot, 29);
+  messageDesc(file_frostagent_v1_bot, 35);
+
+/**
+ * @generated from message frostagent.v1.ArchiveCoverage
+ */
+export type ArchiveCoverage = Message<"frostagent.v1.ArchiveCoverage"> & {
+  /**
+   * @generated from field: string since = 1;
+   */
+  since: string;
+
+  /**
+   * @generated from field: string until = 2;
+   */
+  until: string;
+
+  /**
+   * @generated from field: int64 count = 3;
+   */
+  count: bigint;
+
+  /**
+   * @generated from field: string status = 4;
+   */
+  status: string;
+};
+
+/**
+ * Describes the message frostagent.v1.ArchiveCoverage.
+ * Use `create(ArchiveCoverageSchema)` to create a new message.
+ */
+export const ArchiveCoverageSchema: GenMessage<ArchiveCoverage> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 36);
+
+/**
+ * @generated from message frostagent.v1.ListSessionToolsRequest
+ */
+export type ListSessionToolsRequest = Message<"frostagent.v1.ListSessionToolsRequest"> & {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId: string;
+
+  /**
+   * @generated from field: int32 limit = 2;
+   */
+  limit: number;
+};
+
+/**
+ * Describes the message frostagent.v1.ListSessionToolsRequest.
+ * Use `create(ListSessionToolsRequestSchema)` to create a new message.
+ */
+export const ListSessionToolsRequestSchema: GenMessage<ListSessionToolsRequest> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 37);
+
+/**
+ * @generated from message frostagent.v1.SessionToolRecord
+ */
+export type SessionToolRecord = Message<"frostagent.v1.SessionToolRecord"> & {
+  /**
+   * @generated from field: string ref_id = 1;
+   */
+  refId: string;
+
+  /**
+   * @generated from field: string run_id = 2;
+   */
+  runId: string;
+
+  /**
+   * @generated from field: string tool = 3;
+   */
+  tool: string;
+
+  /**
+   * @generated from field: string state = 4;
+   */
+  state: string;
+
+  /**
+   * @generated from field: string result_summary = 5;
+   */
+  resultSummary: string;
+
+  /**
+   * @generated from field: string occurred_at = 6;
+   */
+  occurredAt: string;
+
+  /**
+   * @generated from field: bool restricted = 7;
+   */
+  restricted: boolean;
+};
+
+/**
+ * Describes the message frostagent.v1.SessionToolRecord.
+ * Use `create(SessionToolRecordSchema)` to create a new message.
+ */
+export const SessionToolRecordSchema: GenMessage<SessionToolRecord> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 38);
+
+/**
+ * @generated from message frostagent.v1.ListSessionToolsResponse
+ */
+export type ListSessionToolsResponse = Message<"frostagent.v1.ListSessionToolsResponse"> & {
+  /**
+   * @generated from field: repeated frostagent.v1.SessionToolRecord calls = 1;
+   */
+  calls: SessionToolRecord[];
+
+  /**
+   * @generated from field: frostagent.v1.ArchiveCoverage coverage = 2;
+   */
+  coverage?: ArchiveCoverage | undefined;
+};
+
+/**
+ * Describes the message frostagent.v1.ListSessionToolsResponse.
+ * Use `create(ListSessionToolsResponseSchema)` to create a new message.
+ */
+export const ListSessionToolsResponseSchema: GenMessage<ListSessionToolsResponse> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_bot, 39);
 
 /**
  * @generated from enum frostagent.v1.BotStatus
@@ -1232,12 +1599,28 @@ export const BotStatusService: GenService<{
     output: typeof GetSessionHistoryResponseSchema;
   },
   /**
+   * @generated from rpc frostagent.v1.BotStatusService.ListSessionTools
+   */
+  listSessionTools: {
+    methodKind: "unary";
+    input: typeof ListSessionToolsRequestSchema;
+    output: typeof ListSessionToolsResponseSchema;
+  },
+  /**
    * @generated from rpc frostagent.v1.BotStatusService.GetToolHistoryEntry
    */
   getToolHistoryEntry: {
     methodKind: "unary";
     input: typeof GetToolHistoryEntryRequestSchema;
     output: typeof GetToolHistoryEntryResponseSchema;
+  },
+  /**
+   * @generated from rpc frostagent.v1.BotStatusService.GetSessionToolActivity
+   */
+  getSessionToolActivity: {
+    methodKind: "unary";
+    input: typeof GetSessionToolActivityRequestSchema;
+    output: typeof GetSessionToolActivityResponseSchema;
   },
   /**
    * @generated from rpc frostagent.v1.BotStatusService.DeleteGroupSummary

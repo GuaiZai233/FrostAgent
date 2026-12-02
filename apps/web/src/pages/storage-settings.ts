@@ -1,4 +1,3 @@
-import { icon } from '../components/icons';
 import { toast } from '../components/toast';
 import { instanceState } from '../instance-state';
 import { controlPlaneFetch } from '../api/control-auth';
@@ -13,11 +12,10 @@ export function mountStorageSettingsPage(container: HTMLElement): () => void {
   container.innerHTML = `
     <div class="page-container fade-in">
       <header class="pb-1">
-        <a href="#/settings" class="btn btn-ghost btn-icon-sm" title="返回设置">${icon('arrow_left', 'w-4 h-4')}</a>
-        <h1 class="page-title">数据库设置</h1>
+        <h2 class="settings-subpage-title">数据库设置</h2>
         <p class="page-description">选择本地 SQLite 或 PostgreSQL。切换后会立即连接目标数据库并加载其中已有的数据。</p>
       </header>
-      <article class="card p-5 mt-4" style="max-width: 42rem;">
+      <article class="card p-5 mt-2">
         <div class="form-group">
           <label class="form-label" for="storage-backend">数据库类型</label>
           <select class="select" id="storage-backend">

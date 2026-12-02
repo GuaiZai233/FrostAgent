@@ -26,14 +26,8 @@ func (s *Service) GetSessionHistory(ctx context.Context, req *connect.Request[v1
 	if !ok {
 		return invalid()
 	}
-	if s.engine.SessionManager != nil {
-		// Compare the same canonical archive identities on both sides: raw
-		// session keys may differ in platform casing, aliases or whitespace.
-		for _, id := range s.engine.SessionManager.MockSessionIDs() {
-			if mockScope, ok := chatHistoryScope(id); ok && mockScope == scope {
-				return invalid()
-			}
-		}
+	if s.isMockSessionScope(scope) {
+		return invalid()
 	}
 	query := chathistory.ListQuery{Limit: int(req.Msg.GetPageSize()), Cursor: req.Msg.GetPageToken()}
 	for _, field := range []struct {
@@ -64,13 +58,17 @@ func (s *Service) GetSessionHistory(ctx context.Context, req *connect.Request[v1
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("聊天历史读取失败，请稍后重试"))
 	}
-	response := &v1.GetSessionHistoryResponse{NextPageToken: page.NextCursor}
+	coverage, err := s.engine.ChatHistory.Store.Coverage(readCtx, scope)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, errors.New("archive coverage unavailable"))
+	}
+	response := &v1.GetSessionHistoryResponse{NextPageToken: page.NextCursor, Coverage: archiveCoverage(coverage)}
 	for _, record := range page.Records {
 		response.Records = append(response.Records, &v1.SessionChatRecord{
 			Id: record.ID, MessageId: record.MessageID, SenderId: record.SenderID,
 			SenderName: record.SenderName, Role: record.Role, Content: record.Content,
 			OccurredAt: record.OccurredAt.Format(time.RFC3339Nano), ReplyTo: record.ReplyTo,
-			DeliveryStatus: record.DeliveryStatus,
+			DeliveryStatus: record.DeliveryStatus, Model: record.Model, ImageDescription: record.ImageDescription,
 		})
 	}
 	return connect.NewResponse(response), nil
@@ -89,4 +87,19 @@ func chatHistoryScope(sessionID string) (chathistory.Scope, bool) {
 	}
 	scope = scope.Canonical()
 	return scope, scope.Validate() == nil
+}
+
+// isMockSessionScope reports whether a scope belongs to a simulated session.
+// Compare the same canonical archive identities on both sides: raw session keys
+// may differ in platform casing, aliases or whitespace.
+func (s *Service) isMockSessionScope(scope chathistory.Scope) bool {
+	if s.engine.SessionManager == nil {
+		return false
+	}
+	for _, id := range s.engine.SessionManager.MockSessionIDs() {
+		if mockScope, ok := chatHistoryScope(id); ok && mockScope == scope {
+			return true
+		}
+	}
+	return false
 }

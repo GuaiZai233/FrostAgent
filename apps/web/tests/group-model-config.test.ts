@@ -3,7 +3,7 @@ import { createTestDOM, emit, query, settle } from './dom-fixture';
 import { create } from '@bufbuild/protobuf';
 import { ModelBindingMode, ModelRouterConfigurationSchema, ModelWorkload, type ModelRouterConfiguration } from '@frostagent/proto';
 import { openGroupModelConfig } from '../src/components/group-model-config';
-import { bindingOptions, workloads } from '../src/utils/model-bindings';
+import { bindingOptions, groupWorkloads as workloads } from '../src/utils/model-bindings';
 import { toast } from '../src/components/toast';
 
 const dom = createTestDOM();

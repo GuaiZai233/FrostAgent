@@ -170,6 +170,12 @@ func (s *Store) ImageHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.RUnlock()
 	if !ok {
+		// Outside s.mu: the durable backend may block on I/O.
+		if session, found := s.loadSessionImage(hash); found {
+			image, ok = &cachedImage{contentType: session.contentType, data: session.data}, true
+		}
+	}
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
