@@ -50,6 +50,7 @@ for (const testFile of [
   'authenticated-resources.test.ts',
   'access-credentials-page.test.ts',
   'management-auth-notice.test.ts',
+  'settings-page.test.ts',
 ]) {
   const result = await build({
     entryPoints: [resolve('tests', testFile)],

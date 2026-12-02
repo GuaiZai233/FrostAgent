@@ -9,14 +9,11 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
     const currentToken = getControlToken();
     container.innerHTML = `
       <div class="page-container fade-in">
-        <header class="flex items-center gap-2.5 pb-1">
-          <a href="#/settings" class="btn btn-ghost btn-icon-sm" title="返回设置" style="text-decoration: none;">
-            ${icon('arrow_left', 'w-4 h-4')}
-          </a>
-          <h1 class="page-title">访问凭据</h1>
+        <header class="pb-1">
+          <h2 class="settings-subpage-title">访问凭据</h2>
         </header>
 
-        <section class="card p-4 flex flex-col gap-4" style="max-width: 42rem;">
+        <section class="card p-4 flex flex-col gap-4">
           <div>
             <h2 class="text-sm font-semibold text-foreground">API / 控制平面访问凭据</h2>
             <p class="text-xs text-muted mt-0.5">所有管理访问（包括本机浏览器）均需要管理 Token。请填写服务端已有的管理控制令牌。</p>

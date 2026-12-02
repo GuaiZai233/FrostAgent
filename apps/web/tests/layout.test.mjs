@@ -108,10 +108,17 @@ assert.match(
 
 assert.doesNotMatch(overview, /instanceWebSocketURL|copyToClipboard|data-copy-url/, 'connection addresses belong on the connection page');
 assert.match(main, /path: '\/overview'[^\n]+\n\s*\{ path: '\/connections', label: '连接'/, 'connection navigation must immediately follow overview');
+const settingsTabs = await readFile(
+  new URL('../src/pages/settings-tabs.ts', import.meta.url),
+  'utf8',
+);
 const guardedPaths = main.match(/const guardedPaths = \[([\s\S]*?)\];/)?.[1] || '';
-for (const path of ['/connections', '/dialogue', '/mcp', '/settings/backend', '/settings/behavior', '/settings/backup', '/settings/commands']) {
+for (const path of ['/connections', '/dialogue', '/mcp']) {
   assert.ok(guardedPaths.includes(`'${path}'`), `${path} must require a selected instance`);
 }
+assert.match(settingsTabs, /key:\s*'backend'[^}]*requiresInstance:\s*true/);
+assert.match(settingsTabs, /key:\s*'commands'[^}]*requiresInstance:\s*true/);
+assert.match(settingsTabs, /key:\s*'backup'[^}]*requiresInstance:\s*false/);
 assert.equal(main.includes('/actionscat'), false, 'ActionsCat entry must stay hidden in the frontend');
 for (const path of ['/overview', '/prompt', '/sessions', '/memory', '/stickers', '/chat']) {
   assert.ok(!guardedPaths.includes(`'${path}'`), `${path} must retain its framework without an instance`);

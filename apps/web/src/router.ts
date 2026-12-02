@@ -1,4 +1,5 @@
 export type PageMountFn = (container: HTMLElement) => (() => void) | void;
+export type RedirectResolver = (hash: string) => string | null;
 
 export interface Route {
   path: string;
@@ -8,6 +9,7 @@ export interface Route {
 
 class Router {
   private routes = new Map<string, Route>();
+  private redirects: RedirectResolver[] = [];
   private currentCleanup: (() => void) | null = null;
   private currentPath = '';
   private container: HTMLElement | null = null;
@@ -22,6 +24,10 @@ class Router {
 
   register(path: string, title: string, mount: PageMountFn): void {
     this.routes.set(path, { path, title, mount });
+  }
+
+  registerRedirect(resolver: RedirectResolver): void {
+    this.redirects.push(resolver);
   }
 
   navigate(path: string): void {
@@ -48,6 +54,23 @@ class Router {
 
     if (!hash.startsWith('/')) {
       hash = `/${hash}`;
+    }
+
+    for (const resolve of this.redirects) {
+      const target = resolve(hash);
+      if (!target) continue;
+      const normalizedTarget = target.startsWith('/') ? target : `/${target}`;
+      const targetHash = `#${normalizedTarget}`;
+      if (window.location.hash !== targetHash) {
+        try {
+          window.history.replaceState(null, '', targetHash);
+        } catch {
+          window.location.hash = targetHash;
+          return;
+        }
+      }
+      hash = normalizedTarget;
+      break;
     }
 
     // Strip query parameters for route matching

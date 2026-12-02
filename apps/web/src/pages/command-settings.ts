@@ -26,13 +26,8 @@ export function mountCommandSettingsPage(container: HTMLElement, api = createIns
   container.innerHTML = `
     <div class="page-container fade-in">
       <header class="flex items-center justify-between gap-4 flex-wrap pb-1">
-        <div class="flex items-center gap-2.5">
-          <a href="#/settings" class="btn btn-ghost btn-icon-sm" title="返回设置" style="text-decoration: none;">
-            ${icon('arrow_left', 'w-4 h-4')}
-          </a>
-          <div>
-            <h1 class="page-title">指令设置</h1>
-          </div>
+        <div class="min-w-0">
+          <h2 class="settings-subpage-title">指令设置</h2>
         </div>
         <div class="flex items-center gap-2">
           <button class="btn btn-outline btn-sm" id="cmd-reset-default-btn" disabled>
@@ -46,7 +41,7 @@ export function mountCommandSettingsPage(container: HTMLElement, api = createIns
         </div>
       </header>
 
-      <div class="flex flex-col gap-4" style="max-width: 48rem;">
+      <div class="flex flex-col gap-4">
         <div class="flex items-center gap-3" id="cmd-load-status" role="status">
           <span id="cmd-load-message" class="text-xs text-muted">正在加载指令设置…</span>
           <button class="btn btn-outline btn-sm" id="cmd-retry-btn" hidden disabled>重新加载</button>

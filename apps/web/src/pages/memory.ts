@@ -52,7 +52,7 @@ export function mountMemoryPage(container: HTMLElement): () => void {
           </div>
           <div class="flex items-center gap-2 flex-wrap" id="memory-header-actions">
             ${instanceState.selected ? `<a class="btn btn-outline" href="/api/instances/${instanceState.selected.id}/backup/memories" download="memory.json">下载记忆备份</a>` : '<button class="btn btn-outline" disabled>下载记忆备份</button>'}
-            <a class="btn btn-outline" href="#/settings/backup">快速导入</a>
+            <a class="btn btn-outline" href="#/settings?tab=backup">快速导入</a>
             <div class="flex items-center gap-1" style="width: 13rem;">
               <input
                 type="search"

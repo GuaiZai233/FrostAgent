@@ -66,7 +66,7 @@ assert.equal(updated, 1, 'unchanged status should not repeatedly notify');
 
 const main = readFileSync('src/main.ts', 'utf8');
 const overview = readFileSync('src/pages/overview.ts', 'utf8');
-const settings = readFileSync('src/pages/settings.ts', 'utf8');
+const backupRestore = readFileSync('src/pages/backup-restore.ts', 'utf8');
 const styles = readFileSync('src/styles/overview.css', 'utf8');
 const dockerfile = readFileSync('../../Dockerfile', 'utf8');
 const dockerignore = readFileSync('../../.dockerignore', 'utf8');
@@ -82,8 +82,8 @@ assert.ok(!dockerignore.split(/\r?\n/).includes('!assets/**'), 'only the logo sh
 assert.equal((main.match(/<img src="\$\{logoURL\}"/g) || []).length, 3);
 assert.ok(main.indexOf("path: '/security'") < main.indexOf("path: '/settings'"));
 assert.doesNotMatch(overview, /openQuickConfig|id="quick-config"/);
-assert.ok(settings.indexOf('id="settings-quick-config"') < settings.indexOf('href="#/settings/backup"'));
-assert.match(settings, /void openQuickConfig\(\)/);
+assert.ok(backupRestore.includes('id="settings-quick-config"'));
+assert.match(backupRestore, /void openQuickConfig\(\)/);
 for (const url of ['https://github.com/GuaiZai233/FrostAgent', 'https://frostagent.guaitech.org/docs']) {
   assert.ok(overview.includes(`href="${url}" target="_blank" rel="noopener noreferrer"`));
 }

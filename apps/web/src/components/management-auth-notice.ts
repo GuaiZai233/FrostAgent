@@ -9,7 +9,7 @@ export function mountManagementAuthNotice(container: HTMLElement): () => void {
         <p class="font-semibold text-sm">${rejected ? '管理凭据未通过验证' : '请先设置管理访问凭据'}</p>
         <p class="text-xs text-muted mt-1">所有管理访问（包括本机浏览器）均需要管理 Token。请在访问凭据中填写服务端已有的 Token。</p>
         <p class="text-xs text-muted mt-1">服务端尚未配置 Token 时，请由部署者通过本机 frostctl 初始化，或设置 FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN 后重启服务。</p>
-        <a class="btn btn-primary btn-sm mt-2" href="#/settings/credentials">前往访问凭据</a>
+        <a class="btn btn-primary btn-sm mt-2" href="#/settings?tab=credentials">前往访问凭据</a>
       </div>`;
   };
   const required = () => { rejected = true; render(); };

@@ -54,7 +54,7 @@ make build
 go run ./cmd/app
 ```
 
-打开 `http://localhost:8080/#/settings/credentials`，保存同一 Token 后再创建实例。
+打开 `http://localhost:8080/#/settings?tab=credentials`，保存同一 Token 后再创建实例。
 所有 HTTP 管理请求（包括本机浏览器）都需要 Token；初始化成功后移除 bootstrap 输入。
 当前账号无法启动本机 IPC 时，后端会警告并继续运行，可通过 Web/HTTPS 管理。
 升级步骤和 IPC 权限要求见 [frostctl 管理指南](docs/frostctl.md)。
@@ -67,7 +67,7 @@ go run ./cmd/app
 docker compose up -d --build
 ```
 
-打开 `http://127.0.0.1:8080/#/settings/credentials`（设置 → 访问凭据），在「API / 控制平面访问凭据」中
+打开 `http://127.0.0.1:8080/#/settings?tab=credentials`（设置 → 访问凭据），在「API / 控制平面访问凭据」中
 填写同一令牌并保存。
 
 ## 适配器
