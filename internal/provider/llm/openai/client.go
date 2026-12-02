@@ -41,7 +41,8 @@ type toolCall struct {
 
 type chatResponse struct {
 	Choices []struct {
-		Message chatMessage `json:"message"`
+		Message      chatMessage `json:"message"`
+		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *apiUsage `json:"usage,omitempty"`
 	Error *struct {
@@ -287,8 +288,9 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 		state.Remember(&coreMsg, reasoningStateFormat, req.Model, *choice.ReasoningContent, origin)
 	}
 	return &core.ChatResponse{
-		Message: coreMsg,
-		Usage:   usage,
+		Message:         coreMsg,
+		Usage:           usage,
+		OutputTruncated: openAIResp.Choices[0].FinishReason == "length",
 	}, nil
 }
 

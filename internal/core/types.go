@@ -43,6 +43,9 @@ type RouteContext struct {
 type ChatResponse struct {
 	Message ChatMessage
 	Usage   *Usage
+	// OutputTruncated reports that the provider stopped at the output token
+	// limit, so the message may be incomplete.
+	OutputTruncated bool
 }
 
 // ChatStreamEvent represents a single streaming event.

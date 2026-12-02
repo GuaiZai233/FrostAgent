@@ -52,13 +52,42 @@ type subagentRunKey struct{ session, owner, agent string }
 // begin marks a run as active until the returned release is called, which
 // must happen after its checkpoint is saved.
 func (s *subagentRunStore) begin(session, owner, agent string) (release func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.beginLocked(subagentRunKey{session, owner, agent})
+}
+
+type subagentResumeOutcome int
+
+const (
+	subagentResumed subagentResumeOutcome = iota
+	// subagentResumeBusy: "latest" was asked while a run of the agent was
+	// still active, so its checkpoint may not be saved yet.
+	subagentResumeBusy
+	subagentResumeMissing
+)
+
+// resume takes a checkpoint and registers the resumed run as active in one
+// step, so two concurrent "latest" requests cannot each take a different run.
+func (s *subagentRunStore) resume(session, owner, runID, agent string, epoch uint64, now time.Time) (subagentSavedRun, func(), subagentResumeOutcome) {
 	key := subagentRunKey{session, owner, agent}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if runID == SubagentResumeLatest && s.active[key] > 0 {
+		return subagentSavedRun{}, nil, subagentResumeBusy
+	}
+	run, ok := s.takeLocked(session, owner, runID, agent, epoch, now)
+	if !ok {
+		return subagentSavedRun{}, nil, subagentResumeMissing
+	}
+	return run, s.beginLocked(key), subagentResumed
+}
+
+func (s *subagentRunStore) beginLocked(key subagentRunKey) (release func()) {
 	if s.active == nil {
 		s.active = make(map[subagentRunKey]int)
 	}
 	s.active[key]++
-	s.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -69,14 +98,6 @@ func (s *subagentRunStore) begin(session, owner, agent string) (release func()) 
 			}
 		})
 	}
-}
-
-// busy reports whether a run of this agent is still active, so "latest" may
-// not yet see its checkpoint.
-func (s *subagentRunStore) busy(session, owner, agent string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.active[subagentRunKey{session, owner, agent}] > 0
 }
 
 func (s *subagentRunStore) pruneLocked(now time.Time) {
@@ -139,6 +160,10 @@ const SubagentResumeLatest = "latest"
 func (s *subagentRunStore) take(session, owner, runID, agent string, epoch uint64, now time.Time) (subagentSavedRun, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.takeLocked(session, owner, runID, agent, epoch, now)
+}
+
+func (s *subagentRunStore) takeLocked(session, owner, runID, agent string, epoch uint64, now time.Time) (subagentSavedRun, bool) {
 	s.pruneLocked(now)
 	// Newest first, so SubagentResumeLatest picks the most recent match.
 	for i := len(s.runs) - 1; i >= 0; i-- {

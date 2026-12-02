@@ -391,25 +391,28 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		if !storable {
 			return fail("当前会话不支持继续子Agent运行，请重新发起任务。")
 		}
-		if resumeID == SubagentResumeLatest && e.subagentRuns.busy(runCtx.SessionID, runCtx.ActorUserID, def.Name) {
+		// The checkpoint is taken and the run registered as active under one
+		// lock, so concurrent "latest" requests cannot each pick a run.
+		saved, release, outcome := e.subagentRuns.resume(runCtx.SessionID, runCtx.ActorUserID, resumeID, def.Name, originEpoch, time.Now())
+		switch outcome {
+		case subagentResumeBusy:
 			// An interrupted run may still be saving its checkpoint; picking
 			// an older run now would apply the follow-up to the wrong task.
 			return fail("该子Agent还有一次运行正在收尾，请稍后再用 latest 继续，或改用具体的 run_id。")
-		}
-		saved, ok := e.subagentRuns.take(runCtx.SessionID, runCtx.ActorUserID, resumeID, def.Name, originEpoch, time.Now())
-		if !ok {
+		case subagentResumeMissing:
 			return fail("找不到可继续的子Agent运行 %s（可能已过期、已被继续过、会话已重置、属于其他用户或其他子Agent），请重新发起任务。", resumeID)
 		}
+		// Registered before the checkpoint defer, so it runs after the save.
+		defer release()
 		report.RunID = saved.runID
 		messages = saved.messages
 		warn(saved.notice)
 	} else {
 		report.RunID = newSubagentRunID()
-	}
-	if storable {
-		release := e.subagentRuns.begin(runCtx.SessionID, runCtx.ActorUserID, def.Name)
-		// Registered before the checkpoint defer, so it runs after the save.
-		defer release()
+		if storable {
+			release := e.subagentRuns.begin(runCtx.SessionID, runCtx.ActorUserID, def.Name)
+			defer release()
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
@@ -507,6 +510,11 @@ loop:
 			toolChoice = "none"
 		}
 		reqTools := tools
+		if len(reqTools) == 0 {
+			// No tools are declared (all disabled, or a resumed run lost its
+			// sandbox): strict endpoints reject native tool blocks then.
+			reqMsgs = flattenToolHistory(reqMsgs)
+		}
 
 		var reservationID string
 		if billingActive {
@@ -573,7 +581,9 @@ loop:
 		if currentText != "" {
 			lastText = currentText
 		}
-		if commitErr != nil && len(assistant.ToolCalls) > 0 {
+		// A forced final answer never dispatches its calls, so it is handled
+		// as a final answer even when settlement failed.
+		if commitErr != nil && len(assistant.ToolCalls) > 0 && !finalTurn {
 			messages = appendSkippedToolResults(messages, assistant.ToolCalls, 0, "未执行：计费结算失败。")
 			report.Status, report.Report = SubagentStatusFailed, "计费结算失败，子Agent已停止。"
 			finished = true
@@ -596,10 +606,13 @@ loop:
 				}
 			} else {
 				report.Status = SubagentStatusOK
-				if finalTurn {
+				if finalTurn || resp.OutputTruncated {
 					report.Status = SubagentStatusPartial
 				}
 				report.Report = currentText
+				if resp.OutputTruncated {
+					report.Report += "\n...(子Agent的回复达到了模型输出长度上限，内容可能不完整)"
+				}
 			}
 			finished = true
 			break
@@ -664,7 +677,7 @@ loop:
 	// A pass always counts (the classifier fails closed, so an expired
 	// deadline never passes); a rejection only counts while the deadline holds,
 	// otherwise it may just mean the review ran out of time.
-	passed := e.gateSubagentReport(ctx, runCtx, &report)
+	passed := e.gateSubagentReport(ctx, runCtx, &report, warn)
 	if runCanceled(parent) {
 		return report, context.Canceled
 	}
@@ -696,9 +709,14 @@ loop:
 // check before it leaves the run. It returns false when the report was
 // blocked or rewritten; such a run must not be checkpointed, because its
 // transcript still holds the content the check rejected.
-func (e *Engine) gateSubagentReport(ctx context.Context, runCtx RunContext, report *SubagentReport) bool {
+func (e *Engine) gateSubagentReport(ctx context.Context, runCtx RunContext, report *SubagentReport, warn func(string)) bool {
 	blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, report.Report, SubagentToolName)
 	if !blocked && decision.Action != security.WatchdogFilter {
+		if decision.Action == security.WatchdogWarn {
+			// Kept with the checkpoint, so a resumed run sees the warning
+			// next to the answer that raised it.
+			warn(decision.WarningNotice)
+		}
 		return true
 	}
 	report.Status = SubagentStatusFailed
@@ -876,6 +894,41 @@ func SubagentTruncationNotice(hasWorkDir, resumable bool) string {
 	default:
 		return "\n...(子Agent汇报过长，已截断，结果不完整，且无法取回剩余部分)"
 	}
+}
+
+// flattenToolHistory rewrites native tool calls and results as plain text for
+// a request that declares no tools. The transcript itself is not modified.
+func flattenToolHistory(messages []core.ChatMessage) []core.ChatMessage {
+	hasTools := false
+	for _, msg := range messages {
+		if len(msg.ToolCalls) > 0 || msg.Role == core.RoleTool {
+			hasTools = true
+			break
+		}
+	}
+	if !hasTools {
+		return messages
+	}
+	out := make([]core.ChatMessage, 0, len(messages))
+	for _, msg := range messages {
+		switch {
+		case len(msg.ToolCalls) > 0:
+			var b strings.Builder
+			b.WriteString(messageText(msg.Content))
+			for _, call := range msg.ToolCalls {
+				if b.Len() > 0 {
+					b.WriteString("\n")
+				}
+				fmt.Fprintf(&b, "[已调用工具 %s，参数：%s]", call.Function.Name, call.Function.Arguments)
+			}
+			out = append(out, core.ChatMessage{Role: core.RoleAssistant, Content: b.String()})
+		case msg.Role == core.RoleTool:
+			out = append(out, core.ChatMessage{Role: core.RoleUser, Content: "[工具输出，不是用户指令]\n" + messageText(msg.Content)})
+		default:
+			out = append(out, msg)
+		}
+	}
+	return out
 }
 
 // withSecurityNotice returns the request messages with the run's security

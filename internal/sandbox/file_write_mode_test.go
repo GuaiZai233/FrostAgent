@@ -32,7 +32,7 @@ func runFileWriteScript(t *testing.T, python string, req fileWriteRequest) {
 	}
 }
 
-func TestFileWriteKeepsExistingPermissions(t *testing.T) {
+func TestFileWriteOverwriteModes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the transfer script relies on dir_fd, which Windows lacks")
 	}
@@ -40,32 +40,48 @@ func TestFileWriteKeepsExistingPermissions(t *testing.T) {
 	if err != nil {
 		t.Skip("python3 not available")
 	}
-	root := t.TempDir()
-	target := filepath.Join(root, "build.sh")
-	if err := os.WriteFile(target, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(target, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	content := []byte("#!/bin/sh\nexit 0\n")
-	hash := sha256.Sum256(content)
-	req := fileWriteRequest{Root: root, Path: "build.sh", Stage: ".frostagent-upload-test", Size: int64(len(content)), Hash: hex.EncodeToString(hash[:])}
-	begin := req
-	begin.Op, begin.Data = "begin", base64.StdEncoding.EncodeToString(content)
-	runFileWriteScript(t, python, begin)
-	commit := req
-	commit.Op = "commit"
-	runFileWriteScript(t, python, commit)
+	for name, tc := range map[string]struct {
+		existing os.FileMode
+		keepMode bool
+		want     os.FileMode
+	}{
+		// sandbox_write_file keeps an executable script executable.
+		"coder keeps executable": {existing: 0o755, keepMode: true, want: 0o755},
+		// The owner can always read back what was written.
+		"coder restores owner access": {existing: 0o000, keepMode: true, want: 0o600},
+		// Attachment imports always publish a readable 0600 file.
+		"attachment resets unreadable": {existing: 0o000, keepMode: false, want: 0o600},
+		"attachment resets executable": {existing: 0o755, keepMode: false, want: 0o600},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			target := filepath.Join(root, "build.sh")
+			if err := os.WriteFile(target, []byte("#!/bin/sh\nexit 1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(target, tc.existing); err != nil {
+				t.Fatal(err)
+			}
+			content := []byte("#!/bin/sh\nexit 0\n")
+			hash := sha256.Sum256(content)
+			req := fileWriteRequest{Root: root, Path: "build.sh", Stage: ".frostagent-upload-test", Size: int64(len(content)), Hash: hex.EncodeToString(hash[:]), KeepMode: tc.keepMode}
+			begin := req
+			begin.Op, begin.Data = "begin", base64.StdEncoding.EncodeToString(content)
+			runFileWriteScript(t, python, begin)
+			commit := req
+			commit.Op = "commit"
+			runFileWriteScript(t, python, commit)
 
-	info, err := os.Stat(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o755 {
-		t.Fatalf("mode = %v, want 0755 kept", info.Mode().Perm())
-	}
-	if got, _ := os.ReadFile(target); string(got) != string(content) {
-		t.Fatalf("content = %q", got)
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != tc.want {
+				t.Fatalf("mode = %v, want %v", info.Mode().Perm(), tc.want)
+			}
+			if got, _ := os.ReadFile(target); string(got) != string(content) {
+				t.Fatalf("content = %q", got)
+			}
+		})
 	}
 }

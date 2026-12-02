@@ -101,9 +101,10 @@ func anthropicRequest(req core.ChatRequest, origin stateOrigin) (any, error) {
 
 func decodeAnthropic(raw []byte, model string, origin stateOrigin) (*core.ChatResponse, error) {
 	var payload struct {
-		Type    string            `json:"type"`
-		Content []json.RawMessage `json:"content"`
-		Error   *struct {
+		Type       string            `json:"type"`
+		Content    []json.RawMessage `json:"content"`
+		StopReason string            `json:"stop_reason"`
+		Error      *struct {
 			Message string `json:"message"`
 		} `json:"error"`
 		Usage *struct {
@@ -116,7 +117,7 @@ func decodeAnthropic(raw []byte, model string, origin stateOrigin) (*core.ChatRe
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("decode Anthropic response: %w", err)
 	}
-	result := &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant}}
+	result := &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant}, OutputTruncated: payload.StopReason == "max_tokens"}
 	if payload.Usage != nil {
 		input := payload.Usage.Input
 		if input != nil {

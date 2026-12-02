@@ -28,6 +28,9 @@ type fileWriteRequest struct {
 	Hash   string `json:"hash"`
 	Offset int    `json:"offset"`
 	Data   string `json:"data,omitempty"`
+	// KeepMode keeps an overwritten file's permission bits (plus owner
+	// read/write). Attachment imports leave it off and always publish 0600.
+	KeepMode bool `json:"keep_mode,omitempty"`
 }
 
 // Directory descriptors and atomic publication keep partial uploads and symlink
@@ -92,7 +95,7 @@ try:
             try:
                 s=os.stat(parts[-1],dir_fd=fd,follow_symlinks=False)
                 if not stat.S_ISREG(s.st_mode): raise ValueError("invalid_target")
-                mode=stat.S_IMODE(s.st_mode)&0o777
+                if q.get("keep_mode"): mode=(stat.S_IMODE(s.st_mode)&0o777)|0o600
             except FileNotFoundError: pass
             if mode is not None:
                 f=os.open(stage,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
@@ -175,6 +178,16 @@ func FilePresent(ctx context.Context, backend Backend, sessionID, name string, s
 // WriteFile imports bytes into the current session, publishing only a complete,
 // hash-verified regular file. It never reads or writes the FrostAgent host.
 func WriteFile(ctx context.Context, backend Backend, sessionID, name string, data []byte) error {
+	return writeFile(ctx, backend, sessionID, name, data, false)
+}
+
+// WriteFileKeepMode is WriteFile for edits of existing files: an overwritten
+// file keeps its permission bits, so an executable script stays executable.
+func WriteFileKeepMode(ctx context.Context, backend Backend, sessionID, name string, data []byte) error {
+	return writeFile(ctx, backend, sessionID, name, data, true)
+}
+
+func writeFile(ctx context.Context, backend Backend, sessionID, name string, data []byte, keepMode bool) error {
 	if backend == nil {
 		return ErrSandboxDisabled
 	}
@@ -183,6 +196,7 @@ func WriteFile(ctx context.Context, backend Backend, sessionID, name string, dat
 	if err != nil {
 		return err
 	}
+	req.KeepMode = keepMode
 	ctx, cancel := context.WithTimeout(ctx, MaxExecutionTimeout)
 	defer cancel()
 	var nonce [16]byte

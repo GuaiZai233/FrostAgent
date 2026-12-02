@@ -224,6 +224,7 @@ func decodeGemini(raw []byte, model string, origin stateOrigin) (*core.ChatRespo
 		return result, fmt.Errorf("no candidates in Gemini response")
 	}
 	candidate := payload.Candidates[0]
+	result.OutputTruncated = candidate.FinishReason == "MAX_TOKENS"
 	if candidate.FinishReason != "" && candidate.FinishReason != "STOP" && candidate.FinishReason != "MAX_TOKENS" {
 		return result, fmt.Errorf("Gemini response blocked: %s", candidate.FinishReason)
 	}

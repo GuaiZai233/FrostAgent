@@ -268,7 +268,7 @@ func SandboxWriteFileTool(backend sandbox.Backend) Tool {
 			if err != nil {
 				return "", err
 			}
-			if err := sandbox.WriteFile(ctx, backend, sessionID, name, []byte(params.Content)); err != nil {
+			if err := sandbox.WriteFileKeepMode(ctx, backend, sessionID, name, []byte(params.Content)); err != nil {
 				return sandboxFileError(err)
 			}
 			return fmt.Sprintf("已写入 %s（%d 字节）", name, len(params.Content)), nil
