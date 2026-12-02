@@ -1463,6 +1463,7 @@ dialog.session-history-dialog[open] {
 
   .settings-subnav {
     position: relative;
+    top: auto;
     width: 100%;
     max-width: 100%;
     flex-direction: row;

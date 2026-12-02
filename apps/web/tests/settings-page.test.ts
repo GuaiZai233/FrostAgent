@@ -423,7 +423,14 @@ try {
   assert.doesNotMatch(componentsCss, /\.backup-panel-heading\s+h3\s*\{/);
   assert.match(componentsCss, /\.page-container\.settings-page\s*\{[^}]*max-width:/);
   assert.match(componentsCss, /\.settings-nav-item\.active::before\s*\{/);
-  assert.match(componentsCss, /@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\.settings-subnav\s*\{[\s\S]*?position:\s*relative[\s\S]*?overflow-x:\s*auto/);
+  const mobileMediaMatch = componentsCss.match(
+    /@media\s*\(max-width:\s*900px\)\s*\{\s*\.settings-shell[\s\S]*?\.settings-subnav\s*\{([^}]*)\}/,
+  );
+  assert.ok(mobileMediaMatch, 'mobile @media rule for .settings-subnav must exist');
+  const mobileSubnavRule = mobileMediaMatch[1];
+  assert.match(mobileSubnavRule, /position:\s*relative;/);
+  assert.match(mobileSubnavRule, /top:\s*auto;/);
+  assert.match(mobileSubnavRule, /overflow-x:\s*auto;/);
 } finally {
   cleanup?.();
   instanceState.select(null);
