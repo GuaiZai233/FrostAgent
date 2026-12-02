@@ -1,5 +1,6 @@
 """Verify current upgrades from pinned legacy databases and restores legacy ZIPs."""
 import argparse
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -8,10 +9,10 @@ import subprocess
 import tempfile
 
 
-def run(binary, operation, root, *, archive=None, result=None, instance=None, rejection=None):
+def run(binary, operation, root, *, archive=None, result=None, instance=None, origin=None, rejection=None):
     env = os.environ.copy()
     env.update(FROSTAGENT_COMPAT_PROBE=operation, FROSTAGENT_COMPAT_ROOT=str(root))
-    for key, value in [("ARCHIVE", archive), ("RESULT", result), ("INSTANCE", instance)]:
+    for key, value in [("ARCHIVE", archive), ("RESULT", result), ("INSTANCE", instance), ("ORIGIN", origin)]:
         if value is not None:
             env["FROSTAGENT_COMPAT_" + key] = str(value)
         else:
@@ -62,7 +63,7 @@ def main():
 
             # The PR's current binary must migrate each historical schema itself.
             run(current, "init", root)
-            run(current, "verify", root)
+            run(current, "verify", root, origin=origin)
             snapshot = database_snapshot(root)
 
             # Once upgraded, both historical binaries must fail closed and leave
@@ -71,7 +72,7 @@ def main():
                 run(old, "init", root, rejection="requires compatible schema")
                 if database_snapshot(root) != snapshot:
                     raise RuntimeError(f"{old.name} changed the upgraded {origin} database")
-            run(current, "verify", root)
+            run(current, "verify", root, origin=origin)
 
             # Import each old release's ZIP directly with the current restore path.
             restored = base / f"{origin}-restored-current"
@@ -79,7 +80,7 @@ def main():
             run(current, "init", restored)
             run(current, "restore", restored, archive=legacy_archive, result=result)
             restored_id = json.loads(result.read_text())
-            run(current, "verify-restored", restored, instance=restored_id)
+            run(current, "verify-restored", restored, instance=restored_id, origin=origin)
 
             # Exercise current ZIPs and opaque future-module data once; repeating
             # this for both legacy origins would duplicate the same current path.
@@ -93,7 +94,7 @@ def main():
                 run(current, "init", target)
                 run(current, "restore", target, archive=current_archive, result=result)
                 target_id = json.loads(result.read_text())
-                run(current, "verify-restored", target, instance=target_id)
+                run(current, "verify-restored", target, instance=target_id, origin=origin)
                 run(current, "verify-history", target, instance=target_id)
 
                 run(future, "seed-module", target, instance=target_id)
@@ -113,6 +114,23 @@ def main():
 
                 run(current, "delete", target, instance=target_id)
                 run(future, "verify-deleted", target, instance=target_id)
+
+                # The upgraded source is disposable after the positive checks.
+                with closing(sqlite3.connect(root / "frostagent.db", isolation_level=None)) as connection:
+                    connection.execute("UPDATE provider_endpoints SET api_format='' WHERE id='synthetic-endpoint-1'")
+                    run(
+                        current, "verify", root, origin=origin,
+                        rejection='endpoint 1 format: got "", want "openai_chat_completions"',
+                    )
+                    connection.execute(
+                        "UPDATE provider_endpoints SET api_format='openai_chat_completions' WHERE id='synthetic-endpoint-1'"
+                    )
+                    # Clear the custom format and use a URL the catalog accepts without it.
+                    connection.execute(
+                        "UPDATE provider_endpoints SET api_format='', base_url=? WHERE id='synthetic-endpoint-5'",
+                        ("https://changed.invalid/proxy-5/exact",),
+                    )
+                    run(current, "verify", root, origin=origin, rejection="custom URL changed")
 
     print(
         "PASS: current upgrades v15/v16 databases, restores both legacy ZIPs, "

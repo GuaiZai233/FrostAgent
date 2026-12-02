@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,7 +26,10 @@ import (
 
 var formats = []string{"", "openai_chat_completions", "openai_responses", "anthropic_messages", "gemini_generate_content", "custom"}
 
-const sourceID = "synthetic-roundtrip"
+const (
+	sourceID         = "synthetic-roundtrip"
+	customFixtureURL = "https://relay.invalid/proxy-5/exact?route=fixture"
+)
 
 func checked(t *testing.T, err error) {
 	t.Helper()
@@ -74,7 +76,7 @@ func TestReleaseProbe(t *testing.T) {
 			}
 			base := fmt.Sprintf("https://relay.invalid/proxy-%d", i)
 			if format == "custom" {
-				base += "/exact?route=fixture"
+				base = customFixtureURL
 			}
 			endpointID, modelID := fmt.Sprintf("synthetic-endpoint-%d", i), fmt.Sprintf("synthetic-model-%d", i)
 			cfg.Endpoints = append(cfg.Endpoints, modelrouter.Endpoint{ID: endpointID, DisplayName: fmt.Sprintf("Synthetic Endpoint %d", i), BaseURL: base, APIFormat: format, Enabled: true})
@@ -104,19 +106,25 @@ func TestReleaseProbe(t *testing.T) {
 		usage, _ := tokenusage.New(db, id, "")
 		checked(t, usage.Restore(ctx, tokenusage.Snapshot{Version: 1, Modules: []tokenusage.Module{{Module: "dialogue", Requests: 2, Input: tokenusage.Counter{Value: 23}, Output: tokenusage.Counter{Value: 9}, Total: tokenusage.Counter{Value: 32}}}}))
 	case "verify", "verify-restored":
+		origin := os.Getenv("FROSTAGENT_COMPAT_ORIGIN")
+		if origin != "v15" && origin != "v16" {
+			t.Fatalf("unknown fixture origin %q", origin)
+		}
 		cfg, err := catalog.ActiveChecked()
 		checked(t, err)
 		if len(cfg.Endpoints) != len(formats) {
 			t.Fatalf("endpoint count=%d", len(cfg.Endpoints))
 		}
 		for i, e := range cfg.Endpoints {
-			// v15 predates persisted API formats; preserve its empty values. v16
-			// fixtures carry the newer values and must retain them exactly.
-			if e.APIFormat != "" && e.APIFormat != formats[i] {
-				t.Fatalf("endpoint %d lost or changed format: %q", i, e.APIFormat)
+			wantFormat := formats[i]
+			if origin == "v15" {
+				wantFormat = ""
 			}
-			if e.APIFormat == "custom" && !strings.HasSuffix(e.BaseURL, "/exact?route=fixture") {
-				t.Fatal("custom URL changed")
+			if wantFormat == "custom" && e.BaseURL != customFixtureURL {
+				t.Fatalf("custom URL changed: got %q, want %q", e.BaseURL, customFixtureURL)
+			}
+			if e.APIFormat != wantFormat {
+				t.Fatalf("endpoint %d format: got %q, want %q", i, e.APIFormat, wantFormat)
 			}
 		}
 		var content string

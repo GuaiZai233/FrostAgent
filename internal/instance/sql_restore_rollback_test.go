@@ -1,32 +1,50 @@
 package instance
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"reflect"
+	"testing"
+	"time"
+
 	"github.com/GuaiZai233/FrostAgent/internal/backup"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
-	"io"
-	"net/url"
-	"os"
-	"strings"
-	"testing"
-	"time"
 )
+
+type restoreFaultConnection struct {
+	storage.SQLConnection
+	beforeWrite func(context.Context) error
+}
+
+func (c restoreFaultConnection) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	if opts == nil || !opts.ReadOnly {
+		if err := c.beforeWrite(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return c.SQLConnection.BeginTx(ctx, opts)
+}
 
 func assertRestoreFailureLeavesCatalog(t *testing.T, m *Manager) {
 	t.Helper()
+	ctx := context.Background()
+	const (
+		targetName       = "Failed Restore"
+		importedEndpoint = "imported-provider"
+		importedModel    = "imported-model"
+	)
 	source, err := m.Create("Rollback Source")
 	if err != nil || source.Error != "" {
 		t.Fatalf("create source: %+v, %v", source, err)
 	}
 	payload := storage.ModulePayload{ModuleID: "future.rollback", RecordID: "one", FormatVersion: 3, Data: []byte("preserved opaque data")}
 	payload.SHA256 = storage.ModulePayloadDigest(payload.Data)
-	if err := m.db.SaveModulePayload(context.Background(), source.ID, payload, nil); err != nil {
+	if err := m.db.SaveModulePayload(ctx, source.ID, payload, nil); err != nil {
 		t.Fatal(err)
 	}
 	catalog := modelrouter.NewSQL(m.db, "")
@@ -55,82 +73,94 @@ func assertRestoreFailureLeavesCatalog(t *testing.T, m *Manager) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	bound.Endpoints = []modelrouter.Endpoint{{ID: importedEndpoint, DisplayName: "Imported Provider", BaseURL: "https://imported.invalid/v1", Enabled: true}}
+	bound.Models = []modelrouter.Model{{ID: importedModel, DisplayName: "Imported Model", EndpointID: importedEndpoint, UpstreamModel: "synthetic-model", Enabled: true}}
+	bound.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: importedModel}
+	archive = rewriteBackupMember(t, archive, "setting.json", func(settings map[string]any) {
+		settings["model_router"] = bound
+	})
+	decoded, err := backup.DecodeInstanceZIP(archive)
+	if err != nil {
+		t.Fatalf("decode rollback fixture: %v", err)
+	}
+	impact, err := backup.PreviewRestore(ctx, m.db, decoded)
+	if err != nil || impact.EndpointsAdded != 1 || impact.ModelsAdded != 1 {
+		t.Fatalf("preview rollback fixture: %+v, %v", impact, err)
+	}
+	before, err := catalog.ActiveChecked()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tampered bytes.Buffer
-	writer := zip.NewWriter(&tampered)
-	for _, member := range reader.File {
-		stream, err := member.Open()
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := io.ReadAll(stream)
-		stream.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		switch member.Name {
-		case "setting.json":
-			var settings backup.Settings
-			if err := json.Unmarshal(data, &settings); err != nil {
-				t.Fatal(err)
-			}
-			settings.ModelRouter.Endpoints[0].ID = "imported-provider"
-			settings.ModelRouter.Endpoints[0].DisplayName = "Imported Provider"
-			settings.ModelRouter.Endpoints[0].BaseURL = "https://imported.invalid/v1"
-			settings.ModelRouter.Models[0].ID = "imported-model"
-			settings.ModelRouter.Models[0].DisplayName = "Imported Model"
-			settings.ModelRouter.Models[0].EndpointID = "imported-provider"
-			binding := settings.ModelRouter.GlobalBindings[modelrouter.WorkloadDialogue]
-			binding.ModelID = "imported-model"
-			settings.ModelRouter.GlobalBindings[modelrouter.WorkloadDialogue] = binding
-			data, err = json.Marshal(settings)
-		case "memory.json":
-			var memories backup.Memories
-			if err := json.Unmarshal(data, &memories); err != nil {
-				t.Fatal(err)
-			}
-			memories.PrivateEntries = append(memories.PrivateEntries, memories.PrivateEntries...)
-			if len(memories.PrivateEntries) == 0 {
-				data = []byte(`{"format_version":1,"private_entries":[{"id":"duplicate-memory"},{"id":"duplicate-memory"}]}`)
-			} else {
-				memories.PrivateEntries = append(memories.PrivateEntries, memories.PrivateEntries[0])
-				data, err = json.Marshal(memories)
-			}
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		out, err := writer.Create(member.Name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := out.Write(data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := writer.Close(); err != nil {
+	instancesBefore, _, err := m.db.LoadInstances(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	before := catalog.Active()
+
+	sqlConn := m.db.SQL
+	defer func() { m.db.SQL = sqlConn }()
+	injected := errors.New("synthetic restore transaction failure after settings import")
+	var targetID string
+	restoredPayload := payload
+	restoredPayload.RequiresRebind = true
+	m.db.SQL = restoreFaultConnection{SQLConnection: sqlConn, beforeWrite: func(ctx context.Context) error {
+		if targetID != "" {
+			return nil // Allow cleanup to write after the one-shot failure.
+		}
+		// The memory import opens the next write transaction after settings
+		// commits. Probe the committed catalog without counting transactions.
+		var revision int64
+		err := sqlConn.QueryRowContext(ctx, m.db.Bind(`SELECT revision FROM provider_revision WHERE id = 1 AND EXISTS (
+			SELECT 1 FROM provider_models m JOIN provider_endpoints e ON e.id = m.endpoint_id WHERE m.id = ? AND e.id = ?
+		)`), importedModel, importedEndpoint).Scan(&revision)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read imported catalog: %w", err)
+		}
+		if err := sqlConn.QueryRowContext(ctx, m.db.Bind(`SELECT id FROM instances WHERE name = ?`), targetName).Scan(&targetID); err != nil {
+			return fmt.Errorf("read restore target: %w", err)
+		}
+		if revision != before.Revision+1 {
+			return fmt.Errorf("unexpected committed catalog revision %d after import, previous %d", revision, before.Revision)
+		}
+		modules, err := m.db.ModulePayloads(ctx, targetID)
+		if err != nil || !reflect.DeepEqual(modules, []storage.ModulePayload{restoredPayload}) {
+			return fmt.Errorf("restored module payload missing before fault: %+v, %v", modules, err)
+		}
+		if dir, err := os.Stat(m.dir(targetID)); err != nil || !dir.IsDir() {
+			return fmt.Errorf("restore target directory missing before fault: %v", err)
+		}
+		return injected
+	}}
+
 	for attempt := 0; attempt < 2; attempt++ {
-		if _, err := m.RestoreInstanceZIP("Failed Restore", tampered.Bytes()); err == nil || !strings.Contains(err.Error(), "duplicate memory ID") {
-			t.Fatalf("attempt %d did not fail after settings import: %v", attempt, err)
+		targetID = ""
+		if _, err := m.RestoreInstanceZIP(targetName, archive); !errors.Is(err, injected) || targetID == "" {
+			t.Fatalf("attempt %d did not reach the post-import SQL fault: %v", attempt, err)
 		}
 		list, _ := m.List()
 		if len(list) != 1 || list[0].ID != source.ID {
-			t.Fatalf("attempt %d left a restored instance: %+v", attempt, list)
+			t.Errorf("attempt %d left a restored instance in the manager: %+v", attempt, list)
 		}
-		var payloadCount int
-		if err := m.db.SQL.QueryRow(`SELECT COUNT(*) FROM module_payloads`).Scan(&payloadCount); err != nil || payloadCount != 1 {
-			t.Fatalf("failed restore left orphan payloads: %d %v", payloadCount, err)
+		instances, _, err := m.db.LoadInstances(ctx)
+		if err != nil || !reflect.DeepEqual(instances, instancesBefore) {
+			t.Errorf("attempt %d changed persisted instance rows: %+v, %v", attempt, instances, err)
 		}
-		current := catalog.Active()
-		if current.Revision != before.Revision || len(current.Endpoints) != 1 || len(current.Models) != 1 ||
-			current.Endpoints[0].ID != "existing-provider" || current.Models[0].ID != "existing-model" {
-			t.Fatalf("attempt %d changed shared catalog: %+v", attempt, current)
+		modules, err := m.db.ModulePayloads(ctx, targetID)
+		if err != nil || len(modules) != 0 {
+			t.Errorf("attempt %d left restored module rows: %+v, %v", attempt, modules, err)
+		}
+		modules, err = m.db.ModulePayloads(ctx, source.ID)
+		if err != nil || !reflect.DeepEqual(modules, []storage.ModulePayload{payload}) {
+			t.Errorf("attempt %d changed source module rows: %+v, %v", attempt, modules, err)
+		}
+		if _, err := os.Lstat(m.dir(targetID)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("attempt %d did not remove the restore target directory: %v", attempt, err)
+		}
+		current, err := catalog.ActiveChecked()
+		if err != nil || !reflect.DeepEqual(current, before) {
+			t.Errorf("attempt %d changed shared catalog: %+v, %v", attempt, current, err)
 		}
 		var key string
 		if err := m.db.SQL.QueryRow(m.db.Bind(`SELECT secret FROM provider_secrets WHERE ref = ?`), "endpoint/existing-provider").Scan(&key); err != nil || key != "synthetic-existing-key" {
