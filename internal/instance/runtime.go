@@ -307,7 +307,7 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		Version:        version,
 		MCPManager:     mcpManager,
 		Skills:         skillStore,
-		SandboxBackend: dynamicSandbox,
+		SandboxBackend: sandboxBackend(dynamicSandbox),
 		// Subagent components
 		SubagentProvider:      subagentProvider,
 		SubagentTools:         make(map[string]llm.ToolExecutor),
@@ -600,6 +600,16 @@ func durationFromEnv(scope *runtimescope.Scope, name string, fallback time.Durat
 		return fallback
 	}
 	return value
+}
+
+// sandboxBackend keeps a missing sandbox as a nil interface. Storing a nil
+// *DynamicBackend directly would make the engine's nil check pass and panic
+// on the first Exec.
+func sandboxBackend(backend *sandbox.DynamicBackend) sandbox.Backend {
+	if backend == nil {
+		return nil
+	}
+	return backend
 }
 
 func positiveIntFromEnv(scope *runtimescope.Scope, name string, fallback int) int {

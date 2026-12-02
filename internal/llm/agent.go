@@ -1445,7 +1445,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			if tool, exists := e.findToolExecutor(tc.Function.Name); exists && !(hasRunCtx && tempChatToolBlocked(tc.Function.Name, runCtx.TempChat)) {
 				var err error
 				startedTools[tc.ID] = true
-				execution, err = e.executeRecordedTool(ctx, tool, tc)
+				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(ctx, tc.Function.Name, runCtx), tool, tc)
 				if errors.Is(err, errToolHistoryStorage) {
 					return AgentRunResult{Error: err, MemoryWritten: memoryWritten, Usage: totalUsage}
 				}
@@ -1837,6 +1837,22 @@ func formatToolCallLog(name string, args string) string {
 
 func formatToolResultLog(_ string, result string) string {
 	return fmt.Sprintf("【工具执行结果】%s", result)
+}
+
+// withCurrentSecurityNotice hands use_subagent the warnings merged during this
+// run. The context still carries the RunContext from the start of the run, so
+// without this a subagent would not see a warning raised on earlier tool calls
+// or on its own delegation arguments. Other tools keep the context unchanged.
+func withCurrentSecurityNotice(ctx context.Context, tool string, current RunContext) context.Context {
+	if tool != SubagentToolName {
+		return ctx
+	}
+	carried, ok := RunContextFromContext(ctx)
+	if !ok || carried.SecurityNotice == current.SecurityNotice {
+		return ctx
+	}
+	carried.SecurityNotice = current.SecurityNotice
+	return withRunContext(ctx, carried)
 }
 
 func mergeSecurityNotice(runCtx *RunContext, notice string) {

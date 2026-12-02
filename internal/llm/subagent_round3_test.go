@@ -167,6 +167,19 @@ func TestRunSubagentWarningsStayOutOfTranscript(t *testing.T) {
 	}
 }
 
+func TestWithCurrentSecurityNoticeOnlyUpdatesSubagentCalls(t *testing.T) {
+	ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", SecurityNotice: "old"})
+	current := RunContext{SessionID: "s1", SecurityNotice: "old\n\nnew"}
+	got, _ := RunContextFromContext(withCurrentSecurityNotice(ctx, SubagentToolName, current))
+	if got.SecurityNotice != current.SecurityNotice || got.SessionID != "s1" {
+		t.Fatalf("use_subagent got notice %q", got.SecurityNotice)
+	}
+	other, _ := RunContextFromContext(withCurrentSecurityNotice(ctx, "send_message", current))
+	if other.SecurityNotice != "old" {
+		t.Fatalf("other tool context changed: %q", other.SecurityNotice)
+	}
+}
+
 // ledgerServer is a billing fake that honors idempotency keys like the real
 // service: a repeated key returns the earlier reservation.
 type ledgerServer struct {
