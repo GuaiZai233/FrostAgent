@@ -120,6 +120,16 @@ func (c *wsConnection) qqActionHookFor(origin *model.TempChatOrigin, event model
 // qqActionHookForModel also tags every sent action with the dialogue model that
 // generated it, for the chat archive. Empty means locally generated.
 func (c *wsConnection) qqActionHookForModel(origin *model.TempChatOrigin, modelName string, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
+	if delivered == nil {
+		return c.qqActionHookSent(origin, modelName, event, turn, nil, engine)
+	}
+	return c.qqActionHookSent(origin, modelName, event, turn, func(messages []tools.Msg, _ *llm.RenderedReply) { delivered(messages) }, engine)
+}
+
+// qqActionHookSent is qqActionHookForModel whose delivery callback also receives
+// the rendering (see outboundVisible) of the OneBot message that was actually
+// acknowledged, or nil when it has no comparable plain rendering.
+func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName string, event model.OneBotEvent, turn *llm.SessionTurn, delivered func([]tools.Msg, *llm.RenderedReply), engine *llm.Engine) func(context.Context, string) (core.PlatformActionResult, error) {
 	return func(ctx context.Context, raw string) (core.PlatformActionResult, error) {
 		var request tools.QQRequest
 		if err := json.Unmarshal([]byte(raw), &request); err != nil {
@@ -190,6 +200,9 @@ func (c *wsConnection) qqActionHookForModel(origin *model.TempChatOrigin, modelN
 				return core.PlatformActionResult{}, err
 			}
 		}
+		// lastSent is the message body of the latest acknowledged send; confirmed
+		// runs right after the send (or its fallback) that produced it.
+		var lastSent any
 		sender := qqSender{event: destination,
 			retainImage: func(key string, data []byte) {
 				if engine != nil {
@@ -228,6 +241,7 @@ func (c *wsConnection) qqActionHookForModel(origin *model.TempChatOrigin, modelN
 				response, err := c.sendActionAndWaitTurn(action, timeout, turn)
 				if err == nil {
 					c.recordBotMessageRef(sessionID, action, response, true)
+					lastSent = outboundMessageBody(action.Params)
 				}
 				return response, err
 			},
@@ -247,7 +261,11 @@ func (c *wsConnection) qqActionHookForModel(origin *model.TempChatOrigin, modelN
 						recordQQTargetDelivery(engine, targetSession, targetEpoch, messages)
 					}
 				} else if delivered != nil {
-					delivered(messages)
+					var visible *llm.RenderedReply
+					if rendered, ok := outboundVisible(lastSent); ok {
+						visible = &rendered
+					}
+					delivered(messages, visible)
 				}
 			},
 			decorate: func(segments []tools.OneBotSegment) []tools.OneBotSegment {
