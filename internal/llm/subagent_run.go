@@ -381,9 +381,20 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	var messages []core.ChatMessage
 	resumeID := strings.TrimSpace(task.ResumeRunID)
 	resumed := resumeID != ""
+	// Security warnings reach the model as a request-local system message, as
+	// in the dialogue loop; they are never written into the transcript. A
+	// checkpoint keeps its warnings so a resumed run still sees them next to
+	// the content they refer to.
+	notices := RunContext{SecurityNotice: runCtx.SecurityNotice}
+	warn := func(notice string) { mergeSecurityNotice(&notices, notice) }
 	if resumed {
 		if !storable {
 			return fail("当前会话不支持继续子Agent运行，请重新发起任务。")
+		}
+		if resumeID == SubagentResumeLatest && e.subagentRuns.busy(runCtx.SessionID, runCtx.ActorUserID, def.Name) {
+			// An interrupted run may still be saving its checkpoint; picking
+			// an older run now would apply the follow-up to the wrong task.
+			return fail("该子Agent还有一次运行正在收尾，请稍后再用 latest 继续，或改用具体的 run_id。")
 		}
 		saved, ok := e.subagentRuns.take(runCtx.SessionID, runCtx.ActorUserID, resumeID, def.Name, originEpoch, time.Now())
 		if !ok {
@@ -391,8 +402,14 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		}
 		report.RunID = saved.runID
 		messages = saved.messages
+		warn(saved.notice)
 	} else {
 		report.RunID = newSubagentRunID()
+	}
+	if storable {
+		release := e.subagentRuns.begin(runCtx.SessionID, runCtx.ActorUserID, def.Name)
+		// Registered before the checkpoint defer, so it runs after the save.
+		defer release()
 	}
 
 	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
@@ -443,6 +460,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 			owner:    runCtx.ActorUserID,
 			epoch:    originEpoch,
 			messages: messages,
+			notice:   notices.SecurityNotice,
 		}, time.Now())
 	}()
 
@@ -459,10 +477,6 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	lastText := ""
 	finished := false
 	timedOut := false
-	// Security warnings reach the model as a request-local system message, as
-	// in the dialogue loop; they are never written into the transcript.
-	notices := RunContext{SecurityNotice: runCtx.SecurityNotice}
-	warn := func(notice string) { mergeSecurityNotice(&notices, notice) }
 
 loop:
 	for i := 0; i < maxIterations; i++ {
@@ -483,11 +497,16 @@ loop:
 
 		tools, _ = resolveTools()
 		finalTurn := i == maxIterations-1 && len(tools) > 0
-		reqMsgs, reqTools := withSecurityNotice(messages, notices.SecurityNotice), tools
+		reqMsgs, toolChoice := withSecurityNotice(messages, notices.SecurityNotice), ""
 		if finalTurn {
 			reqMsgs = append(append([]core.ChatMessage(nil), reqMsgs...), core.ChatMessage{Role: core.RoleUser, Content: subagentFinalTurnNotice})
-			reqTools = nil
+			// The definitions stay: endpoints such as Anthropic reject a
+			// history with tool calls when no tools are declared. Providers
+			// that ignore tool_choice may still call a tool; that call is
+			// skipped below.
+			toolChoice = "none"
 		}
+		reqTools := tools
 
 		var reservationID string
 		if billingActive {
@@ -518,6 +537,7 @@ loop:
 			Model:       model,
 			Messages:    reqMsgs,
 			Tools:       reqTools,
+			ToolChoice:  toolChoice,
 			MaxTokens:   e.BillingConfig.MaxOutputTokens,
 			Route:       core.RouteContext{Platform: runCtx.RouteScope.Platform, GroupID: runCtx.RouteScope.GroupID},
 			TraceID:     runCtx.SessionID,
@@ -548,8 +568,10 @@ loop:
 		assistant := resp.Message
 		assistant.Role = core.RoleAssistant
 		messages = append(messages, assistant)
-		if text := strings.TrimSpace(messageText(assistant.Content)); text != "" {
-			lastText = text
+		progress := lastText
+		currentText := strings.TrimSpace(messageText(assistant.Content))
+		if currentText != "" {
+			lastText = currentText
 		}
 		if commitErr != nil && len(assistant.ToolCalls) > 0 {
 			messages = appendSkippedToolResults(messages, assistant.ToolCalls, 0, "未执行：计费结算失败。")
@@ -560,13 +582,25 @@ loop:
 		if len(assistant.ToolCalls) == 0 || finalTurn {
 			pendingFinal = len(messages) - 1
 			if len(assistant.ToolCalls) > 0 {
-				messages = appendSkippedToolResults(messages, assistant.ToolCalls, 0, "未执行：步数预算已用完。")
+				// The skipped calls never ran and their arguments were never
+				// reviewed: the checkpoint keeps only the reviewed text.
+				messages[pendingFinal] = core.ChatMessage{Role: core.RoleAssistant, Content: currentText}
 			}
-			report.Status = SubagentStatusOK
-			if finalTurn {
+			if currentText == "" {
+				// Nothing to keep; and earlier narration is not a final report.
+				messages, pendingFinal = messages[:pendingFinal], -1
 				report.Status = SubagentStatusPartial
+				report.Report = "子Agent没有给出最终汇报。"
+				if progress != "" {
+					report.Report += "以下是此前的进展：\n" + progress
+				}
+			} else {
+				report.Status = SubagentStatusOK
+				if finalTurn {
+					report.Status = SubagentStatusPartial
+				}
+				report.Report = currentText
 			}
-			report.Report = lastText
 			finished = true
 			break
 		}
@@ -645,7 +679,13 @@ loop:
 		report.Status = SubagentStatusPartial
 		report.Report = fmt.Sprintf("子Agent运行超时（上限 %s），汇报未能在时限内完成安全审查，已省略。可查看 steps 和工作目录了解已完成的操作。", e.subagentRunTimeout())
 	}
-	report.Report = truncateUTF8(report.Report, SubagentReportLimit, "\n...(子Agent汇报过长，已截断；完整产物请查看工作目录)")
+	if len(report.Report) > SubagentReportLimit {
+		report.Report = truncateUTF8(report.Report, SubagentReportLimit, SubagentTruncationNotice(report.WorkDir != "", keep))
+		if report.Status == SubagentStatusOK && report.WorkDir == "" {
+			// Without a work directory the cut text is the only copy.
+			report.Status = SubagentStatusPartial
+		}
+	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL,
 		fmt.Sprintf("【子Agent结束】agent=%s run=%s status=%s iterations=%d steps=%d tokens=%d", def.Name, report.RunID, report.Status, report.Iterations, len(report.Steps), report.TotalTokens),
 		"【子Agent结束】"+def.Name+" "+report.Status, runCtx.SessionID)
@@ -661,10 +701,13 @@ func (e *Engine) gateSubagentReport(ctx context.Context, runCtx RunContext, repo
 	if !blocked && decision.Action != security.WatchdogFilter {
 		return true
 	}
+	report.Status = SubagentStatusFailed
 	switch {
 	case decision.IsFailure:
 		report.Report = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，子Agent汇报已隔离", decision, runCtx.SessionID)
 	case decision.Action == security.WatchdogFilter && decision.SanitizedContent != "":
+		// The report was rewritten, so it is no longer a complete result.
+		report.Status = SubagentStatusPartial
 		report.Report = decision.SanitizedContent
 	default:
 		report.Report = security.ReportRejection(e.Log(), "安全审查拦截：子Agent汇报已隔离", decision, runCtx.SessionID)
@@ -819,6 +862,20 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolResultLog(name, content), "【子Agent工具结果】...", runCtx.SessionID)
 	return content, step, nil
+}
+
+// SubagentTruncationNotice is appended to a report cut for length. It only
+// points at the work directory when there is one; otherwise it tells the
+// caller how to get the rest, or that the rest is lost.
+func SubagentTruncationNotice(hasWorkDir, resumable bool) string {
+	switch {
+	case hasWorkDir:
+		return "\n...(子Agent汇报过长，已截断；完整产物请查看工作目录)"
+	case resumable:
+		return "\n...(子Agent汇报过长，已截断，结果不完整。本次没有工作目录：请用 resume_run_id 继续该运行，让子Agent只输出剩余部分)"
+	default:
+		return "\n...(子Agent汇报过长，已截断，结果不完整，且无法取回剩余部分)"
+	}
 }
 
 // withSecurityNotice returns the request messages with the run's security

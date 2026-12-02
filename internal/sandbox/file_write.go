@@ -88,10 +88,16 @@ try:
             finally: os.close(f)
         elif q["op"]=="commit":
             if not matches(stage): raise ValueError("invalid_content")
+            mode=None
             try:
                 s=os.stat(parts[-1],dir_fd=fd,follow_symlinks=False)
                 if not stat.S_ISREG(s.st_mode): raise ValueError("invalid_target")
+                mode=stat.S_IMODE(s.st_mode)&0o777
             except FileNotFoundError: pass
+            if mode is not None:
+                f=os.open(stage,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                try: os.fchmod(f,mode)
+                finally: os.close(f)
             os.replace(stage,parts[-1],src_dir_fd=fd,dst_dir_fd=fd)
         elif q["op"]=="abort":
             try: os.unlink(stage,dir_fd=fd)

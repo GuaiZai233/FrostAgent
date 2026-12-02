@@ -216,7 +216,7 @@ func TestRunSubagentRejectsToolsOutsideWhitelist(t *testing.T) {
 
 func TestRunSubagentForcesReportAtIterationLimit(t *testing.T) {
 	provider := &scriptedSubagentProvider{reply: func(_ context.Context, call int, req core.ChatRequest) (*core.ChatResponse, error) {
-		if len(req.Tools) == 0 {
+		if req.ToolChoice == "none" {
 			return textResponse("进展汇报"), nil
 		}
 		return toolCallResponse("c"+string(rune('a'+call)), subagent.ToolExecuteCommand, `{"command":"true"}`), nil
@@ -231,8 +231,10 @@ func TestRunSubagentForcesReportAtIterationLimit(t *testing.T) {
 		t.Fatalf("report = %+v", report)
 	}
 	final := provider.requestAt(2)
-	if len(final.Tools) != 0 {
-		t.Fatalf("final turn still offered tools: %v", subagentToolNames(final.Tools))
+	// The definitions stay for endpoints that require them with tool history;
+	// tool selection is switched off instead.
+	if final.ToolChoice != "none" || len(final.Tools) == 0 {
+		t.Fatalf("final turn tool_choice = %q, tools = %v", final.ToolChoice, subagentToolNames(final.Tools))
 	}
 	if content, _ := final.Messages[len(final.Messages)-1].Content.(string); content != subagentFinalTurnNotice {
 		t.Fatalf("final turn notice missing: %q", content)

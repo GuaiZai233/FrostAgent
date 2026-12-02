@@ -273,7 +273,11 @@ func fitSubagentReport(report llm.SubagentReport, limit int) llm.SubagentReport 
 		for cut > 0 && !utf8.RuneStart(report.Report[cut]) {
 			cut--
 		}
-		report.Report = report.Report[:cut] + "\n...(汇报过长，已截断；完整产物请查看工作目录)"
+		report.Report = report.Report[:cut] + llm.SubagentTruncationNotice(report.WorkDir != "", report.Resumable)
+		if report.Status == llm.SubagentStatusOK && report.WorkDir == "" {
+			// Without a work directory the cut text is the only copy.
+			report.Status = llm.SubagentStatusPartial
+		}
 	}
 	if len(report.Steps) > subagentMaxSteps {
 		report.Steps = append([]llm.SubagentStep(nil), report.Steps[len(report.Steps)-subagentMaxSteps:]...)

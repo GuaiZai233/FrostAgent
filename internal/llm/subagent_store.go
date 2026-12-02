@@ -30,8 +30,11 @@ type subagentSavedRun struct {
 	// epoch, which makes the run unresumable.
 	epoch    uint64
 	messages []core.ChatMessage
-	savedAt  time.Time
-	session  string
+	// notice holds the security warnings raised during the run; they are
+	// shown again, outside the transcript, when the run is resumed.
+	notice  string
+	savedAt time.Time
+	session string
 }
 
 // subagentRunStore keeps recent subagent transcripts per session. The zero
@@ -39,6 +42,41 @@ type subagentSavedRun struct {
 type subagentRunStore struct {
 	mu   sync.Mutex
 	runs []subagentSavedRun // oldest first
+	// active counts runs per session/owner/agent that have not saved their
+	// checkpoint yet.
+	active map[subagentRunKey]int
+}
+
+type subagentRunKey struct{ session, owner, agent string }
+
+// begin marks a run as active until the returned release is called, which
+// must happen after its checkpoint is saved.
+func (s *subagentRunStore) begin(session, owner, agent string) (release func()) {
+	key := subagentRunKey{session, owner, agent}
+	s.mu.Lock()
+	if s.active == nil {
+		s.active = make(map[subagentRunKey]int)
+	}
+	s.active[key]++
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.active[key]--; s.active[key] <= 0 {
+				delete(s.active, key)
+			}
+		})
+	}
+}
+
+// busy reports whether a run of this agent is still active, so "latest" may
+// not yet see its checkpoint.
+func (s *subagentRunStore) busy(session, owner, agent string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active[subagentRunKey{session, owner, agent}] > 0
 }
 
 func (s *subagentRunStore) pruneLocked(now time.Time) {
