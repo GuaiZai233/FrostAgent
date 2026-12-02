@@ -203,7 +203,7 @@ var migrations = []migration{
 	{version: 19, statements: sessionStateSchema},
 	{version: 20, statements: sessionImageSchema},
 	{version: 21, statements: chatHistoryModelMediaSchema},
-	{version: v1BaselineVersion, statements: v1CleanupSchema},
+	{version: v1BaselineVersion},
 }
 
 func (d *DB) initSchema(ctx context.Context) error {
@@ -257,7 +257,7 @@ func (d *DB) createSchema(ctx context.Context) error {
 	}
 	for _, statement := range schemaStatements {
 		retired := false
-		for _, table := range []string{"endpoint_ids", "model_endpoints", "model_secrets", "models"} {
+		for _, table := range v1RetiredTables {
 			if strings.HasPrefix(statement, "CREATE TABLE "+table+" (") {
 				retired = true
 				break
@@ -277,9 +277,6 @@ func (d *DB) createSchema(ctx context.Context) error {
 			minimumCompatible = max(minimumCompatible, step.version)
 		}
 		for _, statement := range step.statements {
-			if step.version == v1BaselineVersion {
-				continue // Fresh databases never contain retired structures.
-			}
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return fmt.Errorf("create schema v%d: %w", step.version, err)
 			}
@@ -321,8 +318,8 @@ func (d *DB) applyMigration(ctx context.Context, step migration) error {
 		return err
 	}
 	if step.version == v1BaselineVersion {
-		if err := d.validateV1Cleanup(ctx, tx); err != nil {
-			return err
+		if err := d.applyV1Cleanup(ctx, tx); err != nil {
+			return fmt.Errorf("apply schema migration v%d: %w", step.version, err)
 		}
 	}
 	for _, statement := range step.statements {

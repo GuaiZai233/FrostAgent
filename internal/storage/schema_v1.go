@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -12,24 +14,42 @@ import (
 // active catalog.
 const v1BaselineVersion = 22
 
-var v1CleanupSchema = []string{
-	`DROP TABLE IF EXISTS models`,
-	`DROP TABLE IF EXISTS model_endpoints`,
-	`DROP TABLE IF EXISTS model_secrets`,
-	`DROP TABLE IF EXISTS endpoint_ids`,
-	`ALTER TABLE dialogues DROP COLUMN scene`,
-	`ALTER TABLE dialogues DROP COLUMN relation`,
-	`ALTER TABLE memory_entries DROP COLUMN visibility`,
+var v1RetiredTables = []string{"models", "model_endpoints", "model_secrets", "endpoint_ids"}
+
+func (d *DB) applyV1Cleanup(ctx context.Context, tx *sql.Tx) error {
+	if err := d.validateV1Cleanup(ctx, tx); err != nil {
+		return err
+	}
+	// Use the same schema as the dependency scan, never another search_path
+	// entry if the active schema no longer has the retired table.
+	schema := "main"
+	if d.Backend == Postgres {
+		if err := tx.QueryRowContext(ctx, `SELECT pg_catalog.quote_ident(current_schema())`).Scan(&schema); err != nil {
+			return fmt.Errorf("locate v1 cleanup schema: %w", err)
+		}
+	}
+	for _, table := range v1RetiredTables {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS `+schema+`.`+table); err != nil {
+			return fmt.Errorf("drop retired table %s: %w", table, err)
+		}
+	}
+	for _, column := range []struct{ table, name string }{
+		{"dialogues", "scene"}, {"dialogues", "relation"}, {"memory_entries", "visibility"},
+	} {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE `+schema+`.`+column.table+` DROP COLUMN `+column.name); err != nil {
+			return fmt.Errorf("drop retired column %s.%s: %w", column.table, column.name, err)
+		}
+	}
+	return nil
 }
 
 func (d *DB) validateV1Cleanup(ctx context.Context, q schemaReader) error {
-	retired := map[string]bool{"models": true, "model_endpoints": true, "model_secrets": true, "endpoint_ids": true}
 	tables, err := d.schemaTables(ctx, q)
 	if err != nil {
 		return err
 	}
 	for _, table := range tables {
-		if retired[table] {
+		if slices.Contains(v1RetiredTables, table) {
 			continue
 		}
 		keys, err := d.tableForeignKeys(ctx, q, table)
@@ -37,7 +57,7 @@ func (d *DB) validateV1Cleanup(ctx context.Context, q schemaReader) error {
 			return err
 		}
 		for _, key := range keys {
-			if retired[key.parent] {
+			if slices.Contains(v1RetiredTables, key.parent) {
 				return fmt.Errorf("v1 cleanup cannot remove %s: unknown dependent table %s", key.parent, table)
 			}
 		}

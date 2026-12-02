@@ -325,7 +325,11 @@ func (d *DB) validateLegacyComputerUse(ctx context.Context, q schemaReader) erro
 type schemaForeignKey struct{ column, parent, parentColumn, onDelete, onUpdate string }
 
 func (d *DB) tableForeignKeys(ctx context.Context, q schemaReader, table string) ([]schemaForeignKey, error) {
-	query := `SELECT id, "from", "table", "to", on_delete, on_update FROM pragma_foreign_key_list(?) ORDER BY id, seq`
+	// A shorthand SQLite REFERENCES targets the parent's primary key. Only
+	// instances(id) is treated specially by the compatibility gate.
+	query := `SELECT id, "from", "table",
+		COALESCE("to", CASE WHEN lower("table") = 'instances' THEN 'id' ELSE '' END),
+		on_delete, on_update FROM pragma_foreign_key_list(?) ORDER BY id, seq`
 	if d.Backend == Postgres {
 		query = `SELECT c.oid, a.attname,
 			CASE WHEN pn.nspname = current_schema() THEN parent.relname ELSE pn.nspname || '.' || parent.relname END, pa.attname,
@@ -495,6 +499,9 @@ func validatePostgresCrossSchemaReferences(ctx context.Context, q schemaReader) 
 	for table := range compatibleCoreColumns {
 		targets = append(targets, table)
 	}
+	for table := range compatibleComputerUseColumns {
+		targets = append(targets, table)
+	}
 	references, args := postgresRelationReferences(targets)
 	// Do not filter by FK action: cascades can mutate unknown data, while
 	// restrictive actions can prevent normal writes. The native cache exemption
@@ -541,7 +548,7 @@ func postgresRelationReferences(tables []string) (string, []any) {
 }
 
 func (d *DB) schemaTables(ctx context.Context, q schemaReader) ([]string, error) {
-	query := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`
+	query := `SELECT name FROM sqlite_master WHERE type = 'table' AND lower(name) NOT GLOB 'sqlite_*'`
 	if d.Backend == Postgres {
 		query = `SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = current_schema()`
 	}
