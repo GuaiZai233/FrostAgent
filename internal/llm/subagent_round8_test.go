@@ -170,7 +170,7 @@ func TestRunSubagentMarksCallStartedWhenToolRuns(t *testing.T) {
 	_, step, err := e.runSubagentTool(WithRunContext(ctx, run), run,
 		func() ([]core.Tool, map[string]ToolExecutor) { return nil, e.SubagentTools },
 		"", core.ToolCall{ID: "c1", Type: "function", Function: core.ToolCallFunction{Name: subagent.ToolExecuteCommand, Arguments: `{"command":"true"}`}},
-		func() { started.Add(1) }, func(string) {})
+		func() bool { started.Add(1); return true }, func(string) {})
 	if err != nil || !step.OK || started.Load() != 1 || tool.runs.Load() != 1 {
 		t.Fatalf("step = %+v err = %v started = %d runs = %d", step, err, started.Load(), tool.runs.Load())
 	}

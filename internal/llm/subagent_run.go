@@ -185,13 +185,47 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 	return true
 }
 
+// subagentAccess is securityAccess bound to the run deadline: the access store
+// may wait on a database connection, and a parallel slot must not be held past
+// SUBAGENT_RUN_TIMEOUT. An unfinished lookup fails closed.
+func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
+	if e.Security == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("access check panic: %v", r)
+			}
+		}()
+		done <- e.securityAccess(runCtx)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // probeSubagentSandbox runs prepareSubagentWorkDir without letting a backend
 // that ignores cancellation (for example one waiting on a provisioning lock)
 // hold the run past its deadline. After the deadline the probe's result is
 // ignored and the run gets no sandbox.
 func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, workDir string) bool {
 	done := make(chan bool, 1)
-	go func() { done <- e.prepareSubagentWorkDir(ctx, runCtx, workDir) }()
+	go func() {
+		// A panicking backend must not take the process down from a goroutine
+		// the task worker's recovery cannot see.
+		defer func() {
+			if r := recover(); r != nil {
+				e.Log().Error(logs.TOOL, fmt.Sprintf("子Agent沙箱探测 panic: %v", r))
+				done <- false
+			}
+		}()
+		done <- e.prepareSubagentWorkDir(ctx, runCtx, workDir)
+	}()
 	select {
 	case ready := <-done:
 		return ready
@@ -331,6 +365,9 @@ var errSubagentToolUnavailable = errors.New("subagent tool became unavailable be
 
 // errSubagentAccessRevoked reports that security control locked the principal
 // after the arguments were reviewed but before the tool started.
+// errSubagentSealed means the run's checkpoint was already saved.
+var errSubagentSealed = errors.New("subagent run was interrupted before the tool started")
+
 var errSubagentAccessRevoked = errors.New("subagent access revoked before the tool started")
 
 func messageText(content any) string {
@@ -407,7 +444,15 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// started in, so a reset at any later point leaves it unresumable.
 	// Admission comes first: a delegation queued behind others may start after
 	// the principal was locked, and it must not consume a saved checkpoint.
-	if err := e.securityAccess(runCtx); err != nil {
+	if runCanceled(parent) || e.subagentEpochStale(runCtx) {
+		return report, context.Canceled
+	}
+	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
+	defer cancel()
+	if err := e.subagentAccess(ctx, runCtx); err != nil {
+		if ctx.Err() != nil && !runCanceled(parent) {
+			return fail("子Agent运行超时，安全控制检查未能完成。")
+		}
 		return fail("安全控制已阻止本次子Agent运行。")
 	}
 	originEpoch := e.sessionEpoch(runCtx.SessionID)
@@ -448,9 +493,6 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
-	defer cancel()
-
 	// A text-only route gets neither tools nor a sandbox.
 	toolsAllowed := e.subagentToolsSupported(runCtx)
 	sandboxReady := toolsAllowed && e.probeSubagentSandbox(ctx, runCtx, subagentWorkDir(report.RunID))
@@ -489,7 +531,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		if pendingFinal >= 0 && !reportReviewed {
 			messages = messages[:pendingFinal]
 		}
-		messages = closeSubagentToolCalls(messages, started.snapshot())
+		messages = closeSubagentToolCalls(messages, started.seal())
 		report.Resumable = e.subagentRuns.put(runCtx.SessionID, subagentSavedRun{
 			runID:    report.RunID,
 			agent:    def.Name,
@@ -523,7 +565,14 @@ loop:
 			timedOut = true
 			break
 		}
-		if err := e.securityAccess(runCtx); err != nil {
+		if err := e.subagentAccess(ctx, runCtx); err != nil {
+			if runCanceled(parent) {
+				return report, context.Canceled
+			}
+			if ctx.Err() != nil {
+				timedOut = true
+				break
+			}
 			keep = false
 			report.Status = SubagentStatusFailed
 			report.Report = "安全控制已阻止本次子Agent运行。"
@@ -680,19 +729,25 @@ loop:
 			finished = true
 			break
 		}
+		asstIdx := len(messages) - 1
 		for idx, tc := range assistant.ToolCalls {
 			if runCanceled(parent) || e.subagentEpochStale(runCtx) {
 				return report, context.Canceled
 			}
 			if ctx.Err() != nil {
 				messages = appendSkippedToolResults(messages, assistant.ToolCalls, idx, "未执行：子Agent运行超时。")
+				skipped := map[string]bool{}
+				for _, call := range assistant.ToolCalls[idx:] {
+					skipped[call.ID] = true
+				}
+				redactSubagentCalls(messages, asstIdx, skipped)
 				timedOut = true
 				break loop
 			}
 			// runSubagentTool re-resolves the tool before and after the
 			// argument review, so a tool disabled while the model was
 			// thinking or under review is not executed.
-			content, step, fatal := e.runSubagentTool(ctx, runCtx, resolveTools, report.WorkDir, tc, func() { started.mark(tc.ID) }, warn)
+			content, step, fatal := e.runSubagentTool(ctx, runCtx, resolveTools, report.WorkDir, tc, func() bool { return started.mark(tc.ID) }, warn)
 			if fatal != nil {
 				if runCanceled(parent) {
 					return report, context.Canceled
@@ -712,6 +767,10 @@ loop:
 			}
 			report.Steps = append(report.Steps, step)
 			messages = append(messages, core.ChatMessage{Role: core.RoleTool, Content: content, ToolCallID: tc.ID})
+			if step.Error == "blocked by security review" {
+				// The rejected arguments must not return with a resume.
+				redactSubagentCalls(messages, asstIdx, map[string]bool{tc.ID: true})
+			}
 		}
 	}
 	if runCanceled(parent) || e.subagentEpochStale(runCtx) {
@@ -894,6 +953,7 @@ func closeSubagentToolCalls(messages []core.ChatMessage, started map[string]bool
 	for _, msg := range messages[last+1:] {
 		answered[msg.ToolCallID] = true
 	}
+	unstarted := map[string]bool{}
 	for _, call := range messages[last].ToolCalls {
 		if answered[call.ID] {
 			continue
@@ -901,10 +961,41 @@ func closeSubagentToolCalls(messages []core.ChatMessage, started map[string]bool
 		content := subagentCallNotStarted
 		if started[call.ID] {
 			content = subagentCallUnknown
+		} else {
+			unstarted[call.ID] = true
 		}
 		messages = append(messages, core.ChatMessage{Role: core.RoleTool, Content: content, ToolCallID: call.ID})
 	}
+	// Calls that never ran were not necessarily reviewed either.
+	redactSubagentCalls(messages, last, unstarted)
 	return messages
+}
+
+// subagentRedactedArguments replaces the arguments of a call that was
+// rejected or never executed; it is valid JSON for every provider.
+const subagentRedactedArguments = `{"withheld":"arguments omitted: the call was rejected or not executed"}`
+
+// redactSubagentCalls drops the arguments of the given calls from the
+// assistant message at idx, along with provider-native state that would
+// replay them. The message is copied, never edited in place.
+func redactSubagentCalls(messages []core.ChatMessage, idx int, ids map[string]bool) {
+	if len(ids) == 0 || idx < 0 || idx >= len(messages) {
+		return
+	}
+	msg := messages[idx]
+	calls := append([]core.ToolCall(nil), msg.ToolCalls...)
+	changed := false
+	for i := range calls {
+		if ids[calls[i].ID] {
+			calls[i].Function.Arguments = subagentRedactedArguments
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	msg.ToolCalls, msg.ProviderState = calls, nil
+	messages[idx] = msg
 }
 
 func (e *Engine) subagentEpochStale(runCtx RunContext) bool {
@@ -925,7 +1016,7 @@ func (e *Engine) subagentEpochStale(runCtx RunContext) bool {
 // which the caller shows to the model outside the transcript. A non-nil error
 // stops the run: it is either the context error of an interrupted call or a
 // tool history storage failure.
-func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve func() ([]core.Tool, map[string]ToolExecutor), workDir string, tc core.ToolCall, markStarted func(), warn func(string)) (string, SubagentStep, error) {
+func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve func() ([]core.Tool, map[string]ToolExecutor), workDir string, tc core.ToolCall, markStarted func() bool, warn func(string)) (string, SubagentStep, error) {
 	name := tc.Function.Name
 	step := SubagentStep{Tool: name}
 	unavailable := func(executors map[string]ToolExecutor) (string, SubagentStep, error) {
@@ -968,7 +1059,7 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	// principal locked during it must not start afterwards. The call counts as
 	// started only once these checks pass.
 	stillAvailable := func() error {
-		if err := e.securityAccess(runCtx); err != nil {
+		if err := e.subagentAccess(ctx, runCtx); err != nil {
 			return errSubagentAccessRevoked
 		}
 		if _, current := resolve(); current[name] == nil {
@@ -988,6 +1079,9 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	if errors.Is(err, errSubagentToolUnavailable) {
 		_, executors = resolve()
 		return unavailable(executors)
+	}
+	if errors.Is(err, errSubagentSealed) {
+		return "", step, context.Canceled
 	}
 	if errors.Is(err, errToolHistoryStorage) {
 		step.Error = "tool history storage failed"
@@ -1040,32 +1134,46 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 type startMarkingTool struct {
 	ToolExecutor
 	name string
-	mark func()
+	// mark returns false once the run's checkpoint has been sealed; the tool
+	// then must not start.
+	mark func() bool
 }
 
 func (t startMarkingTool) ExecuteResult(ctx context.Context, args string) (core.ToolExecutionResult, error) {
-	t.mark()
+	if !t.mark() {
+		return core.ToolExecutionResult{}, errSubagentSealed
+	}
 	return executeToolResult(ctx, t.ToolExecutor, ToolCall{Function: ToolCallFunction{Name: t.name, Arguments: args}})
 }
 
 // subagentStarted records, safely across goroutines, which tool calls began.
 type subagentStarted struct {
-	mu  sync.Mutex
-	ids map[string]bool
+	mu     sync.Mutex
+	ids    map[string]bool
+	sealed bool
 }
 
-func (s *subagentStarted) mark(id string) {
+// mark admits a tool start. It fails once the checkpoint was sealed, so a
+// worker that outlives an interrupted run cannot start a tool the checkpoint
+// reported as never started.
+func (s *subagentStarted) mark(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sealed {
+		return false
+	}
 	if s.ids == nil {
 		s.ids = make(map[string]bool)
 	}
 	s.ids[id] = true
+	return true
 }
 
-func (s *subagentStarted) snapshot() map[string]bool {
+// seal stops further starts and returns the calls that began.
+func (s *subagentStarted) seal() map[string]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sealed = true
 	out := make(map[string]bool, len(s.ids))
 	for id := range s.ids {
 		out[id] = true
