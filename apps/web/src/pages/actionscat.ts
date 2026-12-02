@@ -329,7 +329,7 @@ export function mountActionsCatPage(container: HTMLElement): () => void {
         <div class="card p-5">
           <h3 class="text-sm font-bold">ActionsCat已被FrostAgent管理员禁用。</h3>
           <p class="text-xs text-muted-foreground mt-2">当前实例不提供 ActionsCat 工具。可在 Bot 服务端设置中重新开启。</p>
-          <a href="#/settings/backend" class="btn btn-outline btn-sm mt-3">前往设置</a>
+          <a href="#/settings?tab=backend" class="btn btn-outline btn-sm mt-3">前往设置</a>
         </div>
       `;
       return;
@@ -352,7 +352,7 @@ export function mountActionsCatPage(container: HTMLElement): () => void {
               </p>
             </div>
           </div>
-          <a href="#/settings/backend" class="btn btn-outline btn-sm whitespace-nowrap">
+          <a href="#/settings?tab=backend" class="btn btn-outline btn-sm whitespace-nowrap">
             ${icon('settings', 'size-3.5')}
             <span>前往服务端配置</span>
           </a>
@@ -409,7 +409,7 @@ export function mountActionsCatPage(container: HTMLElement): () => void {
             </div>
           </div>
           <div class="flex items-center gap-2">
-            <a href="#/settings/backend" class="btn btn-outline btn-sm whitespace-nowrap">
+            <a href="#/settings?tab=backend" class="btn btn-outline btn-sm whitespace-nowrap">
               ${icon('settings', 'size-3.5')}
               <span>配置 Token</span>
             </a>

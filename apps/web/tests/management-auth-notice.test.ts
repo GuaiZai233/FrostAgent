@@ -5,14 +5,14 @@ import { createInstanceAPI } from '../src/api/client';
 import { instanceState } from '../src/instance-state';
 import { mountManagementAuthNotice } from '../src/components/management-auth-notice';
 
-const fixture = createTestDOM('https://panel.example/#/settings/credentials');
+const fixture = createTestDOM('https://panel.example/#/settings?tab=credentials');
 const root = fixture.root();
 const cleanup = mountManagementAuthNotice(root);
 try {
   assert.equal(root.hidden, false);
   assert.match(root.textContent!, /本机浏览器/);
   assert.match(root.textContent!, /FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN/);
-  assert.equal(query<HTMLAnchorElement>(root, 'a').hash, '#/settings/credentials');
+  assert.equal(query<HTMLAnchorElement>(root, 'a').hash, '#/settings?tab=credentials');
   setControlToken('synthetic-control-token');
   assert.equal(root.hidden, true);
   globalThis.fetch = async () => new Response('unauthorized', { status: 401 });

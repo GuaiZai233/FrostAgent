@@ -56,7 +56,7 @@ It initializes an empty SQL credential once; existing tokens take precedence.
 go run ./cmd/app
 ```
 
-Open [Access credentials](http://localhost:8080/#/settings/credentials) and save the
+Open [Access credentials](http://localhost:8080/#/settings?tab=credentials) and save the
 same token before creating an instance. All HTTP management requests, including
 localhost, require it. Remove the bootstrap input after initialization.
 If local IPC cannot start under your account, the backend continues with a warning;
@@ -70,7 +70,7 @@ For the first deployment, copy `docker.env.example` to `.env` and set `FROSTAGEN
 docker compose up -d --build
 ```
 
-Open [http://127.0.0.1:8080/#/settings/credentials](http://127.0.0.1:8080/#/settings/credentials) (Settings → Access credentials) and save the same token under "API / Control Plane Access Credentials".
+Open [http://127.0.0.1:8080/#/settings?tab=credentials](http://127.0.0.1:8080/#/settings?tab=credentials) (Settings → Access credentials) and save the same token under "API / Control Plane Access Credentials".
 
 ## Adapters
 

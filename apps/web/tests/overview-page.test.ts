@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { mountOverviewPage } from '../src/pages/overview';
-import { mountSettingsPage } from '../src/pages/settings';
+import { mountBackupRestorePage } from '../src/pages/backup-restore';
 import { instanceState } from '../src/instance-state';
 
 const { JSDOM } = createRequire(resolve('package.json'))('jsdom');
@@ -120,14 +120,13 @@ try {
   assert.equal(root.querySelectorAll('#overview-tools-strip').length, 0, 'late responses must not render after cleanup');
 
   instanceState.select(null);
-  cleanup = mountSettingsPage(root);
+  cleanup = mountBackupRestorePage(root);
   assert.equal(root.querySelector<HTMLButtonElement>('#settings-quick-config')!.disabled, true);
   cleanup();
   instanceState.select(instance);
-  cleanup = mountSettingsPage(root);
+  cleanup = mountBackupRestorePage(root);
   const quick = root.querySelector<HTMLButtonElement>('#settings-quick-config')!;
   assert.equal(quick.disabled, false);
-  assert.ok(quick.compareDocumentPosition(root.querySelector('[href="#/settings/backup"]')!) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
   quick.click();
   await flush();
   const sourceSelect = document.querySelector<HTMLSelectElement>('#instance-copy-source')!;

@@ -23,24 +23,11 @@ import { mountStickersPage } from './pages/stickers';
 import { mountChatPage } from './pages/chat';
 import { mountLogsPage } from './pages/logs';
 import { mountSettingsPage } from './pages/settings';
-import { mountStorageSettingsPage } from './pages/storage-settings';
-import { mountBackupRestorePage } from './pages/backup-restore';
-import { mountAccessCredentialsPage } from './pages/access-credentials';
-import { mountCommandSettingsPage } from './pages/command-settings';
+import { resolveSettingsRedirect } from './pages/settings-tabs';
 
-const mountBackendSettingsPage = lazyMount(() =>
-  import('./pages/backend-settings').then(
-    ({ mountBackendSettingsPage }) => mountBackendSettingsPage,
-  ),
-);
 const mountModelRouterPage = lazyMount(() =>
   import('./pages/model-router').then(
     ({ mountModelRouterPage }) => mountModelRouterPage,
-  ),
-);
-const mountFrontendSettingsPage = lazyMount(() =>
-  import('./pages/frontend-settings').then(
-    ({ mountFrontendSettingsPage }) => mountFrontendSettingsPage,
   ),
 );
 const mountPromptPage = lazyMount(() =>
@@ -301,28 +288,7 @@ function initAppShell(): void {
   router.register('/skills', 'Skills', mountSkillsPage);
   router.register('/logs', '日志查询', mountLogsPage);
   router.register('/settings', '系统设置', mountSettingsPage);
-  router.register('/settings/storage', '数据库设置', mountStorageSettingsPage);
-  router.register('/settings/credentials', '访问凭据', mountAccessCredentialsPage);
-  router.register(
-    '/settings/backend',
-    'Bot 服务端设置',
-    mountBackendSettingsPage,
-  );
-  router.register(
-    '/settings/behavior',
-    'Bot 行为设置',
-    mountBackendSettingsPage,
-  );
-  router.register(
-    '/settings/frontend',
-    '网页端外观设置',
-    mountFrontendSettingsPage,
-  );
-  router.register(
-    '/settings/commands',
-    '指令设置',
-    mountCommandSettingsPage,
-  );
+  router.registerRedirect(resolveSettingsRedirect);
   router.register('/model-router', '模型路由器', mountModelRouterPage);
   // Security is a control-plane page and must remain available without an instance.
   router.register('/security', '安全控制', mountSecurityPage);
@@ -333,20 +299,12 @@ function initAppShell(): void {
     '/dialogue',
     '/mcp',
     '/actionscat',
-    '/settings/backend',
-    '/settings/behavior',
-    '/settings/backup',
-    '/settings/commands',
   ];
   const mounts = [
     mountConnectionsPage,
     mountDialoguePage,
     mountMCPPage,
     mountActionsCatPage,
-    mountBackendSettingsPage,
-    mountBackendSettingsPage,
-    mountBackupRestorePage,
-    mountCommandSettingsPage,
   ];
   guardedPaths.forEach((path, index) =>
     register(
