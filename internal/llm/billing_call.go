@@ -46,10 +46,12 @@ func (e *Engine) billingEnabledFor(runCtx RunContext, hasRunCtx bool) bool {
 	return hasRunCtx && !runCtx.Mock && runCtx.Billing != nil && runCtx.Billing.BillingActive && e.BillingClient != nil && e.BillingConfig.Enabled
 }
 
-// reserveLLMCall reserves funds for one model call before it is sent. label
+// reserveLLMCall reserves funds for one model call before it is sent. ctx
+// bounds the reservation request together with the billing timeout, so a
+// subagent run cannot outlive its own deadline while reserving. label
 // identifies the call in logs (for example "iter 3"). It is shared by the
 // dialogue loop and subagent runs so both follow the same fail-closed rules.
-func (e *Engine) reserveLLMCall(runCtx RunContext, modelName string, msgs []core.ChatMessage, tools []core.Tool, label string) (llmReservation, error) {
+func (e *Engine) reserveLLMCall(ctx context.Context, runCtx RunContext, modelName string, msgs []core.ChatMessage, tools []core.Tool, label string) (llmReservation, error) {
 	amountMinor, err := billing.EstimateReservationAmount(
 		modelName,
 		msgs,
@@ -91,7 +93,7 @@ func (e *Engine) reserveLLMCall(runCtx RunContext, modelName string, msgs []core
 		IdempotencyKey: idempotencyKey,
 	}
 
-	bCtx, bCancel := context.WithTimeout(e.Context(), e.BillingConfig.Timeout)
+	bCtx, bCancel := context.WithTimeout(ctx, e.BillingConfig.Timeout)
 	res, err := e.BillingClient.ReserveLLM(bCtx, reserveReq)
 	bCancel()
 

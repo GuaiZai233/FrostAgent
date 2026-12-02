@@ -23,10 +23,12 @@ const (
 // subagentSavedRun is a finished subagent transcript kept for resume_run_id.
 // It lives only in memory and is lost on restart.
 type subagentSavedRun struct {
-	runID    string
-	agent    string
-	owner    string
-	workDir  string
+	runID string
+	agent string
+	owner string
+	// epoch is the session epoch at save time. A session reset changes the
+	// epoch, which makes the run unresumable.
+	epoch    uint64
 	messages []core.ChatMessage
 	savedAt  time.Time
 	session  string
@@ -88,15 +90,15 @@ func (s *subagentRunStore) put(session string, run subagentSavedRun, now time.Ti
 	return true
 }
 
-// take removes and returns a run when the session, owner and agent match.
-// A run can be resumed by one task at a time; it is stored again when that
-// task finishes.
-func (s *subagentRunStore) take(session, owner, runID, agent string, now time.Time) (subagentSavedRun, bool) {
+// take removes and returns a run when the session, session epoch, owner and
+// agent match. A run can be resumed by one task at a time; it is stored again
+// when that task finishes.
+func (s *subagentRunStore) take(session, owner, runID, agent string, epoch uint64, now time.Time) (subagentSavedRun, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
 	for i, run := range s.runs {
-		if run.session == session && run.runID == runID && run.owner == owner && run.agent == agent {
+		if run.session == session && run.runID == runID && run.owner == owner && run.agent == agent && run.epoch == epoch {
 			s.runs = append(s.runs[:i], s.runs[i+1:]...)
 			return run, true
 		}

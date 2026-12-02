@@ -1165,7 +1165,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 		var reservationID string
 		if billingActive {
-			reservation, err := e.reserveLLMCall(runCtx, modelName, coreMsgs, modelTools, fmt.Sprintf("iter %d", i+1))
+			reservation, err := e.reserveLLMCall(e.Context(), runCtx, modelName, coreMsgs, modelTools, fmt.Sprintf("iter %d", i+1))
 			if err != nil {
 				return AgentRunResult{
 					Content:       e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID),

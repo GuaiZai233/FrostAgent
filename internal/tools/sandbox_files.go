@@ -1,7 +1,9 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,9 +36,11 @@ func sandboxSessionID(ctx context.Context) (string, error) {
 	return runCtx.SessionID, nil
 }
 
+// sandboxFileError turns a sandbox failure into a tool error. A disabled
+// sandbox is an error too, so callers never count the call as a success.
 func sandboxFileError(err error) (string, error) {
 	if errors.Is(err, sandbox.ErrSandboxDisabled) {
-		return "沙箱功能已被禁用，无法读写文件。", nil
+		return "", errors.New("沙箱功能已被禁用，无法读写文件")
 	}
 	return "", err
 }
@@ -97,17 +101,30 @@ func SandboxReadFileTool(backend sandbox.Backend) Tool {
 				SessionID: sessionID,
 				Cwd:       "/sandbox",
 				Timeout:   30 * time.Second,
-				Command:   fmt.Sprintf(`f=%s; if [ ! -f "$f" ]; then echo "not a regular file" >&2; exit 2; fi; head -c %d -- "$f"`, shellQuote(name), limit+1),
+				Command:   sandboxPrefixReadCommand(strings.TrimPrefix(name, "/sandbox/"), limit+1),
 			})
 			if err != nil {
 				return sandboxFileError(err)
 			}
-			if result.TimedOut || result.ExitCode == nil || *result.ExitCode != 0 {
-				return "", fmt.Errorf("%s 不存在、不可读或不是普通文件", name)
+			if result.TimedOut || result.ExitCode == nil || *result.ExitCode != 0 || result.StdoutTruncated {
+				return "", fmt.Errorf("读取 %s 失败或输出被截断", name)
 			}
-			data := []byte(result.Stdout)
-			truncated := int64(len(data)) > limit || result.StdoutTruncated
-			if int64(len(data)) > limit {
+			var chunk struct {
+				Data  string `json:"data"`
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(result.Stdout), &chunk); err != nil {
+				return "", fmt.Errorf("读取 %s 时沙箱返回了无效数据", name)
+			}
+			if chunk.Error != "" {
+				return "", fmt.Errorf("%s 不存在、不可读或不是普通文件；不支持符号链接", name)
+			}
+			data, err := base64.StdEncoding.Strict().DecodeString(chunk.Data)
+			if err != nil || int64(len(data)) > limit+1 {
+				return "", fmt.Errorf("读取 %s 时沙箱返回了无效数据", name)
+			}
+			truncated := int64(len(data)) > limit
+			if truncated {
 				data = data[:limit]
 			}
 			if truncated {
@@ -119,13 +136,90 @@ func SandboxReadFileTool(backend sandbox.Backend) Tool {
 			if !utf8.Valid(data) {
 				return "", fmt.Errorf("%s 不是 UTF-8 文本文件，请用 execute_command 查看（例如 xxd 或 file）", name)
 			}
-			out, err := json.Marshal(map[string]any{"path": name, "content": string(data), "truncated": truncated})
-			if err != nil {
-				return "", err
-			}
-			return string(out), nil
+			return encodeSandboxRead(name, data, truncated)
 		},
 	}
+}
+
+// sandboxReadOutputBudget keeps the encoded result below the main loop's
+// tool output cap, whose generic truncation would break the JSON.
+const sandboxReadOutputBudget = llm.MaxToolOutputBytes - 1<<10
+
+// encodeSandboxRead encodes a read result within sandboxReadOutputBudget.
+// JSON escaping can grow control characters up to six times, so the content
+// is shortened until the encoded form fits.
+func encodeSandboxRead(name string, data []byte, truncated bool) (string, error) {
+	for {
+		out, err := marshalNoHTMLEscape(map[string]any{"path": name, "content": string(data), "truncated": truncated})
+		if err != nil {
+			return "", err
+		}
+		if len(out) <= sandboxReadOutputBudget {
+			return out, nil
+		}
+		cut := len(data) * sandboxReadOutputBudget / len(out)
+		if cut >= len(data) {
+			cut = len(data) - 1
+		}
+		for cut > 0 && !utf8.RuneStart(data[cut]) {
+			cut--
+		}
+		data, truncated = data[:cut], true
+	}
+}
+
+// marshalNoHTMLEscape encodes v without escaping <, > and &, which would
+// otherwise grow code and shell text by up to six times.
+func marshalNoHTMLEscape(v any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+// sandboxPrefixReadPython reads at most limit bytes of a regular file below
+// /sandbox. Like sandbox.ReadFile, it opens every path component relative to
+// its parent with O_NOFOLLOW, so symlinks cannot redirect the read outside
+// the sandbox. The bytes are returned base64-encoded inside JSON so binary
+// data and trailing newlines survive the exec transport unchanged.
+const sandboxPrefixReadPython = `import os,sys,json,base64,stat
+q=json.loads(base64.b64decode(sys.argv[1]))
+fds=[]
+try:
+    fd=os.open("/sandbox",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    fds.append(fd)
+    parts=q["path"].split("/")
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ValueError("invalid_path")
+    for part in parts[:-1]:
+        fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+        fds.append(fd)
+    fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+    fds.append(fd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise ValueError("not_regular")
+    data=b""
+    while len(data)<q["limit"]:
+        part=os.read(fd,q["limit"]-len(data))
+        if not part:
+            break
+        data+=part
+    print(json.dumps({"data":base64.b64encode(data).decode("ascii")}))
+except ValueError as e:
+    print(json.dumps({"error":str(e)}))
+except OSError:
+    print(json.dumps({"error":"unreadable"}))
+finally:
+    for fd in reversed(fds):
+        os.close(fd)
+`
+
+func sandboxPrefixReadCommand(relPath string, limit int64) string {
+	req, _ := json.Marshal(map[string]any{"path": relPath, "limit": limit})
+	return "python3 -I -c " + shellQuote(sandboxPrefixReadPython) + " " + shellQuote(base64.StdEncoding.EncodeToString(req))
 }
 
 // SandboxWriteFileTool writes a text file into the session sandbox, creating

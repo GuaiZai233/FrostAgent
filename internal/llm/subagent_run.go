@@ -145,6 +145,12 @@ func newSubagentRunID() string {
 	return "sa_" + hex.EncodeToString(b[:])
 }
 
+// subagentWorkDir is the work directory of a run. It is always derived from
+// the run ID so a resumed run cannot be pointed somewhere else.
+func subagentWorkDir(runID string) string {
+	return subagentWorkRoot + "/" + runID
+}
+
 // prepareSubagentWorkDir creates the run's work directory. It doubles as the
 // sandbox availability probe: false means the run gets no sandbox tools.
 func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, workDir string) bool {
@@ -163,16 +169,25 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 		}
 		return false
 	}
-	if result.ExitCode != nil && *result.ExitCode != 0 {
-		e.Log().Warn(logs.TOOL, fmt.Sprintf("子Agent工作目录创建失败 (exit %d)，本次运行不提供沙箱工具", *result.ExitCode))
+	if result.TimedOut || result.ExitCode == nil || *result.ExitCode != 0 {
+		e.Log().Warn(logs.TOOL, fmt.Sprintf("子Agent工作目录创建失败 (exit=%v timed_out=%t)，本次运行不提供沙箱工具", formatExitCode(result.ExitCode), result.TimedOut))
 		return false
 	}
 	return true
 }
 
-// subagentTools resolves the definition's tool whitelist. Subagent-only tools
-// come from SubagentTools; shared tools go through the main registry so that
-// instance-level disables still apply.
+func formatExitCode(code *int) string {
+	if code == nil {
+		return "none"
+	}
+	return fmt.Sprint(*code)
+}
+
+// subagentTools resolves the definition's tool whitelist as it stands now.
+// Subagent-only tools come from SubagentTools; shared tools go through the
+// main registry so that instance-level disables still apply. Runs call it
+// again before every model call and tool dispatch, so a tool disabled
+// mid-run stops being offered and executed.
 func (e *Engine) subagentTools(def subagent.Definition, runCtx RunContext, sandboxReady bool) ([]core.Tool, map[string]ToolExecutor) {
 	executors := make(map[string]ToolExecutor)
 	var defs []core.Tool
@@ -207,9 +222,22 @@ func subagentRunFacts(runID, workDir string, sandboxReady bool, maxIterations in
 	if sandboxReady {
 		fmt.Fprintf(&b, "- 专属工作目录：%s（已创建）。execute_command 请把 cwd 设为它。\n", workDir)
 		b.WriteString("- 可能有其他子Agent与你并行使用同一个沙箱，只在自己的工作目录里写文件。\n")
+	} else {
+		b.WriteString("- 本次运行没有可用的沙箱，不能读写文件或执行命令。\n")
 	}
 	fmt.Fprintf(&b, "- 步数预算：最多 %d 次模型调用（含最后的汇报）。\n", maxIterations)
 	return b.String()
+}
+
+// subagentSystemMessage builds the system message for the current attempt.
+// Resumed runs get a fresh one too, so sandbox availability and the budget
+// always describe this attempt rather than the one that was saved.
+func subagentSystemMessage(def subagent.Definition, runID, workDir string, sandboxReady bool, maxIterations int) core.ChatMessage {
+	prompt := def.SystemPrompt
+	if !sandboxReady {
+		prompt = def.NoSandboxPrompt
+	}
+	return core.ChatMessage{Role: core.RoleSystem, Content: prompt + subagentRunFacts(runID, workDir, sandboxReady, maxIterations)}
 }
 
 func subagentTaskMessage(task SubagentTask, resumed bool) string {
@@ -237,6 +265,11 @@ func subagentTaskMessage(task SubagentTask, resumed bool) string {
 }
 
 const subagentFinalTurnNotice = "【运行时提示】步数预算已用完，不能再调用工具。请立即按约定格式汇报当前进展，并在“遗留问题”里写明未完成的部分。"
+
+const (
+	subagentCallNotStarted = "未执行：子Agent运行被中断，该工具没有启动。"
+	subagentCallUnknown    = "Interrupted while executing: outcome unknown. Side effects may already have occurred. Do not repeat this operation automatically; verify its status first."
+)
 
 func messageText(content any) string {
 	switch v := content.(type) {
@@ -271,13 +304,26 @@ func truncateUTF8(s string, limit int, suffix string) string {
 	return s[:cut] + suffix
 }
 
+// sessionEpoch returns the current epoch of a session, or 0 when unknown.
+func (e *Engine) sessionEpoch(sessionID string) uint64 {
+	if sessionID == "" || e.SessionManager == nil {
+		return 0
+	}
+	if sessCore, ok := e.SessionManager.Get(sessionID); ok {
+		if sess, isSess := sessCore.(*SessionContext); isSess {
+			return sess.Epoch()
+		}
+	}
+	return 0
+}
+
 // RunSubagent runs one subagent task to completion inside the caller's run.
-// Model calls are billed and tool calls pass the same security gates as the
-// main loop. The returned error is non-nil only when the parent run was
-// canceled; every other failure is described in the report.
-func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, task SubagentTask) (SubagentReport, error) {
+// Model calls are billed and tool calls pass the same security gates and
+// tool history as the main loop. The returned error is non-nil only when the
+// parent run was canceled; every other failure is described in the report.
+func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, task SubagentTask) (report SubagentReport, retErr error) {
 	runCtx, hasRunCtx := RunContextFromContext(parent)
-	report := SubagentReport{Agent: def.Name}
+	report = SubagentReport{Agent: def.Name}
 	fail := func(format string, args ...any) (SubagentReport, error) {
 		report.Status = SubagentStatusFailed
 		report.Report = fmt.Sprintf(format, args...)
@@ -296,40 +342,58 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 
 	storable := hasRunCtx && strings.TrimSpace(runCtx.SessionID) != "" && !runCtx.Mock && runCtx.TempChat == nil
 	var messages []core.ChatMessage
-	resumed := strings.TrimSpace(task.ResumeRunID) != ""
+	resumeID := strings.TrimSpace(task.ResumeRunID)
+	resumed := resumeID != ""
 	if resumed {
 		if !storable {
 			return fail("当前会话不支持继续子Agent运行，请重新发起任务。")
 		}
-		saved, ok := e.subagentRuns.take(runCtx.SessionID, runCtx.ActorUserID, strings.TrimSpace(task.ResumeRunID), def.Name, time.Now())
+		saved, ok := e.subagentRuns.take(runCtx.SessionID, runCtx.ActorUserID, resumeID, def.Name, e.sessionEpoch(runCtx.SessionID), time.Now())
 		if !ok {
-			return fail("找不到可继续的子Agent运行 %s（可能已过期、已被继续过、属于其他用户或其他子Agent），请重新发起任务。", strings.TrimSpace(task.ResumeRunID))
+			return fail("找不到可继续的子Agent运行 %s（可能已过期、已被继续过、会话已重置、属于其他用户或其他子Agent），请重新发起任务。", resumeID)
 		}
-		report.RunID, report.WorkDir = saved.runID, saved.workDir
+		report.RunID = saved.runID
 		messages = saved.messages
 	} else {
 		report.RunID = newSubagentRunID()
-		report.WorkDir = subagentWorkRoot + "/" + report.RunID
 	}
 
 	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
 	defer cancel()
 
-	sandboxReady := e.prepareSubagentWorkDir(ctx, runCtx, report.WorkDir)
-	if !sandboxReady {
-		report.WorkDir = ""
+	sandboxReady := e.prepareSubagentWorkDir(ctx, runCtx, subagentWorkDir(report.RunID))
+	if sandboxReady {
+		report.WorkDir = subagentWorkDir(report.RunID)
 	}
-	tools, executors := e.subagentTools(def, runCtx, sandboxReady)
 	maxIterations := e.subagentMaxIterations(def)
-	if !resumed {
-		prompt := def.SystemPrompt
-		if !sandboxReady {
-			prompt = def.NoSandboxPrompt
-		}
-		messages = []core.ChatMessage{{Role: core.RoleSystem, Content: prompt + subagentRunFacts(report.RunID, report.WorkDir, sandboxReady, maxIterations)}}
+	system := subagentSystemMessage(def, report.RunID, report.WorkDir, sandboxReady, maxIterations)
+	if len(messages) > 0 && messages[0].Role == core.RoleSystem {
+		messages[0] = system
+	} else {
+		messages = append([]core.ChatMessage{system}, messages...)
 	}
 	messages = append(messages, core.ChatMessage{Role: core.RoleUser, Content: subagentTaskMessage(task, resumed)})
 
+	// The checkpoint is saved on every exit, including cancellation and
+	// timeouts, so an interrupted continuation does not lose earlier work.
+	// keep is cleared when the transcript must not be resumed.
+	keep := storable
+	started := make(map[string]bool)
+	defer func() {
+		if !keep || e.subagentEpochStale(runCtx) {
+			return
+		}
+		messages = closeSubagentToolCalls(messages, started)
+		report.Resumable = e.subagentRuns.put(runCtx.SessionID, subagentSavedRun{
+			runID:    report.RunID,
+			agent:    def.Name,
+			owner:    runCtx.ActorUserID,
+			epoch:    e.sessionEpoch(runCtx.SessionID),
+			messages: messages,
+		}, time.Now())
+	}()
+
+	tools, _ := e.subagentTools(def, runCtx, sandboxReady)
 	e.Log().InfoWithConsoleSummary(logs.TOOL,
 		fmt.Sprintf("【子Agent开始】agent=%s run=%s resumed=%t sandbox=%t tools=%d", def.Name, report.RunID, resumed, sandboxReady, len(tools)),
 		"【子Agent开始】"+def.Name, runCtx.SessionID)
@@ -341,16 +405,15 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	}
 	lastText := ""
 	finished := false
-	partial := false
-	keep := true
+	timedOut := false
 
 loop:
 	for i := 0; i < maxIterations; i++ {
-		if runCanceled(parent) {
+		if runCanceled(parent) || e.subagentEpochStale(runCtx) {
 			return report, context.Canceled
 		}
 		if ctx.Err() != nil {
-			partial = true
+			timedOut = true
 			break
 		}
 		if err := e.securityAccess(runCtx); err != nil {
@@ -360,10 +423,8 @@ loop:
 			finished = true
 			break
 		}
-		if e.subagentEpochStale(runCtx) {
-			return report, context.Canceled
-		}
 
+		tools, _ = e.subagentTools(def, runCtx, sandboxReady)
 		finalTurn := i == maxIterations-1 && len(tools) > 0
 		reqMsgs, reqTools := messages, tools
 		if finalTurn {
@@ -373,8 +434,15 @@ loop:
 
 		var reservationID string
 		if billingActive {
-			reservation, err := e.reserveLLMCall(runCtx, model, reqMsgs, reqTools, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
+			reservation, err := e.reserveLLMCall(ctx, runCtx, model, reqMsgs, reqTools, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
 			if err != nil {
+				if runCanceled(parent) {
+					return report, context.Canceled
+				}
+				if ctx.Err() != nil {
+					timedOut = true
+					break
+				}
 				e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID)
 				report.Status, report.Report = SubagentStatusFailed, "计费服务暂时不可用，子Agent已停止。"
 				finished = true
@@ -405,7 +473,7 @@ loop:
 				return report, context.Canceled
 			}
 			if ctx.Err() != nil {
-				partial = true
+				timedOut = true
 				break
 			}
 			e.Log().ReportError(logs.LLM_RESPONSE, "子Agent模型调用失败："+llmErrorType(err), err, runCtx.SessionID)
@@ -445,27 +513,47 @@ loop:
 			break
 		}
 		for idx, tc := range assistant.ToolCalls {
-			if runCanceled(parent) {
+			if runCanceled(parent) || e.subagentEpochStale(runCtx) {
 				return report, context.Canceled
 			}
 			if ctx.Err() != nil {
 				messages = appendSkippedToolResults(messages, assistant.ToolCalls, idx, "未执行：子Agent运行超时。")
-				partial = true
+				timedOut = true
 				break loop
 			}
-			content, step := e.runSubagentTool(ctx, runCtx, executors, tc)
+			// Re-resolve right before dispatch so a tool disabled while the
+			// model was thinking is not executed.
+			_, executors := e.subagentTools(def, runCtx, sandboxReady)
+			content, step, fatal := e.runSubagentTool(ctx, runCtx, executors, tc, func() { started[tc.ID] = true })
+			if fatal != nil {
+				if runCanceled(parent) {
+					return report, context.Canceled
+				}
+				if ctx.Err() != nil {
+					timedOut = true
+					break loop
+				}
+				// Tool history storage failed: stop without a checkpoint, the
+				// archive no longer matches the transcript.
+				keep = false
+				report.Steps = append(report.Steps, step)
+				report.Status = SubagentStatusFailed
+				report.Report = e.Log().ReportError(logs.TOOL, "子Agent已停止", fatal, runCtx.SessionID)
+				finished = true
+				break loop
+			}
 			report.Steps = append(report.Steps, step)
 			messages = append(messages, core.ChatMessage{Role: core.RoleTool, Content: content, ToolCallID: tc.ID})
 		}
 	}
-	if runCanceled(parent) {
+	if runCanceled(parent) || e.subagentEpochStale(runCtx) {
 		return report, context.Canceled
 	}
 	if !finished {
 		// Out of time or out of iterations without a final answer.
 		report.Status = SubagentStatusPartial
 		reason := "子Agent用完了步数预算"
-		if partial {
+		if timedOut {
 			reason = fmt.Sprintf("子Agent运行超时（上限 %s）", e.subagentRunTimeout())
 		}
 		if lastText != "" {
@@ -478,14 +566,8 @@ loop:
 		report.Report = "（子Agent没有给出文字汇报）"
 	}
 	report.Report = truncateUTF8(report.Report, SubagentReportLimit, "\n...(子Agent汇报过长，已截断；完整产物请查看工作目录)")
-	if keep && storable {
-		report.Resumable = e.subagentRuns.put(runCtx.SessionID, subagentSavedRun{
-			runID:    report.RunID,
-			agent:    def.Name,
-			owner:    runCtx.ActorUserID,
-			workDir:  report.WorkDir,
-			messages: messages,
-		}, time.Now())
+	if !e.gateSubagentReport(runCtx, &report) {
+		keep = false
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL,
 		fmt.Sprintf("【子Agent结束】agent=%s run=%s status=%s iterations=%d steps=%d tokens=%d", def.Name, report.RunID, report.Status, report.Iterations, len(report.Steps), report.TotalTokens),
@@ -493,10 +575,64 @@ loop:
 	return report, nil
 }
 
+// gateSubagentReport runs the final report through the tool result security
+// check before it leaves the run. It returns false when the report was
+// blocked or rewritten; such a run must not be checkpointed, because its
+// transcript still holds the content the check rejected.
+func (e *Engine) gateSubagentReport(runCtx RunContext, report *SubagentReport) bool {
+	blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, report.Report, SubagentToolName)
+	if !blocked && decision.Action != security.WatchdogFilter {
+		return true
+	}
+	switch {
+	case decision.IsFailure:
+		report.Report = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，子Agent汇报已隔离", decision, runCtx.SessionID)
+	case decision.Action == security.WatchdogFilter && decision.SanitizedContent != "":
+		report.Report = decision.SanitizedContent
+	default:
+		report.Report = security.ReportRejection(e.Log(), "安全审查拦截：子Agent汇报已隔离", decision, runCtx.SessionID)
+	}
+	return false
+}
+
 // appendSkippedToolResults answers every call from index start on, so a
 // stored transcript never ends with unanswered tool calls.
 func appendSkippedToolResults(messages []core.ChatMessage, calls []core.ToolCall, start int, content string) []core.ChatMessage {
 	for _, call := range calls[start:] {
+		messages = append(messages, core.ChatMessage{Role: core.RoleTool, Content: content, ToolCallID: call.ID})
+	}
+	return messages
+}
+
+// closeSubagentToolCalls answers the unanswered calls of the last tool batch.
+// A call that had started may have had side effects, so it is marked as
+// unknown rather than as not executed.
+func closeSubagentToolCalls(messages []core.ChatMessage, started map[string]bool) []core.ChatMessage {
+	last := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == core.RoleAssistant && len(messages[i].ToolCalls) > 0 {
+			last = i
+			break
+		}
+		if messages[i].Role != core.RoleTool {
+			break
+		}
+	}
+	if last < 0 {
+		return messages
+	}
+	answered := make(map[string]bool)
+	for _, msg := range messages[last+1:] {
+		answered[msg.ToolCallID] = true
+	}
+	for _, call := range messages[last].ToolCalls {
+		if answered[call.ID] {
+			continue
+		}
+		content := subagentCallNotStarted
+		if started[call.ID] {
+			content = subagentCallUnknown
+		}
 		messages = append(messages, core.ChatMessage{Role: core.RoleTool, Content: content, ToolCallID: call.ID})
 	}
 	return messages
@@ -515,49 +651,59 @@ func (e *Engine) subagentEpochStale(runCtx RunContext) bool {
 }
 
 // runSubagentTool executes one subagent tool call with the main loop's
-// argument and result security checks and output cap.
-func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, executors map[string]ToolExecutor, tc core.ToolCall) (string, SubagentStep) {
+// argument and result security checks, tool history and output cap. markStarted
+// is called just before the tool starts. A non-nil error stops the run: it is
+// either the context error of an interrupted call or a tool history storage
+// failure.
+func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, executors map[string]ToolExecutor, tc core.ToolCall, markStarted func()) (string, SubagentStep, error) {
 	name := tc.Function.Name
 	step := SubagentStep{Tool: name}
 	tool, ok := executors[name]
 	if !ok {
 		step.Error = "tool not available"
-		return fmt.Sprintf("工具 %s 不存在或子Agent无权使用。可用工具：%s", name, strings.Join(executorNames(executors), ", ")), step
+		return fmt.Sprintf("工具 %s 不存在或子Agent无权使用。可用工具：%s", name, strings.Join(executorNames(executors), ", ")), step, nil
 	}
 	if blocked, decision := e.securityEvaluate(runCtx, security.StageToolArgument, security.SourceToolArgument, tc.Function.Arguments, name); blocked || decision.Action == security.WatchdogFilter {
 		step.Error = "blocked by security review"
 		if decision.IsFailure {
-			return security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，该工具调用已被阻止", decision, runCtx.SessionID), step
+			return security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，该工具调用已被阻止", decision, runCtx.SessionID), step, nil
 		}
-		return security.ReportRejection(e.Log(), "安全审查拦截：该工具调用已被阻止", decision, runCtx.SessionID), step
+		return security.ReportRejection(e.Log(), "安全审查拦截：该工具调用已被阻止", decision, runCtx.SessionID), step, nil
+	}
+	if err := ctx.Err(); err != nil {
+		// The security review can outlast the run deadline.
+		return "", step, err
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolCallLog(name, tc.Function.Arguments), "【子Agent调用工具】"+name, runCtx.SessionID)
 
-	execution, err := executeInterruptibleTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: tc.Function.Arguments}})
+	markStarted()
+	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: tc.Function.Arguments}})
+	if errors.Is(err, errToolHistoryStorage) {
+		step.Error = "tool history storage failed"
+		return "", step, err
+	}
+	if err != nil && runCanceled(ctx) {
+		return "", step, ctx.Err()
+	}
 	var content string
 	if err != nil {
-		step.Error = truncateUTF8(err.Error(), 200, "...")
-		content = "工具执行失败：" + err.Error()
+		content = e.Log().ReportError(logs.TOOL, "工具执行失败", fmt.Errorf("tool=%s: %w", name, err), runCtx.SessionID)
+		step.Error = content
 	} else {
-		step.OK = true
 		content = execution.Content
+		step.OK = true
 		if name == subagent.ToolExecuteCommand {
-			var out struct {
-				ExitCode *int `json:"exit_code"`
-				TimedOut bool `json:"timed_out"`
-			}
-			if json.Unmarshal([]byte(content), &out) == nil {
-				step.ExitCode = out.ExitCode
-				step.OK = !out.TimedOut && (out.ExitCode == nil || *out.ExitCode == 0)
-			}
+			step.OK, step.ExitCode = commandSucceeded(content)
 		}
 	}
 	if len(content) > MaxToolOutputBytes {
 		content = truncateUTF8(content, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
 	}
+	restricted := err != nil
 	if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, content, name); blocked || decision.Action == security.WatchdogFilter {
 		step.OK = false
 		step.Error = "result isolated by security review"
+		restricted = true
 		switch {
 		case decision.IsFailure:
 			content = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，外部工具结果已隔离", decision, runCtx.SessionID)
@@ -570,8 +716,27 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, executo
 	} else if decision.Action == security.WatchdogWarn && decision.WarningNotice != "" {
 		content += "\n" + WrapRuntimeGuidance(decision.WarningNotice)
 	}
+	content, err = e.finishToolHistory(ctx, execution, content, restricted)
+	if err != nil {
+		step.Error = "tool history storage failed"
+		return "", step, err
+	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolResultLog(name, content), "【子Agent工具结果】...", runCtx.SessionID)
-	return content, step
+	return content, step, nil
+}
+
+// commandSucceeded reads an execute_command result. Success needs a decoded
+// result with exit code 0 that did not time out; anything else, including
+// output that cannot be parsed, counts as a failure.
+func commandSucceeded(content string) (bool, *int) {
+	var out struct {
+		ExitCode *int `json:"exit_code"`
+		TimedOut bool `json:"timed_out"`
+	}
+	if err := json.Unmarshal([]byte(content), &out); err != nil {
+		return false, nil
+	}
+	return !out.TimedOut && out.ExitCode != nil && *out.ExitCode == 0, out.ExitCode
 }
 
 func executorNames(executors map[string]ToolExecutor) []string {

@@ -238,3 +238,25 @@ func TestSubAgentToolKeepsResultWithinToolOutputCap(t *testing.T) {
 		}
 	}
 }
+
+func TestSubAgentToolBudgetsEscapedJSON(t *testing.T) {
+	// Each control character becomes six bytes once JSON-encoded.
+	runner := &fakeSubagentRunner{run: func(ctx context.Context, def subagent.Definition, task llm.SubagentTask) (llm.SubagentReport, error) {
+		steps := make([]llm.SubagentStep, 12)
+		for i := range steps {
+			steps[i] = llm.SubagentStep{Tool: "execute_command", Error: strings.Repeat("\x02", 200)}
+		}
+		return llm.SubagentReport{Agent: def.Name, Status: llm.SubagentStatusOK, Report: strings.Repeat("\x01<&>", llm.SubagentReportLimit), Steps: steps}, nil
+	}}
+	out, err := tools.SubAgentTool(runner).ExecuteContext(context.Background(),
+		`{"tasks":[{"agent":"Coder","task":"1"},{"agent":"Coder","task":"2"},{"agent":"Coder","task":"3"},{"agent":"Coder","task":"4"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > llm.MaxToolOutputBytes || !json.Valid([]byte(out)) {
+		t.Fatalf("output is %d bytes (cap %d), valid JSON %t", len(out), llm.MaxToolOutputBytes, json.Valid([]byte(out)))
+	}
+	if results := decodeSubagentResult(t, out); len(results) != 4 || results[0].Report == "" {
+		t.Fatalf("results = %+v", results)
+	}
+}

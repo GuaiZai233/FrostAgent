@@ -122,7 +122,7 @@ func (e *Engine) chatAndSettle(ctx context.Context, provider core.LLMProvider, r
 			err = context.Canceled
 		}
 		if err == nil {
-			resp, err = provider.Chat(ctx, request)
+			resp, err = chatRecovered(ctx, provider, request)
 		}
 		if err == nil && resp == nil {
 			err = errors.New("provider returned no response")
@@ -179,6 +179,28 @@ func (e *Engine) chatAndSettle(ctx context.Context, provider core.LLMProvider, r
 	}
 }
 
+// chatRecovered turns a provider panic into an error so the caller's worker
+// still settles or releases its reservation.
+func chatRecovered(ctx context.Context, provider core.LLMProvider, request core.ChatRequest) (resp *core.ChatResponse, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			resp, err = nil, fmt.Errorf("provider panic: %v", recovered)
+		}
+	}()
+	return provider.Chat(ctx, request)
+}
+
+// executeToolRecovered turns a tool panic into an error. The panic would
+// otherwise crash the process from the worker goroutine.
+func executeToolRecovered(ctx context.Context, tool ToolExecutor, call ToolCall) (result core.ToolExecutionResult, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result, err = core.ToolExecutionResult{}, fmt.Errorf("tool panic: %v", recovered)
+		}
+	}()
+	return executeToolResult(ctx, tool, call)
+}
+
 // Fill every unfinished call in a partial batch. Unknown side effects are not
 // replayable successes or failures; the model must check their status first.
 func completeInterruptedTranscript(messages []ChatMessage, started map[string]bool) []ChatMessage {
@@ -227,7 +249,7 @@ func executeInterruptibleTool(ctx context.Context, tool ToolExecutor, call ToolC
 			done <- response{err: context.Canceled}
 			return
 		}
-		result, err := executeToolResult(ctx, tool, call)
+		result, err := executeToolRecovered(ctx, tool, call)
 		done <- response{result, err}
 	}()
 	select {

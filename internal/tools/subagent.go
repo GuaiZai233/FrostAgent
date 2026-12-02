@@ -160,15 +160,11 @@ func SubAgentTool(runner subagentRunner) Tool {
 					return "", context.Canceled
 				}
 			}
-			result := subagentToolResult{Notice: subagentResultNotice, Results: make([]llm.SubagentReport, len(reports))}
-			for i, r := range reports {
-				result.Results[i] = fitSubagentReport(r.report, len(reports))
-			}
-			out, err := json.Marshal(result)
+			out, err := encodeSubagentResults(reports)
 			if err != nil {
 				return "", fmt.Errorf("子Agent结果包装失败: %w", err)
 			}
-			return string(out), nil
+			return out, nil
 		},
 	}
 }
@@ -230,9 +226,43 @@ const (
 	subagentStepBytes = 2*subagentStepError + 96
 )
 
-// fitSubagentReport shrinks one report so that n reports fit the budget.
-func fitSubagentReport(report llm.SubagentReport, n int) llm.SubagentReport {
-	limit := min(llm.SubagentReportLimit, subagentResultBudget/max(n, 1)-subagentMaxSteps*subagentStepBytes)
+// encodeSubagentResults encodes the reports within subagentResultBudget. The
+// byte budget is first split evenly; because JSON escaping can grow text by
+// up to six times, the encoded size is then checked and the report text
+// shortened until it fits. Steps are dropped as a last resort.
+func encodeSubagentResults(outcomes []subagentOutcome) (string, error) {
+	limit := min(llm.SubagentReportLimit, subagentResultBudget/max(len(outcomes), 1)-subagentMaxSteps*subagentStepBytes)
+	keepSteps := true
+	for {
+		result := subagentToolResult{Notice: subagentResultNotice, Results: make([]llm.SubagentReport, len(outcomes))}
+		for i, r := range outcomes {
+			result.Results[i] = fitSubagentReport(r.report, limit)
+			if !keepSteps {
+				result.Results[i].Steps = nil
+			}
+		}
+		out, err := marshalNoHTMLEscape(result)
+		if err != nil {
+			return "", err
+		}
+		if len(out) <= subagentResultBudget {
+			return out, nil
+		}
+		switch {
+		case limit > 0:
+			limit /= 2
+		case keepSteps:
+			keepSteps = false
+		default:
+			return "", errors.New("子Agent结果超出工具输出上限")
+		}
+	}
+}
+
+// fitSubagentReport caps one report's text at limit bytes and its steps at
+// subagentMaxSteps.
+func fitSubagentReport(report llm.SubagentReport, limit int) llm.SubagentReport {
+	limit = max(limit, 0)
 	if len(report.Report) > limit {
 		cut := limit
 		for cut > 0 && !utf8.RuneStart(report.Report[cut]) {
