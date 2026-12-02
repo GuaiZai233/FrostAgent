@@ -65,15 +65,15 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
       </section>
 
       <section class="backup-section" aria-labelledby="backup-import-title">
-        <div class="backup-section-heading"><h3 id="backup-import-title">导入与还原</h3><span>选择备份文件后执行</span></div>
+        <div class="backup-section-heading"><h3 id="backup-import-title">导入与还原</h3><span>${selected ? '选择备份文件后执行' : '请先创建或选择实例'}</span></div>
         <div class="backup-import-grid">
           <article class="card backup-panel">
             <div class="backup-panel-heading">${icon('upload', 'w-4 h-4')}<h4>全量还原为新实例</h4></div>
             <p class="backup-description">从全量 ZIP 创建一个新实例。新实例默认停用，检查供应商凭据与适配器后再启用。</p>
             <div class="backup-form">
               <label for="restore-instance-file">全量备份 ZIP</label>
-              <input id="restore-instance-file" class="input" type="file" accept=".zip,application/zip" />
-              <button id="restore-instance-button" class="btn btn-outline" disabled>还原为新实例</button>
+              <input id="restore-instance-file" class="input" type="file" accept=".zip,application/zip" ${selected ? '' : 'disabled title="请先创建或选择实例"'} />
+              <button id="restore-instance-button" class="btn btn-outline" disabled${selected ? '' : ' title="请先创建或选择实例"'}>还原为新实例</button>
             </div>
           </article>
           <article class="card backup-panel">
@@ -82,8 +82,8 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
             <details class="backup-details"><summary>${icon('chevron_right', 'w-3.5 h-3.5')}共享供应商如何处理</summary><p>匹配的供应商复用已有凭据；定义冲突时新增供应商并置空密钥，其他实例使用的配置保持不变。</p></details>
             <div class="backup-form">
               <label for="settings-import-file">设置文件 setting.json</label>
-              <input id="settings-import-file" class="input" type="file" accept=".json,application/json" ${selected ? '' : 'disabled'} />
-              <button id="settings-import-button" class="btn btn-outline" disabled>导入设置</button>
+              <input id="settings-import-file" class="input" type="file" accept=".json,application/json" ${selected ? '' : 'disabled title="请先创建或选择实例"'} />
+              <button id="settings-import-button" class="btn btn-outline" disabled${selected ? '' : ' title="请先创建或选择实例"'}>导入设置</button>
             </div>
           </article>
           <article class="card backup-panel">
@@ -91,34 +91,34 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
             <p class="backup-description">按 ID 合并记忆和归档，同 ID 跳过，现有群档案优先。不同 ID 可能包含重复内容，请在记忆管理中人工查重。</p>
             <div class="backup-form">
               <label for="memory-import-file">记忆文件 memory.json</label>
-              <input id="memory-import-file" class="input" type="file" accept=".json,application/json" ${selected ? '' : 'disabled'} />
-              <button id="memory-import-button" class="btn btn-outline" disabled>合并导入记忆</button>
+              <input id="memory-import-file" class="input" type="file" accept=".json,application/json" ${selected ? '' : 'disabled title="请先创建或选择实例"'} />
+              <button id="memory-import-button" class="btn btn-outline" disabled${selected ? '' : ' title="请先创建或选择实例"'}>合并导入记忆</button>
             </div>
           </article>
         </div>
       </section>
 
       <section class="backup-section" aria-labelledby="backup-global-title">
-        <div class="backup-section-heading"><h3 id="backup-global-title">全局数据</h3><span>作用于所有实例，单独备份与导入</span></div>
+        <div class="backup-section-heading"><h3 id="backup-global-title">全局数据</h3><span>${selected ? '作用于所有实例，单独备份与导入' : '请先创建或选择实例'}</span></div>
         <div class="backup-global-grid">
           <article class="card backup-panel">
             <div class="backup-panel-heading">${icon('settings', 'w-4 h-4')}<h4>全局设置</h4></div>
             <p class="backup-description">常规设置的密钥与凭据来源会置空；额外 env 注入项会以明文包含在文件中。请妥善保管，导入后重启 FrostAgent 才会应用注入项。</p>
-            <button id="global-download-button" type="button" class="btn btn-outline">${icon('download', 'w-4 h-4')} 下载全局设置 JSON</button>
+            <button id="global-download-button" type="button" class="btn btn-outline" ${selected ? '' : 'disabled title="请先创建或选择实例"'}>${icon('download', 'w-4 h-4')} 下载全局设置 JSON</button>
             <div class="backup-form backup-form-separated">
               <label for="global-import-file">全局设置文件</label>
-              <input id="global-import-file" class="input" type="file" accept=".json,application/json" />
-              <button id="global-import-button" class="btn btn-outline" disabled>导入全局设置</button>
+              <input id="global-import-file" class="input" type="file" accept=".json,application/json" ${selected ? '' : 'disabled title="请先创建或选择实例"'} />
+              <button id="global-import-button" class="btn btn-outline" disabled${selected ? '' : ' title="请先创建或选择实例"'}>导入全局设置</button>
             </div>
           </article>
           <article class="card backup-panel">
             <div class="backup-panel-heading">${icon('lock', 'w-4 h-4')}<h4>全局访问锁与审计</h4></div>
             <p class="backup-description">包含全局访问状态和安全审计记录。导入会替换当前记录。</p>
-            <button type="button" data-control-download="/api/instances/global/backup/security" data-download-filename="global-security.json" class="btn btn-outline">${icon('download', 'w-4 h-4')} 下载访问与审计 JSON</button>
+            <button id="global-security-download-button" type="button" ${selected ? 'data-control-download="/api/instances/global/backup/security" data-download-filename="global-security.json"' : 'disabled title="请先创建或选择实例"'} class="btn btn-outline">${icon('download', 'w-4 h-4')} 下载访问与审计 JSON</button>
             <div class="backup-form backup-form-separated">
               <label for="security-import-file">访问与审计文件</label>
-              <input id="security-import-file" class="input" type="file" accept=".json,application/json" />
-              <button id="security-import-button" class="btn btn-outline" disabled>导入访问与审计</button>
+              <input id="security-import-file" class="input" type="file" accept=".json,application/json" ${selected ? '' : 'disabled title="请先创建或选择实例"'} />
+              <button id="security-import-button" class="btn btn-outline" disabled${selected ? '' : ' title="请先创建或选择实例"'}>导入访问与审计</button>
             </div>
           </article>
         </div>
@@ -131,6 +131,7 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
   const fileInput = container.querySelector<HTMLInputElement>('#settings-import-file')!;
   const globalDownloadButton = container.querySelector<HTMLButtonElement>('#global-download-button')!;
   globalDownloadButton.onclick = () => {
+    if (!selected) return;
     void (async () => {
       globalDownloadButton.disabled = true;
       try {
@@ -145,8 +146,9 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
   };
   const globalFile = container.querySelector<HTMLInputElement>('#global-import-file')!;
   const globalButton = container.querySelector<HTMLButtonElement>('#global-import-button')!;
-  globalFile.onchange = () => { globalButton.disabled = !globalFile.files?.length; };
+  globalFile.onchange = () => { globalButton.disabled = !selected || !globalFile.files?.length; };
   globalButton.onclick = () => {
+    if (!selected) return;
     void (async () => {
       const file = globalFile.files?.[0];
       if (!file) return;
@@ -163,8 +165,9 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
   };
   const securityFile = container.querySelector<HTMLInputElement>('#security-import-file')!;
   const securityButton = container.querySelector<HTMLButtonElement>('#security-import-button')!;
-  securityFile.onchange = () => { securityButton.disabled = !securityFile.files?.length; };
+  securityFile.onchange = () => { securityButton.disabled = !selected || !securityFile.files?.length; };
   securityButton.onclick = () => {
+    if (!selected) return;
     void (async () => {
       const file = securityFile.files?.[0];
       if (!file) return;
@@ -220,8 +223,9 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
   };
   const restoreFile = container.querySelector<HTMLInputElement>('#restore-instance-file')!;
   const restoreButton = container.querySelector<HTMLButtonElement>('#restore-instance-button')!;
-  restoreFile.onchange = () => { restoreButton.disabled = !restoreFile.files?.length; };
+  restoreFile.onchange = () => { restoreButton.disabled = !selected || !restoreFile.files?.length; };
   restoreButton.onclick = () => {
+    if (!selected) return;
     void (async () => {
       const file = restoreFile.files?.[0];
       if (!file) return;

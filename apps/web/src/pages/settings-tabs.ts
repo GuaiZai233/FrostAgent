@@ -24,17 +24,18 @@ export const SETTINGS_TABS: readonly SettingsTabMeta[] = [
 
 export const DEFAULT_SETTINGS_TAB: SettingsTabKey = SETTINGS_TABS[0].key;
 
-const SETTINGS_TAB_ALIASES: Record<string, SettingsTabKey> = {
-  behavior: 'backend',
-};
+const SETTINGS_TAB_ALIASES = new Map<string, SettingsTabKey>([
+  ['behavior', 'backend'],
+]);
 
 const VALID_TAB_KEYS = new Set<string>(SETTINGS_TABS.map((tab) => tab.key));
 
 export function resolveSettingsTabKey(rawTab: string | null | undefined): SettingsTabKey {
   const normalized = rawTab?.trim().toLowerCase() ?? '';
   if (!normalized) return DEFAULT_SETTINGS_TAB;
-  if (normalized in SETTINGS_TAB_ALIASES) {
-    return SETTINGS_TAB_ALIASES[normalized];
+  const aliased = SETTINGS_TAB_ALIASES.get(normalized);
+  if (aliased) {
+    return aliased;
   }
   if (VALID_TAB_KEYS.has(normalized)) {
     return normalized as SettingsTabKey;

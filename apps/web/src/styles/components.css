@@ -1271,7 +1271,7 @@ dialog.session-history-dialog[open] {
 .backup-note > svg { flex-shrink: 0; margin-top: .1rem; }
 .backup-section { display: flex; flex-direction: column; gap: .875rem; }
 .backup-section-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: .375rem .75rem; }
-.backup-section-heading h2 { font-size: .9375rem; font-weight: 600; }
+.backup-section-heading h3 { font-size: .9375rem; font-weight: 600; }
 .backup-section-heading > span { font-size: .75rem; color: var(--muted-foreground); }
 .backup-download-grid,
 .backup-import-grid,
@@ -1292,7 +1292,7 @@ dialog.session-history-dialog[open] {
 .card.backup-panel { display: flex; flex-direction: column; min-width: 0; gap: .875rem; padding: 1.25rem; }
 .backup-panel-heading { display: flex; align-items: center; gap: .5rem; }
 .backup-panel-heading > svg { color: var(--muted-foreground); flex-shrink: 0; }
-.backup-panel-heading h3 { font-size: .875rem; font-weight: 600; }
+.backup-panel-heading h4 { font-size: .875rem; font-weight: 600; }
 .backup-description { font-size: .8125rem; line-height: 1.7; color: var(--muted-foreground); }
 .backup-details { font-size: .75rem; line-height: 1.6; color: var(--muted-foreground); }
 .backup-details summary { display: flex; align-items: center; gap: .25rem; cursor: pointer; }
@@ -1462,12 +1462,13 @@ dialog.session-history-dialog[open] {
   }
 
   .settings-subnav {
-    position: static;
+    position: relative;
     width: 100%;
     max-width: 100%;
     flex-direction: row;
     overflow-x: auto;
     overscroll-behavior-x: contain;
+    scroll-padding-inline: 0.5rem;
     scrollbar-width: thin;
     gap: 0.25rem;
   }

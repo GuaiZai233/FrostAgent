@@ -16,7 +16,11 @@ test('parseSettingsTabFromHash falls back to the first tab when tab query is abs
   assert.equal(parseSettingsTabFromHash('#/settings'), 'storage');
   assert.equal(parseSettingsTabFromHash('#/settings?tab='), 'storage');
   assert.equal(parseSettingsTabFromHash('#/settings?tab=unknown-key'), 'storage');
+  assert.equal(parseSettingsTabFromHash('#/settings?tab=constructor'), 'storage');
+  assert.equal(parseSettingsTabFromHash('#/settings?tab=__proto__'), 'storage');
+  assert.equal(parseSettingsTabFromHash('#/settings?tab=toString'), 'storage');
   assert.equal(parseSettingsTabFromHash('/settings?foo=bar'), 'storage');
+  assert.equal(resolveSettingsTabKey('hasOwnProperty'), 'storage');
 });
 
 test('parseSettingsTabFromHash resolves all valid tabs, aliases, and surrounding query params', () => {

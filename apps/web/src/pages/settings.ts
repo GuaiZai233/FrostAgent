@@ -41,6 +41,7 @@ export function mountSettingsPage(container: HTMLElement): () => void {
   let unmounted = false;
   let activeTab = parseSettingsTabFromHash(window.location.hash);
   let subCleanup: (() => void) | null = null;
+  let scrollFrameId: number | null = null;
 
   container.innerHTML = `
     <div class="page-container settings-page fade-in">
@@ -84,16 +85,66 @@ export function mountSettingsPage(container: HTMLElement): () => void {
     }
   };
 
+  const ensureActiveTabVisible = (activeItem: HTMLAnchorElement | null) => {
+    if (!activeItem || navEl.scrollWidth <= navEl.clientWidth) return;
+    const padding = 8;
+    if (activeItem.offsetParent === navEl) {
+      const itemLeft = activeItem.offsetLeft;
+      const itemRight = itemLeft + activeItem.offsetWidth;
+      const viewLeft = navEl.scrollLeft;
+      const viewRight = viewLeft + navEl.clientWidth;
+      if (itemLeft < viewLeft) {
+        navEl.scrollLeft = Math.max(0, itemLeft - padding);
+      } else if (itemRight > viewRight) {
+        const maxScrollLeft = Math.max(0, navEl.scrollWidth - navEl.clientWidth);
+        navEl.scrollLeft = Math.min(maxScrollLeft, itemRight - navEl.clientWidth + padding);
+      }
+      return;
+    }
+
+    const navRect = navEl.getBoundingClientRect();
+    const itemRect = activeItem.getBoundingClientRect();
+    const visibleLeft = navRect.left + navEl.clientLeft;
+    const visibleRight = visibleLeft + navEl.clientWidth;
+    if (visibleRight <= visibleLeft) return;
+    if (itemRect.left < visibleLeft) {
+      navEl.scrollLeft = Math.max(0, navEl.scrollLeft - (visibleLeft - itemRect.left) - padding);
+    } else if (itemRect.right > visibleRight) {
+      const maxScrollLeft = Math.max(0, navEl.scrollWidth - navEl.clientWidth);
+      navEl.scrollLeft = Math.min(
+        maxScrollLeft,
+        navEl.scrollLeft + (itemRect.right - visibleRight) + padding,
+      );
+    }
+  };
+
+  const scheduleActiveTabScroll = (activeItem: HTMLAnchorElement | null) => {
+    ensureActiveTabVisible(activeItem);
+    if (typeof window.requestAnimationFrame !== 'function') return;
+    if (scrollFrameId !== null && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(scrollFrameId);
+    }
+    scrollFrameId = window.requestAnimationFrame(() => {
+      scrollFrameId = null;
+      if (!unmounted) {
+        ensureActiveTabVisible(activeItem);
+      }
+    });
+  };
+
   const syncNavActive = (tabKey: SettingsTabKey) => {
+    let activeItem: HTMLAnchorElement | null = null;
     navEl.querySelectorAll<HTMLAnchorElement>('[data-settings-tab]').forEach((item) => {
       const isCurrent = item.dataset.settingsTab === tabKey;
       item.classList.toggle('active', isCurrent);
       if (isCurrent) {
         item.setAttribute('aria-current', 'page');
+        activeItem = item;
       } else {
         item.removeAttribute('aria-current');
       }
     });
+    scheduleActiveTabScroll(activeItem);
   };
 
   const mountTab = (tabKey: SettingsTabKey) => {
@@ -126,36 +177,36 @@ export function mountSettingsPage(container: HTMLElement): () => void {
     event.preventDefault();
     const nextTab = resolveSettingsTabKey(link.dataset.settingsTab);
     const nextHash = settingsTabHash(nextTab);
+    if (nextTab === activeTab) {
+      if (window.location.hash !== nextHash) {
+        try {
+          window.history.replaceState(null, '', nextHash);
+        } catch {
+          // Ignore environments where replaceState is restricted.
+        }
+      }
+      return;
+    }
     if (window.location.hash !== nextHash) {
       try {
         window.history.pushState(null, '', nextHash);
       } catch {
         window.location.hash = nextHash;
+        return;
       }
     }
-    if (nextTab !== activeTab) {
-      activeTab = nextTab;
-      mountTab(nextTab);
-    }
+    activeTab = nextTab;
+    mountTab(nextTab);
   });
-
-  const handlePopState = () => {
-    if (unmounted) return;
-    const hash = window.location.hash;
-    if (hash !== '#/settings' && !hash.startsWith('#/settings?')) return;
-    const nextTab = parseSettingsTabFromHash(hash);
-    if (nextTab !== activeTab) {
-      activeTab = nextTab;
-      mountTab(nextTab);
-    }
-  };
-  window.addEventListener('popstate', handlePopState);
 
   mountTab(activeTab);
 
   return () => {
     unmounted = true;
-    window.removeEventListener('popstate', handlePopState);
+    if (scrollFrameId !== null && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(scrollFrameId);
+      scrollFrameId = null;
+    }
     cleanupSubpage();
   };
 }
