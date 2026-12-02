@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -182,6 +183,21 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 		return false
 	}
 	return true
+}
+
+// probeSubagentSandbox runs prepareSubagentWorkDir without letting a backend
+// that ignores cancellation (for example one waiting on a provisioning lock)
+// hold the run past its deadline. After the deadline the probe's result is
+// ignored and the run gets no sandbox.
+func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, workDir string) bool {
+	done := make(chan bool, 1)
+	go func() { done <- e.prepareSubagentWorkDir(ctx, runCtx, workDir) }()
+	select {
+	case ready := <-done:
+		return ready
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func formatExitCode(code *int) string {
@@ -389,6 +405,11 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	storable := hasRunCtx && strings.TrimSpace(runCtx.SessionID) != "" && !runCtx.Mock && runCtx.TempChat == nil
 	// The epoch is read once: a checkpoint is stamped with the epoch the run
 	// started in, so a reset at any later point leaves it unresumable.
+	// Admission comes first: a delegation queued behind others may start after
+	// the principal was locked, and it must not consume a saved checkpoint.
+	if err := e.securityAccess(runCtx); err != nil {
+		return fail("安全控制已阻止本次子Agent运行。")
+	}
 	originEpoch := e.sessionEpoch(runCtx.SessionID)
 	var messages []core.ChatMessage
 	resumeID := strings.TrimSpace(task.ResumeRunID)
@@ -430,14 +451,9 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
 	defer cancel()
 
-	// Checked before the sandbox is touched: a delegation that was queued
-	// behind others may start after the principal was locked.
-	if err := e.securityAccess(runCtx); err != nil {
-		return fail("安全控制已阻止本次子Agent运行。")
-	}
 	// A text-only route gets neither tools nor a sandbox.
 	toolsAllowed := e.subagentToolsSupported(runCtx)
-	sandboxReady := toolsAllowed && e.prepareSubagentWorkDir(ctx, runCtx, subagentWorkDir(report.RunID))
+	sandboxReady := toolsAllowed && e.probeSubagentSandbox(ctx, runCtx, subagentWorkDir(report.RunID))
 	resolveTools := func() ([]core.Tool, map[string]ToolExecutor) {
 		if !toolsAllowed {
 			return nil, map[string]ToolExecutor{}
@@ -460,7 +476,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// timeouts, so an interrupted continuation does not lose earlier work.
 	// keep is cleared when the transcript must not be resumed.
 	keep := storable
-	started := make(map[string]bool)
+	var started subagentStarted
 	// pendingFinal is the index of the final answer until the report review
 	// clears it. An answer that was never reviewed (the run was interrupted or
 	// the review ran out of time) is left out of the checkpoint, so a resume
@@ -473,7 +489,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		if pendingFinal >= 0 && !reportReviewed {
 			messages = messages[:pendingFinal]
 		}
-		messages = closeSubagentToolCalls(messages, started)
+		messages = closeSubagentToolCalls(messages, started.snapshot())
 		report.Resumable = e.subagentRuns.put(runCtx.SessionID, subagentSavedRun{
 			runID:    report.RunID,
 			agent:    def.Name,
@@ -559,7 +575,7 @@ loop:
 			// The principal may have been locked while the reservation was
 			// pending; no model call (and no charge) happens after that.
 			if err := e.securityAccess(runCtx); err != nil {
-				e.releaseReservation(reservationID, runCtx.Billing, billing.ReasonRequestCancelled)
+				e.releaseReservationAsync(reservationID, runCtx.Billing, billing.ReasonRequestCancelled)
 				keep = false
 				report.Status = SubagentStatusFailed
 				report.Report = "安全控制已阻止本次子Agent运行。"
@@ -615,10 +631,8 @@ loop:
 		if commitErr != nil && len(assistant.ToolCalls) > 0 && !forcedFinal {
 			// The run stops here, so the calls are stored as text: they may be
 			// incomplete (a truncated reply) and were never reviewed.
-			messages[len(messages)-1] = core.ChatMessage{Role: core.RoleAssistant, Content: currentText}
-			if currentText == "" {
-				messages = messages[:len(messages)-1]
-			}
+			// Its text was not reviewed either, so nothing of it is kept.
+			messages = messages[:len(messages)-1]
 			report.Status, report.Report = SubagentStatusFailed, "计费结算失败，子Agent已停止。"
 			finished = true
 			break
@@ -678,7 +692,7 @@ loop:
 			// runSubagentTool re-resolves the tool before and after the
 			// argument review, so a tool disabled while the model was
 			// thinking or under review is not executed.
-			content, step, fatal := e.runSubagentTool(ctx, runCtx, resolveTools, report.WorkDir, tc, func() { started[tc.ID] = true }, warn)
+			content, step, fatal := e.runSubagentTool(ctx, runCtx, resolveTools, report.WorkDir, tc, func() { started.mark(tc.ID) }, warn)
 			if fatal != nil {
 				if runCanceled(parent) {
 					return report, context.Canceled
@@ -793,6 +807,21 @@ func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, mod
 		value := <-done
 		return value.reservation, value.err
 	}
+}
+
+// releaseReservationAsync returns an unused hold without keeping the caller
+// (and its parallel slot) waiting. The release is tracked in the run's billing
+// ledger, so the turn still waits for it before settling. A welcome grant has
+// no hold to release.
+func (e *Engine) releaseReservationAsync(reservationID string, state *BillingRunState, reason string) {
+	if reservationID == "" {
+		return
+	}
+	state.beginCall()
+	go func() {
+		defer state.endCall()
+		e.releaseReservation(reservationID, state, reason)
+	}()
 }
 
 // releaseReservation returns an unused hold to the user. The request is not
@@ -945,9 +974,12 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 		if _, current := resolve(); current[name] == nil {
 			return errSubagentToolUnavailable
 		}
-		markStarted()
 		return nil
 	}
+	// The call counts as started when the executor really begins, which is
+	// after the archive record was claimed, so a call that never reached the
+	// tool is not recorded as one with unknown side effects.
+	tool = startMarkingTool{ToolExecutor: tool, name: name, mark: markStarted}
 	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: args}}, stillAvailable)
 	if errors.Is(err, errSubagentAccessRevoked) {
 		step.Error = "blocked by security control"
@@ -1002,6 +1034,43 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolResultLog(name, content), "【子Agent工具结果】...", runCtx.SessionID)
 	return content, step, nil
+}
+
+// startMarkingTool reports the moment its tool really starts executing.
+type startMarkingTool struct {
+	ToolExecutor
+	name string
+	mark func()
+}
+
+func (t startMarkingTool) ExecuteResult(ctx context.Context, args string) (core.ToolExecutionResult, error) {
+	t.mark()
+	return executeToolResult(ctx, t.ToolExecutor, ToolCall{Function: ToolCallFunction{Name: t.name, Arguments: args}})
+}
+
+// subagentStarted records, safely across goroutines, which tool calls began.
+type subagentStarted struct {
+	mu  sync.Mutex
+	ids map[string]bool
+}
+
+func (s *subagentStarted) mark(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids == nil {
+		s.ids = make(map[string]bool)
+	}
+	s.ids[id] = true
+}
+
+func (s *subagentStarted) snapshot() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]bool, len(s.ids))
+	for id := range s.ids {
+		out[id] = true
+	}
+	return out
 }
 
 // SubagentTruncationNotice is appended to a report cut for length. A cut

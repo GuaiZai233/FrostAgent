@@ -423,6 +423,10 @@ func TestRunSubagentLockDuringReservationSkipsModelCallAndReleasesHold(t *testin
 	engine.BillingConfig = billing.Config{Enabled: true, Timeout: 2 * time.Second, MaxOutputTokens: 256, SafetyMultiplier: 1.2}
 	ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", ActorPlatform: "qq", ActorUserID: "u1", Billing: &BillingRunState{ExternalID: "10001", BillingActive: true}})
 	report, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "x"})
+	// The release runs in the background so it cannot hold the run slot.
+	for deadline := time.Now().Add(2 * time.Second); released.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err != nil || report.Status != SubagentStatusFailed || provider.calls() != 0 || released.Load() != 1 {
 		t.Fatalf("report = %+v err = %v calls = %d released = %d", report, err, provider.calls(), released.Load())
 	}
