@@ -77,6 +77,7 @@ var tables = []table{
 	{name: "group_summaries", category: CategoryMemory, columns: []string{"platform", "group_id", "summary", "created_at", "updated_at"}},
 	{name: "tool_history", category: CategoryOther, columns: []string{"ref_id", "platform", "message_type", "target_id", "source_message_id", "record_json"}, optional: true},
 	{name: "dialogues", category: CategoryOther, columns: []string{"id", "user_text", "preferred"}},
+	{name: "module_payloads", category: CategoryOther, columns: []string{"module_id", "record_id", "payload_base64", "sha256"}},
 }
 
 const (

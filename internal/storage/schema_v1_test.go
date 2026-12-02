@@ -62,37 +62,54 @@ func TestV1CleanupMigration(t *testing.T) {
 	}
 }
 
-func TestV1CleanupFromSessionStateSchema(t *testing.T) {
+func TestV1CleanupPreservesRecentSchemaData(t *testing.T) {
 	for _, backend := range []Backend{SQLite, Postgres} {
-		t.Run(string(backend), func(t *testing.T) {
-			root, config, db := compatibilityDatabase(t, backend)
-			prepareOldSchema(t, db, v1BaselineVersion-1)
-			populateMigrationFixture(t, db)
-			compatibilityExec(t, db, `INSERT INTO tool_history VALUES ('synthetic-instance','synthetic-reference','qq','private','synthetic-user','synthetic-message',1,'{"preserved":true}')`)
-			compatibilityExec(t, db, `INSERT INTO session_states VALUES ('synthetic-instance','private:synthetic',4,'{"Version":1,"ConversationID":"private:synthetic"}')`)
-			compatibilityExec(t, db, `INSERT INTO session_images VALUES ('synthetic-instance','synthetic-image','image/png',3,'AAEC',1,2)`)
-			compatibilityExec(t, db, `INSERT INTO chat_history VALUES ('synthetic-instance','synthetic-chat','qq','private','synthetic-user','synthetic-chat','synthetic-user','Synthetic','assistant','reply','reply','',1,'delivered','synthetic-model','synthetic description')`)
-			compatibilityClose(t, db)
-
-			db = compatibilityReopen(t, root, config)
-			defer db.Close()
-			assertCompatibilityVersions(t, db, v1BaselineVersion, v1BaselineVersion)
-			assertMigrationFixture(t, db)
-			for query, want := range map[string]string{
-				`SELECT record_json FROM tool_history WHERE ref_id='synthetic-reference'`:                `{"preserved":true}`,
-				`SELECT payload FROM session_states WHERE session_id='private:synthetic' AND revision=4`: `{"Version":1,"ConversationID":"private:synthetic"}`,
-				`SELECT data FROM session_images WHERE key='synthetic-image'`:                            `AAEC`,
-				`SELECT model || '|' || image_description FROM chat_history WHERE id='synthetic-chat'`:   `synthetic-model|synthetic description`,
-			} {
-				var got string
-				if err := db.SQL.QueryRow(query).Scan(&got); err != nil || got != want {
-					t.Fatalf("pre-cleanup data changed during cleanup: %q %v", got, err)
+		for _, tc := range []struct {
+			name        string
+			version     int
+			model       string
+			description string
+		}{
+			{name: "v20", version: 20},
+			{name: "v21", version: 21, model: "synthetic-model", description: "synthetic description"},
+		} {
+			t.Run(string(backend)+"/"+tc.name, func(t *testing.T) {
+				root, config, db := compatibilityDatabase(t, backend)
+				prepareOldSchema(t, db, tc.version)
+				populateMigrationFixture(t, db)
+				compatibilityExec(t, db, `INSERT INTO tool_history VALUES ('synthetic-instance','synthetic-reference','qq','private','synthetic-user','synthetic-message',1,'{"preserved":true}')`)
+				compatibilityExec(t, db, `INSERT INTO session_states VALUES ('synthetic-instance','private:synthetic',4,'{"Version":1,"ConversationID":"private:synthetic"}')`)
+				compatibilityExec(t, db, `INSERT INTO session_images VALUES ('synthetic-instance','synthetic-image','image/png',3,'AAEC',1,2)`)
+				compatibilityExec(t, db, `INSERT INTO chat_history (instance_id,id,platform,message_type,target_id,message_id,sender_id,sender_name,role,content,search_text,reply_to,occurred_at,delivery_status)
+					VALUES ('synthetic-instance','synthetic-chat','qq','private','synthetic-user','synthetic-chat','synthetic-user','Synthetic','assistant','reply','reply','',1,'delivered')`)
+				if tc.version >= 21 {
+					compatibilityExec(t, db, `UPDATE chat_history SET model=?, image_description=? WHERE id='synthetic-chat'`, tc.model, tc.description)
 				}
-			}
-			if err := db.RequireNativeSchema(context.Background(), "export upgraded pre-cleanup instance"); err != nil {
-				t.Fatal(err)
-			}
-		})
+				compatibilityClose(t, db)
+
+				db = compatibilityReopen(t, root, config)
+				defer db.Close()
+				assertCompatibilityVersions(t, db, v1BaselineVersion, v1BaselineVersion)
+				assertMigrationFixture(t, db)
+				for query, want := range map[string]string{
+					`SELECT record_json FROM tool_history WHERE ref_id='synthetic-reference'`:                `{"preserved":true}`,
+					`SELECT payload FROM session_states WHERE session_id='private:synthetic' AND revision=4`: `{"Version":1,"ConversationID":"private:synthetic"}`,
+					`SELECT data FROM session_images WHERE key='synthetic-image'`:                            `AAEC`,
+				} {
+					var got string
+					if err := db.SQL.QueryRow(query).Scan(&got); err != nil || got != want {
+						t.Fatalf("pre-cleanup data changed during upgrade: %q %v", got, err)
+					}
+				}
+				var content, model, description string
+				if err := db.SQL.QueryRow(`SELECT content, model, image_description FROM chat_history WHERE id='synthetic-chat'`).Scan(&content, &model, &description); err != nil || content != "reply" || model != tc.model || description != tc.description {
+					t.Fatalf("chat history after upgrade = (%q, %q, %q), error = %v", content, model, description, err)
+				}
+				if err := db.RequireNativeSchema(context.Background(), "export upgraded pre-cleanup instance"); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
 
