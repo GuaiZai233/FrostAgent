@@ -992,6 +992,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		deliveries   *llm.PublicReplyLog
 	)
 	commitAssistantHistory := func(string, bool) {}
+	// finalVisible is the rendering (outboundVisible) of the messages the final
+	// reply actually sent, empty when it has no comparable plain form.
+	var finalVisible []llm.RenderedReply
 
 	owner, ownerType := memory.OwnerForPrivate(strconv.FormatInt(event.UserID, 10))
 	if event.MessageType == "group" {
@@ -1042,10 +1045,12 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			deliveries.Finish(turn.Interrupted())
 		}()
-		recordDelivery := func(messages []tools.Msg) {
+		// visible is the rendering of the message the platform acknowledged
+		// (nil when not comparable), decoration included.
+		recordDelivery := func(messages []tools.Msg, visible *llm.RenderedReply) {
 			deliveries.NoteConfirmed()
 			if deliveredReply := qqDeliveredText(messages); strings.TrimSpace(deliveredReply) != "" {
-				deliveries.RecordWithImages(deliveredReply, qqDeliveredImageKeys(messages), func(live bool) {
+				deliveries.RecordDelivery(deliveredReply, visible, qqDeliveredImageKeys(messages), func(live bool) {
 					if event.MessageType == "group" {
 						botName := engine.Getenv("BOT_NAME")
 						if botName == "" {
@@ -1126,7 +1131,11 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			conn.rememberActionMessageSession(ackResp, conn.historyKey(event))
 			conn.recordBotMessageRef(conn.historyKey(event), botAction, ackResp, true)
-			recordDelivery(toolOutput.Messages)
+			var visible *llm.RenderedReply
+			if rendered, ok := outboundVisible(oneBotSegments); ok {
+				visible = &rendered
+			}
+			recordDelivery(toolOutput.Messages, visible)
 			return nil
 		}
 
@@ -1140,7 +1149,17 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					return
 				}
 
-				if !deliveries.CommitFinal(replyText, turn.Interrupted()) {
+				// alreadyStaged marks the archive of the tool deliveries themselves
+				// (the model's own final was empty), which always replaces them.
+				// Otherwise history keeps the raw final and only its rendered plain
+				// text decides whether it restates the replies already delivered.
+				var committed bool
+				if alreadyStaged {
+					committed = deliveries.CommitDeliveredFinal(replyText, turn.Interrupted())
+				} else {
+					committed = deliveries.CommitFinalVisible(replyText, finalVisible, turn.Interrupted())
+				}
+				if !committed {
 					return
 				}
 				trimSessionHistory(tempChat, engine, session, routeScope)
@@ -1270,7 +1289,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			InstanceID:         engine.InstanceID,
 			SendHook:           sendHook,
 			RefreshPrompt:      refreshPrompt,
-			PlatformActionHook: conn.qqActionHookForModel(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),
+			PlatformActionHook: conn.qqActionHookSent(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),
 			FinalReplyText:     plainFinalReplyText,
 			CanReplyToMessage: func(messageID string) bool {
 				mid, ok := numericMessageID(messageID)
@@ -1532,21 +1551,51 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		finalReplyModel = finalReplyArchiveModel(routeSnapshot, routeScope)
 	}
 	if !conn.mock && !wakeSignals.Proactive && nativeQQFinal(finalMessages) {
+		// The backend-appended receipt is the last message; identify it by that
+		// position, never by text, since the model may have written the same words.
+		receiptIndex := -1
 		if receiptText != "" {
 			finalMessages = append(finalMessages, tools.Msg{Type: "plain", Text: receiptText})
+			receiptIndex = len(finalMessages) - 1
 		}
 		request, _ := json.Marshal(tools.QQRequest{Action: "send", Arguments: tools.QQArguments{Messages: finalMessages}})
 		turn.AwaitDelivery(func() {
 			var acknowledged []tools.Msg
-			result, err := conn.qqActionHookForModel(origin, finalReplyModel, event, turn, func(messages []tools.Msg) {
+			var nativeVisible []llm.RenderedReply
+			nativeVisibleKnown := true
+			confirmedMessages := 0
+			result, err := conn.qqActionHookSent(origin, finalReplyModel, event, turn, func(messages []tools.Msg, visible *llm.RenderedReply) {
 				stickerSent := false
+				receiptOnly, withReceipt := true, false
 				for _, m := range messages {
 					stickerSent = stickerSent || m.IsSticker || m.Type == "mface"
-					if receiptText != "" && m.Type == "plain" && m.Text == receiptText {
+					position := confirmedMessages
+					confirmedMessages++
+					if position == receiptIndex {
 						billingReported.Store(true)
+						withReceipt = true
 						continue
 					}
+					receiptOnly = false
 					acknowledged = append(acknowledged, m)
+				}
+				// A billing receipt is not model output: a message made only of it
+				// is ignored, and one that carries it after the reply is compared
+				// without it.
+				switch {
+				case receiptOnly && withReceipt:
+				case visible == nil:
+					nativeVisibleKnown = false
+				case withReceipt:
+					if !strings.HasSuffix(visible.Text, receiptText) {
+						nativeVisibleKnown = false
+						break
+					}
+					trimmed := *visible
+					trimmed.Text = strings.TrimSuffix(trimmed.Text, receiptText)
+					nativeVisible = append(nativeVisible, trimmed)
+				default:
+					nativeVisible = append(nativeVisible, *visible)
 				}
 				engine.RecordBotMessage(stickerSent)
 				deliveries.RecordFinalProgress(qqDeliveredText(acknowledged), turn)
@@ -1556,6 +1605,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			_ = json.Unmarshal([]byte(result.Content), &status)
 			if err == nil && status.OK {
+				if nativeVisibleKnown {
+					finalVisible = nativeVisible
+				}
 				commitAssistantHistory(replyText, false)
 				return
 			}
@@ -1602,14 +1654,19 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			return
 		}
 		if len(oneBotSegments) > 0 {
+			// Decorate once, from a single read of the hot config, then append the
+			// receipt: the reply/@ prefix never depends on it.
+			if event.MessageType == "group" {
+				oneBotSegments = wrapGroupReply(oneBotSegments, event, engine.Scope)
+			}
+			if rendered, ok := outboundVisible(oneBotSegments); ok {
+				finalVisible = []llm.RenderedReply{rendered}
+			}
 			if receiptText != "" {
 				oneBotSegments = append(oneBotSegments, tools.OneBotSegment{
 					Type: "text",
 					Data: map[string]any{"text": "\n\n" + receiptText},
 				})
-			}
-			if event.MessageType == "group" {
-				oneBotSegments = wrapGroupReply(oneBotSegments, event, engine.Scope)
 			}
 			finalMessage = oneBotSegments
 		} else {
@@ -1657,6 +1714,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 		}
 		var delivered []string
+		var deliveredVisible []llm.RenderedReply
+		visibleKnown := true
 		completed := false
 		defer func() {
 			if !completed && len(delivered) > 0 && tempChat == nil {
@@ -1680,6 +1739,15 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			conn.recordBotMessageRef(conn.historyKey(event), partAction, ackResp, false)
 			if index < len(replyParts) {
 				delivered = append(delivered, replyParts[index])
+				if visible, ok := outboundVisible(outboundMessageBody(partAction.Params)); ok {
+					// The receipt rides on the last part but is not model output.
+					if receiptText != "" && index == len(replyParts)-1 {
+						visible.Text = strings.TrimSuffix(visible.Text, "\n\n"+receiptText)
+					}
+					deliveredVisible = append(deliveredVisible, visible)
+				} else {
+					visibleKnown = false
+				}
 				deliveries.RecordFinalProgress(strings.Join(delivered, "\n\n"), turn)
 			}
 			if !conn.mock && (strings.TrimSpace(replyText) != "" || receiptText != "") {
@@ -1691,6 +1759,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 		if err == nil {
 			completed = true
+			if len(finalMessages) == 0 && visibleKnown {
+				finalVisible = deliveredVisible
+			}
 			// 只有平台确认发送成功 (status == "ok", retcode == 0) 后才提交 assistant 历史与记忆
 			commitAssistantHistory(replyText, false)
 		} else {

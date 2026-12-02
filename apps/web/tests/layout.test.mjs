@@ -113,12 +113,13 @@ const settingsTabs = await readFile(
   'utf8',
 );
 const guardedPaths = main.match(/const guardedPaths = \[([\s\S]*?)\];/)?.[1] || '';
-for (const path of ['/connections', '/dialogue', '/mcp', '/actionscat']) {
+for (const path of ['/connections', '/dialogue', '/mcp']) {
   assert.ok(guardedPaths.includes(`'${path}'`), `${path} must require a selected instance`);
 }
 assert.match(settingsTabs, /key:\s*'backend'[^}]*requiresInstance:\s*true/);
 assert.match(settingsTabs, /key:\s*'commands'[^}]*requiresInstance:\s*true/);
 assert.match(settingsTabs, /key:\s*'backup'[^}]*requiresInstance:\s*false/);
+assert.equal(main.includes('/actionscat'), false, 'ActionsCat entry must stay hidden in the frontend');
 for (const path of ['/overview', '/prompt', '/sessions', '/memory', '/stickers', '/chat']) {
   assert.ok(!guardedPaths.includes(`'${path}'`), `${path} must retain its framework without an instance`);
 }
@@ -130,8 +131,13 @@ assert.match(connections, /copyToClipboard\(address\)/, 'connection addresses mu
 
 assert.match(
   chat,
-  /<h1 class="page-title">直接对话<\/h1>[\s\S]*?<p class="text-xs text-muted mt-1">同一实例切页保留对话；切换实例、刷新或关闭页面后清除，不写入历史记录。<\/p>/,
-  'direct chat must show the ephemeral-mode subtitle below its title',
+  /<h1 class="page-title">直接对话<\/h1>/,
+  'direct chat must render its page title',
+);
+assert.equal(
+  chat.includes('同一实例切页保留对话；切换实例、刷新或关闭页面后清除，不写入历史记录。'),
+  false,
+  'direct chat must not render the removed ephemeral-mode subtitle',
 );
 assert.equal(
   chat.includes('断电全丢模式 (Mock Adapter)'),

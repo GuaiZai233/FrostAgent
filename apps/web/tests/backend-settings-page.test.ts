@@ -312,30 +312,35 @@ try {
   assert.equal(writes.length, beforeEditedProbability, 'an invalid unsaved probability must still block saving');
   cleanup();
 
-  for (const storedValue of ['', 'true', 'false', ' OFF ']) {
-    values = [{ key: 'ACTIONSCAT_ENABLED', value: storedValue, isSecret: false }];
+  for (const storedValue of ['', 'false', 'true']) {
+    values = [
+      { key: 'SANDBOX_ENABLED', value: storedValue, isSecret: false },
+      { key: 'ACTIONSCAT_ENABLED', value: 'true', isSecret: false },
+    ];
     cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
     await settle();
-    const enabled = storedValue === '' || storedValue === 'true';
-    const switchControl = el('setting-ACTIONSCAT_ENABLED');
-    assert.equal(switchControl.type, 'checkbox', 'ActionsCat must use a switch in the new form');
-    assert.equal(switchControl.checked, enabled, 'ActionsCat display must match runtime defaults and aliases');
-    assert.match(el('settings-form').innerHTML, /启用 ActionsCat/);
-    assert.match(el('settings-form').innerHTML, /当前实例 · 保存后生效/);
+    assert.equal(root.querySelector('#setting-ACTIONSCAT_ENABLED'), null, 'ActionsCat settings must be hidden in frontend');
+    assert.equal(el('settings-form').innerHTML.includes('ActionsCat'), false, 'ActionsCat group must be hidden in frontend');
+    const enabled = storedValue === 'true';
+    const switchControl = el('setting-SANDBOX_ENABLED');
+    assert.equal(switchControl.type, 'checkbox', 'Sandbox must use a switch in the new form');
+    assert.equal(switchControl.checked, enabled, 'Sandbox display must match stored setting value');
+    assert.match(el('settings-form').innerHTML, /启用隔离命令执行/);
+    assert.match(el('settings-form').innerHTML, /全局共享 · 保存后生效/);
     const before = writes.length;
     switchControl.checked = !enabled;
     emit(switchControl, 'change');
     assert.equal(writes.length, before, 'switch edits must remain in the new local draft');
     assert.equal(el('settings-draft-banner').hidden, false);
     el('settings-draft-restore').click();
-    assert.equal(el('setting-ACTIONSCAT_ENABLED').checked, enabled, 'restore must revert switch edits');
-    el('setting-ACTIONSCAT_ENABLED').checked = !enabled;
-    emit(el('setting-ACTIONSCAT_ENABLED'), 'change');
+    assert.equal(el('setting-SANDBOX_ENABLED').checked, enabled, 'restore must revert switch edits');
+    el('setting-SANDBOX_ENABLED').checked = !enabled;
+    emit(el('setting-SANDBOX_ENABLED'), 'change');
     el('settings-draft-save').click();
     await settle();
     assert.equal(writes.length, before + 1);
-    assert.deepEqual(writes.at(-1), [{ key: 'ACTIONSCAT_ENABLED', value: enabled ? 'false' : 'true', isSecret: false }]);
-    assert.equal(el('setting-ACTIONSCAT_ENABLED').checked, !enabled, 'saved state must remain visible');
+    assert.deepEqual(writes.at(-1), [{ key: 'SANDBOX_ENABLED', value: enabled ? 'false' : 'true', isSecret: false }]);
+    assert.equal(el('setting-SANDBOX_ENABLED').checked, !enabled, 'saved state must remain visible');
     assert.equal(el('settings-draft-banner').hidden, true);
     cleanup();
   }
