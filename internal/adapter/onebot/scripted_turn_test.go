@@ -495,3 +495,72 @@ func TestWS_NativeFinalWithBillingReceiptRestatesDelivery(t *testing.T) {
 		})
 	}
 }
+
+func enableBilling(url string) func(*llm.Engine) {
+	return func(engine *llm.Engine) {
+		engine.BillingClient = billing.NewClient(url, "test-token", 2*time.Second)
+		engine.BillingConfig = billing.Config{
+			Enabled: true, BaseURL: url, Timeout: 2 * time.Second,
+			MaxOutputTokens: 2048, SafetyMultiplier: 1.2, ModelName: "deepseek-chat",
+		}
+	}
+}
+
+// receiptFor learns the receipt text a billed native final appends in this
+// harness, by sending a final that cannot collide with it.
+func receiptFor(t *testing.T, url string, userID int64) string {
+	t.Helper()
+	result := runScriptedTurn(t, scriptedTurn{
+		event:        privateEvent(userID, int32(userID%1000)),
+		toolCalls:    []core.ToolCall{toolCall("call_probe", "send_message", map[string]any{"messages": plainChain("probe")})},
+		finalContent: `{"messages":[{"type":"plain","text":"zz","name":"x"}]}`,
+		wantSends:    2,
+		prepare:      enableBilling(url),
+	})
+	_, text := bodyOf(t, result.sent[1])
+	receipt := strings.TrimPrefix(text, "zz")
+	if receipt == text || receipt == "" {
+		t.Fatalf("no receipt appended to the final: %q", text)
+	}
+	return receipt
+}
+
+// The appended receipt is identified by where the backend put it, not by its
+// text: a model reply that happens to equal the receipt is still model output.
+func TestWS_NativeFinalEqualToReceiptTextIsModelOutput(t *testing.T) {
+	alcyone, _ := mockAlcyoneBillingServer(t)
+	defer alcyone.Close()
+	receipt := receiptFor(t, alcyone.URL, 113701)
+
+	t.Run("restated delivery is one entry", func(t *testing.T) {
+		result := runScriptedTurn(t, scriptedTurn{
+			event:        privateEvent(113702, 2702),
+			toolCalls:    []core.ToolCall{toolCall("call_r_1", "send_message", map[string]any{"messages": plainChain(receipt)})},
+			finalContent: fmt.Sprintf(`{"messages":[{"type":"plain","text":%q,"name":"x"}]}`, receipt),
+			wantSends:    2,
+			prepare:      enableBilling(alcyone.URL),
+		})
+		if _, text := bodyOf(t, result.sent[1]); text != receipt+receipt {
+			t.Fatalf("final should carry the model text and the appended receipt, got %q", text)
+		}
+		if got := assistantTexts(result.session); len(got) != 1 {
+			t.Fatalf("assistant history=%q want one entry", got)
+		}
+	})
+
+	t.Run("acknowledged model text survives a rejected later part", func(t *testing.T) {
+		final := fmt.Sprintf(`{"messages":[{"type":"plain","text":%q,"name":"x"},{"type":"share","data":{"url":"https://example.invalid","title":"fixture"}}]}`, receipt)
+		failed := map[string]any{"status": "failed", "retcode": 100, "wording": "rejected"}
+		result := runScriptedTurn(t, scriptedTurn{
+			event:        privateEvent(113703, 2703),
+			toolCalls:    nil,
+			finalContent: final,
+			wantSends:    3,
+			acks:         map[int]map[string]any{1: failed, 2: failed, 3: failed},
+			prepare:      enableBilling(alcyone.URL),
+		})
+		if got := assistantTexts(result.session); len(got) != 1 || got[0] != receipt {
+			t.Fatalf("assistant history=%q want the acknowledged model text once", got)
+		}
+	})
+}

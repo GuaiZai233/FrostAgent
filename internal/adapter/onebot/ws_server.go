@@ -1531,20 +1531,27 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 	}
 	if !conn.mock && !wakeSignals.Proactive && nativeQQFinal(finalMessages) {
+		// The backend-appended receipt is the last message; identify it by that
+		// position, never by text, since the model may have written the same words.
+		receiptIndex := -1
 		if receiptText != "" {
 			finalMessages = append(finalMessages, tools.Msg{Type: "plain", Text: receiptText})
+			receiptIndex = len(finalMessages) - 1
 		}
 		request, _ := json.Marshal(tools.QQRequest{Action: "send", Arguments: tools.QQArguments{Messages: finalMessages}})
 		turn.AwaitDelivery(func() {
 			var acknowledged []tools.Msg
 			var nativeVisible []llm.RenderedReply
 			nativeVisibleKnown := true
+			confirmedMessages := 0
 			result, err := conn.qqActionHookSent(origin, event, turn, func(messages []tools.Msg, visible *llm.RenderedReply) {
 				stickerSent := false
 				receiptOnly, withReceipt := true, false
 				for _, m := range messages {
 					stickerSent = stickerSent || m.IsSticker || m.Type == "mface"
-					if receiptText != "" && m.Type == "plain" && m.Text == receiptText {
+					position := confirmedMessages
+					confirmedMessages++
+					if position == receiptIndex {
 						billingReported.Store(true)
 						withReceipt = true
 						continue
