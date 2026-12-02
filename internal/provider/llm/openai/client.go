@@ -20,6 +20,9 @@ type chatRequest struct {
 	Model    string        `json:"model"`
 	Messages []chatMessage `json:"messages"`
 	Tools    []any         `json:"tools,omitempty"`
+	// ToolChoice is sent only when the caller sets one, so requests without
+	// it keep the provider default.
+	ToolChoice any `json:"tool_choice,omitempty"`
 }
 
 type chatMessage struct {
@@ -124,6 +127,13 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	// Convert core request to OpenAI format
 	openAIReq := chatRequest{
 		Model: req.Model,
+	}
+	if len(req.Tools) > 0 && req.ToolChoice != "" {
+		if req.ToolChoice == "auto" || req.ToolChoice == "none" {
+			openAIReq.ToolChoice = req.ToolChoice
+		} else {
+			openAIReq.ToolChoice = map[string]any{"type": "function", "function": map[string]any{"name": req.ToolChoice}}
+		}
 	}
 
 	// Convert core.Tool to OpenAI function-call format

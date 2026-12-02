@@ -313,6 +313,10 @@ const (
 // arguments were reviewed but before it started.
 var errSubagentToolUnavailable = errors.New("subagent tool became unavailable before it started")
 
+// errSubagentAccessRevoked reports that security control locked the principal
+// after the arguments were reviewed but before the tool started.
+var errSubagentAccessRevoked = errors.New("subagent access revoked before the tool started")
+
 func messageText(content any) string {
 	switch v := content.(type) {
 	case nil:
@@ -601,7 +605,14 @@ loop:
 		}
 		if resp.OutputTruncated && len(assistant.ToolCalls) > 0 && !forcedFinal {
 			// The output limit may have cut the batch short, so none of it runs.
-			messages = appendSkippedToolResults(messages, assistant.ToolCalls, 0, subagentTruncatedCallsSkipped)
+			// The calls may be incomplete (no ID, broken arguments), so they are
+			// not kept as native tool blocks: the reply is stored as text and the
+			// skip is explained in a user message.
+			messages[len(messages)-1] = core.ChatMessage{Role: core.RoleAssistant, Content: currentText}
+			if currentText == "" {
+				messages = messages[:len(messages)-1]
+			}
+			messages = append(messages, core.ChatMessage{Role: core.RoleUser, Content: subagentTruncatedCallsSkipped})
 			for _, tc := range assistant.ToolCalls {
 				report.Steps = append(report.Steps, SubagentStep{Tool: tc.Function.Name, Error: "skipped: output truncated"})
 			}
@@ -711,7 +722,7 @@ loop:
 		report.Report = fmt.Sprintf("子Agent运行超时（上限 %s），汇报未能在时限内完成安全审查，已省略。可查看 steps 和工作目录了解已完成的操作。", e.subagentRunTimeout())
 	}
 	if len(report.Report) > SubagentReportLimit {
-		report.Report = truncateUTF8(report.Report, SubagentReportLimit, SubagentTruncationNotice(report.WorkDir != "", keep))
+		report.Report = truncateUTF8(report.Report, SubagentReportLimit, SubagentTruncationNotice(report.WorkDir != "", keep && subagentCheckpointFits(messages)))
 		if report.Status == SubagentStatusOK {
 			report.Status = SubagentStatusPartial
 		}
@@ -902,12 +913,20 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	// The archive write before the start can be slow; a tool disabled during
 	// it must not start afterwards.
 	stillAvailable := func() error {
+		// The principal may have been locked while the record was written.
+		if err := e.securityAccess(runCtx); err != nil {
+			return errSubagentAccessRevoked
+		}
 		if _, current := resolve(); current[name] == nil {
 			return errSubagentToolUnavailable
 		}
 		return nil
 	}
 	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: args}}, stillAvailable)
+	if errors.Is(err, errSubagentAccessRevoked) {
+		step.Error = "blocked by security control"
+		return "安全控制已阻止该工具调用。", step, nil
+	}
 	if errors.Is(err, errSubagentToolUnavailable) {
 		_, executors = resolve()
 		return unavailable(executors)

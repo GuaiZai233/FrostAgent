@@ -296,3 +296,66 @@ func TestRunSubagentClippedReportWithWorkDirIsPartial(t *testing.T) {
 		t.Fatalf("status = %s workdir = %q tail = %q err = %v", report.Status, report.WorkDir, report.Report[max(0, len(report.Report)-200):], err)
 	}
 }
+
+func TestRunSubagentTruncatedPartialCallLeavesNoNativeToolBlock(t *testing.T) {
+	provider := &scriptedSubagentProvider{reply: func(_ context.Context, call int, _ core.ChatRequest) (*core.ChatResponse, error) {
+		if call == 0 {
+			// A call cut off by the output limit: no ID, broken arguments.
+			resp := toolCallResponse("", subagent.ToolExecuteCommand, `{"command":"ec`)
+			resp.OutputTruncated = true
+			return resp, nil
+		}
+		return textResponse("done"), nil
+	}}
+	engine, command := newSubagentTestEngine(provider, &recordingSandbox{})
+	report, err := engine.RunSubagent(subagentCtx("s1", "u1"), subagent.Coder, SubagentTask{Task: "x"})
+	if err != nil || report.Status != SubagentStatusOK || len(command.sessions) != 0 {
+		t.Fatalf("report = %+v err = %v", report, err)
+	}
+	for _, msg := range append(provider.requestAt(1).Messages, savedTranscript(t, engine)...) {
+		if len(msg.ToolCalls) > 0 || msg.Role == core.RoleTool {
+			t.Fatalf("truncated call survived as a native tool block: %+v", msg)
+		}
+	}
+}
+
+func TestRunSubagentPrincipalLockedDuringArchiveWriteBlocksStart(t *testing.T) {
+	e, ctx, _ := historyEngine(t)
+	e.Security = security.NewController(t.TempDir())
+	tool := newToggleTool(subagent.ToolExecuteCommand)
+	e.SubagentTools = map[string]ToolExecutor{subagent.ToolExecuteCommand: tool}
+	run := mustRun(ctx)
+	run.SessionID = "s1"
+	// The principal is locked after the arguments were reviewed.
+	principal, perr := runPrincipal(run)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if err := e.Security.Lock(principal, "test"); err != nil {
+		t.Fatal(err)
+	}
+	content, step, err := e.runSubagentTool(WithRunContext(ctx, run), run,
+		func() ([]core.Tool, map[string]ToolExecutor) { return nil, e.SubagentTools },
+		"", core.ToolCall{ID: "c1", Type: "function", Function: core.ToolCallFunction{Name: subagent.ToolExecuteCommand, Arguments: `{"command":"true"}`}},
+		func() {}, func(string) {})
+	if err != nil || tool.runs.Load() != 0 || step.OK || content == "" {
+		t.Fatalf("content = %q step = %+v err = %v runs = %d", content, step, err, tool.runs.Load())
+	}
+}
+
+func TestRunSubagentClippedReportWithOversizedCheckpointIsNotResumable(t *testing.T) {
+	big := strings.Repeat("x", 60<<10)
+	provider := &scriptedSubagentProvider{reply: func(_ context.Context, call int, _ core.ChatRequest) (*core.ChatResponse, error) {
+		if call < 10 {
+			return toolCallResponse("c"+string(rune('a'+call)), subagent.ToolExecuteCommand, `{"command":"cat big"}`), nil
+		}
+		return textResponse(strings.Repeat("代码", SubagentReportLimit)), nil
+	}}
+	engine, command := newSubagentTestEngine(provider, &recordingSandbox{})
+	command.output = `{"stdout":"` + big + `","stderr":"","exit_code":0,"timed_out":false}`
+	engine.SubagentMaxIterations = 12
+	report, err := engine.RunSubagent(subagentCtx("s1", "u1"), subagent.Coder, SubagentTask{Task: "x"})
+	if err != nil || report.Resumable || report.Status != SubagentStatusPartial || strings.Contains(report.Report, "resume_run_id") {
+		t.Fatalf("resumable = %t status = %s tail = %q err = %v", report.Resumable, report.Status, report.Report[max(0, len(report.Report)-160):], err)
+	}
+}

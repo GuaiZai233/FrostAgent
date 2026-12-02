@@ -111,12 +111,19 @@ func (s *subagentRunStore) pruneLocked(now time.Time) {
 	s.runs = kept
 }
 
+// subagentCheckpointFits reports whether a transcript is small enough to be
+// stored for a later resume.
+func subagentCheckpointFits(messages []core.ChatMessage) bool {
+	data, err := json.Marshal(messages)
+	return err == nil && len(data) <= subagentResumeMaxBytes
+}
+
 // put stores a run and reports whether it can be resumed later.
 func (s *subagentRunStore) put(session string, run subagentSavedRun, now time.Time) bool {
 	if session == "" || run.runID == "" {
 		return false
 	}
-	if data, err := json.Marshal(run.messages); err != nil || len(data) > subagentResumeMaxBytes {
+	if !subagentCheckpointFits(run.messages) {
 		return false
 	}
 	run.session, run.savedAt = session, now
