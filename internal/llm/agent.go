@@ -176,6 +176,15 @@ type Engine struct {
 	// Sandbox integration (optional, nil = sandbox disabled)
 	SandboxBackend sandbox.Backend
 
+	// Subagent integration (optional, nil provider = use_subagent unavailable).
+	// SubagentTools holds tools only subagents may call; they never reach the
+	// main model's tool list.
+	SubagentProvider      core.LLMProvider
+	SubagentTools         map[string]ToolExecutor
+	SubagentMaxIterations int
+	SubagentRunTimeout    time.Duration
+	subagentRuns          subagentRunStore
+
 	// Security is shared by every runtime owned by the Control Plane.
 	Security        *security.Controller
 	InstanceID      string
@@ -894,7 +903,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 	var totalUsage core.Usage
 
 	runCtx, hasRunCtx := RunContextFromContext(ctx)
-	billingActive := hasRunCtx && !runCtx.Mock && runCtx.Billing != nil && runCtx.Billing.BillingActive && e.BillingClient != nil && e.BillingConfig.Enabled
+	billingActive := e.billingEnabledFor(runCtx, hasRunCtx)
 	startedTools := make(map[string]bool)
 	defer func() {
 		result.MemoryWritten = runCtx.Turn.memoryState(result.MemoryWritten || memoryWritten)
@@ -1081,6 +1090,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		if hasRunCtx && runCtx.TempChat != nil {
 			modelTools = tempChatTools(modelTools, runCtx.TempChat)
 		}
+		modelTools = e.withoutUnavailableSubagentTool(modelTools, runCtx)
 
 		// Build transient constraints from current availability so a disabled
 		// tool cannot leave an impossible instruction in later model requests.
@@ -1155,95 +1165,21 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 		var reservationID string
 		if billingActive {
-			amountMinor, err := billing.EstimateReservationAmount(
-				modelName,
-				coreMsgs,
-				modelTools,
-				e.BillingConfig.MaxOutputTokens,
-				e.BillingConfig.SafetyMultiplier,
-				e.BillingConfig.Price(modelName),
-			)
+			reservation, err := e.reserveLLMCall(runCtx, modelName, coreMsgs, modelTools, fmt.Sprintf("iter %d", i+1))
 			if err != nil {
 				return AgentRunResult{
-					Content:       e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), fmt.Errorf("计费预估失败 (fail-closed, iter %d): %w", i+1, err), runCtx.SessionID),
+					Content:       e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID),
 					MemoryWritten: memoryWritten,
 					Usage:         totalUsage,
-					Error:         err,
+					Error:         billingCause(err),
 				}
 			}
-			if amountMinor < 1 {
-				amountMinor = 1
-			}
-
-			platform := strings.TrimSpace(runCtx.Billing.Platform)
-			if platform == "" {
-				platform = "qq"
-			}
-			taskID := strings.TrimSpace(runCtx.Billing.TaskID)
-			if taskID == "" {
-				if runCtx.Billing.ExternalID != "" {
-					taskID = fmt.Sprintf("%s_%s_%d", platform, runCtx.Billing.ExternalID, time.Now().UnixNano())
-				} else {
-					taskID = fmt.Sprintf("%s_anon_%d", platform, time.Now().UnixNano())
-				}
-			}
-			callIndex := runCtx.Billing.NextCall()
-			callID := fmt.Sprintf("call_%s_%d", taskID, callIndex)
-			idempotencyKey := fmt.Sprintf("res_%s_%s_%d", platform, taskID, callIndex)
-
-			reserveReq := billing.LLMReserveRequest{
-				Platform:       platform,
-				ExternalID:     runCtx.Billing.ExternalID,
-				DisplayName:    runCtx.Billing.DisplayName,
-				TaskID:         taskID,
-				CallID:         callID,
-				AmountMinor:    amountMinor,
-				IdempotencyKey: idempotencyKey,
-			}
-
-			bCtx, bCancel := context.WithTimeout(e.Context(), e.BillingConfig.Timeout)
-			res, err := e.BillingClient.ReserveLLM(bCtx, reserveReq)
-			bCancel()
-
-			if err != nil {
-				if errors.Is(err, billing.ErrInsufficientFunds) {
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%s] 雪花余额不足，停止思考循环 (iter %d)", runCtx.Billing.ExternalID, i+1))
-					var balMinor int64 = 0
-					if cCtx, cCancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout); cCancel != nil {
-						if bRes, bErr := e.BillingClient.Balance(cCtx, runCtx.Billing.Platform, runCtx.Billing.ExternalID); bErr == nil && bRes != nil {
-							balMinor = bRes.BalanceMinor
-						}
-						cCancel()
-					}
-					runCtx.Billing.setBalance(balMinor, false)
-					var replyMsg string
-					if i == 0 {
-						replyMsg = billing.FormatInsufficientFundsMessage(balMinor)
-					} else {
-						replyMsg = "对话中断：" + billing.FormatInsufficientFundsMessage(balMinor)
-					}
-					return AgentRunResult{
-						Content:       e.Log().ReportError(logs.SYSTEM, replyMsg, billing.ErrInsufficientFunds, runCtx.SessionID),
-						MemoryWritten: memoryWritten,
-						Usage:         totalUsage,
-						Error:         billing.ErrInsufficientFunds,
-					}
-				}
-				return AgentRunResult{
-					Content:       e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), fmt.Errorf("Alcyone 计费服务预扣款失败 (fail-closed, iter %d): %w", i+1, err), runCtx.SessionID),
-					MemoryWritten: memoryWritten,
-					Usage:         totalUsage,
-					Error:         err,
-				}
-			}
-
-			if res.Decision == billing.DecisionInsufficient {
-				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%s] 雪花余额不足 (%d minor)，停止思考循环 (iter %d)", runCtx.Billing.ExternalID, res.BalanceMinor, i+1))
+			if reservation.Insufficient {
 				var replyMsg string
 				if i == 0 {
-					replyMsg = billing.FormatInsufficientFundsMessage(res.BalanceMinor)
+					replyMsg = billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
 				} else {
-					replyMsg = "对话中断：" + billing.FormatInsufficientFundsMessage(res.BalanceMinor)
+					replyMsg = "对话中断：" + billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
 				}
 				return AgentRunResult{
 					Content:       e.Log().ReportError(logs.SYSTEM, replyMsg, billing.ErrInsufficientFunds, runCtx.SessionID),
@@ -1252,14 +1188,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					Error:         billing.ErrInsufficientFunds,
 				}
 			}
-
-			if res.Decision == billing.DecisionReserved {
-				reservationID = res.ReservationID
-			}
-			if res.Decision == billing.DecisionWelcome {
-				reservationID = ""
-			}
-			runCtx.Billing.setBalance(res.BalanceMinor, res.Decision == billing.DecisionWelcome)
+			reservationID = reservation.ID
 		}
 
 		// 调用 internal/llm 包向大模型发送 HTTP 请求
@@ -1282,7 +1211,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		if billingActive {
 			callBilling = runCtx.Billing
 		}
-		resp, err, commitErr := e.chatAndSettle(ctx, chatReq, reservationID, callBilling)
+		resp, err, commitErr := e.chatAndSettle(ctx, e.Provider, chatReq, reservationID, callBilling)
 		if err != nil {
 			return AgentRunResult{
 				Content:       e.Log().ReportError(logs.LLM_RESPONSE, "LLM 响应失败："+llmErrorType(err), err, runCtx.SessionID),

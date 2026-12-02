@@ -107,7 +107,7 @@ type settledResponse struct {
 // chatAndSettle lets the loop abandon noncooperative providers without losing
 // accounting. The worker owns reservation settlement exactly once, including
 // successful responses that arrive after their attempt has been interrupted.
-func (e *Engine) chatAndSettle(ctx context.Context, request core.ChatRequest, reservation string, state *BillingRunState) (*core.ChatResponse, error, error) {
+func (e *Engine) chatAndSettle(ctx context.Context, provider core.LLMProvider, request core.ChatRequest, reservation string, state *BillingRunState) (*core.ChatResponse, error, error) {
 	if state != nil {
 		state.beginCall()
 	}
@@ -122,7 +122,7 @@ func (e *Engine) chatAndSettle(ctx context.Context, request core.ChatRequest, re
 			err = context.Canceled
 		}
 		if err == nil {
-			resp, err = e.Provider.Chat(ctx, request)
+			resp, err = provider.Chat(ctx, request)
 		}
 		if err == nil && resp == nil {
 			err = errors.New("provider returned no response")
