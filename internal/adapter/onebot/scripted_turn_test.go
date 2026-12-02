@@ -549,18 +549,19 @@ func TestWS_NativeFinalEqualToReceiptTextIsModelOutput(t *testing.T) {
 	})
 
 	t.Run("acknowledged model text survives a rejected later part", func(t *testing.T) {
-		final := fmt.Sprintf(`{"messages":[{"type":"plain","text":%q,"name":"x"},{"type":"share","data":{"url":"https://example.invalid","title":"fixture"}}]}`, receipt)
-		failed := map[string]any{"status": "failed", "retcode": 100, "wording": "rejected"}
+		final := fmt.Sprintf(`{"messages":[{"type":"plain","text":%q},{"type":"share","data":{"url":"https://example.invalid/path","title":"Example"}}]}`, receipt)
+		muted := map[string]any{"status": "failed", "retcode": 10004, "wording": "muted"}
 		result := runScriptedTurn(t, scriptedTurn{
-			event:        privateEvent(113703, 2703),
-			toolCalls:    nil,
+			event:        groupEvent(714000, "开始"),
+			toolCalls:    []core.ToolCall{toolCall("call_p_1", "send_message", map[string]any{"messages": plainChain("已发送的回复")})},
 			finalContent: final,
-			wantSends:    3,
-			acks:         map[int]map[string]any{1: failed, 2: failed, 3: failed},
+			wantSends:    4,
+			acks:         map[int]map[string]any{2: muted, 3: muted, 4: muted},
 			prepare:      enableBilling(alcyone.URL),
 		})
-		if got := assistantTexts(result.session); len(got) != 1 || got[0] != receipt {
-			t.Fatalf("assistant history=%q want the acknowledged model text once", got)
+		got := assistantTexts(result.session)
+		if len(got) != 2 || got[0] != "已发送的回复" || got[1] != receipt {
+			t.Fatalf("assistant history=%q want the delivery and the acknowledged model text", got)
 		}
 	})
 }
