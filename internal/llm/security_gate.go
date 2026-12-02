@@ -107,7 +107,7 @@ func (e *Engine) securityEvaluateContext(ctx context.Context, run RunContext, st
 	}
 	var decision security.WatchdogDecision
 	if run.Mock {
-		decision = e.Security.Watchdog.EvaluateDryRun(p, stage, source, content, security.AuditEvent{
+		decision = e.Security.Watchdog.EvaluateDryRunWithContext(ctx, p, stage, source, content, security.AuditEvent{
 			Instance: instance, Session: run.SessionID, Tool: tool,
 		})
 	} else {

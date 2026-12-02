@@ -252,3 +252,40 @@ func TestActionsCatLegacyDisableCanBeClearedFromOverview(t *testing.T) {
 		t.Fatalf("absent router accepted legacy switch: %v", err)
 	}
 }
+
+func TestSubagentOnlyToolsCanBeSwitchedFromConsole(t *testing.T) {
+	config, err := instanceconfig.Open(filepath.Join(t.TempDir(), "instance.env"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := runtimescope.New(config, nil, nil)
+	defer scope.Cancel()
+	engine := &llm.Engine{
+		Scope:         scope,
+		ToolRegistry:  map[string]llm.ToolExecutor{"dialogue-tool": settingsTestTool("dialogue-tool")},
+		SubagentTools: map[string]llm.ToolExecutor{"subagent-writer": settingsTestTool("subagent-writer")},
+	}
+	service := New(engine, "test", "")
+	overview, err := service.GetOverview(context.Background(), connect.NewRequest(&v1.GetOverviewRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := false
+	for _, tool := range overview.Msg.Tools {
+		if tool.Name == "subagent-writer" {
+			listed = strings.HasPrefix(tool.Description, "（仅子Agent使用）") && tool.Enabled
+		}
+	}
+	if !listed {
+		t.Fatalf("subagent-only tool missing from overview: %+v", overview.Msg.Tools)
+	}
+	if _, err := service.SetToolEnabled(context.Background(), connect.NewRequest(&v1.SetToolEnabledRequest{Name: "subagent-writer", Enabled: false})); err != nil {
+		t.Fatal(err)
+	}
+	if engine.ToolEnabled("subagent-writer") {
+		t.Fatal("console switch did not disable the subagent-only tool")
+	}
+	if _, err := service.SetToolEnabled(context.Background(), connect.NewRequest(&v1.SetToolEnabledRequest{Name: "missing-tool", Enabled: false})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("unknown tool err = %v", err)
+	}
+}

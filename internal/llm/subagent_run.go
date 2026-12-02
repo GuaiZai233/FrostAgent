@@ -424,9 +424,17 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// keep is cleared when the transcript must not be resumed.
 	keep := storable
 	started := make(map[string]bool)
+	// pendingFinal is the index of the final answer until the report review
+	// clears it. An answer that was never reviewed (the run was interrupted or
+	// the review ran out of time) is left out of the checkpoint, so a resume
+	// cannot feed unreviewed content back to the model.
+	pendingFinal, reportReviewed := -1, false
 	defer func() {
 		if !keep || e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
 			return
+		}
+		if pendingFinal >= 0 && !reportReviewed {
+			messages = messages[:pendingFinal]
 		}
 		messages = closeSubagentToolCalls(messages, started)
 		report.Resumable = e.subagentRuns.put(runCtx.SessionID, subagentSavedRun{
@@ -451,6 +459,10 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	lastText := ""
 	finished := false
 	timedOut := false
+	// Security warnings reach the model as a request-local system message, as
+	// in the dialogue loop; they are never written into the transcript.
+	notices := RunContext{SecurityNotice: runCtx.SecurityNotice}
+	warn := func(notice string) { mergeSecurityNotice(&notices, notice) }
 
 loop:
 	for i := 0; i < maxIterations; i++ {
@@ -471,9 +483,9 @@ loop:
 
 		tools, _ = resolveTools()
 		finalTurn := i == maxIterations-1 && len(tools) > 0
-		reqMsgs, reqTools := messages, tools
+		reqMsgs, reqTools := withSecurityNotice(messages, notices.SecurityNotice), tools
 		if finalTurn {
-			reqMsgs = append(append([]core.ChatMessage(nil), messages...), core.ChatMessage{Role: core.RoleUser, Content: subagentFinalTurnNotice})
+			reqMsgs = append(append([]core.ChatMessage(nil), reqMsgs...), core.ChatMessage{Role: core.RoleUser, Content: subagentFinalTurnNotice})
 			reqTools = nil
 		}
 
@@ -546,6 +558,7 @@ loop:
 			break
 		}
 		if len(assistant.ToolCalls) == 0 || finalTurn {
+			pendingFinal = len(messages) - 1
 			if len(assistant.ToolCalls) > 0 {
 				messages = appendSkippedToolResults(messages, assistant.ToolCalls, 0, "未执行：步数预算已用完。")
 			}
@@ -569,7 +582,7 @@ loop:
 			// runSubagentTool re-resolves the tool before and after the
 			// argument review, so a tool disabled while the model was
 			// thinking or under review is not executed.
-			content, step, fatal := e.runSubagentTool(ctx, runCtx, resolveTools, report.WorkDir, tc, func() { started[tc.ID] = true })
+			content, step, fatal := e.runSubagentTool(ctx, runCtx, resolveTools, report.WorkDir, tc, func() { started[tc.ID] = true }, warn)
 			if fatal != nil {
 				if runCanceled(parent) {
 					return report, context.Canceled
@@ -612,13 +625,25 @@ loop:
 	}
 	// Gate the complete report: the checkpoint keeps the full assistant
 	// message, so inspecting only the displayed prefix would let an unchecked
-	// suffix back in on resume. The run deadline may already have passed, so
-	// the check is bounded by the parent run instead.
-	if !e.gateSubagentReport(parent, runCtx, &report) {
-		keep = false
-	}
+	// suffix back in on resume. The review is bounded by the run deadline, so
+	// a slow classifier cannot hold a parallel slot past SUBAGENT_RUN_TIMEOUT.
+	// A pass always counts (the classifier fails closed, so an expired
+	// deadline never passes); a rejection only counts while the deadline holds,
+	// otherwise it may just mean the review ran out of time.
+	passed := e.gateSubagentReport(ctx, runCtx, &report)
 	if runCanceled(parent) {
 		return report, context.Canceled
+	}
+	if passed || ctx.Err() == nil {
+		reportReviewed = true
+		if !passed {
+			keep = false
+		}
+	}
+	if !reportReviewed {
+		// No time was left to review the report: return only fixed text.
+		report.Status = SubagentStatusPartial
+		report.Report = fmt.Sprintf("子Agent运行超时（上限 %s），汇报未能在时限内完成安全审查，已省略。可查看 steps 和工作目录了解已完成的操作。", e.subagentRunTimeout())
 	}
 	report.Report = truncateUTF8(report.Report, SubagentReportLimit, "\n...(子Agent汇报过长，已截断；完整产物请查看工作目录)")
 	e.Log().InfoWithConsoleSummary(logs.TOOL,
@@ -704,10 +729,11 @@ func (e *Engine) subagentEpochStale(runCtx RunContext) bool {
 
 // runSubagentTool executes one subagent tool call with the main loop's
 // argument and result security checks, tool history and output cap. markStarted
-// is called just before the tool starts. A non-nil error stops the run: it is
-// either the context error of an interrupted call or a tool history storage
-// failure.
-func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve func() ([]core.Tool, map[string]ToolExecutor), workDir string, tc core.ToolCall, markStarted func()) (string, SubagentStep, error) {
+// is called just before the tool starts; warn receives medium-risk notices,
+// which the caller shows to the model outside the transcript. A non-nil error
+// stops the run: it is either the context error of an interrupted call or a
+// tool history storage failure.
+func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve func() ([]core.Tool, map[string]ToolExecutor), workDir string, tc core.ToolCall, markStarted func(), warn func(string)) (string, SubagentStep, error) {
 	name := tc.Function.Name
 	step := SubagentStep{Tool: name}
 	unavailable := func(executors map[string]ToolExecutor) (string, SubagentStep, error) {
@@ -732,6 +758,8 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 			return security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，该工具调用已被阻止", decision, runCtx.SessionID), step, nil
 		}
 		return security.ReportRejection(e.Log(), "安全审查拦截：该工具调用已被阻止", decision, runCtx.SessionID), step, nil
+	} else if decision.Action == security.WatchdogWarn {
+		warn(decision.WarningNotice)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", step, err
@@ -781,8 +809,8 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 		default:
 			content = security.ReportRejection(e.Log(), "安全审查拦截：外部工具结果已隔离", decision, runCtx.SessionID)
 		}
-	} else if decision.Action == security.WatchdogWarn && decision.WarningNotice != "" {
-		content += "\n" + WrapRuntimeGuidance(decision.WarningNotice)
+	} else if decision.Action == security.WatchdogWarn {
+		warn(decision.WarningNotice)
 	}
 	content, err = e.finishToolHistory(ctx, execution, content, restricted)
 	if err != nil {
@@ -791,6 +819,23 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolResultLog(name, content), "【子Agent工具结果】...", runCtx.SessionID)
 	return content, step, nil
+}
+
+// withSecurityNotice returns the request messages with the run's security
+// notice as a system message right after the leading system prompt. The
+// transcript itself is not modified.
+func withSecurityNotice(messages []core.ChatMessage, notice string) []core.ChatMessage {
+	if notice == "" {
+		return messages
+	}
+	noticeMsg := core.ChatMessage{Role: core.RoleSystem, Content: notice}
+	out := make([]core.ChatMessage, 0, len(messages)+1)
+	if len(messages) > 0 && messages[0].Role == core.RoleSystem {
+		out = append(out, messages[0], noticeMsg)
+		return append(out, messages[1:]...)
+	}
+	out = append(out, noticeMsg)
+	return append(out, messages...)
 }
 
 // withDefaultCwd points an execute_command call without a cwd at the run's
