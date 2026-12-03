@@ -78,14 +78,14 @@ func TestModulePayloadRoundTripAndWriteProtection(t *testing.T) {
 				t.Fatalf("restored payload state changed: %v", err)
 			}
 			restoredRevision := rows[0].Revision()
-			if err := db.RebindModulePayload(ctx, "synthetic-restored", p.ModuleID, p.RecordID, old); !errors.Is(err, ErrModulePayloadConflict) {
+			if err := db.RebindModulePayload(ctx, "synthetic-restored", p.ModuleID, p.RecordID, ModulePayloadRevision{FormatVersion: old.FormatVersion, SHA256: old.SHA256, RequiresRebind: true}); !errors.Is(err, ErrModulePayloadConflict) {
 				t.Fatalf("unknown format rebound: %v", err)
 			}
 			if err := db.RebindModulePayload(ctx, "synthetic-restored", p.ModuleID, p.RecordID, restoredRevision); err != nil {
 				t.Fatal(err)
 			}
 			rows, err = db.ModulePayloads(ctx, "synthetic-restored")
-			if err != nil || rows[0].RequiresRebind {
+			if err != nil || len(rows) != 1 || rows[0].RequiresRebind {
 				t.Fatalf("explicit binding did not persist: %v", err)
 			}
 			upgraded := p
@@ -112,33 +112,46 @@ func TestModulePayloadRoundTripAndWriteProtection(t *testing.T) {
 func TestModulePayloadRebindCASIncludesBindingState(t *testing.T) {
 	for _, backend := range []Backend{SQLite, Postgres} {
 		t.Run(string(backend), func(t *testing.T) {
-			_, _, db := compatibilityDatabase(t, backend)
+			_, config, db := compatibilityDatabase(t, backend)
 			ctx := context.Background()
-			instanceID := "synthetic-rebind"
+			writer := db
+			if backend == Postgres {
+				conn, err := sql.Open("pgx", config.DSN)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				writer = &DB{SQL: conn, Backend: Postgres}
+			}
+			const instanceID = "synthetic-rebind"
 			compatibilityExec(t, db, `INSERT INTO instances(id,name,created_at) VALUES (?, 'Rebind','now')`, instanceID)
 			p := ModulePayload{ModuleID: "future.module", RecordID: "record", FormatVersion: 1, Data: []byte("opaque")}
 			p.SHA256 = ModulePayloadDigest(p.Data)
-			if err := db.RestoreModulePayloads(ctx, instanceID, []ModulePayload{p}); err != nil {
+			if err := db.SaveModulePayload(ctx, instanceID, p, nil); err != nil {
 				t.Fatal(err)
 			}
 			rows, err := db.ModulePayloads(ctx, instanceID)
-			if err != nil || len(rows) != 1 || !rows[0].RequiresRebind {
-				t.Fatalf("restored payload state: %v", err)
+			if err != nil || len(rows) != 1 || rows[0].RequiresRebind {
+				t.Fatalf("initial binding state: %v", err)
 			}
-			current := rows[0].Revision()
-			updated := p
-			updated.RequiresRebind = true
-			if err := db.SaveModulePayload(ctx, instanceID, updated, &current); err != nil {
+			stale := rows[0].Revision()
+			p.RequiresRebind = true
+			if err := writer.SaveModulePayload(ctx, instanceID, p, &stale); err != nil {
 				t.Fatal(err)
 			}
-			stale := current
-			stale.RequiresRebind = false
 			if err := db.RebindModulePayload(ctx, instanceID, p.ModuleID, p.RecordID, stale); !errors.Is(err, ErrModulePayloadConflict) {
 				t.Fatalf("stale binding revision accepted: %v", err)
 			}
 			rows, err = db.ModulePayloads(ctx, instanceID)
 			if err != nil || len(rows) != 1 || !rows[0].RequiresRebind {
 				t.Fatalf("stale rebind changed binding state: %v", err)
+			}
+			if err := db.RebindModulePayload(ctx, instanceID, p.ModuleID, p.RecordID, rows[0].Revision()); err != nil {
+				t.Fatalf("rebind with current state: %v", err)
+			}
+			// The original revision describes the now-bound record again.
+			if err := db.RebindModulePayload(ctx, instanceID, p.ModuleID, p.RecordID, stale); err != nil {
+				t.Fatalf("rebind of already-bound record: %v", err)
 			}
 		})
 	}

@@ -97,7 +97,7 @@ func TestV1CleanupProtectsPostgresReverseInheritedRetiredTable(t *testing.T) {
 		t.Fatalf("migration did not identify reverse inheritance dependency: %v", err)
 	}
 	var id, parentID string
-	if err := module.QueryRow(`SELECT id,instance_id FROM `+child).Scan(&id, &parentID); err != nil || id != "synthetic-extension" || parentID != "synthetic-parent" {
+	if err := module.QueryRow(`SELECT id,instance_id FROM `+parent).Scan(&id, &parentID); err != nil || id != "synthetic-extension" || parentID != "synthetic-parent" {
 		t.Errorf("inherited row changed: (%q, %q), %v", id, parentID, err)
 	}
 	assertCompatibilityVersions(t, db, 21, 21)
@@ -110,11 +110,11 @@ func TestV1CleanupRejectsRetiredColumnCheckConstraint(t *testing.T) {
 	compatibilityExec(t, db, `INSERT INTO instances(id,name,created_at) VALUES ('synthetic-parent','Synthetic parent','now')`)
 	compatibilityExec(t, db, `ALTER TABLE dialogues ADD CONSTRAINT dialogues_retired_check CHECK (scene <> '' OR preferred <> '')`)
 	compatibilityExec(t, db, `INSERT INTO dialogues(instance_id,position,id,scene,relation,user_text,preferred) VALUES ('synthetic-parent',1,'synthetic-dialogue','keep me','','question','')`)
-	before := compatibilitySnapshot(t, db.SQL, Postgres)
+	before := compatibilityPostgresSchemaSnapshot(t, db.SQL)
 	if err := db.applyMigration(ctx, migrations[len(migrations)-1]); err == nil || !strings.Contains(err.Error(), "dialogues_retired_check") {
 		t.Fatalf("migration accepted retired-column constraint: %v", err)
 	}
-	if after := compatibilitySnapshot(t, db.SQL, Postgres); !reflect.DeepEqual(before, after) {
+	if after := compatibilityPostgresSchemaSnapshot(t, db.SQL); !reflect.DeepEqual(before, after) {
 		t.Fatal("rejected cleanup changed data, constraint or compatibility metadata")
 	}
 	var scene string

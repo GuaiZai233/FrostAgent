@@ -36,13 +36,11 @@ var v1RetiredColumns = []struct{ table, name string }{
 
 func (d *DB) applyV1Cleanup(ctx context.Context, tx *sql.Tx) error {
 	schema := "main"
-	applicationSchema := "main"
 	if d.Backend == Postgres {
 		name, err := postgresApplicationSchemaName(ctx, tx)
 		if err != nil {
 			return fmt.Errorf("locate v1 cleanup schema: %w", err)
 		}
-		applicationSchema = name
 		schema = quoteSchemaIdentifier(name)
 		// Use the metadata schema for the catalog scan and for creation of the
 		// module tables later in this transaction. Restore the caller's path on exit.
@@ -58,7 +56,7 @@ func (d *DB) applyV1Cleanup(ctx context.Context, tx *sql.Tx) error {
 		if err := validateV1CleanupInheritance(ctx, tx, schema, present); err != nil {
 			return err
 		}
-		if err := validateV1CleanupColumnConstraints(ctx, tx, applicationSchema); err != nil {
+		if err := validateV1CleanupColumnConstraints(ctx, tx, schema); err != nil {
 			return err
 		}
 	}
@@ -180,8 +178,8 @@ func validateV1CleanupInheritance(ctx context.Context, tx *sql.Tx, schema string
 		if slices.Contains(targets, qualified) {
 			continue
 		}
-		// Keep the checked parents locked through DDL so attaching a child
-		// cannot race the catalog check. ONLY avoids locking child relations.
+		// Keep the checked relations locked through DDL so dependency changes
+		// cannot race the catalog checks. ONLY avoids locking child relations.
 		if _, err := tx.ExecContext(ctx, `LOCK TABLE ONLY `+qualified+` IN ACCESS EXCLUSIVE MODE`); err != nil {
 			return err
 		}
@@ -201,32 +199,28 @@ func validateV1CleanupInheritance(ctx context.Context, tx *sql.Tx, schema string
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("v1 cleanup cannot change %s: inherited child table %s", parent, child)
+	return fmt.Errorf("v1 cleanup cannot change PostgreSQL inheritance between parent %s and child %s", parent, child)
 }
 
 func validateV1CleanupColumnConstraints(ctx context.Context, tx *sql.Tx, schema string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT c.conname,r.relname,a.attname
-		FROM pg_catalog.pg_constraint c
-		JOIN pg_catalog.pg_class r ON r.oid=c.conrelid
-		JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace
-		JOIN LATERAL unnest(c.conkey) AS column_key(attnum) ON true
-		JOIN pg_catalog.pg_attribute a ON a.attrelid=r.oid AND a.attnum=column_key.attnum
-		WHERE n.nspname=$1 AND c.contype='c'
-		  AND r.relname IN ('dialogues','memory_entries')
-		  AND a.attname IN ('scene','relation','visibility')
-		ORDER BY r.relname,c.conname,a.attname`, schema)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var constraint, table, column string
-	if rows.Next() {
-		if err := rows.Scan(&constraint, &table, &column); err != nil {
+	// The historical PostgreSQL definitions have no constraints on these columns
+	// in pg_constraint. Dropping a column can silently remove such a constraint.
+	for _, column := range v1RetiredColumns {
+		var constraint string
+		err := tx.QueryRowContext(ctx, `SELECT c.conname
+			FROM pg_catalog.pg_constraint c
+			JOIN pg_catalog.pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+			WHERE c.conrelid=pg_catalog.to_regclass($1) AND a.attname=$2
+			ORDER BY c.conname LIMIT 1`, schema+"."+column.table, column.name).Scan(&constraint)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		return fmt.Errorf("v1 cleanup cannot drop %s.%s: check constraint %s depends on retired column", table, column, constraint)
+		return fmt.Errorf("v1 cleanup cannot drop %s.%s: constraint %s depends on retired column", column.table, column.name, constraint)
 	}
-	return rows.Err()
+	return nil
 }
 
 // Derive fresh v1 definitions without mutating the released v7 migration source
