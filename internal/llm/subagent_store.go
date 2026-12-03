@@ -156,6 +156,49 @@ func (s *subagentRunStore) put(session string, run subagentSavedRun, now time.Ti
 	return true
 }
 
+// restore puts a claimed run back unchanged: its save time (and so its place
+// in the "latest" order and its expiry) are kept, because the attempt that
+// claimed it never used it.
+func (s *subagentRunStore) restore(run subagentSavedRun, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(now)
+	if now.Sub(run.savedAt) >= subagentResumeTTL {
+		return
+	}
+	pos := len(s.runs)
+	for i, existing := range s.runs {
+		if existing.savedAt.After(run.savedAt) {
+			pos = i
+			break
+		}
+	}
+	s.runs = append(s.runs, subagentSavedRun{})
+	copy(s.runs[pos+1:], s.runs[pos:])
+	s.runs[pos] = run
+	// Runs saved while this one was claimed may have used its slot: the
+	// oldest give way, as with put.
+	for sessionRuns := 0; ; {
+		sessionRuns = 0
+		oldest := -1
+		for i, existing := range s.runs {
+			if existing.session == run.session {
+				if oldest < 0 {
+					oldest = i
+				}
+				sessionRuns++
+			}
+		}
+		if sessionRuns <= subagentResumePerSession {
+			break
+		}
+		s.runs = append(s.runs[:oldest], s.runs[oldest+1:]...)
+	}
+	if overflow := len(s.runs) - subagentResumeMaxEntries; overflow > 0 {
+		s.runs = s.runs[overflow:]
+	}
+}
+
 // SubagentResumeLatest as a resume ID selects the most recent saved run of
 // the same agent and owner in the session. It lets the main model continue a
 // delegation that was interrupted before its run ID was returned.

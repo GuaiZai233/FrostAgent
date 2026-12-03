@@ -141,3 +141,37 @@ func TestFlattenRedactedBatchesKeepsNoNativeBlocks(t *testing.T) {
 		t.Fatal("a batch without withheld calls must stay native")
 	}
 }
+
+func TestSubagentRunStoreRestoreKeepsLatestOrder(t *testing.T) {
+	var store subagentRunStore
+	now := time.Now()
+	msgs := []core.ChatMessage{{Role: core.RoleUser, Content: "x"}}
+	store.put("s1", subagentSavedRun{runID: "A", agent: "Coder", owner: "u1", messages: msgs}, now)
+	store.put("s1", subagentSavedRun{runID: "B", agent: "Coder", owner: "u1", messages: msgs}, now.Add(time.Second))
+	claimed, ok := store.take("s1", "u1", "A", "Coder", 0, now.Add(2*time.Second))
+	if !ok {
+		t.Fatal("A was not claimed")
+	}
+	store.restore(claimed, now.Add(3*time.Second))
+	latest, ok := store.take("s1", "u1", SubagentResumeLatest, "Coder", 0, now.Add(4*time.Second))
+	if !ok || latest.runID != "B" {
+		t.Fatalf("latest = %q, want B", latest.runID)
+	}
+	if again, ok := store.take("s1", "u1", "A", "Coder", 0, now.Add(5*time.Second)); !ok || !again.savedAt.Equal(claimed.savedAt) {
+		t.Fatalf("restored run lost its save time: %+v ok=%t", again, ok)
+	}
+}
+
+func TestSubagentStartedResetSeparatesBatches(t *testing.T) {
+	var started subagentStarted
+	started.mark("call_1")
+	started.reset()
+	if started.has("call_1") {
+		t.Fatal("a reused call ID looked started in the next batch")
+	}
+	started.seal()
+	started.reset()
+	if started.mark("call_1") {
+		t.Fatal("reset must not reopen a sealed run")
+	}
+}

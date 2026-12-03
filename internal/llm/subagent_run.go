@@ -466,7 +466,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		if runCanceled(parent) || e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
 			// Cancellation or a reset arrived during admission: the follow-up
 			// never reached the model, so the checkpoint goes back untouched.
-			e.subagentRuns.put(runCtx.SessionID, saved, time.Now())
+			e.subagentRuns.restore(saved, time.Now())
 			return report, context.Canceled
 		}
 		report.RunID = saved.runID
@@ -586,9 +586,13 @@ loop:
 		}
 
 		var reservationID string
+		holdDone := func() {}
 		if billingActive {
-			reservation, err := e.reserveSubagentCall(ctx, runCtx, model, reqMsgs, reqTools, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
+			var reservation llmReservation
+			var err error
+			reservation, holdDone, err = e.reserveSubagentCall(ctx, runCtx, model, reqMsgs, reqTools, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
 			if err != nil {
+				holdDone()
 				if runCanceled(parent) {
 					return report, context.Canceled
 				}
@@ -602,6 +606,7 @@ loop:
 				break
 			}
 			if reservation.Insufficient {
+				holdDone()
 				report.Status = SubagentStatusFailed
 				report.Report = "余额不足，子Agent已停止：" + billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
 				finished = true
@@ -612,6 +617,7 @@ loop:
 			// pending; no model call (and no charge) happens after that.
 			if err := e.subagentAccess(ctx, runCtx); err != nil {
 				e.releaseReservationAsync(reservationID, runCtx.Billing, billing.ReasonRequestCancelled)
+				holdDone()
 				if runCanceled(parent) {
 					return report, context.Canceled
 				}
@@ -638,6 +644,7 @@ loop:
 			UsageModule: string(modelrouter.WorkloadSubagent),
 		}
 		resp, err, commitErr := e.chatAndSettle(ctx, e.SubagentProvider, chatReq, reservationID, callBilling)
+		holdDone()
 		report.Iterations = i + 1
 		if err != nil {
 			if runCanceled(parent) {
@@ -724,6 +731,7 @@ loop:
 			break
 		}
 		asstIdx := len(messages) - 1
+		started.reset()
 		for idx, tc := range assistant.ToolCalls {
 			if runCanceled(parent) || e.subagentEpochStale(runCtx) {
 				return report, context.Canceled
@@ -829,7 +837,7 @@ loop:
 // bounded by the billing timeout), so the billing service never creates a hold
 // whose ID the run did not see. The run stops waiting when ctx ends; a
 // reservation that arrives after that is released in the background.
-func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, model string, msgs []core.ChatMessage, tools []core.Tool, label string) (llmReservation, error) {
+func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, model string, msgs []core.ChatMessage, tools []core.Tool, label string) (llmReservation, func(), error) {
 	type reserved struct {
 		reservation llmReservation
 		err         error
@@ -844,6 +852,10 @@ func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, mod
 		defer state.endCall()
 		reservation, err := e.reserveLLMCall(context.WithoutCancel(ctx), runCtx, model, msgs, tools, label)
 		if claimed.CompareAndSwap(false, true) {
+			// The receiver owns a second count until it has registered the
+			// hold with a release or settlement worker, so the ledger is never
+			// idle while a known hold is outstanding.
+			state.beginCall()
 			done <- reserved{reservation, err}
 			return
 		}
@@ -852,17 +864,21 @@ func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, mod
 		}
 		e.releaseReservation(reservation.ID, state, billing.ReasonRequestCancelled)
 	}()
+	handoff := func() func() {
+		var once sync.Once
+		return func() { once.Do(state.endCall) }
+	}
 	select {
 	case value := <-done:
-		return value.reservation, value.err
+		return value.reservation, handoff(), value.err
 	case <-ctx.Done():
 		if claimed.CompareAndSwap(false, true) {
-			return llmReservation{}, ctx.Err()
+			return llmReservation{}, func() {}, ctx.Err()
 		}
 		// The result was already handed over; chatAndSettle releases it if
 		// the run is canceled.
 		value := <-done
-		return value.reservation, value.err
+		return value.reservation, handoff(), value.err
 	}
 }
 
@@ -1196,6 +1212,14 @@ func (s *subagentStarted) mark(id string) bool {
 	}
 	s.ids[id] = true
 	return true
+}
+
+// reset clears the starts of the previous batch: providers may reuse call IDs
+// across replies, so starts are tracked per batch.
+func (s *subagentStarted) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ids = nil
 }
 
 func (s *subagentStarted) has(id string) bool {
