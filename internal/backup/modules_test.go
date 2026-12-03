@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -179,26 +180,124 @@ func TestModulePayloadsCheckQuotasBeforeDecodingLaterRecords(t *testing.T) {
 	}
 }
 
-func TestModulePayloadsBoundMemberBeforeDecodingFields(t *testing.T) {
-	const records, dataBytes = 2, 128
+const moduleTestRecord = `{"module_id":"synthetic.module","record_id":"first","format_version":1,"data":"YQ==","sha256":"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb","requires_rebind":false}`
+
+func TestModulePayloadsStopReadingOversizedFields(t *testing.T) {
 	const envelope = `{"protocol_version":1,"records":[`
-	for _, tc := range []struct{ name, prefix, suffix string }{
-		{"payload data", envelope + `{"data":"`, `"}]}`},
-		{"record ID", envelope + `{"record_id":"`, `"}]}`},
-		{"envelope key", `{"`, `":0}`},
+	const sizeError = "exceeds size limit"
+	const recordWireLimit = 44_739_246
+	for _, tc := range []struct {
+		name, prefix, suffix string
+		fill                 moduleRepeatByte
+		maxBytes             int
+		fieldLimit           int64
+		wantError            string
+	}{
+		{"record quota", envelope + `{"data":"`, `"}]}`, 'A', storage.MaxModulePayloadTotalBytes, recordWireLimit, sizeError},
+		{"remaining quota", envelope + moduleTestRecord + `,{"data":"`, `"}]}`, 'A', 2, 6, sizeError},
+		{"envelope key", `{"`, `":0}`, 'A', 2, 98, sizeError},
+		{"record key", envelope + `{"`, `":0}]}`, 'A', 2, 98, sizeError},
+		{"module ID", envelope + `{"module_id":"`, `"}]}`, 'A', 2, 770, sizeError},
+		{"record ID", envelope + `{"record_id":"`, `"}]}`, 'A', 2, 1538, sizeError},
+		{"digest", envelope + `{"sha256":"`, `"}]}`, 'A', 2, 386, sizeError},
+		{"protocol", `{"protocol_version":`, `,"records":[]}`, '1', 2, 11, sizeError},
+		{"format", envelope + `{"format_version":`, `}]}`, '1', 2, 11, sizeError},
+		{"rebind", envelope + `{"requires_rebind":"`, `"}]}`, 'A', 2, 5, sizeError},
+		{"compound data", envelope + `{"data":[`, `1]}]}`, ' ', 2, 0, "expected JSON scalar"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const oversized = 1 << 20
-			field := strings.NewReader(strings.Repeat("A", oversized))
+			length := tc.fieldLimit + 1<<20
+			field := &io.LimitedReader{R: tc.fill, N: length}
 			reader := io.MultiReader(strings.NewReader(tc.prefix), field, strings.NewReader(tc.suffix))
-			decoded, err := decodeModulePayloads(reader, records, dataBytes)
-			if consumed := oversized - field.Len(); consumed > 16<<10 {
-				t.Errorf("decoder consumed %d bytes of an oversized field", consumed)
+			decoded, err := decodeModulePayloads(reader, 2, tc.maxBytes)
+			if consumed := length - field.N; consumed > tc.fieldLimit+4096 {
+				t.Errorf("consumed %d filler bytes for a field limited to %d bytes plus buffer", consumed, tc.fieldLimit)
 			}
-			if decoded != nil || err == nil || !strings.Contains(err.Error(), "module ZIP member exceeds size limit") {
-				t.Fatalf("got %d records and error %v, want member size error", len(decoded), err)
+			if decoded != nil || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("got %d records and error %.150v, want %q", len(decoded), err, tc.wantError)
 			}
 		})
+	}
+}
+
+type moduleRepeatByte byte
+
+func (b moduleRepeatByte) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(b)
+	}
+	return len(p), nil
+}
+
+func TestModulePayloadsMatchJSONForValidEnvelopes(t *testing.T) {
+	recordJSON := func(data []byte) []byte {
+		t.Helper()
+		member, err := json.Marshal(ModulePayloads{ProtocolVersion: 1, Records: []storage.ModulePayload{{
+			ModuleID: "synthetic.module", RecordID: "synthetic-record", FormatVersion: 2147483647,
+			Data: data, SHA256: storage.ModulePayloadDigest(data), RequiresRebind: true,
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return member
+	}
+	for _, tc := range []struct {
+		name   string
+		member func() []byte
+	}{
+		{"reordered empty envelope", func() []byte { return []byte(" { \t\"records\" : [ \r\n ] , \"protocol_version\" : 1 } \n") }},
+		{"nil bytes", func() []byte { return recordJSON(nil) }},
+		{"empty bytes", func() []byte { return recordJSON([]byte{}) }},
+		{"binary bytes", func() []byte { return recordJSON([]byte{0xff, 0x00, 0x41}) }},
+		{"escaped keys and string values", func() []byte {
+			return []byte(strings.NewReplacer(
+				`"protocol_version"`, `"protocol_version"`,
+				`"records"`, `"records"`,
+				`"module_id":"synthetic.module"`, `"module_id":"synthetic.module"`,
+				`"data":"/wBB"`, `"data":"\/wBB\r\n"`,
+			).Replace(string(recordJSON([]byte{0xff, 0x00, 0x41}))))
+		}},
+		{"maximum record", func() []byte {
+			return recordJSON(bytes.Repeat([]byte{0xff, 0x00}, storage.MaxModulePayloadBytes/2))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member := tc.member()
+			var want ModulePayloads
+			if err := json.Unmarshal(member, &want); err != nil {
+				t.Fatal(err)
+			}
+			got, err := decodeModulePayloads(bytes.NewReader(member), 1, storage.MaxModulePayloadBytes)
+			if err != nil || !reflect.DeepEqual(got, want.Records) {
+				t.Fatalf("got %d records and error %v, want %d records matching encoding/json", len(got), err, len(want.Records))
+			}
+		})
+	}
+}
+
+func TestModulePayloadsRejectMalformedFields(t *testing.T) {
+	withRecord := func(record string) string { return `{"protocol_version":1,"records":[` + record + `]}` }
+	for _, member := range []string{
+		``, `[]`,
+		`{"protocol_version":01,"records":[]}`,
+		`{"protocol_version":"1","records":[]}`,
+		`{"protocol_version":1 "records":[]}`,
+		`{"protocol_version"=1,"records":[]}`,
+		`{"protocol_version":1,"records":[],}`,
+		`{"protocol_version":1,"records":{}}`,
+		withRecord(moduleTestRecord + `,`),
+		withRecord(moduleTestRecord[:len(moduleTestRecord)-1] + `,}`),
+		withRecord(strings.Replace(moduleTestRecord, `synthetic.module`, `synthetic\qmodule`, 1)),
+		withRecord(strings.Replace(moduleTestRecord, `false`, `null`, 1)),
+		withRecord(strings.Replace(moduleTestRecord, `"YQ=="`, `[97]`, 1)),
+		withRecord(strings.Replace(moduleTestRecord, `YQ==`, `A===`, 1)),
+		withRecord(strings.Replace(moduleTestRecord, `YQ==`, `ÿ`, 1)),
+		withRecord(strings.Replace(moduleTestRecord, `YQ==`, "YQ\n==", 1)),
+		`{"protocol_version":1,"records":[]} !`,
+	} {
+		if records, err := decodeModulePayloads(strings.NewReader(member), 2, 128); records != nil || err == nil {
+			t.Errorf("unexpectedly decoded %q: %v, %v", member, records, err)
+		}
 	}
 }
 
