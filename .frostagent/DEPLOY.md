@@ -47,7 +47,7 @@ FrostAgent 是一个基于 Golang 编写的 AI 角色扮演、智能体调度框
 
 **如果前者，明确指导用户：**
 
-1. 生成一个 32–64 个不含空格的可打印 ASCII 字符的随机令牌，例如：
+1. 生成一个 32–4096 个不含空格的可打印 ASCII 字符的随机令牌，例如：
 `openssl rand -hex 32`，然后将其存储在安全的位置；
 
 2. 通过环境变量 FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN 传入后启动 FrostAgent（Docker 部署可写在 .env 中，见 docker.env.example）：
@@ -80,7 +80,7 @@ frostctl bootstrap init
 
 注意此命令**必须**由用户手动执行，你可以提供一切可行的指导，但禁止代为用户执行再转发 Token，也不要让用户直接在诸如 Claude Code 终端会话内输入 `!frostctl ... `，杜绝 Token 传入 LLM 上下文。
 
-之后将拿到的随机密钥填入前端，即可完成令牌鉴权配置。
+之后将拿到的随机密钥填入前端`/#/settings?tab=credentials`，即可完成令牌鉴权配置。
 
 - 请询问用户是否要将管理面板暴露至公网，如是，请指导用户前置 Cloudflare Access 等控件鉴权。
 - 不得未经明确授权修改防火墙、安全组、端口映射，或将管理接口直接暴露到公网。
