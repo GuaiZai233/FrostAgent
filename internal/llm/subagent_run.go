@@ -363,7 +363,7 @@ func subagentTaskMessage(task SubagentTask, resumed bool) string {
 	if len(task.Files) > 0 {
 		b.WriteString("\n\n相关文件：")
 		for _, f := range task.Files {
-			if f = strings.TrimSpace(f); f != "" {
+			if strings.TrimSpace(f) != "" {
 				b.WriteString("\n- ")
 				b.WriteString(f)
 			}
@@ -380,6 +380,7 @@ const (
 	// subagentTruncatedCallsSkipped answers every call of a reply that hit
 	// the output token limit.
 	subagentTruncatedCallsSkipped = "未执行：上一条回复达到了模型输出长度上限，工具调用可能不完整，本批调用均未执行。请缩小单次输出（例如分多次写入文件）后重新调用。"
+	subagentMalformedCallsSkipped = "未执行：上一批工具调用包含缺失或重复的调用 ID，本批调用均未执行。请重新发起工具调用。"
 )
 
 // errSubagentToolUnavailable reports that a tool was disabled after its
@@ -732,38 +733,35 @@ loop:
 		}
 		assistant := resp.Message
 		assistant.Role = core.RoleAssistant
-		if unique := uniqueSubagentCallIDs(assistant.ToolCalls); !sameSubagentCallIDs(unique, assistant.ToolCalls) {
-			// The IDs were rewritten: opaque provider state would replay the
-			// original ones and no longer pair with the results.
-			assistant.ToolCalls, assistant.ProviderState = unique, nil
+		// The answer is final when the request forced it or declared no tools:
+		// either way its calls are never dispatched.
+		forcedFinal := finalTurn || len(reqTools) == 0
+		if commitErr != nil && len(assistant.ToolCalls) > 0 && !forcedFinal {
+			// The run stops here without keeping an unreviewed reply.
+			report.Status, report.Report = SubagentStatusFailed, "计费结算失败，子Agent已停止。"
+			finished = true
+			break
 		}
-		messages = append(messages, assistant)
+		if hasMalformedSubagentCallIDs(assistant.ToolCalls) {
+			// Rewriting IDs would either disagree with the provider's original
+			// blocks or strip signatures needed to replay them. Reject the whole
+			// batch before dispatch; neither the calls nor their state is saved.
+			messages = append(messages, core.ChatMessage{Role: core.RoleUser, Content: subagentMalformedCallsSkipped})
+			for _, tc := range assistant.ToolCalls {
+				report.Steps = append(report.Steps, SubagentStep{Tool: tc.Function.Name, Error: "skipped: missing or duplicate tool call ID"})
+			}
+			continue
+		}
 		progress := lastText
 		currentText := strings.TrimSpace(messageText(assistant.Content))
 		if currentText != "" {
 			lastText = currentText
 		}
-		// The answer is final when the request forced it or declared no tools:
-		// either way its calls are never dispatched, so they are handled as a
-		// final answer even when settlement failed.
-		forcedFinal := finalTurn || len(reqTools) == 0
-		if commitErr != nil && len(assistant.ToolCalls) > 0 && !forcedFinal {
-			// The run stops here, so the calls are stored as text: they may be
-			// incomplete (a truncated reply) and were never reviewed.
-			// Its text was not reviewed either, so nothing of it is kept.
-			messages = messages[:len(messages)-1]
-			report.Status, report.Report = SubagentStatusFailed, "计费结算失败，子Agent已停止。"
-			finished = true
-			break
-		}
 		if resp.OutputTruncated && len(assistant.ToolCalls) > 0 && !forcedFinal {
 			// The output limit may have cut the batch short, so none of it runs.
-			// The calls may be incomplete (no ID, broken arguments), so they are
-			// not kept as native tool blocks: the reply is stored as text and the
-			// skip is explained in a user message.
-			messages[len(messages)-1] = core.ChatMessage{Role: core.RoleAssistant, Content: currentText}
-			if currentText == "" {
-				messages = messages[:len(messages)-1]
+			// Keep only the text and explain the skip in a user message.
+			if currentText != "" {
+				messages = append(messages, core.ChatMessage{Role: core.RoleAssistant, Content: currentText})
 			}
 			messages = append(messages, core.ChatMessage{Role: core.RoleUser, Content: subagentTruncatedCallsSkipped})
 			for _, tc := range assistant.ToolCalls {
@@ -771,6 +769,7 @@ loop:
 			}
 			continue
 		}
+		messages = append(messages, assistant)
 		if len(assistant.ToolCalls) == 0 || forcedFinal {
 			pendingFinal = len(messages) - 1
 			if len(assistant.ToolCalls) > 0 {
@@ -1015,43 +1014,18 @@ func appendSkippedToolResults(messages []core.ChatMessage, calls []core.ToolCall
 	return messages
 }
 
-// uniqueSubagentCallIDs gives every call of a reply a distinct, non-empty ID.
-// Result pairing, start tracking and redaction are all keyed by the ID, so a
-// provider that repeats or omits IDs must not be able to alias two calls.
-func uniqueSubagentCallIDs(calls []core.ToolCall) []core.ToolCall {
-	if len(calls) == 0 {
-		return calls
-	}
+// hasMalformedSubagentCallIDs checks the normalized IDs used for result
+// pairing, start tracking and redaction. Gemini's optional wire IDs are
+// already assigned distinct internal IDs by the provider adapter.
+func hasMalformedSubagentCallIDs(calls []core.ToolCall) bool {
 	seen := make(map[string]bool, len(calls))
-	out := append([]core.ToolCall(nil), calls...)
-	for i := range out {
-		id := out[i].ID
-		if id == "" || seen[id] {
-			base := id
-			if base == "" {
-				base = "call"
-			}
-			for n := i + 1; ; n++ {
-				candidate := fmt.Sprintf("%s_%d", base, n)
-				if !seen[candidate] {
-					id = candidate
-					break
-				}
-			}
-			out[i].ID = id
+	for _, call := range calls {
+		if strings.TrimSpace(call.ID) == "" || seen[call.ID] {
+			return true
 		}
-		seen[id] = true
+		seen[call.ID] = true
 	}
-	return out
-}
-
-func sameSubagentCallIDs(a, b []core.ToolCall) bool {
-	for i := range a {
-		if a[i].ID != b[i].ID {
-			return false
-		}
-	}
-	return true
+	return false
 }
 
 // closeSubagentToolCalls answers the unanswered calls of the last tool batch.

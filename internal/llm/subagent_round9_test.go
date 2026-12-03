@@ -359,28 +359,22 @@ func TestSubagentRunStoreLatestSkipsAfterUnsavedRun(t *testing.T) {
 	}
 }
 
-func TestUniqueSubagentCallIDs(t *testing.T) {
-	calls := []core.ToolCall{{ID: "a"}, {ID: "a"}, {ID: ""}, {ID: "a_2"}}
-	out := uniqueSubagentCallIDs(calls)
-	seen := map[string]bool{}
-	for _, call := range out {
-		if call.ID == "" || seen[call.ID] {
-			t.Fatalf("ids = %+v", out)
-		}
-		seen[call.ID] = true
-	}
-	if calls[1].ID != "a" {
-		t.Fatal("the input slice was modified")
-	}
-}
-
-func TestSameSubagentCallIDs(t *testing.T) {
-	calls := []core.ToolCall{{ID: "a"}, {ID: "a"}}
-	if sameSubagentCallIDs(uniqueSubagentCallIDs(calls), calls) {
-		t.Fatal("rewritten IDs must be detected so provider state is dropped")
-	}
-	ok := []core.ToolCall{{ID: "a"}, {ID: "b"}}
-	if !sameSubagentCallIDs(uniqueSubagentCallIDs(ok), ok) {
-		t.Fatal("unique IDs must keep provider state")
+func TestSubagentCallIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		calls     []core.ToolCall
+		malformed bool
+	}{
+		{name: "duplicate", calls: []core.ToolCall{{ID: "a"}, {ID: "b"}, {ID: "a"}}, malformed: true},
+		{name: "missing", calls: []core.ToolCall{{ID: "a"}, {}}, malformed: true},
+		{name: "blank", calls: []core.ToolCall{{ID: " "}}, malformed: true},
+		{name: "valid", calls: []core.ToolCall{{ID: "a"}, {ID: "b"}}},
+		{name: "no calls"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasMalformedSubagentCallIDs(tc.calls); got != tc.malformed {
+				t.Errorf("hasMalformedSubagentCallIDs(%+v) = %t, want %t", tc.calls, got, tc.malformed)
+			}
+		})
 	}
 }

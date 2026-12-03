@@ -89,7 +89,7 @@ type AgentRunResult struct {
 	OutputBlocked    bool
 	Usage            core.Usage
 	Error            error
-	LLMFailed        bool          // Dialogue route resolution or provider call failed; excludes security, billing, and tool errors.
+	LLMFailed        bool          // Dialogue route or model response failed; excludes security, billing, and tool errors.
 	Transcript       []ChatMessage // Request-private checkpoint; never committed as public history.
 }
 
@@ -1255,14 +1255,29 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "计费结算失败：已终止后续工具执行", commitErr, runCtx.SessionID), MemoryWritten: memoryWritten, Usage: totalUsage, Error: commitErr}
 		}
 
-		if resp.OutputTruncated && len(responseMsg.ToolCalls) > 0 {
-			// The output limit may have cut the batch short: none of it runs.
-			// Only the text is kept, and the model is asked to try again.
-			if text, _ := responseMsg.Content.(string); strings.TrimSpace(text) != "" {
-				messages = append(messages, ChatMessage{Role: string(core.RoleAssistant), Content: text})
+		if resp.OutputTruncated {
+			text, _ := responseMsg.Content.(string)
+			if len(responseMsg.ToolCalls) > 0 {
+				// The output limit may have cut the batch short: none of it runs.
+				// Only the text is kept, and the model is asked to try again.
+				if strings.TrimSpace(text) != "" {
+					messages = append(messages, ChatMessage{Role: string(core.RoleAssistant), Content: text})
+				}
+				messages = append(messages, ChatMessage{Role: string(core.RoleUser), Content: "系统提示：上一条回复达到了模型输出长度上限，其中的工具调用可能不完整，本批调用均未执行。请缩小单次输出后重新调用。"})
+				continue
 			}
-			messages = append(messages, ChatMessage{Role: string(core.RoleUser), Content: "系统提示：上一条回复达到了模型输出长度上限，其中的工具调用可能不完整，本批调用均未执行。请缩小单次输出后重新调用。"})
-			continue
+			if strings.TrimSpace(text) == "" {
+				// Thinking can exhaust the output budget before any visible answer.
+				// Usage is already settled; do not retry an otherwise identical call.
+				err := errors.New("model output reached the token limit before producing visible text")
+				return AgentRunResult{
+					Content:       e.Log().ReportError(logs.LLM_RESPONSE, "LLM 响应失败：模型达到输出长度上限，未能生成可见回复", err, runCtx.SessionID),
+					LLMFailed:     true,
+					MemoryWritten: memoryWritten,
+					Usage:         totalUsage,
+					Error:         err,
+				}
+			}
 		}
 
 		messages = append(messages, *responseMsg)
