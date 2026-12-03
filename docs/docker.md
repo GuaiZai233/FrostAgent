@@ -2,8 +2,8 @@
 
 ## 默认入口与首次初始化
 
-标准镜像默认监听容器内 `0.0.0.0:8080`，`compose.yaml` 直接发布
-`127.0.0.1:8080:8080`。宿主机使用 http://127.0.0.1:8080；Windows Docker Desktop
+标准镜像默认监听容器内 `0.0.0.0:11024`，`compose.yaml` 直接发布
+`127.0.0.1:11024:11024`。宿主机使用 http://127.0.0.1:11024；Windows Docker Desktop
 使用 Linux 容器。此默认路径不需要 `compose.local.yaml` 或 socat。
 
 所有 HTTP 管理 API 均须携带控制令牌，包括端口映射和 IPv4/IPv6 回环访问。
@@ -19,7 +19,7 @@ Host/Origin 检查仍然生效，适配器端口 `11023` 仍不提供管理路�
    docker compose up -d --build
    ```
 
-4. 打开 http://127.0.0.1:8080/#/settings?tab=credentials（设置 → 访问凭据），在「API / 控制平面访问凭据」
+4. 打开 http://127.0.0.1:11024/#/settings?tab=credentials（设置 → 访问凭据），在「API / 控制平面访问凭据」
    中填写同一令牌并保存，刷新页面。此页面无需先创建或选择实例。
 
 如果 SQL 中已有非空 `MCP_CONTROL_TOKEN`，或作为回退的 `ADMIN_TOKEN`，初始化输入
@@ -43,7 +43,7 @@ Host/Origin 检查仍然生效，适配器端口 `11023` 仍不提供管理路�
 
 ```bash
 docker run -d --name frostagent --restart unless-stopped \
-  -p 127.0.0.1:8080:8080 -p 127.0.0.1:11023:11023 \
+  -p 127.0.0.1:11024:11024 -p 127.0.0.1:11023:11023 \
   -e FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN \
   -v frostagent-data:/app/data ghcr.io/guaizai233/frostagent:latest
 ```
@@ -91,9 +91,9 @@ docker compose logs --tail 100 frostagent
 
 ## 旧部署迁移到直接映射
 
-已有 SQL `LISTEN_ADDR` 始终优先，不会自动改成 `0.0.0.0:8080`。
+已有 SQL `LISTEN_ADDR` 始终优先，不会自动改成 `0.0.0.0:11024`。
 如果保存的是 `127.0.0.1:8080` / 其他回环端口，先通过原入口登录，在全局设置
-中将管理监听改为 `0.0.0.0:8080`，再使用默认直连入口。SQL 中未保存该键时直接使用新默认值。
+中将管理监听改为 `0.0.0.0:11024`，再使用默认直连入口。SQL 中未保存该键时直接使用新默认值。
 旧镜像若拒绝通配地址，先升级镜像，借助原 socat 或共享命名空间的回环入口完成修改。
 在原入口访问旧库时先设置管理令牌；无 SQL 令牌的旧 Cloudflare/回环部署升级时也需
 提供一次初始化变量。新镜像仍支持保存回环地址，但普通 bridge 端口映射无法访问它。
@@ -113,7 +113,7 @@ docker compose -f compose.yaml -f compose.local.yaml rm -f local-panel local-pan
 ## Cloudflare 与 host 网络
 
 容器 `cloudflared` 可继续通过 `compose.cloudflare.yaml` 共享 FrostAgent 网络命名空间，
-回源至 `http://127.0.0.1:8080`。Cloudflare Access 与应用管理 Token 均须通过；
+回源至 `http://127.0.0.1:11024`。Cloudflare Access 与应用管理 Token 均须通过；
 整个公网主机名仍须由 Access 保护，并在 SQL `HTTP_ALLOWED_ORIGINS` 中允许对应来源。
 浏览器填写管理 Token 后随请求发送，connector 不替用户注入该凭据。
 本机地址、Cloudflare 头和两个旧兼容开关都不能绕过 Token 验证。

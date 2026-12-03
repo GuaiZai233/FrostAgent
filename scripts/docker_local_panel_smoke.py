@@ -31,7 +31,7 @@ def command(*args, env=None):
     return subprocess.check_output(args, text=True, encoding='utf-8', env=env).strip()
 
 
-def render(root, project, local=True, panel_port=8088, target_port=8080):
+def render(root, project, local=True, panel_port=8088, target_port=11024):
     env = {**os.environ, 'FROSTAGENT_PANEL_PORT': str(panel_port),
            'FROSTAGENT_PANEL_TARGET_PORT': str(target_port)}
     args = ('docker', 'compose', '-p', project, '--env-file', os.devnull,
@@ -60,7 +60,7 @@ def validate_test_data_mount(config):
         raise ValueError('smoke data volume must use the local driver without options or external storage')
 
 
-def validate_config(base, local, panel_port=8088, target_port=8080):
+def validate_config(base, local, panel_port=8088, target_port=11024):
     """Reject topology changes that would silently widen the trust boundary."""
     validate_test_data_mount(base)
     validate_test_data_mount(local)
@@ -89,10 +89,10 @@ def validate_config(base, local, panel_port=8088, target_port=8080):
     ports = ingress['ports']
     assert len(ports) == 1
     assert ports[0]['host_ip'] == '127.0.0.1'
-    assert int(ports[0]['published']) == panel_port and int(ports[0]['target']) == 8080
+    assert int(ports[0]['published']) == panel_port and int(ports[0]['target']) == 11024
     assert ports[0]['protocol'] == 'tcp'
     assert ingress['command'][1] == 'UNIX-CONNECT:' + SOCKET_PATH
-    assert 'TCP4-LISTEN:8080' in ingress['command'][0]
+    assert 'TCP4-LISTEN:11024' in ingress['command'][0]
     for service in (origin, ingress):
         assert re.fullmatch(r'alpine/socat:[^@]+@sha256:[0-9a-f]{64}', service['image'])
         assert service['user'] == '10001:10001'
@@ -146,7 +146,7 @@ import http.client, json, socket, sys
 request = json.load(sys.stdin)
 try:
     connection = socket.create_connection((request['host'], request['port']), timeout=2)
-    headers = {'Host': '127.0.0.1:8080', 'Connection': 'close'}
+    headers = {'Host': '127.0.0.1:11024', 'Connection': 'close'}
     headers.update(request.get('headers', {}))
     data = 'GET ' + request['path'] + ' HTTP/1.1\r\n'
     data += ''.join(key + ': ' + value + '\r\n' for key, value in headers.items()) + '\r\n'
@@ -221,7 +221,7 @@ def wait_websocket(read):
 
 def adapter_target_port(config):
     ports = [port for port in config['services']['frostagent'].get('ports', [])
-             if int(port['target']) != 8080]
+             if int(port['target']) != 11024]
     if len(ports) != 1 or ports[0].get('protocol', 'tcp') != 'tcp':
         raise ValueError('smoke requires exactly one published TCP adapter port')
     target = int(ports[0]['target'])
@@ -233,7 +233,7 @@ def adapter_target_port(config):
 def published_ports(compose, adapter_port):
     # Docker may allocate a different ephemeral host port when a container restarts.
     ports = []
-    for service, target in (('local-panel', 8080), ('frostagent', adapter_port)):
+    for service, target in (('local-panel', 11024), ('frostagent', adapter_port)):
         address = command(*compose, 'port', service, str(target))
         assert address.startswith('127.0.0.1:'), address
         ports.append(int(address.rsplit(':', 1)[1]))
@@ -256,7 +256,7 @@ def prepare_test_config(config, project, ports=None):
         for port in service.get('ports', []):
             # Keep the independent direct-management mapping ephemeral when
             # restoring the adapter's previous host port after a restart.
-            port['published'] = '0' if name == 'frostagent' and int(port['target']) == 8080 \
+            port['published'] = '0' if name == 'frostagent' and int(port['target']) == 11024 \
                 else str((ports or {}).get(name, 0))
     return config
 
@@ -324,7 +324,7 @@ def exercise(root):
             # Exercise the legacy saved-loopback layout. The default wildcard
             # listener and direct published-token path have their own smoke.
             saved = api('/api/instances/global/backup/settings')
-            saved['settings']['LISTEN_ADDR'] = '127.0.0.1:8080'
+            saved['settings']['LISTEN_ADDR'] = '127.0.0.1:11024'
             result = read('/api/instances/global/import/settings', saved, {'Authorization': 'Bearer ' + management_token})
             assert result['status'] in (0, 200), result
             wait_ready(read)
@@ -341,10 +341,10 @@ def exercise(root):
             desktop_gateway = command('docker', 'exec', peer, 'python', '-c',
                                       "import socket; print(socket.gethostbyname('host.docker.internal'))")
 
-            def check_topology_and_peer_access(target_port=8080, *, token_required=True):
+            def check_topology_and_peer_access(target_port=11024, *, token_required=True):
                 app = container('frostagent')
                 actual = inspect(app)
-                assert actual['HostConfig']['PortBindings']['8080/tcp'][0]['HostIp'] == '127.0.0.1'
+                assert actual['HostConfig']['PortBindings']['11024/tcp'][0]['HostIp'] == '127.0.0.1'
                 assert not actual['HostConfig']['PortBindings'].get('18080/tcp')
                 origin = inspect(container('local-panel-origin'))
                 assert origin['HostConfig']['NetworkMode'] == 'container:' + app
@@ -363,9 +363,9 @@ def exercise(root):
                 for host, port in (('frostagent', target_port), ('frostagent', 18080)):
                     assert peer_request(peer, host, port) == 0, \
                         f'FA management listener is not loopback-only at {host}:{port}'
-                for helper_id, host, port in ((peer, ingress_ip, 8080), (peer, gateway, panel_port),
+                for helper_id, host, port in ((peer, ingress_ip, 11024), (peer, gateway, panel_port),
                                               (peer, desktop_gateway, panel_port),
-                                              (panel_peer, ingress_ip, 8080)):
+                                              (panel_peer, ingress_ip, 11024)):
                     probe_peer_management(helper_id, host, port, token_required=token_required, token=management_token)
 
             check_topology_and_peer_access()
@@ -410,7 +410,7 @@ def exercise(root):
             old_app = container('frostagent')
             # Preserve actual allocated host ports across full recreation.
             for service, port in (('local-panel', panel_port), ('frostagent', ws_port)):
-                target = 8080 if service == 'local-panel' else adapter_port
+                target = 11024 if service == 'local-panel' else adapter_port
                 mapping = next(p for p in config['services'][service]['ports'] if int(p['target']) == target)
                 mapping['published'] = str(port)
             path.write_text(json.dumps(config), encoding='utf-8')

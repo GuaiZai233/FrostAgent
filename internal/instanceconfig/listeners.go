@@ -10,7 +10,7 @@ import (
 // Default listener addresses can be overridden at link time for container builds.
 // SQL settings take precedence, subject to container listener isolation.
 var (
-	DefaultListenAddr   = "127.0.0.1:8080"
+	DefaultListenAddr   = "127.0.0.1:11024"
 	DefaultWSListenAddr = "127.0.0.1:11023"
 	// ContainerManagement enables the Docker host publication auth policy.
 	ContainerManagement = "false"
