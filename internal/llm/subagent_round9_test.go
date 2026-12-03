@@ -340,3 +340,36 @@ func TestSubagentRunStoreRestoreReportsEviction(t *testing.T) {
 		t.Fatal("restore must report a surviving checkpoint")
 	}
 }
+
+func TestSubagentRunStoreLatestSkipsAfterUnsavedRun(t *testing.T) {
+	var store subagentRunStore
+	now := time.Now()
+	msgs := []core.ChatMessage{{Role: core.RoleUser, Content: "x"}}
+	store.put("s1", subagentSavedRun{runID: "old", agent: "Coder", owner: "u1", messages: msgs}, now)
+	store.markUnsaved("s1", "u1", "Coder")
+	if _, ok := store.take("s1", "u1", SubagentResumeLatest, "Coder", 0, now.Add(time.Second)); ok {
+		t.Fatal("latest fell back to an older run after a newer one could not be saved")
+	}
+	if _, ok := store.take("s1", "u1", "old", "Coder", 0, now.Add(time.Second)); !ok {
+		t.Fatal("an explicit run ID must keep working")
+	}
+	store.put("s1", subagentSavedRun{runID: "new", agent: "Coder", owner: "u1", messages: msgs}, now.Add(2*time.Second))
+	if got, ok := store.take("s1", "u1", SubagentResumeLatest, "Coder", 0, now.Add(3*time.Second)); !ok || got.runID != "new" {
+		t.Fatalf("a run saved after the marker must be selectable: %+v ok=%t", got, ok)
+	}
+}
+
+func TestUniqueSubagentCallIDs(t *testing.T) {
+	calls := []core.ToolCall{{ID: "a"}, {ID: "a"}, {ID: ""}, {ID: "a_2"}}
+	out := uniqueSubagentCallIDs(calls)
+	seen := map[string]bool{}
+	for _, call := range out {
+		if call.ID == "" || seen[call.ID] {
+			t.Fatalf("ids = %+v", out)
+		}
+		seen[call.ID] = true
+	}
+	if calls[1].ID != "a" {
+		t.Fatal("the input slice was modified")
+	}
+}

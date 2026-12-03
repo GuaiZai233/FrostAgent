@@ -49,6 +49,10 @@ type subagentRunStore struct {
 	// checkpoint yet.
 	active  map[subagentRunKey]int
 	nextSeq uint64
+	// unsaved holds, per session/owner/agent, the sequence from which runs
+	// could not be checkpointed: "latest" must not fall back to a run saved
+	// before a newer one that is gone.
+	unsaved map[subagentRunKey]uint64
 }
 
 type subagentRunKey struct{ session, owner, agent string }
@@ -85,6 +89,19 @@ func (s *subagentRunStore) resume(session, owner, runID, agent string, epoch uin
 		return subagentSavedRun{}, nil, subagentResumeMissing
 	}
 	return run, s.beginLocked(key), subagentResumed
+}
+
+// markUnsaved records that a newer run of the agent ended without a
+// resumable checkpoint, so "latest" no longer selects older saved runs
+// (explicit run IDs keep working).
+func (s *subagentRunStore) markUnsaved(session, owner, agent string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unsaved == nil {
+		s.unsaved = make(map[subagentRunKey]uint64)
+	}
+	s.nextSeq++
+	s.unsaved[subagentRunKey{session, owner, agent}] = s.nextSeq
 }
 
 func (s *subagentRunStore) beginLocked(key subagentRunKey) (release func()) {
@@ -231,6 +248,10 @@ func (s *subagentRunStore) takeLocked(session, owner, runID, agent string, epoch
 	for i := len(s.runs) - 1; i >= 0; i-- {
 		run := s.runs[i]
 		if run.session == session && (run.runID == runID || runID == SubagentResumeLatest) && run.owner == owner && run.agent == agent && run.epoch == epoch {
+			if runID == SubagentResumeLatest && run.seq < s.unsaved[subagentRunKey{session, owner, agent}] {
+				// A newer run of this agent could not be checkpointed.
+				return subagentSavedRun{}, false
+			}
 			s.runs = append(s.runs[:i], s.runs[i+1:]...)
 			return run, true
 		}

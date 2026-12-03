@@ -571,6 +571,9 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 			return
 		}
 		if !keep {
+			if storable {
+				e.subagentRuns.markUnsaved(runCtx.SessionID, runCtx.ActorUserID, def.Name)
+			}
 			return
 		}
 		if pendingFinal >= 0 && !reportReviewed {
@@ -585,6 +588,9 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 			messages: messages,
 			notice:   notices.SecurityNotice,
 		}, time.Now())
+		if !report.Resumable {
+			e.subagentRuns.markUnsaved(runCtx.SessionID, runCtx.ActorUserID, def.Name)
+		}
 	}()
 
 	tools, _ := resolveTools()
@@ -726,6 +732,7 @@ loop:
 		}
 		assistant := resp.Message
 		assistant.Role = core.RoleAssistant
+		assistant.ToolCalls = uniqueSubagentCallIDs(assistant.ToolCalls)
 		messages = append(messages, assistant)
 		progress := lastText
 		currentText := strings.TrimSpace(messageText(assistant.Content))
@@ -1002,6 +1009,36 @@ func appendSkippedToolResults(messages []core.ChatMessage, calls []core.ToolCall
 		messages = append(messages, core.ChatMessage{Role: core.RoleTool, Content: content, ToolCallID: call.ID})
 	}
 	return messages
+}
+
+// uniqueSubagentCallIDs gives every call of a reply a distinct, non-empty ID.
+// Result pairing, start tracking and redaction are all keyed by the ID, so a
+// provider that repeats or omits IDs must not be able to alias two calls.
+func uniqueSubagentCallIDs(calls []core.ToolCall) []core.ToolCall {
+	if len(calls) == 0 {
+		return calls
+	}
+	seen := make(map[string]bool, len(calls))
+	out := append([]core.ToolCall(nil), calls...)
+	for i := range out {
+		id := out[i].ID
+		if id == "" || seen[id] {
+			base := id
+			if base == "" {
+				base = "call"
+			}
+			for n := i + 1; ; n++ {
+				candidate := fmt.Sprintf("%s_%d", base, n)
+				if !seen[candidate] {
+					id = candidate
+					break
+				}
+			}
+			out[i].ID = id
+		}
+		seen[id] = true
+	}
+	return out
 }
 
 // closeSubagentToolCalls answers the unanswered calls of the last tool batch.
