@@ -38,6 +38,9 @@ type subagentSavedRun struct {
 	// seq is the save order, assigned under the store lock; "latest" and
 	// restore order by it, not by the caller-sampled savedAt.
 	seq uint64
+	// explicitOnly survives a claim/restore. A newer unsaved run superseded
+	// this checkpoint for latest, but its explicit run ID is still valid.
+	explicitOnly bool
 }
 
 // subagentRunStore keeps recent subagent transcripts per session. The zero
@@ -49,10 +52,9 @@ type subagentRunStore struct {
 	// checkpoint yet.
 	active  map[subagentRunKey]int
 	nextSeq uint64
-	// unsaved holds, per session/owner/agent, the sequence from which runs
-	// could not be checkpointed: "latest" must not fall back to a run saved
-	// before a newer one that is gone.
-	unsaved map[subagentRunKey]uint64
+	// A checkpoint temporarily absent during resume cannot be marked in runs.
+	// Keep the cutoff only until all active runs for that key finish.
+	activeCutoff map[subagentRunKey]uint64
 }
 
 type subagentRunKey struct{ session, owner, agent string }
@@ -97,11 +99,19 @@ func (s *subagentRunStore) resume(session, owner, runID, agent string, epoch uin
 func (s *subagentRunStore) markUnsaved(session, owner, agent string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.unsaved == nil {
-		s.unsaved = make(map[subagentRunKey]uint64)
+	key := subagentRunKey{session, owner, agent}
+	for i := range s.runs {
+		run := &s.runs[i]
+		if run.session == session && run.owner == owner && run.agent == agent {
+			run.explicitOnly = true
+		}
 	}
-	s.nextSeq++
-	s.unsaved[subagentRunKey{session, owner, agent}] = s.nextSeq
+	if s.active[key] > 0 {
+		if s.activeCutoff == nil {
+			s.activeCutoff = make(map[subagentRunKey]uint64)
+		}
+		s.activeCutoff[key] = s.nextSeq
+	}
 }
 
 func (s *subagentRunStore) beginLocked(key subagentRunKey) (release func()) {
@@ -116,6 +126,7 @@ func (s *subagentRunStore) beginLocked(key subagentRunKey) (release func()) {
 			defer s.mu.Unlock()
 			if s.active[key]--; s.active[key] <= 0 {
 				delete(s.active, key)
+				delete(s.activeCutoff, key)
 			}
 		})
 	}
@@ -189,6 +200,9 @@ func (s *subagentRunStore) restore(run subagentSavedRun, now time.Time) bool {
 	if now.Sub(run.savedAt) >= subagentResumeTTL {
 		return false
 	}
+	if cutoff, ok := s.activeCutoff[subagentRunKey{run.session, run.owner, run.agent}]; ok && run.seq <= cutoff {
+		run.explicitOnly = true
+	}
 	pos := len(s.runs)
 	for i, existing := range s.runs {
 		if existing.seq > run.seq {
@@ -248,7 +262,7 @@ func (s *subagentRunStore) takeLocked(session, owner, runID, agent string, epoch
 	for i := len(s.runs) - 1; i >= 0; i-- {
 		run := s.runs[i]
 		if run.session == session && (run.runID == runID || runID == SubagentResumeLatest) && run.owner == owner && run.agent == agent && run.epoch == epoch {
-			if runID == SubagentResumeLatest && run.seq < s.unsaved[subagentRunKey{session, owner, agent}] {
+			if runID == SubagentResumeLatest && run.explicitOnly {
 				// A newer run of this agent could not be checkpointed.
 				return subagentSavedRun{}, false
 			}
