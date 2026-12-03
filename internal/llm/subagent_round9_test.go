@@ -295,3 +295,48 @@ func TestRunSubagentRevocationDuringReservationKeepsResumeCheckpoint(t *testing.
 		t.Fatalf("checkpoint was lost: %+v err = %v", resumed, err)
 	}
 }
+
+func TestProviderAdmissionFencesLateStart(t *testing.T) {
+	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse("x"), nil
+	}}
+	admission := &providerAdmission{}
+	wrapped := calledProvider{LLMProvider: provider, admission: admission}
+	if admission.close() {
+		t.Fatal("no provider call had started")
+	}
+	if _, err := wrapped.Chat(context.Background(), core.ChatRequest{}); err == nil || provider.calls() != 0 {
+		t.Fatalf("a late worker invoked the provider after the checkpoint was given back: err = %v calls = %d", err, provider.calls())
+	}
+	open := &providerAdmission{}
+	if _, err := (calledProvider{LLMProvider: provider, admission: open}).Chat(context.Background(), core.ChatRequest{}); err != nil || !open.close() {
+		t.Fatalf("an admitted call must be recorded: err = %v", err)
+	}
+}
+
+func TestSubagentRunStoreRestoreReportsEviction(t *testing.T) {
+	var store subagentRunStore
+	now := time.Now()
+	msgs := []core.ChatMessage{{Role: core.RoleUser, Content: "x"}}
+	for i, id := range []string{"r1", "r2", "r3", "r4"} {
+		store.put("s1", subagentSavedRun{runID: id, agent: "Coder", owner: "u1", messages: msgs}, now.Add(time.Duration(i)*time.Second))
+	}
+	claimed, ok := store.take("s1", "u1", "r1", "Coder", 0, now.Add(10*time.Second))
+	if !ok {
+		t.Fatal("r1 was not claimed")
+	}
+	store.put("s1", subagentSavedRun{runID: "fresh", agent: "Coder", owner: "u1", messages: msgs}, now.Add(11*time.Second))
+	if store.restore(claimed, now.Add(12*time.Second)) {
+		t.Fatal("restore reported a checkpoint that was evicted as the oldest")
+	}
+	if _, ok := store.take("s1", "u1", "r1", "Coder", 0, now.Add(13*time.Second)); ok {
+		t.Fatal("the evicted run is still resumable")
+	}
+	live, ok := store.take("s1", "u1", "r2", "Coder", 0, now.Add(13*time.Second))
+	if !ok {
+		t.Fatal("r2 is gone")
+	}
+	if !store.restore(live, now.Add(14*time.Second)) {
+		t.Fatal("restore must report a surviving checkpoint")
+	}
+}

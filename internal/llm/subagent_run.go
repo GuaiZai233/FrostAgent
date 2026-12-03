@@ -189,12 +189,42 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 // worker may decline to call it (for example after cancellation).
 type calledProvider struct {
 	core.LLMProvider
-	called *atomic.Bool
+	admission *providerAdmission
 }
 
 func (p calledProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
-	p.called.Store(true)
+	if !p.admission.admit() {
+		return nil, context.Canceled
+	}
 	return p.LLMProvider.Chat(ctx, req)
+}
+
+// providerAdmission makes "the provider was invoked" and "the claimed
+// checkpoint was given back" mutually exclusive: once the run closes it, a
+// late worker can no longer start a provider call with the abandoned
+// follow-up.
+type providerAdmission struct {
+	mu     sync.Mutex
+	called bool
+	closed bool
+}
+
+func (a *providerAdmission) admit() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return false
+	}
+	a.called = true
+	return true
+}
+
+// close stops further admissions and reports whether the provider was invoked.
+func (a *providerAdmission) close() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.closed = true
+	return a.called
 }
 
 // subagentAccess checks admission within the run deadline.
@@ -454,7 +484,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// claimed is the checkpoint this run took; it goes back untouched when the
 	// run ends before the model was ever called with the follow-up.
 	var claimed *subagentSavedRun
-	var modelCalled atomic.Bool
+	admission := &providerAdmission{}
 	resumed := resumeID != ""
 	// Security warnings reach the model as a request-local system message, as
 	// in the dialogue loop; they are never written into the transcript. A
@@ -487,7 +517,8 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 			return report, context.Canceled
 		}
 		report.RunID = saved.runID
-		messages = saved.messages
+		// A copy: the stored checkpoint stays untouched if it is given back.
+		messages = append([]core.ChatMessage(nil), saved.messages...)
 		warn(saved.notice)
 	} else {
 		report.RunID = newSubagentRunID()
@@ -535,9 +566,8 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		// Any exit before the provider was actually invoked gives the claimed
 		// checkpoint back untouched, whatever the reason (revocation, billing,
 		// cancellation): the follow-up never reached the model.
-		if claimed != nil && !modelCalled.Load() {
-			e.subagentRuns.restore(*claimed, time.Now())
-			report.Resumable = true
+		if claimed != nil && !admission.close() {
+			report.Resumable = e.subagentRuns.restore(*claimed, time.Now())
 			return
 		}
 		if !keep {
@@ -671,7 +701,7 @@ loop:
 			TraceID:     runCtx.SessionID,
 			UsageModule: string(modelrouter.WorkloadSubagent),
 		}
-		resp, err, commitErr := e.chatAndSettle(ctx, calledProvider{LLMProvider: e.SubagentProvider, called: &modelCalled}, chatReq, reservationID, callBilling)
+		resp, err, commitErr := e.chatAndSettle(ctx, calledProvider{LLMProvider: e.SubagentProvider, admission: admission}, chatReq, reservationID, callBilling)
 		holdDone()
 		report.Iterations = i + 1
 		if err != nil {

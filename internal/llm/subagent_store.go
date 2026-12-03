@@ -165,12 +165,12 @@ func (s *subagentRunStore) put(session string, run subagentSavedRun, now time.Ti
 // restore puts a claimed run back unchanged: its save time (and so its place
 // in the "latest" order and its expiry) are kept, because the attempt that
 // claimed it never used it.
-func (s *subagentRunStore) restore(run subagentSavedRun, now time.Time) {
+func (s *subagentRunStore) restore(run subagentSavedRun, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
 	if now.Sub(run.savedAt) >= subagentResumeTTL {
-		return
+		return false
 	}
 	pos := len(s.runs)
 	for i, existing := range s.runs {
@@ -203,6 +203,12 @@ func (s *subagentRunStore) restore(run subagentSavedRun, now time.Time) {
 	if overflow := len(s.runs) - subagentResumeMaxEntries; overflow > 0 {
 		s.runs = s.runs[overflow:]
 	}
+	for _, existing := range s.runs {
+		if existing.session == run.session && existing.runID == run.runID {
+			return true
+		}
+	}
+	return false
 }
 
 // SubagentResumeLatest as a resume ID selects the most recent saved run of
