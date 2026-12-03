@@ -157,12 +157,12 @@ func TestSubAgentToolAcceptsLegacyArguments(t *testing.T) {
 func TestSubAgentToolPassesTaskFields(t *testing.T) {
 	runner := &fakeSubagentRunner{}
 	_, err := tools.SubAgentTool(runner).ExecuteContext(context.Background(),
-		`{"tasks":[{"agent":"Coder","task":"t","context":"c","files":["/sandbox/a.go"],"resume_run_id":"sa_1"}]}`)
+		`{"tasks":[{"agent":"Coder","task":"t","context":"c","files":["/sandbox/a.go \t"],"resume_run_id":"sa_1"}]}`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := runner.tasks[0]
-	if got.Task != "t" || got.Context != "c" || len(got.Files) != 1 || got.Files[0] != "/sandbox/a.go" || got.ResumeRunID != "sa_1" {
+	if got.Task != "t" || got.Context != "c" || len(got.Files) != 1 || got.Files[0] != "/sandbox/a.go \t" || got.ResumeRunID != "sa_1" {
 		t.Fatalf("task fields = %+v", got)
 	}
 }
@@ -223,6 +223,37 @@ func TestSubAgentToolSchemaListsAgents(t *testing.T) {
 	}
 }
 
+func TestSubAgentToolPreservesParallelReportsWhenEnvelopeFits(t *testing.T) {
+	// These four reports total 55 KiB, leaving room for the JSON envelope but
+	// exceeding the old per-task allocation that reserved room for 12 steps.
+	reports := map[string]string{
+		"1": strings.Repeat("a", llm.SubagentReportLimit),
+		"2": strings.Repeat("b", 13<<10),
+		"3": strings.Repeat("c", 13<<10),
+		"4": strings.Repeat("d", 13<<10),
+	}
+	runner := &fakeSubagentRunner{run: func(_ context.Context, def subagent.Definition, task llm.SubagentTask) (llm.SubagentReport, error) {
+		return llm.SubagentReport{Agent: def.Name, Status: llm.SubagentStatusOK, Report: reports[task.Task]}, nil
+	}}
+	out, err := tools.SubAgentTool(runner).ExecuteContext(context.Background(),
+		`{"tasks":[{"agent":"Coder","task":"1"},{"agent":"Coder","task":"2"},{"agent":"Coder","task":"3"},{"agent":"Coder","task":"4"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > llm.MaxToolOutputBytes {
+		t.Fatalf("output is %d bytes, above the %d byte tool output cap", len(out), llm.MaxToolOutputBytes)
+	}
+	results := decodeSubagentResult(t, out)
+	if len(results) != len(reports) {
+		t.Fatalf("got %d results, want %d", len(results), len(reports))
+	}
+	for i, task := range []string{"1", "2", "3", "4"} {
+		if got := results[i]; got.Report != reports[task] || got.Status != llm.SubagentStatusOK {
+			t.Fatalf("task %s: report is %d bytes (want %d), status %q", task, len(got.Report), len(reports[task]), got.Status)
+		}
+	}
+}
+
 func TestSubAgentToolKeepsResultWithinToolOutputCap(t *testing.T) {
 	runner := &fakeSubagentRunner{run: func(ctx context.Context, def subagent.Definition, task llm.SubagentTask) (llm.SubagentReport, error) {
 		steps := make([]llm.SubagentStep, 50)
@@ -247,13 +278,16 @@ func TestSubAgentToolKeepsResultWithinToolOutputCap(t *testing.T) {
 }
 
 func TestSubAgentToolBudgetsEscapedJSON(t *testing.T) {
-	// Each control character becomes six bytes once JSON-encoded.
-	runner := &fakeSubagentRunner{run: func(ctx context.Context, def subagent.Definition, task llm.SubagentTask) (llm.SubagentReport, error) {
-		steps := make([]llm.SubagentStep, 12)
-		for i := range steps {
-			steps[i] = llm.SubagentStep{Tool: "execute_command", Error: strings.Repeat("\x02", 200)}
-		}
-		return llm.SubagentReport{Agent: def.Name, Status: llm.SubagentStatusOK, Report: strings.Repeat("\x01<&>", llm.SubagentReportLimit), Steps: steps}, nil
+	// Each control character becomes six bytes once JSON-encoded. Reuse the
+	// runner's steps across tasks to check the encoder leaves them untouched.
+	stepError := strings.Repeat("\x02", 200)
+	steps := make([]llm.SubagentStep, 12)
+	for i := range steps {
+		steps[i] = llm.SubagentStep{Tool: "execute_command", Error: stepError}
+	}
+	report := strings.Repeat("\x01<&>", llm.SubagentReportLimit)
+	runner := &fakeSubagentRunner{run: func(_ context.Context, def subagent.Definition, _ llm.SubagentTask) (llm.SubagentReport, error) {
+		return llm.SubagentReport{Agent: def.Name, Status: llm.SubagentStatusOK, Report: report, Steps: steps}, nil
 	}}
 	out, err := tools.SubAgentTool(runner).ExecuteContext(context.Background(),
 		`{"tasks":[{"agent":"Coder","task":"1"},{"agent":"Coder","task":"2"},{"agent":"Coder","task":"3"},{"agent":"Coder","task":"4"}]}`)
@@ -263,7 +297,22 @@ func TestSubAgentToolBudgetsEscapedJSON(t *testing.T) {
 	if len(out) > llm.MaxToolOutputBytes || !json.Valid([]byte(out)) {
 		t.Fatalf("output is %d bytes (cap %d), valid JSON %t", len(out), llm.MaxToolOutputBytes, json.Valid([]byte(out)))
 	}
-	if results := decodeSubagentResult(t, out); len(results) != 4 || results[0].Report == "" {
-		t.Fatalf("results = %+v", results)
+	results := decodeSubagentResult(t, out)
+	if len(results) != 4 {
+		t.Fatalf("got %d results, want 4", len(results))
+	}
+	for _, got := range results {
+		prefix, marked := strings.CutSuffix(got.Report, llm.SubagentTruncationNotice(false, false))
+		if !marked || prefix == "" || !strings.HasPrefix(report, prefix) || got.Status != llm.SubagentStatusPartial {
+			t.Fatalf("clipped report lost its prefix or truncation marker: %d bytes, marked = %t, status = %q", len(got.Report), marked, got.Status)
+		}
+		if len(got.Steps) != len(steps) || got.Steps[0].Error != stepError[:120] {
+			t.Fatalf("steps failed to retain their bounded error text: %d steps", len(got.Steps))
+		}
+	}
+	for _, step := range steps {
+		if step.Error != stepError {
+			t.Fatal("encoding mutated the runner's report")
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -227,16 +228,17 @@ const (
 	subagentMaxSteps = 12
 	// subagentStepError caps one step's error text.
 	subagentStepError = 120
-	// subagentStepBytes is a generous JSON size for one capped step.
+	// subagentStepBytes estimates the space to reserve for one capped step
+	// if the full envelope does not fit.
 	subagentStepBytes = 2*subagentStepError + 96
 )
 
-// encodeSubagentResults encodes the reports within subagentResultBudget. The
-// byte budget is first split evenly; because JSON escaping can grow text by
-// up to six times, the encoded size is then checked and the report text
-// shortened until it fits. Steps are dropped as a last resort.
+// encodeSubagentResults tries the full per-report allowance first, then splits
+// the budget evenly only if the encoded JSON is too large. Escaping can still
+// exceed that estimate, so shorten further before dropping steps as a last resort.
 func encodeSubagentResults(outcomes []subagentOutcome) (string, error) {
-	limit := min(llm.SubagentReportLimit, subagentResultBudget/max(len(outcomes), 1)-subagentMaxSteps*subagentStepBytes)
+	limit := llm.SubagentReportLimit
+	sharedLimit := max(0, subagentResultBudget/max(len(outcomes), 1)-subagentMaxSteps*subagentStepBytes)
 	keepSteps := true
 	for {
 		result := subagentToolResult{Notice: subagentResultNotice, Results: make([]llm.SubagentReport, len(outcomes))}
@@ -254,6 +256,8 @@ func encodeSubagentResults(outcomes []subagentOutcome) (string, error) {
 			return out, nil
 		}
 		switch {
+		case limit > sharedLimit:
+			limit = sharedLimit
 		case limit > 0:
 			limit /= 2
 		case keepSteps:
@@ -278,9 +282,9 @@ func fitSubagentReport(report llm.SubagentReport, limit int) llm.SubagentReport 
 			report.Status = llm.SubagentStatusPartial
 		}
 	}
-	if len(report.Steps) > subagentMaxSteps {
-		report.Steps = append([]llm.SubagentStep(nil), report.Steps[len(report.Steps)-subagentMaxSteps:]...)
-	}
+	// Keep the newest steps, without mutating the original report on retries.
+	start := max(0, len(report.Steps)-subagentMaxSteps)
+	report.Steps = slices.Clone(report.Steps[start:])
 	for i := range report.Steps {
 		if msg := report.Steps[i].Error; len(msg) > subagentStepError {
 			cut := subagentStepError

@@ -73,7 +73,7 @@ func SandboxReadFileTool(backend sandbox.Backend) Tool {
 			if err := json.Unmarshal([]byte(args), &params); err != nil {
 				return "", fmt.Errorf("参数解析失败: %w", err)
 			}
-			name, recognized, err := sandbox.FilePath(strings.TrimSpace(params.Path))
+			name, recognized, err := sandbox.FilePath(params.Path)
 			if err != nil {
 				return "", err
 			}
@@ -94,14 +94,14 @@ func SandboxReadFileTool(backend sandbox.Backend) Tool {
 			if backend == nil {
 				return sandboxFileError(sandbox.ErrSandboxDisabled)
 			}
-			// sandbox.ReadFile rejects files above its limit, so read a bounded
-			// prefix directly. Read one byte more than allowed to detect
-			// truncation.
+			// sandbox.ReadFile rejects oversized files. Read a bounded prefix
+			// with enough lookahead to validate any rune crossing the cutoff.
+			readLimit := limit + utf8.UTFMax - 1
 			result, err := backend.Exec(ctx, sandbox.ExecRequest{
 				SessionID: sessionID,
 				Cwd:       "/sandbox",
 				Timeout:   30 * time.Second,
-				Command:   sandboxPrefixReadCommand(strings.TrimPrefix(name, "/sandbox/"), limit+1),
+				Command:   sandboxPrefixReadCommand(strings.TrimPrefix(name, "/sandbox/"), readLimit),
 			})
 			if err != nil {
 				return sandboxFileError(err)
@@ -120,23 +120,24 @@ func SandboxReadFileTool(backend sandbox.Backend) Tool {
 				return "", fmt.Errorf("%s 不存在、不可读或不是普通文件；不支持符号链接", name)
 			}
 			data, err := base64.StdEncoding.Strict().DecodeString(chunk.Data)
-			if err != nil || int64(len(data)) > limit+1 {
+			if err != nil || int64(len(data)) > readLimit {
 				return "", fmt.Errorf("读取 %s 时沙箱返回了无效数据", name)
 			}
-			truncated := int64(len(data)) > limit
-			if truncated {
-				data = data[:limit]
-			}
-			if truncated {
-				// Drop a rune split by the cut (at most 3 trailing bytes).
-				for drop := 0; drop < utf8.UTFMax-1 && len(data) > 0 && !utf8.Valid(data); drop++ {
-					data = data[:len(data)-1]
+			end := min(int(limit), len(data))
+			truncated := end < len(data)
+			for offset := 0; offset < end; {
+				r, size := utf8.DecodeRune(data[offset:])
+				if r == utf8.RuneError && size == 1 {
+					return "", fmt.Errorf("%s 不是 UTF-8 文本文件，请用 execute_command 查看（例如 xxd 或 file）", name)
 				}
+				if offset+size > end {
+					// Only omit a complete, valid rune split by the cutoff.
+					end = offset
+					break
+				}
+				offset += size
 			}
-			if !utf8.Valid(data) {
-				return "", fmt.Errorf("%s 不是 UTF-8 文本文件，请用 execute_command 查看（例如 xxd 或 file）", name)
-			}
-			return encodeSandboxRead(name, data, truncated)
+			return encodeSandboxRead(name, data[:end], truncated)
 		},
 	}
 }
@@ -251,7 +252,7 @@ func SandboxWriteFileTool(backend sandbox.Backend) Tool {
 			if err := json.Unmarshal([]byte(args), &params); err != nil {
 				return "", fmt.Errorf("参数解析失败: %w", err)
 			}
-			name, recognized, err := sandbox.FilePath(strings.TrimSpace(params.Path))
+			name, recognized, err := sandbox.FilePath(params.Path)
 			if err != nil {
 				return "", err
 			}
