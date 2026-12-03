@@ -59,3 +59,24 @@ func TestChatCompletionsReportsLengthFinish(t *testing.T) {
 		}
 	}
 }
+
+// A Gemini reply that spent its whole output budget on thinking still
+// consumed tokens: it is returned with its usage, not failed.
+func TestGeminiThoughtOnlyTruncationKeepsUsage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":0,"thoughtsTokenCount":16,"totalTokenCount":26}}`)
+	}))
+	defer server.Close()
+	resp, err := NewClient(server.URL, "", Gemini, 0).Chat(context.Background(), core.ChatRequest{Model: "test-model", MaxTokens: 16})
+	if err != nil || !resp.OutputTruncated || resp.Usage == nil || resp.Usage.TotalTokens != 26 || resp.Message.Content != "" {
+		t.Fatalf("resp = %+v err = %v", resp, err)
+	}
+	// Without truncation an empty reply is still an error.
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"t","thought":true}]},"finishReason":"STOP"}]}`)
+	}))
+	defer empty.Close()
+	if _, err := NewClient(empty.URL, "", Gemini, 0).Chat(context.Background(), core.ChatRequest{Model: "test-model"}); err == nil {
+		t.Fatal("an empty, complete reply was accepted")
+	}
+}

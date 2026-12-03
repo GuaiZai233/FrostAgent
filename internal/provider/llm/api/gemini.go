@@ -263,6 +263,13 @@ func decodeGemini(raw []byte, model string, origin stateOrigin) (*core.ChatRespo
 		}
 	}
 	result.Message.Content = text.String()
+	if text.Len() == 0 && len(result.Message.ToolCalls) == 0 && result.OutputTruncated {
+		// The output limit was spent before any visible text (for example on
+		// thinking). The tokens were consumed, so the response and its usage
+		// are returned as a truncated, empty answer instead of a failure that
+		// would release the billing hold.
+		return result, nil
+	}
 	if text.Len() == 0 && len(result.Message.ToolCalls) == 0 {
 		return result, fmt.Errorf("no message or tool calls in Gemini response")
 	}
