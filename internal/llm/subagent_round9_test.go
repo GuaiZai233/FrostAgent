@@ -2,12 +2,18 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/subagent"
 )
 
@@ -240,5 +246,52 @@ func TestRunSubagentCancelDuringProbeKeepsCheckpointUntouched(t *testing.T) {
 		if req := provider.requestAt(i); transcriptContains(req.Messages, "CANCELED-FOLLOWUP") {
 			t.Fatal("a canceled follow-up reached the model through the checkpoint")
 		}
+	}
+}
+
+func TestRunSubagentRevocationDuringReservationKeepsResumeCheckpoint(t *testing.T) {
+	var engine *Engine
+	principal, err := security.NewPrincipal("qq", "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockOnReserve atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/release") || strings.HasSuffix(r.URL.Path, "/commit") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{Status: billing.StatusReleased, BalanceMinor: 5000}})
+			return
+		}
+		if lockOnReserve.Load() {
+			_ = engine.Security.Lock(principal, "test")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "res_r", Decision: billing.DecisionReserved, Status: billing.StatusReserved, BalanceMinor: 4000}})
+	}))
+	defer server.Close()
+	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse("done"), nil
+	}}
+	engine, _ = newSubagentTestEngine(provider, &recordingSandbox{})
+	engine.Security = security.NewController(t.TempDir())
+	engine.BillingClient = billing.NewClient(server.URL, "test-token", 2*time.Second)
+	engine.BillingConfig = billing.Config{Enabled: true, Timeout: 2 * time.Second, MaxOutputTokens: 256, SafetyMultiplier: 1.2}
+	ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", ActorPlatform: "qq", ActorUserID: "u1", Billing: &BillingRunState{ExternalID: "10001", BillingActive: true}})
+	first, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "x"})
+	if err != nil || !first.Resumable {
+		t.Fatalf("first = %+v err = %v", first, err)
+	}
+	lockOnReserve.Store(true)
+	calls := provider.calls()
+	denied, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "later", ResumeRunID: first.RunID})
+	if err != nil || denied.Status != SubagentStatusFailed || provider.calls() != calls {
+		t.Fatalf("denied = %+v err = %v", denied, err)
+	}
+	lockOnReserve.Store(false)
+	if err := engine.Security.Unlock(principal); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "later", ResumeRunID: first.RunID})
+	if err != nil || resumed.Status != SubagentStatusOK || resumed.RunID != first.RunID {
+		t.Fatalf("checkpoint was lost: %+v err = %v", resumed, err)
 	}
 }

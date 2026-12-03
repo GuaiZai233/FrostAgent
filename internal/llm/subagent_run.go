@@ -185,6 +185,18 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 	return true
 }
 
+// calledProvider records that the provider was actually invoked: the settle
+// worker may decline to call it (for example after cancellation).
+type calledProvider struct {
+	core.LLMProvider
+	called *atomic.Bool
+}
+
+func (p calledProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+	p.called.Store(true)
+	return p.LLMProvider.Chat(ctx, req)
+}
+
 // subagentAccess checks admission within the run deadline.
 func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
 	return e.securityAccessContext(ctx, runCtx)
@@ -442,7 +454,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// claimed is the checkpoint this run took; it goes back untouched when the
 	// run ends before the model was ever called with the follow-up.
 	var claimed *subagentSavedRun
-	modelCalled := false
+	var modelCalled atomic.Bool
 	resumed := resumeID != ""
 	// Security warnings reach the model as a request-local system message, as
 	// in the dialogue loop; they are never written into the transcript. A
@@ -517,12 +529,18 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// cannot feed unreviewed content back to the model.
 	pendingFinal, reportReviewed := -1, false
 	defer func() {
-		if !keep || e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
+		if e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
 			return
 		}
-		if claimed != nil && !modelCalled {
+		// Any exit before the provider was actually invoked gives the claimed
+		// checkpoint back untouched, whatever the reason (revocation, billing,
+		// cancellation): the follow-up never reached the model.
+		if claimed != nil && !modelCalled.Load() {
 			e.subagentRuns.restore(*claimed, time.Now())
 			report.Resumable = true
+			return
+		}
+		if !keep {
 			return
 		}
 		if pendingFinal >= 0 && !reportReviewed {
@@ -653,8 +671,7 @@ loop:
 			TraceID:     runCtx.SessionID,
 			UsageModule: string(modelrouter.WorkloadSubagent),
 		}
-		modelCalled = true
-		resp, err, commitErr := e.chatAndSettle(ctx, e.SubagentProvider, chatReq, reservationID, callBilling)
+		resp, err, commitErr := e.chatAndSettle(ctx, calledProvider{LLMProvider: e.SubagentProvider, called: &modelCalled}, chatReq, reservationID, callBilling)
 		holdDone()
 		report.Iterations = i + 1
 		if err != nil {
