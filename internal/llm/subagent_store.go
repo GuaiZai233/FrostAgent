@@ -35,6 +35,9 @@ type subagentSavedRun struct {
 	notice  string
 	savedAt time.Time
 	session string
+	// seq is the save order, assigned under the store lock; "latest" and
+	// restore order by it, not by the caller-sampled savedAt.
+	seq uint64
 }
 
 // subagentRunStore keeps recent subagent transcripts per session. The zero
@@ -44,7 +47,8 @@ type subagentRunStore struct {
 	runs []subagentSavedRun // oldest first
 	// active counts runs per session/owner/agent that have not saved their
 	// checkpoint yet.
-	active map[subagentRunKey]int
+	active  map[subagentRunKey]int
+	nextSeq uint64
 }
 
 type subagentRunKey struct{ session, owner, agent string }
@@ -131,6 +135,8 @@ func (s *subagentRunStore) put(session string, run subagentSavedRun, now time.Ti
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
+	s.nextSeq++
+	run.seq = s.nextSeq
 	// Drop an older copy of the same run, then keep the newest runs of this
 	// session within the per-session limit, counting the one being added.
 	sessionRuns := 0
@@ -168,7 +174,7 @@ func (s *subagentRunStore) restore(run subagentSavedRun, now time.Time) {
 	}
 	pos := len(s.runs)
 	for i, existing := range s.runs {
-		if existing.savedAt.After(run.savedAt) {
+		if existing.seq > run.seq {
 			pos = i
 			break
 		}

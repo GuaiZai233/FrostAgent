@@ -175,3 +175,70 @@ func TestSubagentStartedResetSeparatesBatches(t *testing.T) {
 		t.Fatal("reset must not reopen a sealed run")
 	}
 }
+
+func TestSubagentRunStoreRestoreUsesSaveOrderNotTimestamps(t *testing.T) {
+	var store subagentRunStore
+	now := time.Now()
+	msgs := []core.ChatMessage{{Role: core.RoleUser, Content: "x"}}
+	// B was saved after A although its sampled timestamp is older.
+	store.put("s1", subagentSavedRun{runID: "A", agent: "Coder", owner: "u1", messages: msgs}, now.Add(time.Second))
+	store.put("s1", subagentSavedRun{runID: "B", agent: "Coder", owner: "u1", messages: msgs}, now)
+	claimed, ok := store.take("s1", "u1", "B", "Coder", 0, now.Add(2*time.Second))
+	if !ok {
+		t.Fatal("B was not claimed")
+	}
+	store.restore(claimed, now.Add(3*time.Second))
+	latest, ok := store.take("s1", "u1", SubagentResumeLatest, "Coder", 0, now.Add(4*time.Second))
+	if !ok || latest.runID != "B" {
+		t.Fatalf("latest = %q, want B (the last saved)", latest.runID)
+	}
+}
+
+// cancelingSandbox cancels the parent run while the sandbox probe is pending.
+type cancelingSandbox struct{ cancel context.CancelFunc }
+
+func (s *cancelingSandbox) Exec(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
+	s.cancel()
+	zero := 0
+	return sandbox.ExecResult{ExitCode: &zero}, nil
+}
+func (s *cancelingSandbox) Release(context.Context, string) error { return nil }
+func (s *cancelingSandbox) Health(context.Context) error          { return nil }
+
+func TestRunSubagentCancelDuringProbeKeepsCheckpointUntouched(t *testing.T) {
+	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse("done"), nil
+	}}
+	engine, _ := newSubagentTestEngine(provider, &recordingSandbox{})
+	ctx := subagentCtx("s1", "u1")
+	a, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "A"})
+	if err != nil || !a.Resumable {
+		t.Fatalf("a = %+v err = %v", a, err)
+	}
+	b, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "B"})
+	if err != nil || !b.Resumable {
+		t.Fatalf("b = %+v err = %v", b, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	engine.SandboxBackend = &cancelingSandbox{cancel: cancel}
+	calls := provider.calls()
+	_, _ = engine.RunSubagent(canceled, subagent.Coder, SubagentTask{Task: "CANCELED-FOLLOWUP", ResumeRunID: a.RunID})
+	if provider.calls() != calls {
+		t.Fatal("the model was called for a canceled run")
+	}
+	engine.SandboxBackend = &recordingSandbox{}
+	latest, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "next", ResumeRunID: SubagentResumeLatest})
+	if err != nil || latest.RunID != b.RunID {
+		t.Fatalf("latest resumed %q, want %q: %+v err = %v", latest.RunID, b.RunID, latest, err)
+	}
+	// A is still resumable and its transcript never saw the canceled text.
+	again, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "later", ResumeRunID: a.RunID})
+	if err != nil || again.RunID != a.RunID {
+		t.Fatalf("a lost its checkpoint: %+v err = %v", again, err)
+	}
+	for i := 0; i < provider.calls(); i++ {
+		if req := provider.requestAt(i); transcriptContains(req.Messages, "CANCELED-FOLLOWUP") {
+			t.Fatal("a canceled follow-up reached the model through the checkpoint")
+		}
+	}
+}

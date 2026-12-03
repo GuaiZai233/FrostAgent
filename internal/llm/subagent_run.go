@@ -439,6 +439,10 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	}
 	var messages []core.ChatMessage
 	resumeID := strings.TrimSpace(task.ResumeRunID)
+	// claimed is the checkpoint this run took; it goes back untouched when the
+	// run ends before the model was ever called with the follow-up.
+	var claimed *subagentSavedRun
+	modelCalled := false
 	resumed := resumeID != ""
 	// Security warnings reach the model as a request-local system message, as
 	// in the dialogue loop; they are never written into the transcript. A
@@ -463,6 +467,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		}
 		// Registered before the checkpoint defer, so it runs after the save.
 		defer release()
+		claimed = &saved
 		if runCanceled(parent) || e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
 			// Cancellation or a reset arrived during admission: the follow-up
 			// never reached the model, so the checkpoint goes back untouched.
@@ -513,6 +518,11 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	pendingFinal, reportReviewed := -1, false
 	defer func() {
 		if !keep || e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
+			return
+		}
+		if claimed != nil && !modelCalled {
+			e.subagentRuns.restore(*claimed, time.Now())
+			report.Resumable = true
 			return
 		}
 		if pendingFinal >= 0 && !reportReviewed {
@@ -643,6 +653,7 @@ loop:
 			TraceID:     runCtx.SessionID,
 			UsageModule: string(modelrouter.WorkloadSubagent),
 		}
+		modelCalled = true
 		resp, err, commitErr := e.chatAndSettle(ctx, e.SubagentProvider, chatReq, reservationID, callBilling)
 		holdDone()
 		report.Iterations = i + 1
