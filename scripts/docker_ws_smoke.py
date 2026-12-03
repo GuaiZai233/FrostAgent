@@ -29,7 +29,7 @@ def check_adapter_websocket(read, endpoint):
     result = read(endpoint, headers=UPGRADE)
     assert result['status'] == 101, (endpoint, 'ordinary adapter', result)
     for path, headers in mock_requests(endpoint):
-        for origin in ({}, {'Origin': 'http://127.0.0.1:8080'}):
+        for origin in ({}, {'Origin': 'http://127.0.0.1:11024'}):
             result = read(path, headers={**headers, **origin})
             assert result['status'] == 403, (path, 'adapter must reject mock', result)
 

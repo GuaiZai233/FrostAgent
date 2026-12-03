@@ -41,7 +41,7 @@ COPY internal ./internal
 COPY subagent ./subagent
 COPY --from=web /src/internal/frontend/dist ./internal/frontend/dist
 ARG DOCKER_WS_LISTEN_ADDR=0.0.0.0:11023
-ARG DOCKER_LISTEN_ADDR=0.0.0.0:8080
+ARG DOCKER_LISTEN_ADDR=0.0.0.0:11024
 ARG DOCKER_MANAGEMENT_LOOPBACK_ONLY=false
 ARG FROSTAGENT_VERSION
 ARG FROSTAGENT_COMMIT
@@ -81,6 +81,6 @@ COPY docs/frostctl.md /usr/share/doc/frostagent/frostctl.md
 COPY THIRD_PARTY_NOTICES.md /usr/share/doc/frostagent/THIRD_PARTY_NOTICES.md
 ENV FROSTAGENT_RICH_IMAGE_FONT_DIR=/usr/share/fonts/frostagent
 USER 10001:10001
-EXPOSE 8080 11023
+EXPOSE 11024 11023
 VOLUME ["/app/data"]
 ENTRYPOINT ["/usr/local/bin/frostagent"]

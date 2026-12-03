@@ -33,16 +33,16 @@ def topology():
     origin.update({'network_mode': 'service:frostagent',
                    'depends_on': {'frostagent': {'restart': True}},
                    'entrypoint': ['/bin/sh', '-ec'],
-                   'environment': {'FROSTAGENT_PANEL_TARGET_PORT': '8080'},
+                   'environment': {'FROSTAGENT_PANEL_TARGET_PORT': '11024'},
                    'command': ['exec socat UNIX-LISTEN:/run/frostagent-panel/management.sock,'
                                'unlink-early,mode=0600,fork "TCP4:127.0.0.1:$port"']})
     ingress = copy.deepcopy(relay)
     ingress.update({'networks': {'local-panel': {}},
                     'depends_on': {'local-panel-origin': {'restart': True}},
-                    'command': ['TCP4-LISTEN:8080,bind=0.0.0.0,reuseaddr,fork',
+                    'command': ['TCP4-LISTEN:11024,bind=0.0.0.0,reuseaddr,fork',
                                 'UNIX-CONNECT:/run/frostagent-panel/management.sock'],
                     'ports': [{'host_ip': '127.0.0.1', 'published': '8088',
-                               'target': 8080, 'protocol': 'tcp'}]})
+                               'target': 11024, 'protocol': 'tcp'}]})
     ingress['volumes'][0]['read_only'] = True
     local['services'].update({'local-panel-origin': origin, 'local-panel': ingress})
     local['networks']['local-panel'] = {
@@ -61,38 +61,38 @@ class LocalPanelGuardTests(unittest.TestCase):
             with self.subTest(status=status), \
                     patch('docker_local_panel_smoke.peer_request', return_value=status) as request, \
                     patch('builtins.print'):
-                self.assertEqual(probe_peer_management('synthetic-peer', 'panel', 8080), status == 200)
-                request.assert_called_once_with('synthetic-peer', 'panel', 8080, headers=None)
+                self.assertEqual(probe_peer_management('synthetic-peer', 'panel', 11024), status == 200)
+                request.assert_called_once_with('synthetic-peer', 'panel', 11024, headers=None)
 
     def test_unexpected_peer_http_status_fails_even_for_trusted_peers(self):
         for status in (401, 403, 500):
             with self.subTest(status=status), \
                     patch('docker_local_panel_smoke.peer_request', return_value=status), \
                     self.assertRaisesRegex(AssertionError, 'unexpected management HTTP status'):
-                probe_peer_management('synthetic-peer', 'panel', 8080)
+                probe_peer_management('synthetic-peer', 'panel', 11024)
 
     def test_reachable_peer_must_enforce_explicit_token(self):
         with patch('docker_local_panel_smoke.peer_request', side_effect=[401, 200, 401]) as request, \
                 patch('builtins.print'):
-            self.assertTrue(probe_peer_management('synthetic-peer', 'panel', 8080, token_required=True))
+            self.assertTrue(probe_peer_management('synthetic-peer', 'panel', 11024, token_required=True))
             self.assertEqual(request.call_args_list, [
-                call('synthetic-peer', 'panel', 8080, headers=None),
-                call('synthetic-peer', 'panel', 8080, headers=BEARER),
-                call('synthetic-peer', 'panel', 8080, headers={
+                call('synthetic-peer', 'panel', 11024, headers=None),
+                call('synthetic-peer', 'panel', 11024, headers=BEARER),
+                call('synthetic-peer', 'panel', 11024, headers={
                     'Authorization': 'Bearer incorrect-synthetic-token'}),
             ])
 
     def test_unreachable_peer_does_not_claim_token_verification(self):
         with patch('docker_local_panel_smoke.peer_request', return_value=0) as request, \
                 patch('builtins.print') as output:
-            self.assertFalse(probe_peer_management('synthetic-peer', 'panel', 8080, token_required=True))
-            request.assert_called_once_with('synthetic-peer', 'panel', 8080, headers=None)
+            self.assertFalse(probe_peer_management('synthetic-peer', 'panel', 11024, token_required=True))
+            request.assert_called_once_with('synthetic-peer', 'panel', 11024, headers=None)
             self.assertIn('peer authentication not exercised', output.call_args.args[0])
 
     def test_reachable_peer_rejecting_correct_token_fails(self):
         with patch('docker_local_panel_smoke.peer_request', return_value=401), \
                 self.assertRaisesRegex(AssertionError, 'correct token returned HTTP 401'):
-            probe_peer_management('synthetic-peer', 'panel', 8080, token_required=True)
+            probe_peer_management('synthetic-peer', 'panel', 11024, token_required=True)
 
     def test_correct_token_transport_failure_cannot_hide_reachable_peer(self):
         def response(container, host, port, *, headers=None):
@@ -101,10 +101,10 @@ class LocalPanelGuardTests(unittest.TestCase):
         with patch('docker_local_panel_smoke.peer_request', side_effect=response) as request, \
                 patch('builtins.print'):
             with self.assertRaisesRegex(AssertionError, 'correct token returned HTTP 0'):
-                probe_peer_management('synthetic-peer', 'panel', 8080, token_required=True)
+                probe_peer_management('synthetic-peer', 'panel', 11024, token_required=True)
             self.assertEqual(request.call_args_list, [
-                call('synthetic-peer', 'panel', 8080, headers=None),
-                call('synthetic-peer', 'panel', 8080, headers=BEARER),
+                call('synthetic-peer', 'panel', 11024, headers=None),
+                call('synthetic-peer', 'panel', 11024, headers=BEARER),
             ])
 
     def test_missing_token_bypass_or_unexpected_http_status_fails(self):
@@ -112,15 +112,15 @@ class LocalPanelGuardTests(unittest.TestCase):
             with self.subTest(status=status), \
                     patch('docker_local_panel_smoke.peer_request', return_value=status) as request:
                 with self.assertRaisesRegex(AssertionError, 'without a token'):
-                    probe_peer_management('synthetic-peer', 'panel', 8080, token_required=True)
-                request.assert_called_once_with('synthetic-peer', 'panel', 8080, headers=None)
+                    probe_peer_management('synthetic-peer', 'panel', 11024, token_required=True)
+                request.assert_called_once_with('synthetic-peer', 'panel', 11024, headers=None)
 
     def test_wrong_token_bypass_or_transport_failure_fails(self):
         for status in (200, 0):
             with self.subTest(status=status), \
                     patch('docker_local_panel_smoke.peer_request', side_effect=[401, 200, status]), \
                     self.assertRaisesRegex(AssertionError, 'wrong token returned HTTP'):
-                probe_peer_management('synthetic-peer', 'panel', 8080, token_required=True)
+                probe_peer_management('synthetic-peer', 'panel', 11024, token_required=True)
 
     def test_live_smoke_refuses_optimized_python_before_accessing_docker(self):
         result = subprocess.run(
@@ -148,7 +148,7 @@ class LocalPanelGuardTests(unittest.TestCase):
 
     def test_origin_cannot_publish_management_tcp(self):
         base, local = topology()
-        local['services']['local-panel-origin']['ports'] = [{'target': 8080}]
+        local['services']['local-panel-origin']['ports'] = [{'target': 11024}]
         with self.assertRaises(AssertionError):
             validate_config(base, local)
 
@@ -291,20 +291,20 @@ class LocalPanelGuardTests(unittest.TestCase):
         ]) as docker, patch('builtins.print'):
             self.assertEqual(published_ports(('docker', 'compose'), 11023), (31001, 31002))
             self.assertEqual(docker.call_args_list, [
-                call('docker', 'compose', 'port', 'local-panel', '8080'),
+                call('docker', 'compose', 'port', 'local-panel', '11024'),
                 call('docker', 'compose', 'port', 'frostagent', '11023'),
             ])
 
     def test_published_management_port_is_not_an_adapter(self):
         _, local = topology()
         local['services']['frostagent']['ports'].insert(0, {
-            'host_ip': '127.0.0.1', 'published': '8080', 'target': 8080, 'protocol': 'tcp'})
+            'host_ip': '127.0.0.1', 'published': '11024', 'target': 11024, 'protocol': 'tcp'})
         self.assertEqual(adapter_target_port(local), 1234)
 
     def test_restoring_adapter_port_keeps_direct_management_ephemeral(self):
         _, local = topology()
         local['services']['frostagent']['ports'].insert(0, {
-            'host_ip': '127.0.0.1', 'published': '8080', 'target': 8080, 'protocol': 'tcp'})
+            'host_ip': '127.0.0.1', 'published': '11024', 'target': 11024, 'protocol': 'tcp'})
         prepared = prepare_test_config(local, PROJECT, ports={'frostagent': 31002, 'local-panel': 31001})
         self.assertEqual([port['published'] for port in prepared['services']['frostagent']['ports']], ['0', '31002'])
 
