@@ -185,28 +185,9 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 	return true
 }
 
-// subagentAccess is securityAccess bound to the run deadline: the access store
-// may wait on a database connection, and a parallel slot must not be held past
-// SUBAGENT_RUN_TIMEOUT. An unfinished lookup fails closed.
+// subagentAccess checks admission within the run deadline.
 func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
-	if e.Security == nil {
-		return nil
-	}
-	done := make(chan error, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				done <- fmt.Errorf("access check panic: %v", r)
-			}
-		}()
-		done <- e.securityAccess(runCtx)
-	}()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return e.securityAccessContext(ctx, runCtx)
 }
 
 // probeSubagentSandbox runs prepareSubagentWorkDir without letting a backend
@@ -449,13 +430,13 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	}
 	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
 	defer cancel()
+	originEpoch := e.sessionEpoch(runCtx.SessionID)
 	if err := e.subagentAccess(ctx, runCtx); err != nil {
 		if ctx.Err() != nil && !runCanceled(parent) {
 			return fail("子Agent运行超时，安全控制检查未能完成。")
 		}
 		return fail("安全控制已阻止本次子Agent运行。")
 	}
-	originEpoch := e.sessionEpoch(runCtx.SessionID)
 	var messages []core.ChatMessage
 	resumeID := strings.TrimSpace(task.ResumeRunID)
 	resumed := resumeID != ""
@@ -482,6 +463,12 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		}
 		// Registered before the checkpoint defer, so it runs after the save.
 		defer release()
+		if runCanceled(parent) || e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
+			// Cancellation or a reset arrived during admission: the follow-up
+			// never reached the model, so the checkpoint goes back untouched.
+			e.subagentRuns.put(runCtx.SessionID, saved, time.Now())
+			return report, context.Canceled
+		}
 		report.RunID = saved.runID
 		messages = saved.messages
 		warn(saved.notice)
@@ -531,7 +518,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		if pendingFinal >= 0 && !reportReviewed {
 			messages = messages[:pendingFinal]
 		}
-		messages = closeSubagentToolCalls(messages, started.seal())
+		messages = flattenRedactedBatches(closeSubagentToolCalls(messages, started.seal()))
 		report.Resumable = e.subagentRuns.put(runCtx.SessionID, subagentSavedRun{
 			runID:    report.RunID,
 			agent:    def.Name,
@@ -623,8 +610,15 @@ loop:
 			reservationID = reservation.ID
 			// The principal may have been locked while the reservation was
 			// pending; no model call (and no charge) happens after that.
-			if err := e.securityAccess(runCtx); err != nil {
+			if err := e.subagentAccess(ctx, runCtx); err != nil {
 				e.releaseReservationAsync(reservationID, runCtx.Billing, billing.ReasonRequestCancelled)
+				if runCanceled(parent) {
+					return report, context.Canceled
+				}
+				if ctx.Err() != nil {
+					timedOut = true
+					break
+				}
 				keep = false
 				report.Status = SubagentStatusFailed
 				report.Report = "安全控制已阻止本次子Agent运行。"
@@ -767,11 +761,15 @@ loop:
 			}
 			report.Steps = append(report.Steps, step)
 			messages = append(messages, core.ChatMessage{Role: core.RoleTool, Content: content, ToolCallID: tc.ID})
-			if step.Error == "blocked by security review" {
-				// The rejected arguments must not return with a resume.
+			if !started.has(tc.ID) {
+				// The call never started (rejected, unavailable or refused at
+				// the last check): its arguments must not return with a resume.
 				redactSubagentCalls(messages, asstIdx, map[string]bool{tc.ID: true})
 			}
 		}
+		// A batch holding a withheld call is kept as text, so no provider
+		// needs signatures or native blocks for arguments that were removed.
+		messages = flattenRedactedBatches(messages)
 	}
 	if runCanceled(parent) || e.subagentEpochStale(runCtx) {
 		return report, context.Canceled
@@ -971,6 +969,37 @@ func closeSubagentToolCalls(messages []core.ChatMessage, started map[string]bool
 	return messages
 }
 
+// flattenRedactedBatches rewrites each tool batch that holds a redacted call
+// (the assistant message and its results) as plain text. Message counts and
+// positions do not change.
+func flattenRedactedBatches(messages []core.ChatMessage) []core.ChatMessage {
+	var out []core.ChatMessage
+	for i := 0; i < len(messages); i++ {
+		redacted := false
+		for _, call := range messages[i].ToolCalls {
+			if call.Function.Arguments == subagentRedactedArguments {
+				redacted = true
+			}
+		}
+		if !redacted {
+			continue
+		}
+		end := i + 1
+		for end < len(messages) && messages[end].Role == core.RoleTool {
+			end++
+		}
+		if out == nil {
+			out = append([]core.ChatMessage(nil), messages...)
+		}
+		copy(out[i:end], flattenToolHistory(messages[i:end]))
+		i = end - 1
+	}
+	if out == nil {
+		return messages
+	}
+	return out
+}
+
 // subagentRedactedArguments replaces the arguments of a call that was
 // rejected or never executed; it is valid JSON for every provider.
 const subagentRedactedArguments = `{"withheld":"arguments omitted: the call was rejected or not executed"}`
@@ -1167,6 +1196,12 @@ func (s *subagentStarted) mark(id string) bool {
 	}
 	s.ids[id] = true
 	return true
+}
+
+func (s *subagentStarted) has(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ids[id]
 }
 
 // seal stops further starts and returns the calls that began.

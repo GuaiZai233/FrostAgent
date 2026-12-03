@@ -218,11 +218,19 @@ func TestRunSubagentCheckpointsInterruptedRun(t *testing.T) {
 		t.Fatalf("interrupted run was not resumable: %+v err = %v", second, err)
 	}
 	req := provider.requestAt(1)
-	if got := lastToolContent(t, req, "c1"); got != subagentCallUnknown {
-		t.Fatalf("started call result = %q", got)
+	// The batch holds a call that never started, so it is kept as text.
+	if !transcriptContains(req.Messages, subagentCallUnknown) {
+		t.Fatalf("started call outcome missing: %+v", req.Messages)
 	}
-	if got := lastToolContent(t, req, "c2"); got != subagentCallNotStarted {
-		t.Fatalf("pending call result = %q", got)
+	if !transcriptContains(req.Messages, subagentCallNotStarted) {
+		t.Fatalf("pending call outcome missing: %+v", req.Messages)
+	}
+	if transcriptContains(req.Messages, `{}`) && len(req.Messages) > 0 {
+		for _, msg := range req.Messages {
+			if len(msg.ToolCalls) > 0 {
+				t.Fatalf("native tool call kept in a batch with a withheld call: %+v", msg)
+			}
+		}
 	}
 }
 

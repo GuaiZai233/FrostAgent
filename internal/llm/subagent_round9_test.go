@@ -111,3 +111,33 @@ func TestRunSubagentSandboxProbePanicIsContained(t *testing.T) {
 		t.Fatalf("report = %+v err = %v", report, err)
 	}
 }
+
+func TestFlattenRedactedBatchesKeepsNoNativeBlocks(t *testing.T) {
+	calls := []core.ToolCall{
+		{ID: "ran", Type: "function", Function: core.ToolCallFunction{Name: "execute_command", Arguments: `{"command":"RAN"}`}},
+		{ID: "idle", Type: "function", Function: core.ToolCallFunction{Name: "execute_command", Arguments: subagentRedactedArguments}},
+	}
+	messages := []core.ChatMessage{
+		{Role: core.RoleUser, Content: "task"},
+		{Role: core.RoleAssistant, ToolCalls: calls, ProviderState: &core.ProviderState{Format: "gemini"}},
+		{Role: core.RoleTool, Content: "ok", ToolCallID: "ran"},
+		{Role: core.RoleTool, Content: "withheld", ToolCallID: "idle"},
+		{Role: core.RoleAssistant, Content: "next"},
+	}
+	out := flattenRedactedBatches(messages)
+	if len(out) != len(messages) {
+		t.Fatalf("message count changed: %d", len(out))
+	}
+	for _, msg := range out {
+		if len(msg.ToolCalls) > 0 || msg.Role == core.RoleTool || msg.ProviderState != nil {
+			t.Fatalf("native state left in a flattened batch: %+v", msg)
+		}
+	}
+	if len(messages[1].ToolCalls) != 2 {
+		t.Fatal("the input transcript was modified")
+	}
+	plain := []core.ChatMessage{{Role: core.RoleAssistant, ToolCalls: calls[:1]}, {Role: core.RoleTool, Content: "ok", ToolCallID: "ran"}}
+	if got := flattenRedactedBatches(plain); len(got[0].ToolCalls) != 1 {
+		t.Fatal("a batch without withheld calls must stay native")
+	}
+}

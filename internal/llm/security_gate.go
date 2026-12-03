@@ -22,6 +22,30 @@ func (e *Engine) securityAccess(run RunContext) error {
 	return e.Security.CheckAccess(p)
 }
 
+// securityAccessContext is securityAccess bound to ctx: the access store may
+// wait on a database connection, and callers with a deadline (subagent runs)
+// must not be held past it. An unfinished lookup fails closed with ctx's error.
+func (e *Engine) securityAccessContext(ctx context.Context, run RunContext) error {
+	if e.Security == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("access check panic: %v", r)
+			}
+		}()
+		done <- e.securityAccess(run)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func runPrincipal(run RunContext) (security.Principal, error) {
 	platform := run.ActorPlatform
 	if platform == "" {
@@ -42,7 +66,7 @@ func (e *Engine) securityEvaluateContext(ctx context.Context, run RunContext, st
 	if e.Security == nil {
 		return false, security.WatchdogDecision{}
 	}
-	if accessErr := e.securityAccess(run); accessErr != nil {
+	if accessErr := e.securityAccessContext(ctx, run); accessErr != nil {
 		evalID := security.GenerateEvaluationID(stage)
 		if errors.Is(accessErr, security.ErrLocked) {
 			return true, security.WatchdogDecision{
