@@ -13,6 +13,20 @@ type schemaReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+// Resolve the schema containing the metadata relation the application uses.
+// current_schema() can instead name an empty first entry in search_path.
+func postgresApplicationSchemaName(ctx context.Context, q schemaReader) (string, error) {
+	var name string
+	err := q.QueryRowContext(ctx, `SELECT n.nspname
+		FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid = pg_catalog.to_regclass('schema_meta')`).Scan(&name)
+	return name, err
+}
+
+func quoteSchemaIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
 func hasCompatibilityColumn(ctx context.Context, q schemaReader) (bool, error) {
 	rows, err := q.QueryContext(ctx, `SELECT * FROM schema_meta WHERE 1=0`)
 	if err != nil {
@@ -105,21 +119,65 @@ func (d *DB) prepareCompatibility(ctx context.Context, expectedVersion int) erro
 }
 
 // RequireNativeSchema protects operations that claim to encompass an entire
-// instance. Older code cannot export, restore or delete unknown module data.
-// Normal operations on the validated core remain available.
+// instance. Opaque module payloads are understood structurally, even when their
+// formats are unknown. Arbitrary SQL extension tables remain outside this contract.
 func (d *DB) RequireNativeSchema(ctx context.Context, operation string) error {
 	return d.requireNativeSchema(ctx, d.SQL, operation)
 }
 
 func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation string) error {
-	var version int
-	if err := q.QueryRowContext(ctx, `SELECT version FROM schema_meta WHERE id = 1`).Scan(&version); err != nil {
+	var version, minimum int
+	if err := q.QueryRowContext(ctx, `SELECT version,min_compatible_version FROM schema_meta WHERE id = 1`).Scan(&version, &minimum); err != nil {
 		return err
 	}
-	if version > SupportedSchemaVersion {
-		return fmt.Errorf("%s requires a program supporting database schema %d; this program supports %d and cannot preserve all newer module data", operation, version, SupportedSchemaVersion)
+	if err := validateCompatibility(version, minimum); err != nil {
+		return err
 	}
-	tables, err := d.schemaTables(ctx, q)
+	if minimum > SupportedSchemaVersion {
+		return fmt.Errorf("%s requires compatible schema %d; this program supports %d", operation, minimum, SupportedSchemaVersion)
+	}
+	var schema string
+	if d.Backend == Postgres {
+		var err error
+		schema, err = postgresApplicationSchemaName(ctx, q)
+		if err != nil {
+			return err
+		}
+	}
+	if err := d.validateCompatibleLayout(ctx, q, schema); err != nil {
+		return fmt.Errorf("%s cannot preserve the database layout: %w", operation, err)
+	}
+	if d.Backend == Postgres {
+		// Names from the app catalog must not identify different writer
+		// relations on the search path when a complete operation skips them.
+		var shadowed string
+		err := q.QueryRowContext(ctx, `SELECT c.relname
+			FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+			WHERE n.nspname=$1 AND c.relname=ANY($2) AND c.relkind IN ('r','p')
+			AND c.oid<>pg_catalog.to_regclass(pg_catalog.quote_ident(c.relname))
+			ORDER BY c.relname LIMIT 1`, schema, postgresManagedTables()).Scan(&shadowed)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == nil {
+			return fmt.Errorf("%s cannot preserve application table %s shadowed on the search path", operation, shadowed)
+		}
+		// Ordinary operations can preserve independent external modules in
+		// place. Complete export/deletion cannot account for their lifecycle.
+		var external string
+		err = q.QueryRowContext(ctx, `SELECT pg_catalog.format('%I.%I',n.nspname,c.relname)
+			FROM pg_catalog.pg_constraint f JOIN pg_catalog.pg_class c ON c.oid=f.conrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+			WHERE f.contype='f' AND f.confrelid=pg_catalog.to_regclass('instances')
+			AND n.nspname<>$1 ORDER BY n.nspname,c.relname LIMIT 1`, schema).Scan(&external)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == nil {
+			return fmt.Errorf("%s cannot preserve external module table %s", operation, external)
+		}
+	}
+	tables, err := d.schemaTables(ctx, q, schema)
 	if err != nil {
 		return err
 	}
@@ -128,7 +186,7 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 			continue
 		}
 		switch table {
-		case "schema_meta", "storage_selection", "endpoint_ids", "model_endpoints", "model_secrets", "models", "memory_embeddings", "memory_embedding_scopes", "module_migrations":
+		case "schema_meta", "storage_selection", "memory_embeddings", "memory_embedding_scopes", "module_migrations":
 			continue
 		case "computer_use_config", "computer_use_projects", "computer_use_tasks":
 			if _, err := d.matchColumns(ctx, q, table, compatibleComputerUseColumns[table]); err != nil {
@@ -137,7 +195,10 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 			continue
 		}
 		var count int
-		quoted := `"` + strings.ReplaceAll(table, `"`, `""`) + `"`
+		quoted := quoteSchemaIdentifier(table)
+		if d.Backend == Postgres {
+			quoted = quoteSchemaIdentifier(schema) + "." + quoted
+		}
 		if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+quoted).Scan(&count); err != nil {
 			return err
 		}
@@ -152,13 +213,14 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 // of future databases. Extra columns are unsafe while some stores replace rows.
 // Updating this contract requires auditing the reader AND writer paths.
 var compatibleCoreColumns = map[string]string{
+	"module_payloads":       "instance_id=text module_id=text record_id=text format_version=integer payload_base64=text sha256=text requires_rebind=integer",
 	"session_images":        "instance_id=text key=text content_type=text size=bigint data=text created_at=bigint last_used_at=bigint",
 	"session_states":        "instance_id=text session_id=text revision=bigint payload=text",
 	"tool_history":          "instance_id=text ref_id=text platform=text message_type=text target_id=text source_message_id=text occurred_at=bigint record_json=text",
 	"chat_history":          "instance_id=text id=text platform=text message_type=text target_id=text message_id=text sender_id=text sender_name=text role=text content=text search_text=text reply_to=text occurred_at=bigint delivery_status=text model=text image_description=text",
 	"access_records":        "principal_key=text platform=text user_id=text state=text reason=text locked_at=text updated_at=text strike_times_json=text last_blocked_hash=text last_blocked_at=text",
 	"counters":              "key=text value=bigint",
-	"dialogues":             "instance_id=text position=integer id=text scene=text relation=text user_text=text preferred=text",
+	"dialogues":             "instance_id=text position=integer id=text user_text=text preferred=text",
 	"group_members":         "instance_id=text platform=text group_id=text user_id=text nickname=text card=text role=text preferred_name=text aliases_json=text source=text created_at=text updated_at=text last_spoke_at=text",
 	"group_profiles":        "instance_id=text platform=text group_id=text group_name=text updated_at=text",
 	"group_summaries":       "instance_id=text platform=text group_id=text summary=text generation=bigint created_at=text updated_at=text",
@@ -166,7 +228,7 @@ var compatibleCoreColumns = map[string]string{
 	"mcp_servers":           "instance_id=text id=text name=text enabled=integer transport_type=text command=text working_dir=text url=text args_json=text env_json=text headers_json=text position=integer",
 	"mcp_tool_policies":     "instance_id=text server_id=text tool_name=text enabled=integer",
 	"memory_catalogs":       "instance_id=text scope_type=text platform=text group_id=text owner=text catalog_json=text",
-	"memory_entries":        "instance_id=text scope_type=text platform=text group_id=text id=text owner=text owner_type=text content=text summary=text evidence=text source_message_id=text source_sender_id=text source=text visibility=text created_at=text updated_at=text access_count=integer merged_from_json=text source_media=text summary_dirty=integer",
+	"memory_entries":        "instance_id=text scope_type=text platform=text group_id=text id=text owner=text owner_type=text content=text summary=text evidence=text source_message_id=text source_sender_id=text source=text created_at=text updated_at=text access_count=integer merged_from_json=text source_media=text summary_dirty=integer",
 	"memory_merge_archives": "instance_id=text scope_type=text platform=text group_id=text merged_id=text owner=text merged_at=text sources_json=text",
 	"memory_tags":           "instance_id=text scope_type=text platform=text group_id=text memory_id=text tag=text",
 	"model_bindings":        "instance_id=text platform=text group_id=text workload=text mode=text model_id=text",
@@ -203,6 +265,10 @@ func (d *DB) tableColumns(ctx context.Context, q schemaReader, table string) ([]
 			LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 			WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`
 	}
+	return readSchemaColumns(ctx, q, query, table)
+}
+
+func readSchemaColumns(ctx context.Context, q schemaReader, query, table string) ([]schemaColumn, error) {
 	rows, err := q.QueryContext(ctx, query, table)
 	if err != nil {
 		return nil, err
@@ -236,8 +302,12 @@ func matchColumnLayout(table string, columns []schemaColumn, expected string) er
 	if len(columns) != len(want) {
 		return fmt.Errorf("table %s has missing or unrecognized columns", table)
 	}
-	for index, column := range columns {
-		if column.name+"="+column.kind != want[index] {
+	for _, column := range columns {
+		found := false
+		for _, field := range want {
+			found = found || column.name+"="+column.kind == field
+		}
+		if !found {
 			return fmt.Errorf("table %s column %s does not match the supported layout", table, column.name)
 		}
 	}
@@ -245,7 +315,7 @@ func matchColumnLayout(table string, columns []schemaColumn, expected string) er
 }
 
 func (d *DB) validateLegacyComputerUse(ctx context.Context, q schemaReader) error {
-	tables, err := d.schemaTables(ctx, q)
+	tables, err := d.schemaTables(ctx, q, "")
 	if err != nil {
 		return err
 	}
@@ -278,7 +348,7 @@ func (d *DB) validateLegacyComputerUse(ctx context.Context, q schemaReader) erro
 				return fmt.Errorf("table %s has unrecognized constraints", table)
 			}
 		}
-		keys, err := d.tableForeignKeys(ctx, q, table)
+		keys, err := d.tableForeignKeys(ctx, q, table, "")
 		if err != nil {
 			return err
 		}
@@ -286,25 +356,30 @@ func (d *DB) validateLegacyComputerUse(ctx context.Context, q schemaReader) erro
 			return fmt.Errorf("table %s has unrecognized foreign keys", table)
 		}
 	}
-	oldColumns := make(map[string]string, len(compatibleCoreColumns))
-	for table, columns := range compatibleCoreColumns {
-		oldColumns[table] = columns
-	}
+	oldColumns := legacyCoreColumns()
 	delete(oldColumns, "chat_history")
 	delete(oldColumns, "session_states")
 	delete(oldColumns, "session_images")
 	delete(oldColumns, "tool_history")
 	oldColumns["provider_endpoints"] = strings.TrimSuffix(oldColumns["provider_endpoints"], " api_format=text")
-	return d.validateLayout(ctx, q, oldColumns)
+	return d.validateLayout(ctx, q, oldColumns, "")
 }
 
 type schemaForeignKey struct{ column, parent, parentColumn, onDelete, onUpdate string }
 
-func (d *DB) tableForeignKeys(ctx context.Context, q schemaReader, table string) ([]schemaForeignKey, error) {
-	query := `SELECT id, "from", "table", "to", on_delete, on_update FROM pragma_foreign_key_list(?) ORDER BY id, seq`
+func (d *DB) tableForeignKeys(ctx context.Context, q schemaReader, table, schema string) ([]schemaForeignKey, error) {
+	// A shorthand SQLite REFERENCES targets the parent's primary key. Only
+	// instances(id) is treated specially by the compatibility gate.
+	query := `SELECT id, "from", "table",
+		COALESCE("to", CASE WHEN lower("table") = 'instances' THEN 'id' ELSE '' END),
+		on_delete, on_update FROM pragma_foreign_key_list(?) ORDER BY id, seq`
+	args := []any{table}
 	if d.Backend == Postgres {
+		args = append(args, schema)
 		query = `SELECT c.oid, a.attname,
-			CASE WHEN pn.nspname = current_schema() THEN parent.relname ELSE pn.nspname || '.' || parent.relname END, pa.attname,
+			CASE WHEN pn.nspname = COALESCE(NULLIF($2, ''), current_schema())
+				AND parent.oid = pg_catalog.to_regclass(pg_catalog.quote_ident(parent.relname))
+				THEN parent.relname ELSE pg_catalog.format('%I.%I', pn.nspname, parent.relname) END, pa.attname,
 			CASE c.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END,
 			CASE c.confupdtype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END
 			FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class parent ON parent.oid = c.confrelid
@@ -314,7 +389,7 @@ func (d *DB) tableForeignKeys(ctx context.Context, q schemaReader, table string)
 			JOIN pg_catalog.pg_attribute pa ON pa.attrelid = c.confrelid AND pa.attnum = k.parentkey
 			WHERE c.contype = 'f' AND c.conrelid = pg_catalog.to_regclass($1) ORDER BY c.oid, k.position`
 	}
-	rows, err := q.QueryContext(ctx, query, table)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -343,16 +418,34 @@ func (d *DB) tableForeignKeys(ctx context.Context, q schemaReader, table string)
 }
 
 func (d *DB) validateFutureLayout(ctx context.Context, q schemaReader) error {
-	return d.validateLayout(ctx, q, compatibleCoreColumns)
+	return d.validateCompatibleLayout(ctx, q, "")
 }
 
-func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map[string]string) error {
+// A complete PostgreSQL operation supplies the metadata schema. An empty scope
+// retains the ordinary startup rules, including the first schema on search_path.
+func (d *DB) validateCompatibleLayout(ctx context.Context, q schemaReader, schema string) error {
+	if err := d.validateLayout(ctx, q, compatibleCoreColumns, schema); err != nil {
+		return err
+	}
+	for table, expected := range compatibleComputerUseColumns {
+		columns, err := d.matchColumns(ctx, q, table, expected)
+		if err != nil {
+			return err
+		}
+		if err := d.validateWriterConstraints(ctx, q, table, columns, schema); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map[string]string, schema string) error {
 	for table, expected := range coreColumns {
 		columns, err := d.matchColumns(ctx, q, table, expected)
 		if err != nil {
 			return err
 		}
-		if err := d.validateWriterConstraints(ctx, q, table, columns); err != nil {
+		if err := d.validateWriterConstraints(ctx, q, table, columns, schema); err != nil {
 			return err
 		}
 	}
@@ -360,23 +453,23 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 	var ruleQuery string
 	var triggerArgs []any
 	if d.Backend == Postgres {
-		// Preserve the active-schema guard, and also inspect actual writer
-		// targets resolved in later schemas. Relation OIDs avoid confusing an
-		// unrelated same-name table with the one an unqualified write uses.
+		// Check the application's schema and the actual writer target OIDs
+		// when unqualified names resolve to later schemas.
 		targets := []string{"schema_meta", "memory_embedding_scopes", "memory_embeddings"}
 		for table := range coreColumns {
 			targets = append(targets, table)
 		}
 		references, args := postgresRelationReferences(targets)
-		triggerArgs = args
-		relationScope := `(n.nspname = current_schema() OR c.oid IN (` + references + `))`
+		triggerArgs = append(args, schema)
+		schemaExpr := fmt.Sprintf("COALESCE(NULLIF($%d, ''), current_schema())", len(triggerArgs))
+		relationScope := `(n.nspname = ` + schemaExpr + ` OR c.oid IN (` + references + `))`
 		// RLS can hide existing rows and silently suppress DELETEs as well as
 		// reject writes. Do not infer safety from the startup role bypassing it.
 		rowSecurityQuery := `SELECT pg_catalog.format('%I.%I', n.nspname, c.relname)
 			FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 			WHERE c.relrowsecurity AND ` + relationScope + ` ORDER BY n.nspname, c.relname LIMIT 1`
 		var protectedTable string
-		err := q.QueryRowContext(ctx, rowSecurityQuery, args...).Scan(&protectedTable)
+		err := q.QueryRowContext(ctx, rowSecurityQuery, triggerArgs...).Scan(&protectedTable)
 		if err == nil {
 			return fmt.Errorf("table %s has enabled row-level security; a newer program is required", protectedTable)
 		}
@@ -410,14 +503,14 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 		if rules != 0 {
 			return fmt.Errorf("unrecognized database rewrite rules require a newer program")
 		}
-		if err := validatePostgresCrossSchemaReferences(ctx, q); err != nil {
+		if err := validatePostgresCrossSchemaReferences(ctx, q, schema); err != nil {
 			return err
 		}
-		if err := d.validateEmbeddingCacheLayout(ctx, q); err != nil {
+		if err := d.validateEmbeddingCacheLayout(ctx, q, schema); err != nil {
 			return err
 		}
 	}
-	tables, err := d.schemaTables(ctx, q)
+	tables, err := d.schemaTables(ctx, q, schema)
 	if err != nil {
 		return err
 	}
@@ -425,7 +518,11 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 		if _, core := coreColumns[table]; core {
 			continue
 		}
-		keys, err := d.tableForeignKeys(ctx, q, table)
+		lookup := table
+		if schema != "" {
+			lookup = quoteSchemaIdentifier(schema) + "." + quoteSchemaIdentifier(table)
+		}
+		keys, err := d.tableForeignKeys(ctx, q, lookup, schema)
 		if err != nil {
 			return err
 		}
@@ -451,15 +548,23 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 	return nil
 }
 
-func validatePostgresCrossSchemaReferences(ctx context.Context, q schemaReader) error {
-	// Keep schemaTables scoped to the active schema for legacy recognition, but
-	// foreign keys can reach writer-owned rows from any schema. Resolve targets
-	// by OID so unrelated schemas with identically named tables are not rejected.
-	targets := []string{"memory_embedding_scopes", "memory_embeddings"}
+func postgresManagedTables() []string {
+	tables := []string{"memory_embedding_scopes", "memory_embeddings"}
 	for table := range compatibleCoreColumns {
-		targets = append(targets, table)
+		tables = append(tables, table)
 	}
-	references, args := postgresRelationReferences(targets)
+	for table := range compatibleComputerUseColumns {
+		tables = append(tables, table)
+	}
+	return tables
+}
+
+func validatePostgresCrossSchemaReferences(ctx context.Context, q schemaReader, schema string) error {
+	// Foreign keys can reach writer-owned rows from any schema. Resolve targets
+	// by OID so unrelated schemas with identically named tables are not rejected.
+	references, args := postgresRelationReferences(postgresManagedTables())
+	args = append(args, schema)
+	schemaExpr := fmt.Sprintf("COALESCE(NULLIF($%d, ''), current_schema())", len(args))
 	// Do not filter by FK action: cascades can mutate unknown data, while
 	// restrictive actions can prevent normal writes. The native cache exemption
 	// never applies to a table in another schema, even if it has the same name.
@@ -471,7 +576,7 @@ func validatePostgresCrossSchemaReferences(ctx context.Context, q schemaReader) 
 		JOIN pg_catalog.pg_class parent ON parent.oid = c.confrelid
 		JOIN pg_catalog.pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace
 		WHERE c.contype = 'f'
-		AND (child_ns.nspname <> current_schema() OR parent_ns.nspname <> current_schema())
+		AND (child_ns.nspname <> ` + schemaExpr + ` OR parent_ns.nspname <> ` + schemaExpr + `)
 		AND c.confrelid IN (` + references + `)
 		AND NOT (
 			c.confrelid = pg_catalog.to_regclass('instances')
@@ -504,12 +609,14 @@ func postgresRelationReferences(tables []string) (string, []any) {
 	return strings.Join(references, ", "), args
 }
 
-func (d *DB) schemaTables(ctx context.Context, q schemaReader) ([]string, error) {
-	query := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`
+func (d *DB) schemaTables(ctx context.Context, q schemaReader, schema string) ([]string, error) {
+	query := `SELECT name FROM sqlite_master WHERE type = 'table' AND lower(name) NOT GLOB 'sqlite_*'`
+	var args []any
 	if d.Backend == Postgres {
-		query = `SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = current_schema()`
+		query = `SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = COALESCE(NULLIF($1, ''), current_schema())`
+		args = []any{schema}
 	}
-	rows, err := q.QueryContext(ctx, query)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

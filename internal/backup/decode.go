@@ -6,16 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/skills"
-	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 	"io"
 	"strings"
+
+	"github.com/GuaiZai233/FrostAgent/internal/memory"
+	"github.com/GuaiZai233/FrostAgent/internal/skills"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 )
 
 const MaxInstanceZIPBytes = 512 << 20
 
 type DecodedInstance struct {
+	Modules     []storage.ModulePayload
 	Sessions    *SessionStates
 	ToolHistory *ToolHistory
 	ChatHistory *ChatHistory
@@ -49,7 +52,7 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 			return decoded, fmt.Errorf("duplicate or invalid ZIP member %q", name)
 		}
 		if name != "manifest.json" && name != "setting.json" && name != "memory.json" &&
-			name != "group_summaries.json" && name != "sticker/metadata.json" && name != "skills.json" && name != "token_usage.json" && name != "computer_use.json" && name != "chat_history.json" && name != "session_states.json" && name != "tool_history.json" {
+			name != "group_summaries.json" && name != "sticker/metadata.json" && name != "skills.json" && name != "token_usage.json" && name != "computer_use.json" && name != "chat_history.json" && name != "modules.json" && name != "session_states.json" && name != "tool_history.json" {
 			if !strings.HasPrefix(name, "sticker/files/") || !validStickerFilename(strings.TrimPrefix(name, "sticker/files/")) {
 				return decoded, fmt.Errorf("unexpected ZIP member %q", name)
 			}
@@ -61,6 +64,25 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 		stream, err := member.Open()
 		if err != nil {
 			return decoded, err
+		}
+		if name == "modules.json" {
+			limit := int64(remaining) + 1
+			limited := &io.LimitedReader{R: stream, N: limit}
+			records, err := decodeModulePayloads(limited, storage.MaxModulePayloadRecords, storage.MaxModulePayloadTotalBytes)
+			closeErr := stream.Close()
+			if limited.N == 0 {
+				return decoded, fmt.Errorf("instance ZIP expands beyond size limit")
+			}
+			if err != nil {
+				return decoded, fmt.Errorf("decode modules.json: %w", err)
+			}
+			if closeErr != nil {
+				return decoded, closeErr
+			}
+			total += uint64(limit - limited.N)
+			files[name] = nil // Mark the streamed member as seen.
+			decoded.Modules = records
+			continue
 		}
 		data, err := io.ReadAll(io.LimitReader(stream, int64(remaining)+1))
 		closeErr := stream.Close()
@@ -91,6 +113,11 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 	} {
 		if err := decodeMember(item.name, files[item.name], item.value); err != nil {
 			return decoded, err
+		}
+	}
+	if decoded.Manifest.DatabaseSchemaVersion >= storage.ModulePayloadSchemaVersion {
+		if _, present := files["modules.json"]; !present {
+			return decoded, fmt.Errorf("required ZIP member %q is missing", "modules.json")
 		}
 	}
 	if data, ok := files["skills.json"]; ok {

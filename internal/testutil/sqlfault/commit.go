@@ -26,11 +26,16 @@ type Fault struct {
 func Install(t testing.TB, db *storage.DB, dsn string) *Fault {
 	t.Helper()
 	previous := db.SQL
+	pool, ok := previous.(*sql.DB)
+	if !ok {
+		t.Fatalf("sqlfault requires a *sql.DB connection, got %T", previous)
+	}
 	fault := &Fault{FailAt: 1}
-	db.SQL = sql.OpenDB(&connector{driver: previous.Driver(), dsn: dsn, fault: fault})
-	db.SQL.SetMaxOpenConns(1)
+	faulty := sql.OpenDB(&connector{driver: pool.Driver(), dsn: dsn, fault: fault})
+	faulty.SetMaxOpenConns(1)
+	db.SQL = faulty
 	t.Cleanup(func() {
-		_ = db.SQL.Close()
+		_ = faulty.Close()
 		db.SQL = previous
 	})
 	return fault
