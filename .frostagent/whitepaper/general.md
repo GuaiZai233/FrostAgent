@@ -49,15 +49,15 @@ Go 模块路径为 `github.com/GuaiZai233/FrostAgent`，源码与测试的内部
 
 管理域名由前置 Cloudflare Access 保护，应用层同时要求管理 Token。PR #192 添加的 Caddy、Basic Auth 管理员配置和自签名 CA/证书卷已从部署中删除，不增加应用账号。应用系统 CA 信任包仅用于出站 TLS。
 
-默认桥接 Compose 只启动 FrostAgent：管理默认监听容器内 `0.0.0.0:8080`，直接发布宿主 `127.0.0.1:8080`，不依赖 socat。所有 HTTP 管理请求均必须携带正确的管理控制令牌，私有 IP、回环地址、本地 Host 和转发头不能跳过认证。首次部署以 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 初始化 SQL 中的管理令牌，只接受 32–4096 个无空格的可打印 ASCII 字符；已有 `MCP_CONTROL_TOKEN` / `ADMIN_TOKEN` 优先且不覆盖。没有令牌时后端仍启动，管理 HTTP 返回 401；提供非法 bootstrap 输入时拒绝启动，错误不回显令牌。该变量仅用于启动或切换到无令牌的目标库时首次初始化，不是普通应用设置的环境覆盖源；目标库无令牌时 HTTP 保持锁定，已有目标库令牌保持独立。适配器监听 `0.0.0.0:11023`，宿主机发布到 `127.0.0.1:11023`；该端口仍只处理 OneBot WebSocket。
+默认桥接 Compose 只启动 FrostAgent：管理默认监听容器内 `0.0.0.0:11024`，直接发布宿主 `127.0.0.1:11024`，不依赖 socat。所有 HTTP 管理请求均必须携带正确的管理控制令牌，私有 IP、回环地址、本地 Host 和转发头不能跳过认证。首次部署以 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 初始化 SQL 中的管理令牌，只接受 32–4096 个无空格的可打印 ASCII 字符；已有 `MCP_CONTROL_TOKEN` / `ADMIN_TOKEN` 优先且不覆盖。没有令牌时后端仍启动，管理 HTTP 返回 401；提供非法 bootstrap 输入时拒绝启动，错误不回显令牌。该变量仅用于启动或切换到无令牌的目标库时首次初始化，不是普通应用设置的环境覆盖源；目标库无令牌时 HTTP 保持锁定，已有目标库令牌保持独立。适配器监听 `0.0.0.0:11023`，宿主机发布到 `127.0.0.1:11023`；该端口仍只处理 OneBot WebSocket。
 
-Tunnel 的运行位置由部署用户决定。容器 connector 通过可选 `compose.cloudflare.yaml` 与 FrostAgent 共享网络命名空间，回源到 `http://127.0.0.1:8080`；该回环连接同样要求浏览器提供管理 Token。宿主机 cloudflared 可在原生 Linux 上选择单独的 `compose.host.yaml`，构建时将管理与适配器默认都绑定宿主回环，并保留管理回环限制；host 模式无端口映射。标准桥接镜像不应直接用于 host 网络。
+Tunnel 的运行位置由部署用户决定。容器 connector 通过可选 `compose.cloudflare.yaml` 与 FrostAgent 共享网络命名空间，回源到 `http://127.0.0.1:11024`；该回环连接同样要求浏览器提供管理 Token。宿主机 cloudflared 可在原生 Linux 上选择单独的 `compose.host.yaml`，构建时将管理与适配器默认都绑定宿主回环，并保留管理回环限制；host 模式无端口映射。标准桥接镜像不应直接用于 host 网络。
 
 `compose.local.yaml` 保留为旧 SQL 回环部署的显式兼容入口：两个固定摘要的 socat 容器通过 Unix socket 将宿主 `127.0.0.1:8088` 转为真实回环连接，仍须通过管理 Token 认证。切换到默认直连入口后，显式停止并删除两个不再需要的 relay，再省略覆盖文件。旧模式与恢复说明见 [legacy socat 入口](../../docs/docker-local-panel.md)。
 
 生产路径为浏览器 → Cloudflare Access → Tunnel → cloudflared → 回环管理监听。整个管理域名全部路径均须由 Access 保护，并配置 SQL `HTTP_ALLOWED_ORIGINS` 接受公共 Host/Origin；Tunnel 本身不提供用户认证。浏览器还须发送管理 Token，回环地址、Cloudflare/转发头和旧兼容开关均不能跳过应用层认证。connector 在 FrostAgent 重建时需同步重建，防止滞留旧命名空间。
 
-SQL 保持优先；标准镜像允许管理通配或回环监听，但在启动、热更新和换库前都强制管理与适配器端口分离；host 镜像还强制管理数值回环。旧 `127.0.0.1:8081` 等设置原样保留，直接端口映射需要用户通过原入口显式改成 `0.0.0.0:8080`。无 SQL 令牌的旧部署也需提供一次初始化输入。UID/GID `10001:10001` 与 `/app/data` 持久卷保留，不改 schema 或自动删除旧资源。完整首次配置、更新及退役步骤见 [Docker 部署与更新](../../docs/docker.md)。
+SQL 保持优先；标准镜像允许管理通配或回环监听，但在启动、热更新和换库前都强制管理与适配器端口分离；host 镜像还强制管理数值回环。旧 `127.0.0.1:8081` 等设置原样保留，直接端口映射需要用户通过原入口显式改成 `0.0.0.0:11024`。无 SQL 令牌的旧部署也需提供一次初始化输入。UID/GID `10001:10001` 与 `/app/data` 持久卷保留，不改 schema 或自动删除旧资源。完整首次配置、更新及退役步骤见 [Docker 部署与更新](../../docs/docker.md)。
 
 Docker CI 分别构建桥接/host 镜像，以临时数据验证独立 `docker run`、首次令牌初始化、宿主端口映射及网桥鉴权、共享命名空间回源、公共 Host/Origin 正反例、API/RPC/mock WebSocket、适配器握手、管理/适配器端口冲突拒绝、非 root 和重建持久化。真实 cloudflared 镜像只执行 version，不打开公网 Tunnel；旧 relay 兼容 smoke 独立保留。Cloudflare Access 云端鉴权与真实 IM 不由这些 smoke 覆盖。
 
@@ -423,7 +423,7 @@ FrostAgent 管理后台采用超轻量、零运行时 UI 框架（Vanilla TypeSc
 为了防止管理接口与控制台在未经配置的情况下意外暴露至非受信网络环境，并防范恶意网页通过浏览器发起的跨域驱动攻击与 DNS 重绑定攻击，FrostAgent 构建了清晰纵深的管理面网络信任边界：
 
 - **本地回环默认绑定 (Localhost Default Binding)**：
-  - 普通构建的 HTTP 管理面 (`LISTEN_ADDR`) 默认绑定到 `127.0.0.1:8080`，WebSocket 适配器面 (`WS_LISTEN_ADDR`) 默认绑定到 `127.0.0.1:11023`；
+  - 普通构建的 HTTP 管理面 (`LISTEN_ADDR`) 默认绑定到 `127.0.0.1:11024`，WebSocket 适配器面 (`WS_LISTEN_ADDR`) 默认绑定到 `127.0.0.1:11023`；
   - Docker 标准镜像允许通配管理监听，默认只发布宿主回环且网桥来源需控制令牌；host 镜像保留强制回环，适配器使用独立端口，具体边界见上文「Docker 部署」。
 - **严格同源、CORS 与 DNS Rebinding 边界防御 (Strict Same-Origin, CORS & DNS Rebinding Protection)**：
   - 管理接口通过 `corsMiddleware` 统一校验请求 `Host` 与 `Origin`；

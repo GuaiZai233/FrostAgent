@@ -23,7 +23,7 @@ var resetHints = map[string]string{
 	"ENABLE_POKE":                          "关闭",
 	"POKE_CUSTOM_TEXT":                     "的...",
 	"POKE_COOLDOWN_SECONDS":                "30",
-	"LISTEN_ADDR":                          "127.0.0.1:8080",
+	"LISTEN_ADDR":                          "127.0.0.1:11024",
 	"WS_LISTEN_ADDR":                       "127.0.0.1:11023",
 	"ONEBOT_WS_ENABLED":                    "true",
 	"ONEBOT_WS_MODE":                       "reverse",

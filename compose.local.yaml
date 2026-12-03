@@ -11,7 +11,7 @@ services:
         condition: service_started
         restart: true
     environment:
-      FROSTAGENT_PANEL_TARGET_PORT: ${FROSTAGENT_PANEL_TARGET_PORT:-8080}
+      FROSTAGENT_PANEL_TARGET_PORT: ${FROSTAGENT_PANEL_TARGET_PORT:-11024}
     entrypoint: [/bin/sh, -ec]
     command:
       - |
@@ -44,10 +44,10 @@ services:
         condition: service_started
         restart: true
     command:
-      - TCP4-LISTEN:8080,bind=0.0.0.0,reuseaddr,fork
+      - TCP4-LISTEN:11024,bind=0.0.0.0,reuseaddr,fork
       - UNIX-CONNECT:/run/frostagent-panel/management.sock
     ports:
-      - "127.0.0.1:${FROSTAGENT_PANEL_PORT:-8088}:8080"
+      - "127.0.0.1:${FROSTAGENT_PANEL_PORT:-8088}:11024"
     networks: [local-panel]
     user: "10001:10001"
     init: true

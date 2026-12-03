@@ -1,7 +1,7 @@
 # Local Docker panel
 
 > **Legacy socat deployment.** New deployments use the direct, token-authenticated
-> localhost port 8080 described in [Docker deployment and updates](docker.md).
+> localhost port 11024 described in [Docker deployment and updates](docker.md).
 > This optional relay forwards to loopback, but all HTTP management now requires
 > a management token. Stop and remove both relays when migrating to the direct
 > entry point. Existing SQL tokens win; initialize an empty credential with the
@@ -79,7 +79,7 @@ The optional variables below configure the relays, not FrostAgent itself:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FROSTAGENT_PANEL_PORT` | `8088` | Host port, always published on IPv4 `127.0.0.1` |
-| `FROSTAGENT_PANEL_TARGET_PORT` | `8080` | Existing FA management listener's port on container IPv4 `127.0.0.1` |
+| `FROSTAGENT_PANEL_TARGET_PORT` | `11024` | Existing FA management listener's port on container IPv4 `127.0.0.1` |
 
 For example, if your saved SQL `LISTEN_ADDR` is already `127.0.0.1:8081`:
 
@@ -106,10 +106,10 @@ merely to open the local `127.0.0.1` URL.
 ## Topology and trust boundary
 
 ```text
-host 127.0.0.1:8088 -> local-panel (dedicated bridge, TCP 8080)
+host 127.0.0.1:8088 -> local-panel (dedicated bridge, TCP 11024)
                       -> private Unix socket volume
                       -> local-panel-origin (shares FA network namespace)
-                      -> FA 127.0.0.1:8080
+                      -> FA 127.0.0.1:11024
 ```
 
 The origin relay opens **only a Unix socket**, not a TCP management listener on

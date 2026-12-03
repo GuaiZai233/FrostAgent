@@ -27,7 +27,7 @@ except (ConnectionRefusedError, TimeoutError):
     print(json.dumps({'status': 0, 'body': ''}))
     sys.exit(0)
 body = json.dumps(request['payload']) if request.get('payload') is not None else ''
-headers = {'Host': '127.0.0.1:8080', 'Connection': 'close',
+headers = {'Host': '127.0.0.1:11024', 'Connection': 'close',
            'Content-Type': 'application/json', 'Content-Length': str(len(body.encode()))}
 headers.update(request.get('headers', {}))
 raw = request['method'] + ' ' + request['path'] + ' HTTP/1.1\r\n'
@@ -110,7 +110,7 @@ def exercise_image_run():
     try:
         def start(token):
             return command('docker', 'run', '--detach', '--name', project,
-                           '--publish', '127.0.0.1::8080', '--volume', volume + ':/app/data',
+                           '--publish', '127.0.0.1::11024', '--volume', volume + ':/app/data',
                            '--env', 'FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN=' + token, IMAGE)
 
         app = start('')
@@ -125,7 +125,7 @@ def exercise_image_run():
         assert initialized.returncode == 0, initialized.stderr
 
         def read(path='/', payload=None, headers=None):
-            port = int(command('docker', 'port', app, '8080/tcp').rsplit(':', 1)[1])
+            port = int(command('docker', 'port', app, '11024/tcp').rsplit(':', 1)[1])
             return http_request('127.0.0.1', port, path, payload, headers)
 
         wait_ready(read)
@@ -174,13 +174,13 @@ def exercise(root, temporary, host_mode=False):
         assert not service.get('ports'), 'host mode must not pretend to publish ports'
         assert service['network_mode'] == 'host'
         assert service['build']['args']['DOCKER_WS_LISTEN_ADDR'] == '127.0.0.1:11023'
-        assert service['build']['args']['DOCKER_LISTEN_ADDR'] == '127.0.0.1:8080'
+        assert service['build']['args']['DOCKER_LISTEN_ADDR'] == '127.0.0.1:11024'
         assert service['build']['args']['DOCKER_MANAGEMENT_LOOPBACK_ONLY'] == 'true'
     else:
-        assert {int(p['target']) for p in service['ports']} == {8080, 11023}
+        assert {int(p['target']) for p in service['ports']} == {11024, 11023}
         assert all(p['host_ip'] == '127.0.0.1' for p in service['ports'])
         service['ports'] = [{'target': p, 'published': '0', 'host_ip': '127.0.0.1',
-                             'protocol': 'tcp'} for p in (8080, 11023, 1235)]
+                             'protocol': 'tcp'} for p in (11024, 11023, 1235)]
         connector = config['services']['cloudflared']
         assert connector['network_mode'] == 'service:frostagent'
         assert connector['depends_on']['frostagent']['restart']
@@ -204,12 +204,12 @@ def exercise(root, temporary, host_mode=False):
             peer = helper(project + '-peer', project + '_default')
             remote_host = 'frostagent'
             actual = inspect(app)
-            assert actual['HostConfig']['PortBindings']['8080/tcp'][0]['HostIp'] == '127.0.0.1'
+            assert actual['HostConfig']['PortBindings']['11024/tcp'][0]['HostIp'] == '127.0.0.1'
             connector_id = command(*compose, 'ps', '--all', '--quiet', 'cloudflared')
             assert inspect(connector_id)['HostConfig']['NetworkMode'] == 'container:' + app
 
         def read(path, payload=None, headers=None):
-            return client(origin, '127.0.0.1', 8080, path, payload, headers)
+            return client(origin, '127.0.0.1', 11024, path, payload, headers)
 
         management_token = BOOTSTRAP_TOKEN
 
@@ -220,7 +220,7 @@ def exercise(root, temporary, host_mode=False):
 
         html = wait_ready(read)
         if not host_mode:
-            management_port = int(command(*compose, 'port', 'frostagent', '8080').rsplit(':', 1)[1])
+            management_port = int(command(*compose, 'port', 'frostagent', '11024').rsplit(':', 1)[1])
 
             def published_read(path='/', payload=None, headers=None):
                 return http_request('127.0.0.1', management_port, path, payload, headers)
@@ -276,12 +276,12 @@ def exercise(root, temporary, host_mode=False):
                       ('/api/security/locked', 'GET', None), ('/api/actionscat/status', 'GET', None)]
         for path, method, payload in management:
             if host_mode:
-                assert client(peer, remote_host, 8080, path, payload, method=method)['status'] == 0, path
-                assert client(peer, remote_host, 8080, path, payload, FORWARDED, method)['status'] == 0, path
+                assert client(peer, remote_host, 11024, path, payload, method=method)['status'] == 0, path
+                assert client(peer, remote_host, 11024, path, payload, FORWARDED, method)['status'] == 0, path
             elif path != '/':
                 # Private peers cannot use a spoofed local Host or proxy headers to skip auth.
-                assert client(peer, remote_host, 8080, path, payload, method=method)['status'] == 401, path
-                assert client(peer, remote_host, 8080, path, payload, FORWARDED, method)['status'] == 401, path
+                assert client(peer, remote_host, 11024, path, payload, method=method)['status'] == 401, path
+                assert client(peer, remote_host, 11024, path, payload, FORWARDED, method)['status'] == 401, path
             if not host_mode:
                 assert client(peer, remote_host, 11023, path, payload, method=method)['status'] == 404, path
         assert len(api('/api/instances')['instances']) == 1
@@ -308,7 +308,7 @@ def exercise(root, temporary, host_mode=False):
             check_real_websocket_auth(read, ws, required=not host_mode)
             if not host_mode:
                 check_real_websocket_auth(published_read, ws, required=True)
-                check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 8080, path, headers=headers), ws, required=True)
+                check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 11024, path, headers=headers), ws, required=True)
         updates = [{'key': adapter.upper() + '_WS_INBOUND_TOKEN', 'value': 'synthetic-inbound-' + adapter}
                    for adapter in ('onebot',)]
         update_rpc = f'/instances/{instance_id}/frostagent.v1.SettingsService/UpdateEnvVars'
@@ -321,7 +321,7 @@ def exercise(root, temporary, host_mode=False):
             check_real_websocket_auth(lambda path, headers: client(origin, '127.0.0.1', 11023, path, headers=headers), ws, token)
             if not host_mode:
                 check_real_websocket_auth(published_read, ws, token)
-                check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 8080, path, headers=headers), ws, token)
+                check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 11024, path, headers=headers), ws, token)
                 check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 11023, path, headers=headers), ws, token)
                 check_real_websocket_auth(lambda path, headers: published_websocket(published, path, headers), ws, token)
                 assert published_read(ws + '?mock=true', headers={**UPGRADE, 'Authorization': 'Bearer ' + token})['status'] == 401
@@ -332,14 +332,14 @@ def exercise(root, temporary, host_mode=False):
             for adapter in ('onebot',):
                 ws = f'/instances/{instance_id}/ws/{adapter}'
                 assert client(peer, remote_host, 11023, ws, headers=UPGRADE)['status'] == 0
-                check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 8080, path, headers=headers), ws, 'synthetic-inbound-' + adapter)
+                check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 11024, path, headers=headers), ws, 'synthetic-inbound-' + adapter)
         assert api(update_rpc, {'clearKeys': [entry['key'] for entry in updates]}, FORWARDED).get('success')
         for adapter in ('onebot',):
             ws = f'/instances/{instance_id}/ws/{adapter}'
             check_adapter_websocket(lambda path, headers: client(origin, '127.0.0.1', 11023, path, headers=headers), ws)
             check_real_websocket_auth(read, ws, required=not host_mode)
             if not host_mode:
-                check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 8080, path, headers=headers), ws, required=True)
+                check_real_websocket_auth(lambda path, headers: client(peer, remote_host, 11024, path, headers=headers), ws, required=True)
                 assert published_read(ws, headers={**UPGRADE, 'Authorization': 'Bearer synthetic-inbound-' + adapter})['status'] == 401
         print('PASS: inbound adapter tokens, no-token compatibility, management isolation, loopback WS listener')
         if host_mode:
@@ -355,11 +355,11 @@ def exercise(root, temporary, host_mode=False):
                                  {'Authorization': 'Bearer ' + management_token})
             assert unsafe_result['status'] == 400, (address, unsafe_result)
             assert 'LISTEN_ADDR' not in api('/api/instances/global/backup/settings')['settings']
-        for address in ('127.0.0.1:8080', '0.0.0.0:8080'):
+        for address in ('127.0.0.1:11024', '0.0.0.0:11024'):
             settings['settings']['LISTEN_ADDR'] = address
             assert api('/api/instances/global/import/settings', settings).get('success')
             expected = 0 if address.startswith('127.') else 401
-            assert client(peer, remote_host, 8080, '/api/storage')['status'] == expected
+            assert client(peer, remote_host, 11024, '/api/storage')['status'] == expected
         for adapter in ('onebot',):
             ws = f'/instances/{instance_id}/ws/{adapter}'
             check_adapter_websocket(lambda path, headers: client(peer, remote_host, 1235, path, headers=headers), ws)
@@ -411,7 +411,7 @@ def exercise(root, temporary, host_mode=False):
         persisted = api('/api/instances', headers=FORWARDED)['instances']
         assert len(persisted) == 1 and persisted[0]['id'] == instance_id and persisted[0]['enabled'], persisted
         assert command(*compose, 'exec', '-T', 'frostagent', 'cat', '/app/data/docker-smoke-marker') == 'synthetic-sticker-bytes'
-        assert client(peer, remote_host, 8080, '/api/storage')['status'] == 401
+        assert client(peer, remote_host, 11024, '/api/storage')['status'] == 401
 
         # A shared management/adapter port fails before any listener is bound.
         command(*compose, 'stop', 'frostagent')
@@ -461,7 +461,7 @@ def main():
     assert set(default['volumes']) == {'frostagent-data'}
     assert {(int(port['target']), int(port['published']), port['host_ip'])
             for port in default['services']['frostagent']['ports']} == {
-                (8080, 8080, '127.0.0.1'), (11023, 11023, '127.0.0.1')}
+                (11024, 11024, '127.0.0.1'), (11023, 11023, '127.0.0.1')}
     no_token = {key: value for key, value in os.environ.items() if key != 'TUNNEL_TOKEN'}
     missing = subprocess.run(('docker', 'compose', '--env-file', os.devnull,
                               '-f', str(root / 'compose.yaml'), '-f', str(root / 'compose.cloudflare.yaml'),
