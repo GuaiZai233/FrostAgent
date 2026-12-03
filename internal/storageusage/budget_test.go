@@ -110,12 +110,30 @@ func TestMeasureOnRealSchemaWithImagesAndMissingOptionalTables(t *testing.T) {
 			if _, err := db.SQL.Exec(db.Bind(`INSERT INTO session_images VALUES('synthetic-a','k','image/png',2048,?,1,1)`), encoded); err != nil {
 				t.Fatal(err)
 			}
-			snapshot, err := New(db, "synthetic-a", "", "", "").measure(context.Background())
+			ctx := context.Background()
+			payload := storage.ModulePayload{
+				ModuleID:      "synthetic.module",
+				RecordID:      "record",
+				FormatVersion: 1,
+				Data:          []byte("synthetic module data"),
+			}
+			payload.SHA256 = storage.ModulePayloadDigest(payload.Data)
+			for _, id := range []string{"synthetic-a", "synthetic-b"} {
+				if err := db.SaveModulePayload(ctx, id, payload, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			snapshot, err := New(db, "synthetic-a", "", "", "").measure(ctx)
 			if err != nil {
 				t.Fatalf("measure failed (optional tables may be absent): %v", err)
 			}
 			if got := bytesOf(t, snapshot, CategoryImages); got < 2048 || got > 2048+32 {
 				t.Fatalf("images bytes = %d, want the decoded size", got)
+			}
+			want := int64(len(payload.ModuleID) + len(payload.RecordID) + len(payload.SHA256) + base64.StdEncoding.EncodedLen(len(payload.Data)))
+			if got := bytesOf(t, snapshot, CategoryOther); got != want {
+				t.Fatalf("other bytes = %d, want %d for the stored module payload and metadata of one instance", got, want)
 			}
 		})
 	}

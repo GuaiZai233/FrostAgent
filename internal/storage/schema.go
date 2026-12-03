@@ -203,6 +203,7 @@ var migrations = []migration{
 	{version: 19, statements: sessionStateSchema},
 	{version: 20, statements: sessionImageSchema},
 	{version: 21, statements: chatHistoryModelMediaSchema},
+	{version: v1BaselineVersion},
 }
 
 func (d *DB) initSchema(ctx context.Context) error {
@@ -256,8 +257,8 @@ func (d *DB) createSchema(ctx context.Context) error {
 	}
 	for _, statement := range schemaStatements {
 		retired := false
-		for _, table := range []string{"endpoint_ids", "model_endpoints", "model_secrets", "models"} {
-			if strings.HasPrefix(statement, "CREATE TABLE "+table+" (") {
+		for _, table := range v1RetiredTables {
+			if strings.HasPrefix(statement, "CREATE TABLE "+table.name+" (") {
 				retired = true
 				break
 			}
@@ -265,6 +266,7 @@ func (d *DB) createSchema(ctx context.Context) error {
 		if retired {
 			continue
 		}
+		statement = cleanV1Statement(statement)
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("create v7 schema: %w", err)
 		}
@@ -293,6 +295,9 @@ func (d *DB) createSchema(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, d.Bind(`INSERT INTO schema_meta(id, version, min_compatible_version) VALUES (1, ?, ?)`), SchemaVersion, minimumCompatible); err != nil {
 		return fmt.Errorf("write schema version: %w", err)
 	}
+	if err := createModulePayloads(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -312,6 +317,11 @@ func (d *DB) applyMigration(ctx context.Context, step migration) error {
 	if err := validateCompatibility(version, minimumCompatible); err != nil {
 		return err
 	}
+	if step.version == v1BaselineVersion {
+		if err := d.applyV1Cleanup(ctx, tx); err != nil {
+			return fmt.Errorf("apply schema migration v%d: %w", step.version, err)
+		}
+	}
 	for _, statement := range step.statements {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("apply schema migration v%d: %w", step.version, err)
@@ -329,6 +339,11 @@ func (d *DB) applyMigration(ctx context.Context, step migration) error {
 	}
 	if step.version == 13 {
 		if err := d.repairEmbeddingColumns(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if step.version == v1BaselineVersion {
+		if err := createModulePayloads(ctx, tx); err != nil {
 			return err
 		}
 	}

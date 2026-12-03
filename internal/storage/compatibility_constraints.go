@@ -11,6 +11,10 @@ import (
 // These keys are part of the writer contract: UPSERT conflict targets and
 // cascading deletes must keep their v14 meaning, not merely their column names.
 var compatiblePrimaryKeys = map[string]string{
+	"computer_use_config":     "instance_id",
+	"computer_use_projects":   "instance_id,id",
+	"computer_use_tasks":      "instance_id,id",
+	"module_payloads":         "instance_id,module_id,record_id",
 	"session_images":          "instance_id,key",
 	"session_states":          "instance_id,session_id",
 	"tool_history":            "instance_id,ref_id",
@@ -47,7 +51,7 @@ var compatiblePrimaryKeys = map[string]string{
 func compatibleForeignKeys(table string) []schemaForeignKey {
 	var key schemaForeignKey
 	switch table {
-	case "session_images", "session_states", "tool_history", "chat_history", "dialogues", "group_profiles", "group_summaries", "mcp_servers", "memory_catalogs",
+	case "session_images", "session_states", "tool_history", "computer_use_config", "computer_use_projects", "computer_use_tasks", "module_payloads", "chat_history", "dialogues", "group_profiles", "group_summaries", "mcp_servers", "memory_catalogs",
 		"memory_entries", "memory_merge_archives", "model_bindings", "model_revisions",
 		"pending_deletions", "skills", "sticker_entries", "memory_embedding_scopes":
 		key = schemaForeignKey{"instance_id", "instances", "id", "CASCADE", "NO ACTION"}
@@ -70,7 +74,7 @@ func compatibleForeignKeys(table string) []schemaForeignKey {
 	return []schemaForeignKey{key}
 }
 
-func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, table string, columns []schemaColumn) error {
+func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, table string, columns []schemaColumn, schema string) error {
 	primary := strings.Split(compatiblePrimaryKeys[table], ",")
 	for _, column := range columns {
 		// The v14 writer supplies values explicitly. Generated and ALWAYS
@@ -106,6 +110,14 @@ func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, tabl
 			}
 		}
 	}
+	var unique []string
+	if table == "instances" {
+		unique = []string{"name"}
+	}
+	return d.validateTableConstraints(ctx, q, table, schema, compatibleForeignKeys(table), unique)
+}
+
+func (d *DB) validateTableConstraints(ctx context.Context, q schemaReader, table, schema string, expectedFKs []schemaForeignKey, expectedUnique []string) error {
 	if d.Backend == Postgres {
 		// Matching key columns are insufficient: PostgreSQL cannot use a
 		// deferrable PRIMARY KEY or UNIQUE as an ON CONFLICT arbiter, even
@@ -135,22 +147,23 @@ func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, tabl
 			return fmt.Errorf("table %s has unrecognized exclusion constraints", table)
 		}
 	}
-	keys, err := d.tableForeignKeys(ctx, q, table)
+	keys, err := d.tableForeignKeys(ctx, q, table, schema)
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(keys, compatibleForeignKeys(table)) {
+	if len(keys) != len(expectedFKs) {
 		return fmt.Errorf("table %s has unrecognized foreign keys", table)
+	}
+	for _, key := range expectedFKs {
+		if !slices.Contains(keys, key) {
+			return fmt.Errorf("table %s has unrecognized foreign keys", table)
+		}
 	}
 	unique, err := d.tableUniqueKeys(ctx, q, table)
 	if err != nil {
 		return err
 	}
-	var expected []string
-	if table == "instances" {
-		expected = []string{"name"}
-	}
-	if !slices.Equal(unique, expected) {
+	if !slices.Equal(unique, expectedUnique) {
 		return fmt.Errorf("table %s has unrecognized unique constraints", table)
 	}
 	hasCheck, err := d.tableHasCheckConstraints(ctx, q, table)
