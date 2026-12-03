@@ -17,11 +17,11 @@ import (
 
 // OpenAI-compatible structures for API communication.
 type chatRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
-	Tools    []any         `json:"tools,omitempty"`
-	// ToolChoice is sent only when the caller sets one, so requests without
-	// it keep the provider default.
+	Model     string        `json:"model"`
+	Messages  []chatMessage `json:"messages"`
+	Tools     []any         `json:"tools,omitempty"`
+	MaxTokens int           `json:"max_tokens,omitempty"`
+	// ToolChoice is sent only when the caller sets one.
 	ToolChoice any `json:"tool_choice,omitempty"`
 }
 
@@ -64,7 +64,10 @@ type Client struct {
 	HTTPClient   *http.Client
 	// ObserveUsage is called once for each decoded successful API response,
 	// even if its content cannot be used by the caller.
-	ObserveUsage func(*core.Usage)
+	// LegacyTokenLimit is kept for compatibility with callers that configure
+	// the client directly; Chat Completions uses max_tokens for all routes.
+	LegacyTokenLimit bool
+	ObserveUsage     func(*core.Usage)
 }
 
 // HTTPError preserves the upstream response body for administrator diagnostics.
@@ -127,6 +130,9 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	// Convert core request to OpenAI format
 	openAIReq := chatRequest{
 		Model: req.Model,
+	}
+	if req.BoundedOutput && req.MaxTokens > 0 {
+		openAIReq.MaxTokens = req.MaxTokens
 	}
 	if len(req.Tools) > 0 && req.ToolChoice != "" {
 		if req.ToolChoice == "auto" || req.ToolChoice == "none" {

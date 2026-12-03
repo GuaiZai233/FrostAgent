@@ -34,6 +34,7 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	if c.Format == Legacy || c.Format == ChatCompletions || c.Format == Custom {
 		client := *c.Client
 		client.RequestURL = endpoint
+		client.LegacyTokenLimit = c.Format == Legacy || c.Format == Custom
 		client.EndpointID = c.EndpointID
 		return client.Chat(ctx, req)
 	}
@@ -85,6 +86,11 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	switch c.Format {
 	case Responses:
 		result, err = decodeResponses(raw, req.Model, origin)
+		if req.BoundedOutput && result != nil && result.OutputTruncated {
+			// The caller can report a partial outcome and settle its usage.
+			// Other workloads retain the historical incomplete-response error.
+			err = nil
+		}
 	case Anthropic:
 		result, err = decodeAnthropic(raw, req.Model, origin)
 	case Gemini:

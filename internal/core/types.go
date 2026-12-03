@@ -9,14 +9,18 @@ import "encoding/json"
 // ChatRequest represents a request to an LLM.
 // 调用 LLM 时传入的所有参数,对应 OpenAI Chat Completions API 的请求体。
 type ChatRequest struct {
-	Model       string
-	Messages    []ChatMessage
-	Tools       []Tool
-	ToolChoice  string // "auto", "none", or a specific tool name
-	MaxTokens   int
-	Temperature float64
-	Route       RouteContext
-	TraceID     string
+	Model      string
+	Messages   []ChatMessage
+	Tools      []Tool
+	ToolChoice string // "auto", "none", or a specific tool name
+	MaxTokens  int
+	// BoundedOutput opts into an explicit upstream output limit and a
+	// truncated response with usage when the provider reaches that limit.
+	// Callers must not execute tool calls from truncated responses.
+	BoundedOutput bool
+	Temperature   float64
+	Route         RouteContext
+	TraceID       string
 	// UsageModule is local accounting metadata and is never sent upstream.
 	UsageModule string
 }

@@ -699,14 +699,15 @@ loop:
 		}
 
 		chatReq := core.ChatRequest{
-			Model:       model,
-			Messages:    reqMsgs,
-			Tools:       reqTools,
-			ToolChoice:  toolChoice,
-			MaxTokens:   e.BillingConfig.MaxOutputTokens,
-			Route:       core.RouteContext{Platform: runCtx.RouteScope.Platform, GroupID: runCtx.RouteScope.GroupID},
-			TraceID:     runCtx.SessionID,
-			UsageModule: string(modelrouter.WorkloadSubagent),
+			Model:         model,
+			Messages:      reqMsgs,
+			Tools:         reqTools,
+			ToolChoice:    toolChoice,
+			BoundedOutput: true,
+			MaxTokens:     e.BillingConfig.MaxOutputTokens,
+			Route:         core.RouteContext{Platform: runCtx.RouteScope.Platform, GroupID: runCtx.RouteScope.GroupID},
+			TraceID:       runCtx.SessionID,
+			UsageModule:   string(modelrouter.WorkloadSubagent),
 		}
 		resp, err, commitErr := e.chatAndSettle(ctx, calledProvider{LLMProvider: e.SubagentProvider, admission: admission}, chatReq, reservationID, callBilling)
 		holdDone()
