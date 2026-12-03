@@ -373,3 +373,14 @@ func TestUniqueSubagentCallIDs(t *testing.T) {
 		t.Fatal("the input slice was modified")
 	}
 }
+
+func TestSameSubagentCallIDs(t *testing.T) {
+	calls := []core.ToolCall{{ID: "a"}, {ID: "a"}}
+	if sameSubagentCallIDs(uniqueSubagentCallIDs(calls), calls) {
+		t.Fatal("rewritten IDs must be detected so provider state is dropped")
+	}
+	ok := []core.ToolCall{{ID: "a"}, {ID: "b"}}
+	if !sameSubagentCallIDs(uniqueSubagentCallIDs(ok), ok) {
+		t.Fatal("unique IDs must keep provider state")
+	}
+}

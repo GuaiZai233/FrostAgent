@@ -732,7 +732,11 @@ loop:
 		}
 		assistant := resp.Message
 		assistant.Role = core.RoleAssistant
-		assistant.ToolCalls = uniqueSubagentCallIDs(assistant.ToolCalls)
+		if unique := uniqueSubagentCallIDs(assistant.ToolCalls); !sameSubagentCallIDs(unique, assistant.ToolCalls) {
+			// The IDs were rewritten: opaque provider state would replay the
+			// original ones and no longer pair with the results.
+			assistant.ToolCalls, assistant.ProviderState = unique, nil
+		}
 		messages = append(messages, assistant)
 		progress := lastText
 		currentText := strings.TrimSpace(messageText(assistant.Content))
@@ -1039,6 +1043,15 @@ func uniqueSubagentCallIDs(calls []core.ToolCall) []core.ToolCall {
 		seen[id] = true
 	}
 	return out
+}
+
+func sameSubagentCallIDs(a, b []core.ToolCall) bool {
+	for i := range a {
+		if a[i].ID != b[i].ID {
+			return false
+		}
+	}
+	return true
 }
 
 // closeSubagentToolCalls answers the unanswered calls of the last tool batch.
