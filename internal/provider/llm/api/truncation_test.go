@@ -64,11 +64,11 @@ func TestChatCompletionsReportsLengthFinish(t *testing.T) {
 // consumed tokens: it is returned with its usage, not failed.
 func TestGeminiThoughtOnlyTruncationKeepsUsage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":0,"thoughtsTokenCount":16,"totalTokenCount":26}}`)
+		fmt.Fprint(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":16,"totalTokenCount":26}}`)
 	}))
 	defer server.Close()
 	resp, err := NewClient(server.URL, "", Gemini, 0).Chat(context.Background(), core.ChatRequest{Model: "test-model", MaxTokens: 16})
-	if err != nil || !resp.OutputTruncated || resp.Usage == nil || resp.Usage.TotalTokens != 26 || resp.Message.Content != "" {
+	if err != nil || !resp.OutputTruncated || resp.Usage == nil || resp.Usage.TotalTokens != 26 || resp.Usage.CompletionTokens != 16 || resp.Usage.PromptTokens != 10 || resp.Message.Content != "" {
 		t.Fatalf("resp = %+v err = %v", resp, err)
 	}
 	// Without truncation an empty reply is still an error.

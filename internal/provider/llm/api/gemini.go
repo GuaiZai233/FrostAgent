@@ -211,8 +211,13 @@ func decodeGemini(raw []byte, model string, origin stateOrigin) (*core.ChatRespo
 	result := &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant}}
 	if payload.Usage != nil {
 		output := payload.Usage.Output
-		if output != nil && payload.Usage.Thoughts != nil {
-			value := *output + *payload.Usage.Thoughts
+		if payload.Usage.Thoughts != nil {
+			// Thought tokens are billed as output even when the candidate
+			// count is omitted (a reply that thought and produced nothing).
+			value := *payload.Usage.Thoughts
+			if output != nil {
+				value += *output
+			}
 			output = &value
 		}
 		result.Usage = tokenUsage(payload.Usage.Input, output, payload.Usage.Total, payload.Usage.Cached)
