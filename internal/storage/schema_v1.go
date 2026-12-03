@@ -203,14 +203,15 @@ func validateV1CleanupInheritance(ctx context.Context, tx *sql.Tx, schema string
 }
 
 func validateV1CleanupColumnConstraints(ctx context.Context, tx *sql.Tx, schema string) error {
-	// The historical PostgreSQL definitions have no constraints on these columns
-	// in pg_constraint. Dropping a column can silently remove such a constraint.
+	// The historical definitions only use NOT NULL on these columns, which
+	// newer PostgreSQL versions also record in pg_constraint. Other constraints
+	// must not be silently removed.
 	for _, column := range v1RetiredColumns {
 		var constraint string
 		err := tx.QueryRowContext(ctx, `SELECT c.conname
 			FROM pg_catalog.pg_constraint c
 			JOIN pg_catalog.pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
-			WHERE c.conrelid=pg_catalog.to_regclass($1) AND a.attname=$2
+			WHERE c.conrelid=pg_catalog.to_regclass($1) AND a.attname=$2 AND c.contype<>'n'
 			ORDER BY c.conname LIMIT 1`, schema+"."+column.table, column.name).Scan(&constraint)
 		if err == sql.ErrNoRows {
 			continue
