@@ -8,7 +8,7 @@ import (
 // Optional PostgreSQL caches are still writer-owned: publication replaces their
 // rows, and queries rely on the vector type/operators. A future schema must not
 // turn their existence alone into a promise that the old writer can use them.
-func (d *DB) validateEmbeddingCacheLayout(ctx context.Context, q schemaReader) error {
+func (d *DB) validateEmbeddingCacheLayout(ctx context.Context, q schemaReader, schema string) error {
 	for _, contract := range []struct{ table, columns string }{
 		{"memory_embedding_scopes", "instance_id=text scope_type=text platform=text group_id=text owner=text fingerprint=text source_hash=text"},
 		{"memory_embeddings", "instance_id=text scope_type=text platform=text group_id=text owner=text memory_id=text content_hash=text dimensions=integer"},
@@ -27,20 +27,20 @@ func (d *DB) validateEmbeddingCacheLayout(ctx context.Context, q schemaReader) e
 			return err
 		}
 		if contract.table == "memory_embeddings" {
-			if err := validateVectorCacheLayout(ctx, q, columns, contract.columns); err != nil {
+			if err := validateVectorCacheLayout(ctx, q, columns, contract.columns, schema != ""); err != nil {
 				return err
 			}
 		} else if err := matchColumnLayout(contract.table, columns, contract.columns); err != nil {
 			return err
 		}
-		if err := d.validateWriterConstraints(ctx, q, contract.table, columns); err != nil {
+		if err := d.validateWriterConstraints(ctx, q, contract.table, columns, schema); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateVectorCacheLayout(ctx context.Context, q schemaReader, columns []schemaColumn, remainingLayout string) error {
+func validateVectorCacheLayout(ctx context.Context, q schemaReader, columns []schemaColumn, remainingLayout string, completeOperation bool) error {
 	for i := range columns {
 		if columns[i].name != "embedding" {
 			continue
@@ -67,16 +67,19 @@ func validateVectorCacheLayout(ctx context.Context, q schemaReader, columns []sc
 		return matchColumnLayout("memory_embeddings", columns, remainingLayout+" embedding=vector")
 	}
 
+	// Future-schema startup needs the vector writer's layout. Complete
+	// operations can omit this derived cache even after pgvector is reinstalled.
+	if !completeOperation {
+		return fmt.Errorf("table memory_embeddings is missing the native pgvector column embedding")
+	}
 	if err := matchColumnLayout("memory_embeddings", columns, remainingLayout); err != nil {
 		return err
 	}
-	// DROP EXTENSION vector CASCADE leaves a dropped attribute in the ninth
-	// slot of the native cache. Do not treat an arbitrary eight-column table
-	// (or a manual column drop with pgvector still enabled) as that remnant.
+	// The dropped ninth attribute distinguishes a native remnant from a
+	// fresh eight-column table. Its surviving layout and constraints must
+	// still match the native cache.
 	var remnant bool
-	if err := q.QueryRowContext(ctx, `SELECT NOT EXISTS (
-		SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector'
-	) AND EXISTS (
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
 		WHERE c.oid = pg_catalog.to_regclass('memory_embeddings')
 		AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relispartition

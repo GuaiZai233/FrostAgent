@@ -74,7 +74,7 @@ func compatibleForeignKeys(table string) []schemaForeignKey {
 	return []schemaForeignKey{key}
 }
 
-func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, table string, columns []schemaColumn) error {
+func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, table string, columns []schemaColumn, schema string) error {
 	primary := strings.Split(compatiblePrimaryKeys[table], ",")
 	for _, column := range columns {
 		// The v14 writer supplies values explicitly. Generated and ALWAYS
@@ -110,6 +110,14 @@ func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, tabl
 			}
 		}
 	}
+	var unique []string
+	if table == "instances" {
+		unique = []string{"name"}
+	}
+	return d.validateTableConstraints(ctx, q, table, schema, compatibleForeignKeys(table), unique)
+}
+
+func (d *DB) validateTableConstraints(ctx context.Context, q schemaReader, table, schema string, expectedFKs []schemaForeignKey, expectedUnique []string) error {
 	if d.Backend == Postgres {
 		// Matching key columns are insufficient: PostgreSQL cannot use a
 		// deferrable PRIMARY KEY or UNIQUE as an ON CONFLICT arbiter, even
@@ -139,22 +147,23 @@ func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, tabl
 			return fmt.Errorf("table %s has unrecognized exclusion constraints", table)
 		}
 	}
-	keys, err := d.tableForeignKeys(ctx, q, table)
+	keys, err := d.tableForeignKeys(ctx, q, table, schema)
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(keys, compatibleForeignKeys(table)) {
+	if len(keys) != len(expectedFKs) {
 		return fmt.Errorf("table %s has unrecognized foreign keys", table)
+	}
+	for _, key := range expectedFKs {
+		if !slices.Contains(keys, key) {
+			return fmt.Errorf("table %s has unrecognized foreign keys", table)
+		}
 	}
 	unique, err := d.tableUniqueKeys(ctx, q, table)
 	if err != nil {
 		return err
 	}
-	var expected []string
-	if table == "instances" {
-		expected = []string{"name"}
-	}
-	if !slices.Equal(unique, expected) {
+	if !slices.Equal(unique, expectedUnique) {
 		return fmt.Errorf("table %s has unrecognized unique constraints", table)
 	}
 	hasCheck, err := d.tableHasCheckConstraints(ctx, q, table)

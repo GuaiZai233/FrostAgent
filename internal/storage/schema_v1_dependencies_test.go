@@ -173,6 +173,32 @@ func TestV1CleanupUsesPostgresMetadataSchema(t *testing.T) {
 	if err := empty.QueryRow(`SELECT COUNT(*) FROM pg_catalog.pg_tables WHERE schemaname=current_schema()`).Scan(&tables); err != nil || tables != 0 {
 		t.Fatalf("first search path schema changed: tables=%d, error=%v", tables, err)
 	}
+	ctx := context.Background()
+	if err := db.RequireNativeSchema(ctx, "export a complete instance backup"); err != nil {
+		t.Errorf("gate rejected the migrated application schema: %v", err)
+	}
+	// The populated table in the application schema must be inspected even
+	// when its unqualified name resolves to an empty table in the first schema.
+	appExtension := compatibilityQualifiedTable(active, "future_extension")
+	shadow := compatibilityQualifiedTable(first, "future_extension")
+	compatibilityExec(t, db, `CREATE TABLE `+appExtension+` (value TEXT NOT NULL)`)
+	compatibilityExec(t, db, `CREATE TABLE `+shadow+` (value TEXT NOT NULL)`)
+	compatibilityExec(t, db, `INSERT INTO `+appExtension+` VALUES ('must survive')`)
+	if err := db.RequireNativeSchema(ctx, "export a complete instance backup"); err == nil || !strings.Contains(err.Error(), "future_extension") {
+		t.Errorf("gate did not identify the populated application table: %v", err)
+	}
+	compatibilityExec(t, db, `DROP TABLE `+appExtension)
+	compatibilityExec(t, db, `CREATE TABLE `+compatibilityQualifiedTable(first, "external_instance_data")+
+		` (instance_id TEXT REFERENCES `+compatibilityQualifiedTable(active, "instances")+` (id) ON DELETE CASCADE)`)
+	if err := db.RequireNativeSchema(ctx, "export a complete instance backup"); err == nil || !strings.Contains(err.Error(), "external_instance_data") {
+		t.Errorf("gate did not identify the external instance FK: %v", err)
+	}
+	compatibilityExec(t, db, `DROP TABLE `+compatibilityQualifiedTable(first, "external_instance_data"))
+	compatibilityExec(t, db, `CREATE TABLE `+compatibilityQualifiedTable(first, "counters")+
+		` (LIKE `+compatibilityQualifiedTable(active, "counters")+` INCLUDING ALL)`)
+	if err := db.RequireNativeSchema(ctx, "export a complete instance backup"); err == nil || !strings.Contains(err.Error(), "counters shadowed") {
+		t.Errorf("gate did not identify the shadowed writer relation: %v", err)
+	}
 }
 
 func TestPostgresMigrationCompleteOperationsProtectComputerUseDependents(t *testing.T) {

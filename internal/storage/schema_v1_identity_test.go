@@ -1,0 +1,74 @@
+package storage
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+func TestV1CleanupProtectsRetiredNamesWithDifferentKeys(t *testing.T) {
+	for _, backend := range []Backend{SQLite, Postgres} {
+		for _, test := range []struct{ name, definition, reason string }{
+			{"different-primary-key", `id TEXT NOT NULL, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+				PRIMARY KEY(instance_id,id)`, "primary key"},
+			{"missing-foreign-key", `id TEXT PRIMARY KEY, instance_id TEXT NOT NULL`, "foreign keys"},
+			{"different-foreign-key-action", `id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE RESTRICT`, "foreign keys"},
+		} {
+			t.Run(string(backend)+"/"+test.name, func(t *testing.T) {
+				_, _, db := compatibilityDatabase(t, backend)
+				prepareOldSchema(t, db, 21)
+				compatibilityExec(t, db, `INSERT INTO instances(id,name,created_at) VALUES ('synthetic-parent','Synthetic parent','now')`)
+				compatibilityExec(t, db, `CREATE TABLE endpoint_ids (`+test.definition+`)`)
+				compatibilityExec(t, db, `INSERT INTO endpoint_ids VALUES ('synthetic-extension','synthetic-parent')`)
+				err := db.applyMigration(context.Background(), migrations[len(migrations)-1])
+				if err == nil || !strings.Contains(err.Error(), "endpoint_ids") || !strings.Contains(err.Error(), test.reason) {
+					t.Errorf("unexpected validation result: %v", err)
+				}
+				var id, parent string
+				if err := db.SQL.QueryRow(`SELECT id,instance_id FROM endpoint_ids`).Scan(&id, &parent); err != nil || id != "synthetic-extension" || parent != "synthetic-parent" {
+					t.Errorf("extension row changed: (%q, %q), %v", id, parent, err)
+				}
+				assertCompatibilityVersions(t, db, 21, 21)
+			})
+		}
+	}
+}
+
+func TestV1CleanupProtectsPostgresInheritedColumns(t *testing.T) {
+	ctx := context.Background()
+	_, config, db := compatibilityDatabase(t, Postgres)
+	prepareOldSchema(t, db, 21)
+	var active string
+	if err := db.SQL.QueryRow(`SELECT current_schema()`).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	external, module := compatibilityModuleSchema(t, config, active+`.extension"Archive`)
+	child := compatibilityQualifiedTable(external, "dialogue_history")
+	parent := compatibilityQualifiedTable(active, "dialogues")
+	compatibilityExec(t, db, `CREATE TABLE `+child+` () INHERITS (`+parent+`)`)
+	compatibilityExec(t, db, `INSERT INTO `+child+` (instance_id,position,scene) VALUES ('synthetic-parent',1,'preserve me')`)
+
+	err := db.applyMigration(ctx, migrations[len(migrations)-1])
+	if err == nil || !strings.Contains(err.Error(), "dialogues") || !strings.Contains(err.Error(), "dialogue_history") {
+		t.Errorf("migration did not identify inheritance dependency: %v", err)
+	}
+	var payload string
+	if err := module.QueryRow(`SELECT scene FROM dialogue_history`).Scan(&payload); err != nil || payload != "preserve me" {
+		t.Errorf("inherited value changed: %q, %v", payload, err)
+	}
+	assertCompatibilityVersions(t, db, 21, 21)
+
+	// A same-name parent in the external schema is independent of the app.
+	compatibilityExec(t, db, `DROP TABLE `+child)
+	unrelated := compatibilityQualifiedTable(external, "dialogues")
+	compatibilityExec(t, db, `CREATE TABLE `+unrelated+` (scene TEXT NOT NULL)`)
+	compatibilityExec(t, db, `CREATE TABLE `+child+` () INHERITS (`+unrelated+`)`)
+	compatibilityExec(t, db, `INSERT INTO `+child+` VALUES ('preserve me')`)
+	if err := db.applyMigration(ctx, migrations[len(migrations)-1]); err != nil {
+		t.Fatalf("unrelated inheritance blocked migration: %v", err)
+	}
+	if err := module.QueryRow(`SELECT scene FROM dialogue_history`).Scan(&payload); err != nil || payload != "preserve me" {
+		t.Fatalf("unrelated inherited value changed: %q, %v", payload, err)
+	}
+	assertCompatibilityVersions(t, db, 22, 22)
+}

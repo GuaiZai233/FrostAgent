@@ -51,9 +51,6 @@ func TestPostgresMigrationEmbeddingAfterVectorRemoval(t *testing.T) {
 		name, reason string
 		statements   []string
 	}{
-		{"missing-column-with-extension", "native pgvector", []string{
-			`CREATE EXTENSION vector`,
-		}},
 		{"unknown-column", "unrecognized columns", []string{
 			`ALTER TABLE memory_embeddings ADD COLUMN future_payload TEXT`,
 		}},
@@ -92,8 +89,22 @@ func TestPostgresMigrationEmbeddingAfterVectorRemoval(t *testing.T) {
 		})
 	}
 
+	compatibilityExec(t, opened, `CREATE EXTENSION vector`)
+	compatibilityClose(t, opened)
+	opened = compatibilityReopen(t, root, config)
+	t.Run("reinstalled-before-enabling-embedding", func(t *testing.T) {
+		assertRows(t, 1)
+		if err := opened.RequireNativeSchema(ctx, "export a complete instance backup"); err != nil {
+			t.Errorf("full-operation gate rejected native cache after pgvector was reinstalled: %v", err)
+		}
+		assertRows(t, 1)
+		var embeddingExists bool
+		if err := opened.SQL.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+			WHERE attrelid = 'memory_embeddings'::regclass AND attname = 'embedding' AND NOT attisdropped)`).Scan(&embeddingExists); err != nil || embeddingExists {
+			t.Fatalf("complete-operation gate rebuilt vector storage: embedding exists=%v, error=%v", embeddingExists, err)
+		}
+	})
 	t.Run("rebuild-after-reinstall", func(t *testing.T) {
-		compatibilityExec(t, opened, `CREATE EXTENSION vector`)
 		if _, err := opened.EnsureEmbeddingStorage(ctx); err != nil {
 			t.Fatalf("recreate native cache after reinstalling pgvector: %v", err)
 		}
