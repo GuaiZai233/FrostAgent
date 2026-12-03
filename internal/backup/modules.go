@@ -280,7 +280,7 @@ func (r moduleJSON) payload(limit int) ([]byte, error) {
 	// JSON escapes may fit within that budget, and null represents nil data.
 	raw, err := r.scalar(max(len("null"), encoding.EncodedLen(limit)+2))
 	if err == errModuleScalarSize {
-		return nil, fmt.Errorf("module payload exceeds size limit")
+		return nil, fmt.Errorf("module payload exceeds size limit; payload_base64 must use canonical JSON/base64 spelling")
 	}
 	if err != nil {
 		return nil, err

@@ -241,6 +241,10 @@ func TestModulePayloadsMatchJSONForValidEnvelopes(t *testing.T) {
 		}
 		return member
 	}
+	canonical := recordJSON([]byte{0xfc, 0x00, 0x41})
+	if !bytes.Contains(canonical, []byte(`"data":"/ABB`)) || bytes.Contains(canonical, []byte(`"data":"\/ABB`)) {
+		t.Fatalf("module encoder did not use canonical base64 JSON spelling: %s", canonical)
+	}
 	for _, tc := range []struct {
 		name   string
 		member func() []byte

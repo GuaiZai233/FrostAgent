@@ -54,12 +54,13 @@ type ModulePayload struct {
 }
 
 type ModulePayloadRevision struct {
-	FormatVersion int
-	SHA256        string
+	FormatVersion  int
+	SHA256         string
+	RequiresRebind bool
 }
 
 func (p ModulePayload) Revision() ModulePayloadRevision {
-	return ModulePayloadRevision{p.FormatVersion, p.SHA256}
+	return ModulePayloadRevision{p.FormatVersion, p.SHA256, p.RequiresRebind}
 }
 
 func ModulePayloadDigest(data []byte) string {
@@ -177,7 +178,11 @@ func (d *DB) SaveModulePayload(ctx context.Context, instanceID string, p ModuleP
 // RebindModulePayload must only be called after a module understands this exact
 // format, validates its data, and obtains its normal execution authorization.
 func (d *DB) RebindModulePayload(ctx context.Context, instanceID, moduleID, recordID string, expected ModulePayloadRevision) error {
-	result, err := d.SQL.ExecContext(ctx, d.Bind(`UPDATE module_payloads SET requires_rebind=0 WHERE instance_id=? AND module_id=? AND record_id=? AND format_version=? AND sha256=?`), instanceID, moduleID, recordID, expected.FormatVersion, expected.SHA256)
+	rebind := 0
+	if expected.RequiresRebind {
+		rebind = 1
+	}
+	result, err := d.SQL.ExecContext(ctx, d.Bind(`UPDATE module_payloads SET requires_rebind=0 WHERE instance_id=? AND module_id=? AND record_id=? AND format_version=? AND sha256=? AND requires_rebind=?`), instanceID, moduleID, recordID, expected.FormatVersion, expected.SHA256, rebind)
 	return modulePayloadResult(result, err)
 }
 

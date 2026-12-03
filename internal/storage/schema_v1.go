@@ -36,11 +36,13 @@ var v1RetiredColumns = []struct{ table, name string }{
 
 func (d *DB) applyV1Cleanup(ctx context.Context, tx *sql.Tx) error {
 	schema := "main"
+	applicationSchema := "main"
 	if d.Backend == Postgres {
 		name, err := postgresApplicationSchemaName(ctx, tx)
 		if err != nil {
 			return fmt.Errorf("locate v1 cleanup schema: %w", err)
 		}
+		applicationSchema = name
 		schema = quoteSchemaIdentifier(name)
 		// Use the metadata schema for the catalog scan and for creation of the
 		// module tables later in this transaction. Restore the caller's path on exit.
@@ -54,6 +56,9 @@ func (d *DB) applyV1Cleanup(ctx context.Context, tx *sql.Tx) error {
 	}
 	if d.Backend == Postgres {
 		if err := validateV1CleanupInheritance(ctx, tx, schema, present); err != nil {
+			return err
+		}
+		if err := validateV1CleanupColumnConstraints(ctx, tx, applicationSchema); err != nil {
 			return err
 		}
 	}
@@ -188,7 +193,7 @@ func validateV1CleanupInheritance(ctx context.Context, tx *sql.Tx, schema string
 	references, args := postgresRelationReferences(targets)
 	var parent, child string
 	err := tx.QueryRowContext(ctx, `SELECT i.inhparent::regclass::text,i.inhrelid::regclass::text
-		FROM pg_catalog.pg_inherits i WHERE i.inhparent IN (`+references+`)
+		FROM pg_catalog.pg_inherits i WHERE i.inhparent IN (`+references+`) OR i.inhrelid IN (`+references+`)
 		ORDER BY i.inhparent,i.inhrelid LIMIT 1`, args...).Scan(&parent, &child)
 	if err == sql.ErrNoRows {
 		return nil
@@ -197,6 +202,31 @@ func validateV1CleanupInheritance(ctx context.Context, tx *sql.Tx, schema string
 		return err
 	}
 	return fmt.Errorf("v1 cleanup cannot change %s: inherited child table %s", parent, child)
+}
+
+func validateV1CleanupColumnConstraints(ctx context.Context, tx *sql.Tx, schema string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT c.conname,r.relname,a.attname
+		FROM pg_catalog.pg_constraint c
+		JOIN pg_catalog.pg_class r ON r.oid=c.conrelid
+		JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace
+		JOIN LATERAL unnest(c.conkey) AS column_key(attnum) ON true
+		JOIN pg_catalog.pg_attribute a ON a.attrelid=r.oid AND a.attnum=column_key.attnum
+		WHERE n.nspname=$1 AND c.contype='c'
+		  AND r.relname IN ('dialogues','memory_entries')
+		  AND a.attname IN ('scene','relation','visibility')
+		ORDER BY r.relname,c.conname,a.attname`, schema)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var constraint, table, column string
+	if rows.Next() {
+		if err := rows.Scan(&constraint, &table, &column); err != nil {
+			return err
+		}
+		return fmt.Errorf("v1 cleanup cannot drop %s.%s: check constraint %s depends on retired column", table, column, constraint)
+	}
+	return rows.Err()
 }
 
 // Derive fresh v1 definitions without mutating the released v7 migration source
