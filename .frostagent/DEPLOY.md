@@ -41,12 +41,14 @@ FrostAgent 是一个基于 Golang 编写的 AI 角色扮演、智能体调度框
 
 ### 3. 安全要求
 
-以下指导首次初始化服务端令牌。此令牌用于前端面板的鉴权。（二选一）
+以下指导首次初始化服务端令牌。此令牌用于前端面板的鉴权。
 
-方式 1：环境变量一次性引导（Docker / 普通用户运行二进制通用）
+请先询问用户：`FrostAgent 前端面板需要配置鉴权令牌，你倾向于使用环境变量传入，还是使用 frostctl 一键配置（推荐，但需要管理员权限，且不支持 MacOS）？`
 
-1. 生成一个 32–4096 个不含空格的可打印 ASCII 字符的随机令牌，例如：
-openssl rand -hex 32
+**如果前者，明确指导用户：**
+
+1. 生成一个 32–64 个不含空格的可打印 ASCII 字符的随机令牌，例如：
+`openssl rand -hex 32`，然后将其存储在安全的位置；
 
 2. 通过环境变量 FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN 传入后启动 FrostAgent（Docker 部署可写在 .env 中，见 docker.env.example）：
 
@@ -61,7 +63,24 @@ $env:FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN = "生成的令牌"
 .\frostagent.exe
 ```
 
-3. 初始化完成后，建议从部署环境 / .env 中移除 FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN（docs/docker.md）。
+3. 访问前端面板（默认`http://127.0.0.1:11024/#/settings?tab=credentials`）将刚刚配置好的令牌填写进去，并保存；
+
+4. 初始化完成后，建议从部署环境 / .env 中移除 FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN（docs/docker.md）。
+
+**如果后者：**
+
+请运行一切可能的命令查清，用户是否确实有管理员权限；
+指标为，Docker 需可执行 docker exec --user 0；Linux 原生需 sudo 或服务目录权限；Windows 原生需后端与管理员 PowerShell 同时提权运行。
+
+如果有，指导用户**在新的或干净的终端环境**使用：
+
+```
+frostctl bootstrap init
+```
+
+注意此命令**必须**由用户手动执行，你可以提供一切可行的指导，但禁止代为用户执行再转发 Token，也不要让用户直接在诸如 Claude Code 终端会话内输入 `!frostctl ... `，杜绝 Token 传入 LLM 上下文。
+
+之后将拿到的随机密钥填入前端，即可完成令牌鉴权配置。
 
 - 请询问用户是否要将管理面板暴露至公网，如是，请指导用户前置 Cloudflare Access 等控件鉴权。
 - 不得未经明确授权修改防火墙、安全组、端口映射，或将管理接口直接暴露到公网。

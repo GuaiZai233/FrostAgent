@@ -1,1 +1,1 @@
-已迁移至 .frostagent\DEPLOY.md
+已迁移至 [`.frostagent/DEPLOY.md`](./DEPLOY.md)。
