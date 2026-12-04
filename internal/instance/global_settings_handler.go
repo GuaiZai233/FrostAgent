@@ -17,7 +17,7 @@ func (m *Manager) globalSettingsInterceptor() connect.Interceptor {
 		return func(ctx context.Context, request connect.AnyRequest) (connect.AnyResponse, error) {
 			procedure := request.Spec().Procedure
 			method := procedure[strings.LastIndex(procedure, "/")+1:]
-			if !strings.HasPrefix(method, "Update") && !strings.HasPrefix(method, "Delete") {
+			if method != "InitializeControlToken" && !strings.HasPrefix(method, "Update") && !strings.HasPrefix(method, "Delete") {
 				return next(ctx, request)
 			}
 			m.settingsWriteMu.Lock()
@@ -31,8 +31,11 @@ func (m *Manager) globalSettingsInterceptor() connect.Interceptor {
 						rollback = m.applyGlobalSettings()
 					}
 					code := connect.CodeAborted
-					if rollback != nil || response != nil && response.Header().Get(settingssvc.WriteStateHeader) == "unknown" {
+					if rollback != nil || err != nil || response != nil && response.Header().Get(settingssvc.WriteStateHeader) == "unknown" {
 						code = connect.CodeInternal
+					}
+					if method == "InitializeControlToken" {
+						return nil, connect.NewError(code, errors.New("could not apply control token initialization"))
 					}
 					return nil, connect.NewError(code, errors.Join(applyErr, rollback))
 				}

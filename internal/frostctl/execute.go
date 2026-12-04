@@ -74,6 +74,9 @@ func execute(ctx context.Context, c *client, inv Invocation, in io.Reader, out i
 	if strings.HasPrefix(inv.Command.Name, "logs ") {
 		return executeLogs(ctx, c, inv, out)
 	}
+	if inv.Command.Name == "bootstrap init" {
+		return executeBootstrap(ctx, c)
+	}
 	if advancedCommand(inv.Command.Name) {
 		return executeAdvanced(ctx, c, inv, in)
 	}

@@ -84,6 +84,7 @@ func Commands() []Command {
 		definition("adapter list", "List OneBot state", "instance", "none", nil),
 		definition("adapter show", "Show OneBot state", "instance", "none", []string{"name"}),
 		definition("storage status", "Database connectivity and compatibility", "deployment", "none", nil),
+		definition("bootstrap init", "Initialize the first management token", "deployment", "write", nil),
 	}
 	for _, item := range []struct {
 		name, description string

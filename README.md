@@ -48,26 +48,32 @@ Switching databases does not automatically migrate data. If migration is require
 
 ### 3. Start the Service
 
-Before first startup, supply a random 32–4096 character printable ASCII management
-token through the process environment `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN`.
-It initializes an empty SQL credential once; existing tokens take precedence.
-
 ```bash
 go run ./cmd/app
 ```
 
-Open [Access credentials](http://localhost:11024/#/settings?tab=credentials) and save the
-same token before creating an instance. All HTTP management requests, including
-localhost, require it. Remove the bootstrap input after initialization.
-If local IPC cannot start under your account, the backend continues with a warning;
-use Web/HTTPS management. See [frostctl and upgrade guidance](docs/frostctl.md).
+For a running service with local IPC available, initialize its first management token through
+frostctl. The command displays the generated token once.
+
+```bash
+frostctl bootstrap init
+```
+
+Enter that token in [Access credentials](http://localhost:11024/#/settings?tab=credentials)
+before creating an instance. All HTTP management requests, including localhost, require it.
+
+If local IPC is unavailable during the first startup, supply a random 32–4096 character
+printable ASCII management token through `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN`. It initializes
+an empty SQL credential once; existing tokens take precedence. Remove the bootstrap input
+after initialization. See [frostctl and upgrade guidance](docs/frostctl.md).
 
 ## Docker Deployment
 
-For the first deployment, copy `docker.env.example` to `.env` and set `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` to a random ASCII token of at least 32 characters before starting:
+Start the service, then initialize the token from inside the container:
 
 ```bash
 docker compose up -d --build
+docker compose exec --user 0 frostagent frostctl bootstrap init
 ```
 
 Open [http://127.0.0.1:11024/#/settings?tab=credentials](http://127.0.0.1:11024/#/settings?tab=credentials) (Settings → Access credentials) and save the same token under "API / Control Plane Access Credentials".

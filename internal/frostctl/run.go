@@ -142,6 +142,10 @@ func render(out, diagnostics io.Writer, format string, result Result) error {
 			fmt.Fprintf(diagnostics, "correlation %s: %s\n", key, result.Correlation[key])
 		}
 	}
+	if bootstrap, ok := result.Data.(bootstrapInitResult); ok && result.Error == nil {
+		_, err := fmt.Fprintf(out, "FrostAgent token initialization complete. You can now enter this token into the Web Dashboard.\nYour token is shown below (displayed only once):\n%s\n", bootstrap.Token)
+		return err
+	}
 	encoded, err := json.Marshal(result.Data)
 	if err != nil {
 		return err
