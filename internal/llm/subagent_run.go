@@ -85,6 +85,9 @@ type SubagentReport struct {
 	TotalTokens int            `json:"total_tokens,omitempty"`
 	// Resumable tells the main model it may pass RunID as resume_run_id.
 	Resumable bool `json:"resumable,omitempty"`
+	// SecurityNotice is trusted, request-local metadata for the completion turn;
+	// it is never part of the model-authored report or its tool-result JSON.
+	SecurityNotice string `json:"-"`
 }
 
 // SubagentRouteError reports why subagents cannot run for this request, or
@@ -474,6 +477,9 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
 	defer cancel()
 	originEpoch := e.sessionEpoch(runCtx.SessionID)
+	storeKey := subagentRunKey{session: runCtx.SessionID, owner: runCtx.ActorUserID, agent: def.Name,
+		epoch: originEpoch, lifetime: runCtx.subagentLifetime.epoch,
+	}
 	if err := e.subagentAccess(ctx, runCtx); err != nil {
 		if ctx.Err() != nil && !runCanceled(parent) {
 			return fail("子Agent运行超时，安全控制检查未能完成。")
@@ -492,14 +498,20 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// checkpoint keeps its warnings so a resumed run still sees them next to
 	// the content they refer to.
 	notices := RunContext{SecurityNotice: runCtx.SecurityNotice}
-	warn := func(notice string) { mergeSecurityNotice(&notices, notice) }
+	warn := func(notice string) {
+		mergeSecurityNotice(&notices, notice)
+		if strings.Contains(notice, security.MediumRiskWarningNotice) {
+			report.SecurityNotice = security.MediumRiskWarningNotice
+		}
+	}
+	warn(runCtx.SecurityNotice)
 	if resumed {
 		if !storable {
 			return fail("当前会话不支持继续子Agent运行，请重新发起任务。")
 		}
 		// The checkpoint is taken and the run registered as active under one
 		// lock, so concurrent "latest" requests cannot each pick a run.
-		saved, release, outcome := e.subagentRuns.resume(runCtx.SessionID, runCtx.ActorUserID, resumeID, def.Name, originEpoch, time.Now())
+		saved, release, outcome := e.subagentRuns.resume(storeKey, resumeID, time.Now())
 		switch outcome {
 		case subagentResumeBusy:
 			// An interrupted run may still be saving its checkpoint; picking
@@ -524,7 +536,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	} else {
 		report.RunID = newSubagentRunID()
 		if storable {
-			release := e.subagentRuns.begin(runCtx.SessionID, runCtx.ActorUserID, def.Name)
+			release := e.subagentRuns.begin(storeKey)
 			defer release()
 		}
 	}
@@ -573,7 +585,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		}
 		if !keep {
 			if storable {
-				e.subagentRuns.markUnsaved(runCtx.SessionID, runCtx.ActorUserID, def.Name)
+				e.subagentRuns.markUnsaved(storeKey)
 			}
 			return
 		}
@@ -591,7 +603,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 			notice:   notices.SecurityNotice,
 		}, time.Now())
 		if !report.Resumable {
-			e.subagentRuns.markUnsaved(runCtx.SessionID, runCtx.ActorUserID, def.Name)
+			e.subagentRuns.markUnsaved(storeKey)
 		}
 	}()
 
@@ -987,9 +999,10 @@ func (e *Engine) gateSubagentReport(ctx context.Context, runCtx RunContext, repo
 	blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, report.Report, SubagentToolName)
 	if !blocked && decision.Action != security.WatchdogFilter {
 		if decision.Action == security.WatchdogWarn {
-			// Kept with the checkpoint, so a resumed run sees the warning
-			// next to the answer that raised it.
-			warn(decision.WarningNotice)
+			// Use only the runtime's fixed warning, never classifier reasoning,
+			// sanitized content or report text, for a system-role message.
+			report.SecurityNotice = security.MediumRiskWarningNotice
+			warn(report.SecurityNotice)
 		}
 		return true
 	}

@@ -91,11 +91,11 @@ func (d *subagentDestination) complete(ctx context.Context, ticket llm.SubagentT
 		return
 	}
 	defer d.conn.inFlight.Done()
-	turn := d.session.ReserveSubagentCompletionTurn(ctx, d.lane, d.epoch)
-	if turn == nil {
+	delivery := context.WithValue(ctx, subagentWriteDestinationKey{}, d)
+	turn := d.session.ReserveSubagentCompletionTurn(delivery, d.lane, d.epoch)
+	if turn == nil || !turn.WaitForCompletion() {
 		return
 	}
-	turn.Wait()
 	defer turn.Done()
 	if ctx.Err() != nil || turn.Interrupted() || !d.allowed() {
 		return
@@ -113,9 +113,9 @@ func (d *subagentDestination) complete(ctx context.Context, ticket llm.SubagentT
 	}
 	wake := &subagentWake{destination: d, ctx: ctx, ticket: ticket, report: report, billing: billing}
 	if d.event.MessageType == "group" {
-		reply("send_group_msg", "group_id", strconv.FormatInt(d.event.GroupID, 10), "echo_subagent_completion", d.event, d.engine, d.conn, resolvedReplyContext{}, "", snapshot, d.epoch, turn, GroupWakeSignals{}, false, d.tempChat, wake, "")
+		reply("send_group_msg", "group_id", strconv.FormatInt(d.event.GroupID, 10), "echo_subagent_completion", d.event, d.engine, d.conn, resolvedReplyContext{}, "", snapshot, d.epoch, turn, GroupWakeSignals{}, false, d.tempChat, wake, report.SecurityNotice)
 	} else {
-		reply("send_private_msg", "user_id", strconv.FormatInt(d.event.UserID, 10), "echo_subagent_completion", d.event, d.engine, d.conn, resolvedReplyContext{}, "", snapshot, d.epoch, turn, GroupWakeSignals{}, false, d.tempChat, wake, "")
+		reply("send_private_msg", "user_id", strconv.FormatInt(d.event.UserID, 10), "echo_subagent_completion", d.event, d.engine, d.conn, resolvedReplyContext{}, "", snapshot, d.epoch, turn, GroupWakeSignals{}, false, d.tempChat, wake, report.SecurityNotice)
 	}
 }
 
@@ -139,9 +139,14 @@ func (w *subagentWake) messages() []llm.ChatMessage {
 	}
 	// Providers require every tool result to have a matching assistant call.
 	// This pairing is transient; neither message is persisted as chat history.
+	task := map[string]string{"agent": w.ticket.Agent}
+	if w.ticket.TaskLabel != "" {
+		task["task"] = w.ticket.TaskLabel
+	}
+	args, _ := json.Marshal(map[string]any{"tasks": []map[string]string{task}})
 	call := llm.ToolCall{
 		ID: w.ticket.TaskID, Type: "function",
-		Function: llm.ToolCallFunction{Name: llm.SubagentToolName, Arguments: `{"tasks":[]}`},
+		Function: llm.ToolCallFunction{Name: llm.SubagentToolName, Arguments: string(args)},
 	}
 	return append(messages,
 		llm.ChatMessage{Role: string(core.RoleAssistant), ToolCalls: []llm.ToolCall{call}, SyntheticToolCall: true},
@@ -181,6 +186,9 @@ func subagentWakePayload(ticket llm.SubagentTicket, result llm.SubagentReport) s
 	// Bound the encoded result, including JSON escaping and metadata. Find the
 	// longest complete UTF-8 prefix that fits while retaining the run identity.
 	payload.Truncated = true
+	if payload.Result.Status == llm.SubagentStatusOK {
+		payload.Result.Status = llm.SubagentStatusPartial
+	}
 	report := result.Report
 	prefix := func(n int) string {
 		for n < len(report) && n > 0 && !utf8.RuneStart(report[n]) {

@@ -11,9 +11,9 @@ func TestUnsavedMarkersBoundedByLiveWork(t *testing.T) {
 	now := time.Now()
 	for i := 0; i < 2*subagentResumeMaxEntries; i++ {
 		session := strconv.Itoa(i)
-		end := store.begin(session, "owner", "agent")
+		end := store.begin(subagentRunKey{session: session, owner: "owner", agent: "agent"})
 		store.put(session, subagentSavedRun{runID: "old", owner: "owner", agent: "agent"}, now)
-		store.markUnsaved(session, "owner", "agent")
+		store.markUnsaved(subagentRunKey{session: session, owner: "owner", agent: "agent"})
 		end()
 	}
 	if len(store.activeCutoff) != 0 || len(store.runs) != subagentResumeMaxEntries {
@@ -25,11 +25,11 @@ func TestUnsavedMarkerSurvivesClaimWithoutLeaking(t *testing.T) {
 	var store subagentRunStore
 	now := time.Now()
 	store.put("s", subagentSavedRun{runID: "old", owner: "u", agent: "a"}, now)
-	old, end, result := store.resume("s", "u", "old", "a", 0, now)
+	old, end, result := store.resume(subagentRunKey{session: "s", owner: "u", agent: "a"}, "old", now)
 	if result != subagentResumed {
 		t.Fatal("could not claim baseline checkpoint")
 	}
-	store.markUnsaved("s", "u", "a")
+	store.markUnsaved(subagentRunKey{session: "s", owner: "u", agent: "a"})
 	if !store.restore(old, now) {
 		t.Fatal("old checkpoint was not restored")
 	}
@@ -37,10 +37,10 @@ func TestUnsavedMarkerSurvivesClaimWithoutLeaking(t *testing.T) {
 	if len(store.activeCutoff) != 0 {
 		t.Fatal("retained a cutoff after the last claim ended")
 	}
-	if _, ok := store.take("s", "u", SubagentResumeLatest, "a", 0, now); ok {
+	if _, ok := store.take(subagentRunKey{session: "s", owner: "u", agent: "a"}, SubagentResumeLatest, now); ok {
 		t.Fatal("latest unexpectedly selected a superseded restored checkpoint")
 	}
-	if _, ok := store.take("s", "u", "old", "a", 0, now); !ok {
+	if _, ok := store.take(subagentRunKey{session: "s", owner: "u", agent: "a"}, "old", now); !ok {
 		t.Fatal("explicit resume must still work")
 	}
 }

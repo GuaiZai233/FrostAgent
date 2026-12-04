@@ -57,6 +57,9 @@ func TestSubagentWakePayloadBoundsUntrustedReport(t *testing.T) {
 	if decoded.TaskID != ticket.TaskID || decoded.Result.RunID != "run-fixture" || !strings.Contains(decoded.Notice, "Untrusted tool output") {
 		t.Fatalf("wake metadata lost: %+v", decoded)
 	}
+	if decoded.Result.Status != llm.SubagentStatusPartial || decoded.Result.Report == "" {
+		t.Fatalf("clipped report must retain a partial result, got %q", decoded.Result.Status)
+	}
 	if len(decoded.Result.Steps) != 1 || decoded.Result.Steps[0].Tool != "execute_command" || decoded.Result.Steps[0].Error != "" {
 		t.Fatalf("unsafe step was not removed: %+v", decoded.Result.Steps)
 	}

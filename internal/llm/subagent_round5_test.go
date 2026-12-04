@@ -23,23 +23,23 @@ func TestSubagentRunStoreLatestResumeIsExclusive(t *testing.T) {
 	for _, id := range []string{"sa_old", "sa_new"} {
 		store.put("s1", subagentSavedRun{runID: id, agent: "coder", owner: "u1", messages: []core.ChatMessage{{Role: core.RoleUser, Content: id}}}, now)
 	}
-	first, release, outcome := store.resume("s1", "u1", SubagentResumeLatest, "coder", 0, now)
+	first, release, outcome := store.resume(subagentRunKey{session: "s1", owner: "u1", agent: "coder"}, SubagentResumeLatest, now)
 	if outcome != subagentResumed || first.runID != "sa_new" {
 		t.Fatalf("first latest = %q outcome %d", first.runID, outcome)
 	}
 	// A second "latest" while the first is still active must not take the
 	// older run.
-	if second, _, outcome := store.resume("s1", "u1", SubagentResumeLatest, "coder", 0, now); outcome != subagentResumeBusy {
+	if second, _, outcome := store.resume(subagentRunKey{session: "s1", owner: "u1", agent: "coder"}, SubagentResumeLatest, now); outcome != subagentResumeBusy {
 		t.Fatalf("second latest took %q (outcome %d) while the first was active", second.runID, outcome)
 	}
 	// An explicit run ID is still served.
-	if run, other, outcome := store.resume("s1", "u1", "sa_old", "coder", 0, now); outcome != subagentResumed || run.runID != "sa_old" {
+	if run, other, outcome := store.resume(subagentRunKey{session: "s1", owner: "u1", agent: "coder"}, "sa_old", now); outcome != subagentResumed || run.runID != "sa_old" {
 		t.Fatalf("explicit resume = %q outcome %d", run.runID, outcome)
 	} else {
 		other()
 	}
 	release()
-	if _, _, outcome := store.resume("s1", "u1", SubagentResumeLatest, "coder", 0, now); outcome != subagentResumeMissing {
+	if _, _, outcome := store.resume(subagentRunKey{session: "s1", owner: "u1", agent: "coder"}, SubagentResumeLatest, now); outcome != subagentResumeMissing {
 		t.Fatalf("outcome = %d, want missing once both runs were taken", outcome)
 	}
 }

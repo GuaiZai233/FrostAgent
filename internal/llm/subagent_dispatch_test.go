@@ -144,7 +144,9 @@ func TestDispatchSubagentsCompletesOutOfOrderAfterOriginInterrupt(t *testing.T) 
 	close(releaseA)
 	gotA := receiveInjection(t, reports)
 	for i, got := range []dispatchedReport{gotA, gotB} {
-		if got.ticket != tickets[i] || got.report.Agent != tickets[i].Agent || got.report.Status != SubagentStatusOK || got.report.RunID == "" || got.report.RunID == got.ticket.TaskID || got.report.Report != string(rune('A'+i))+" result" {
+		wantTicket := tickets[i]
+		wantTicket.TaskLabel = string(rune('A' + i))
+		if got.ticket != wantTicket || got.report.Agent != tickets[i].Agent || got.report.Status != SubagentStatusOK || got.report.RunID == "" || got.report.RunID == got.ticket.TaskID || got.report.Report != string(rune('A'+i))+" result" {
 			t.Fatalf("wrong completion: %+v", got)
 		}
 	}

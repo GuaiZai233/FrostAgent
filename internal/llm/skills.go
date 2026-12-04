@@ -97,9 +97,9 @@ func (e *Engine) activateRequestedSkill(ctx context.Context, messages []ChatMess
 		return nil
 	}
 	run, _ := RunContextFromContext(ctx)
-	if run.TempChat != nil {
-		// Slash-activated skills persist in session state; a temporary
-		// conversation must not write there.
+	if run.TempChat != nil || (run.Turn != nil && run.Turn.completion) {
+		// Neither a temporary chat nor a synthetic completion is a durable
+		// dialogue input. In particular, never drain its lane's slash inputs.
 		return nil
 	}
 	prompt := run.MemorySource.Content

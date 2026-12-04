@@ -444,22 +444,22 @@ func TestSubagentRunStoreLimits(t *testing.T) {
 			t.Fatalf("put %d rejected", i)
 		}
 	}
-	if _, ok := store.take("s1", "", "r0", "Coder", 0, now); ok {
+	if _, ok := store.take(subagentRunKey{session: "s1", owner: "", agent: "Coder"}, "r0", now); ok {
 		t.Fatal("oldest run should be evicted beyond the per-session limit")
 	}
 	last := "r" + string(rune('0'+subagentResumePerSession+1))
-	if _, ok := store.take("s1", "", last, "Reviewer", 0, now); ok {
+	if _, ok := store.take(subagentRunKey{session: "s1", owner: "", agent: "Reviewer"}, last, now); ok {
 		t.Fatal("a run must not be resumed by another agent")
 	}
-	if _, ok := store.take("s1", "", last, "Coder", 0, now); !ok {
+	if _, ok := store.take(subagentRunKey{session: "s1", owner: "", agent: "Coder"}, last, now); !ok {
 		t.Fatal("newest run should be resumable")
 	}
-	if _, ok := store.take("s1", "", last, "Coder", 0, now); ok {
+	if _, ok := store.take(subagentRunKey{session: "s1", owner: "", agent: "Coder"}, last, now); ok {
 		t.Fatal("a run can be taken only once")
 	}
 
 	store.put("s2", subagentSavedRun{runID: "old", agent: "Coder", messages: msgs}, now)
-	if _, ok := store.take("s2", "", "old", "Coder", 0, now.Add(subagentResumeTTL+time.Second)); ok {
+	if _, ok := store.take(subagentRunKey{session: "s2", owner: "", agent: "Coder"}, "old", now.Add(subagentResumeTTL+time.Second)); ok {
 		t.Fatal("expired run should not be resumable")
 	}
 

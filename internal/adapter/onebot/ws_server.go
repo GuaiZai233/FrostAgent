@@ -205,6 +205,10 @@ func (c *wsConnection) writeTurnMessage(messageType int, data []byte, turn *llm.
 	return err
 }
 
+// Only completion turns carry a destination. Its permission can change between
+// native multipart sends or while a fallback is waiting for the socket.
+type subagentWriteDestinationKey struct{}
+
 // writeTurnMessagePending leaves delivery completion to the caller, allowing
 // ACK-backed actions to publish their platform result instead of the socket write.
 func (c *wsConnection) writeTurnMessagePending(messageType int, data []byte, turn *llm.SessionTurn) (key string, reply *previousErrorReply, err error) {
@@ -214,6 +218,9 @@ func (c *wsConnection) writeTurnMessagePending(messageType int, data []byte, tur
 		return "", nil, fmt.Errorf("websocket connection is closed")
 	}
 	err = turn.WithAuthority(func() error {
+		if destination, ok := turn.Context().Value(subagentWriteDestinationKey{}).(*subagentDestination); ok && !destination.allowed() {
+			return context.Canceled
+		}
 		if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			return err
 		}
@@ -369,6 +376,25 @@ func processEvent(conn *wsConnection, event model.OneBotEvent, engine *llm.Engin
 		responseContext := buildResponseContext(event, GroupWakeSignals{}, false, conn.tempChatQuoteGuidance(event, replyContext))
 		reply("send_private_msg", "user_id", strconv.FormatInt(event.UserID, 10), "echo_private_001", event, engine, conn, replyContext, responseContext, routeSnapshot, startEpoch, turn, GroupWakeSignals{}, botLoopSoft, tempChat, nil, notice)
 	}
+}
+
+// failureNotice uses only a server-issued ticket, enumerated status and a
+// local reason. The report and provider/billing error may contain private text.
+func (w *subagentWake) failureNotice(err error) string {
+	status := "已结束"
+	switch w.report.Status {
+	case llm.SubagentStatusOK:
+		status = "已完成"
+	case llm.SubagentStatusPartial:
+		status = "部分完成"
+	case llm.SubagentStatusFailed:
+		status = "执行失败"
+	}
+	reason := "未能生成结果摘要"
+	if errors.Is(err, billing.ErrInsufficientFunds) {
+		reason = "余额不足，未能生成结果摘要"
+	}
+	return fmt.Sprintf("子任务 %s %s；%s。", w.ticket.TaskID, status, reason)
 }
 
 // reply records terminal silence without sending or batching memory.
@@ -1399,7 +1425,12 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 
 		if runResult.Banned {
-			if wake == nil && session != nil && tempChat == nil {
+			if wake != nil {
+				// No ban notice or deferred receipt for a revoked completion.
+				billingReported.Store(true)
+				return
+			}
+			if session != nil && tempChat == nil {
 				session.DropMessage(inputID)
 				if event.MessageType == "group" {
 					var msgID string
@@ -1422,10 +1453,17 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			return
 		}
 
-		// 计费回执处理与历史保护
-		if billingState != nil && billingState.BillingActive {
+		// A failed wake cannot safely summarize its report. Deliver a local,
+		// ticket-correlated outcome with precisely the task's settled receipt.
+		wakeFailed := wake != nil && !runResult.Silent && (runResult.Error != nil || runResult.LLMFailed || runResult.OutputBlocked)
+		if wakeFailed {
+			replyText = wake.failureNotice(runResult.Error)
+			replyParts = []string{replyText}
+			deliveries.SetFinalMessage(nil)
+			receiptText = engine.UnreportedBillingReceipt(wake.ctx, billingState)
+		} else if billingState != nil && billingState.BillingActive {
 			receipt := billingState.Receipt()
-			if runResult.Error != nil && receipt.IterationsBilled == 0 {
+			if wake == nil && runResult.Error != nil && receipt.IterationsBilled == 0 {
 				// 首次迭代即失败且无任何消费记录，不污染历史并直接回复
 				if inputID != 0 {
 					session.DropMessage(inputID)
@@ -1450,7 +1488,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			return
 		}
 
-		if !conn.allowLLMErrorReply(runResult) || (wake != nil && (runResult.Error != nil || runResult.OutputBlocked)) {
+		if wake == nil && !conn.allowLLMErrorReply(runResult) {
 			trimSessionHistory(tempChat, engine, session, routeScope)
 			if receiptText == "" {
 				return

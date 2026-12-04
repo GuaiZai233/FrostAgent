@@ -187,7 +187,8 @@ type SessionTurn struct {
 	lane            *executionSequence
 	ctx             context.Context
 	cancel          context.CancelFunc
-	previous        *SessionTurn
+	previous        *SessionTurn // Queue links and sequence wait are protected by lane.mu.
+	next            *SessionTurn
 	inputIndex      int
 	transcriptStart int
 	durable         string
@@ -200,7 +201,12 @@ type SessionTurn struct {
 }
 
 func (t *SessionTurn) Wait() {
-	if t != nil && t.wait != nil {
+	if t == nil {
+		return
+	}
+	if t.lane != nil {
+		t.waitSequence(nil)
+	} else if t.wait != nil {
 		<-t.wait
 	}
 }

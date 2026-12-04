@@ -11,6 +11,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/subagent"
 	"github.com/google/uuid"
 )
@@ -39,6 +40,9 @@ type SubagentDispatchTask struct {
 type SubagentTicket struct {
 	TaskID string `json:"task_id"`
 	Agent  string `json:"agent"`
+	// TaskLabel is the reviewed, bounded task excerpt for the completion adapter.
+	// It is omitted from JSON ticket serialization and never includes context/files.
+	TaskLabel string `json:"-"`
 }
 
 type subagentScheduler struct {
@@ -271,7 +275,17 @@ func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}
 			e.Log().Error(logs.TOOL, fmt.Sprintf("子Agent汇报处理失败: task=%s: %v", job.ticket.TaskID, recovered))
 		}
 	}()
-	complete(delivery, job.ticket, report, child.Billing)
+	label := truncateUTF8(strings.TrimSpace(job.task.Task), 512, "")
+	blocked, decision := e.securityEvaluateContext(delivery, child, security.StageToolResult, security.SourceToolResult, label, SubagentToolName)
+	if !blocked && !decision.IsFailure && decision.Action != security.WatchdogFilter {
+		job.ticket.TaskLabel = label
+		if decision.Action == security.WatchdogWarn {
+			report.SecurityNotice = security.MediumRiskWarningNotice
+		}
+	}
+	if delivery.Err() == nil && !runCanceled(delivery) {
+		complete(delivery, job.ticket, report, child.Billing)
+	}
 }
 
 // subagentEpochLifetime is independent of every dialogue turn. All jobs from

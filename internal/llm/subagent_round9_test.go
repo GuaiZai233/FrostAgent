@@ -154,16 +154,16 @@ func TestSubagentRunStoreRestoreKeepsLatestOrder(t *testing.T) {
 	msgs := []core.ChatMessage{{Role: core.RoleUser, Content: "x"}}
 	store.put("s1", subagentSavedRun{runID: "A", agent: "Coder", owner: "u1", messages: msgs}, now)
 	store.put("s1", subagentSavedRun{runID: "B", agent: "Coder", owner: "u1", messages: msgs}, now.Add(time.Second))
-	claimed, ok := store.take("s1", "u1", "A", "Coder", 0, now.Add(2*time.Second))
+	claimed, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, "A", now.Add(2*time.Second))
 	if !ok {
 		t.Fatal("A was not claimed")
 	}
 	store.restore(claimed, now.Add(3*time.Second))
-	latest, ok := store.take("s1", "u1", SubagentResumeLatest, "Coder", 0, now.Add(4*time.Second))
+	latest, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, SubagentResumeLatest, now.Add(4*time.Second))
 	if !ok || latest.runID != "B" {
 		t.Fatalf("latest = %q, want B", latest.runID)
 	}
-	if again, ok := store.take("s1", "u1", "A", "Coder", 0, now.Add(5*time.Second)); !ok || !again.savedAt.Equal(claimed.savedAt) {
+	if again, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, "A", now.Add(5*time.Second)); !ok || !again.savedAt.Equal(claimed.savedAt) {
 		t.Fatalf("restored run lost its save time: %+v ok=%t", again, ok)
 	}
 }
@@ -189,12 +189,12 @@ func TestSubagentRunStoreRestoreUsesSaveOrderNotTimestamps(t *testing.T) {
 	// B was saved after A although its sampled timestamp is older.
 	store.put("s1", subagentSavedRun{runID: "A", agent: "Coder", owner: "u1", messages: msgs}, now.Add(time.Second))
 	store.put("s1", subagentSavedRun{runID: "B", agent: "Coder", owner: "u1", messages: msgs}, now)
-	claimed, ok := store.take("s1", "u1", "B", "Coder", 0, now.Add(2*time.Second))
+	claimed, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, "B", now.Add(2*time.Second))
 	if !ok {
 		t.Fatal("B was not claimed")
 	}
 	store.restore(claimed, now.Add(3*time.Second))
-	latest, ok := store.take("s1", "u1", SubagentResumeLatest, "Coder", 0, now.Add(4*time.Second))
+	latest, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, SubagentResumeLatest, now.Add(4*time.Second))
 	if !ok || latest.runID != "B" {
 		t.Fatalf("latest = %q, want B (the last saved)", latest.runID)
 	}
@@ -321,7 +321,7 @@ func TestSubagentRunStoreRestoreReportsEviction(t *testing.T) {
 	for i, id := range []string{"r1", "r2", "r3", "r4"} {
 		store.put("s1", subagentSavedRun{runID: id, agent: "Coder", owner: "u1", messages: msgs}, now.Add(time.Duration(i)*time.Second))
 	}
-	claimed, ok := store.take("s1", "u1", "r1", "Coder", 0, now.Add(10*time.Second))
+	claimed, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, "r1", now.Add(10*time.Second))
 	if !ok {
 		t.Fatal("r1 was not claimed")
 	}
@@ -329,10 +329,10 @@ func TestSubagentRunStoreRestoreReportsEviction(t *testing.T) {
 	if store.restore(claimed, now.Add(12*time.Second)) {
 		t.Fatal("restore reported a checkpoint that was evicted as the oldest")
 	}
-	if _, ok := store.take("s1", "u1", "r1", "Coder", 0, now.Add(13*time.Second)); ok {
+	if _, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, "r1", now.Add(13*time.Second)); ok {
 		t.Fatal("the evicted run is still resumable")
 	}
-	live, ok := store.take("s1", "u1", "r2", "Coder", 0, now.Add(13*time.Second))
+	live, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, "r2", now.Add(13*time.Second))
 	if !ok {
 		t.Fatal("r2 is gone")
 	}
@@ -346,15 +346,15 @@ func TestSubagentRunStoreLatestSkipsAfterUnsavedRun(t *testing.T) {
 	now := time.Now()
 	msgs := []core.ChatMessage{{Role: core.RoleUser, Content: "x"}}
 	store.put("s1", subagentSavedRun{runID: "old", agent: "Coder", owner: "u1", messages: msgs}, now)
-	store.markUnsaved("s1", "u1", "Coder")
-	if _, ok := store.take("s1", "u1", SubagentResumeLatest, "Coder", 0, now.Add(time.Second)); ok {
+	store.markUnsaved(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"})
+	if _, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, SubagentResumeLatest, now.Add(time.Second)); ok {
 		t.Fatal("latest fell back to an older run after a newer one could not be saved")
 	}
-	if _, ok := store.take("s1", "u1", "old", "Coder", 0, now.Add(time.Second)); !ok {
+	if _, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, "old", now.Add(time.Second)); !ok {
 		t.Fatal("an explicit run ID must keep working")
 	}
 	store.put("s1", subagentSavedRun{runID: "new", agent: "Coder", owner: "u1", messages: msgs}, now.Add(2*time.Second))
-	if got, ok := store.take("s1", "u1", SubagentResumeLatest, "Coder", 0, now.Add(3*time.Second)); !ok || got.runID != "new" {
+	if got, ok := store.take(subagentRunKey{session: "s1", owner: "u1", agent: "Coder"}, SubagentResumeLatest, now.Add(3*time.Second)); !ok || got.runID != "new" {
 		t.Fatalf("a run saved after the marker must be selectable: %+v ok=%t", got, ok)
 	}
 }

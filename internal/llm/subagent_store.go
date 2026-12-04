@@ -45,6 +45,10 @@ type subagentSavedRun struct {
 	explicitOnly bool
 }
 
+func (run subagentSavedRun) key() subagentRunKey {
+	return subagentRunKey{session: run.session, owner: run.owner, agent: run.agent, epoch: run.epoch, lifetime: run.lifetime}
+}
+
 func (run subagentSavedRun) validAt(now time.Time) bool {
 	return now.Sub(run.savedAt) < subagentResumeTTL && !subagentScopeCanceled(run.lifetime)
 }
@@ -63,14 +67,21 @@ type subagentRunStore struct {
 	activeCutoff map[subagentRunKey]uint64
 }
 
-type subagentRunKey struct{ session, owner, agent string }
+// Session IDs and numeric epochs can both be reused after deletion. The
+// manager creates a distinct cancellation context for each live generation.
+// A nil lifetime and zero epoch denote the legacy unmanaged-session scope.
+type subagentRunKey struct {
+	session, owner, agent string
+	epoch                 uint64
+	lifetime              context.Context
+}
 
 // begin marks a run as active until the returned release is called, which
 // must happen after its checkpoint is saved.
-func (s *subagentRunStore) begin(session, owner, agent string) (release func()) {
+func (s *subagentRunStore) begin(key subagentRunKey) (release func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.beginLocked(subagentRunKey{session, owner, agent})
+	return s.beginLocked(key)
 }
 
 type subagentResumeOutcome int
@@ -85,14 +96,13 @@ const (
 
 // resume takes a checkpoint and registers the resumed run as active in one
 // step, so two concurrent "latest" requests cannot each take a different run.
-func (s *subagentRunStore) resume(session, owner, runID, agent string, epoch uint64, now time.Time) (subagentSavedRun, func(), subagentResumeOutcome) {
-	key := subagentRunKey{session, owner, agent}
+func (s *subagentRunStore) resume(key subagentRunKey, runID string, now time.Time) (subagentSavedRun, func(), subagentResumeOutcome) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if runID == SubagentResumeLatest && s.active[key] > 0 {
 		return subagentSavedRun{}, nil, subagentResumeBusy
 	}
-	run, ok := s.takeLocked(session, owner, runID, agent, epoch, now)
+	run, ok := s.takeLocked(key, runID, now)
 	if !ok {
 		return subagentSavedRun{}, nil, subagentResumeMissing
 	}
@@ -102,13 +112,15 @@ func (s *subagentRunStore) resume(session, owner, runID, agent string, epoch uin
 // markUnsaved records that a newer run of the agent ended without a
 // resumable checkpoint, so "latest" no longer selects older saved runs
 // (explicit run IDs keep working).
-func (s *subagentRunStore) markUnsaved(session, owner, agent string) {
+func (s *subagentRunStore) markUnsaved(key subagentRunKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := subagentRunKey{session, owner, agent}
+	if subagentScopeCanceled(key.lifetime) {
+		return
+	}
 	for i := range s.runs {
 		run := &s.runs[i]
-		if run.session == session && run.owner == owner && run.agent == agent {
+		if run.key() == key {
 			run.explicitOnly = true
 		}
 	}
@@ -209,7 +221,7 @@ func (s *subagentRunStore) restore(run subagentSavedRun, now time.Time) bool {
 	if !run.validAt(now) {
 		return false
 	}
-	if cutoff, ok := s.activeCutoff[subagentRunKey{run.session, run.owner, run.agent}]; ok && run.seq <= cutoff {
+	if cutoff, ok := s.activeCutoff[run.key()]; ok && run.seq <= cutoff {
 		run.explicitOnly = true
 	}
 	pos := len(s.runs)
@@ -259,18 +271,18 @@ const SubagentResumeLatest = "latest"
 // take removes and returns a run when the session, session epoch, owner and
 // agent match. A run can be resumed by one task at a time; it is stored again
 // when that task finishes.
-func (s *subagentRunStore) take(session, owner, runID, agent string, epoch uint64, now time.Time) (subagentSavedRun, bool) {
+func (s *subagentRunStore) take(key subagentRunKey, runID string, now time.Time) (subagentSavedRun, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.takeLocked(session, owner, runID, agent, epoch, now)
+	return s.takeLocked(key, runID, now)
 }
 
-func (s *subagentRunStore) takeLocked(session, owner, runID, agent string, epoch uint64, now time.Time) (subagentSavedRun, bool) {
+func (s *subagentRunStore) takeLocked(key subagentRunKey, runID string, now time.Time) (subagentSavedRun, bool) {
 	s.pruneLocked(now)
 	// Newest first, so SubagentResumeLatest picks the most recent match.
 	for i := len(s.runs) - 1; i >= 0; i-- {
 		run := s.runs[i]
-		if run.session == session && (run.runID == runID || runID == SubagentResumeLatest) && run.owner == owner && run.agent == agent && run.epoch == epoch {
+		if run.key() == key && (run.runID == runID || runID == SubagentResumeLatest) {
 			if runID == SubagentResumeLatest && run.explicitOnly {
 				// A newer run of this agent could not be checkpointed.
 				return subagentSavedRun{}, false

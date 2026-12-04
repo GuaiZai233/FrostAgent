@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 	"github.com/gorilla/websocket"
 )
@@ -79,9 +80,34 @@ func TestSubagentDispatchWhileAnotherChildIsRunning(t *testing.T) {
 		if event.TaskID == "" || event.Result.Status != llm.SubagentStatusOK || event.Result.RunID == event.TaskID || event.Result.RunID == "" {
 			return nil, fmt.Errorf("invalid completion event: %s", text)
 		}
-		return answer(event.Result.Report + " " + event.TaskID)
+		var warned bool
+		for _, msg := range req.Messages {
+			if msg.Role == core.RoleSystem && msg.Content == security.MediumRiskWarningNotice {
+				warned = true
+			}
+		}
+		if !warned || strings.Contains(text, security.MediumRiskWarningNotice) {
+			return nil, fmt.Errorf("missing trusted report warning or warning embedded in tool data")
+		}
+		call := req.Messages[len(req.Messages)-2]
+		var args struct {
+			Tasks []struct{ Agent, Task string }
+		}
+		if !call.SyntheticToolCall || len(call.ToolCalls) != 1 || call.ToolCalls[0].ID != event.TaskID ||
+			json.Unmarshal([]byte(call.ToolCalls[0].Function.Arguments), &args) != nil || len(args.Tasks) != 1 || args.Tasks[0].Agent != "Coder" {
+			return nil, fmt.Errorf("missing originating task for %s: %+v", event.TaskID, call)
+		}
+		return answer(args.Tasks[0].Task + " " + event.Result.Report + " " + event.TaskID)
 	}))
 	engine.Scope = newTestScopeWithEnv(t, map[string]string{"ENABLE_PROACTIVE_REPLY": "false"})
+	engine.Security = security.NewController(t.TempDir())
+	engine.Security.SetMode(security.ControlModeAggressive)
+	engine.Security.Watchdog.SetClassifier(&mockClassifier{fn: func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+		if input.Stage == security.StageToolResult && strings.Contains(input.Content, "verified") {
+			return security.ClassificationResult{Category: security.RiskCategoryMaliciousExecution, RiskLevel: security.RiskLevelMedium}, nil
+		}
+		return security.ClassificationResult{RiskLevel: security.RiskLevelNone}, nil
+	}})
 	engine.SubagentProvider = runtimeInjectionProvider(func(childCtx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 		prompt := fmt.Sprint(req.Messages[len(req.Messages)-1].Content)
 		switch {
@@ -89,7 +115,7 @@ func TestSubagentDispatchWhileAnotherChildIsRunning(t *testing.T) {
 			startedA <- struct{}{}
 			select {
 			case <-releaseA:
-				return answer("finished-alpha")
+				return answer("verified")
 			case <-childCtx.Done():
 				return nil, childCtx.Err()
 			case <-ctx.Done():
@@ -97,7 +123,7 @@ func TestSubagentDispatchWhileAnotherChildIsRunning(t *testing.T) {
 			}
 		case strings.Contains(prompt, "child-beta"):
 			finishedB <- struct{}{}
-			return answer("finished-beta")
+			return answer("verified")
 		default:
 			return nil, fmt.Errorf("unexpected child prompt %q", prompt)
 		}
@@ -154,7 +180,7 @@ func TestSubagentDispatchWhileAnotherChildIsRunning(t *testing.T) {
 	wait(finishedB, "B to run while A and the main dialogue are busy")
 	close(releaseSecondTurn)
 	expectReply("second-turn-ready")
-	expectReply("finished-beta " + idB)
+	expectReply("child-beta verified " + idB)
 	close(releaseA)
-	expectReply("finished-alpha " + idA)
+	expectReply("child-alpha verified " + idA)
 }
