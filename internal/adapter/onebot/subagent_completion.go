@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -65,18 +66,82 @@ func (d *subagentDestination) current() bool {
 	return ok && current == d.session
 }
 
-func (d *subagentDestination) livePolicy() bool {
-	if !d.current() || (d.event.MessageType == "group" && d.engine.Getenv("GROUP_REPLY_ON_MENTION") == "false") {
+func (d *subagentDestination) allowed(ctx context.Context) bool {
+	if ctx.Err() != nil || !d.current() || !d.policyAllowed(ctx, d.engine.Getenv) {
+		return false
+	}
+	return d.principalAllowed(ctx)
+}
+
+func (d *subagentDestination) policyAllowed(ctx context.Context, get func(string) string) bool {
+	if ctx.Err() != nil || !d.current() {
 		return false
 	}
 	actor := strconv.FormatInt(d.event.UserID, 10)
-	return d.conn.mock || !silentignore.Parse(d.engine.Getenv).Ignored("onebot", actor)
+	return !(d.event.MessageType == "group" && get("GROUP_REPLY_ON_MENTION") == "false") &&
+		(d.conn.mock || !silentignore.Parse(get).Ignored("onebot", actor))
 }
 
-func (d *subagentDestination) allowed(ctx context.Context) bool {
-	if ctx.Err() != nil || !d.livePolicy() {
-		return false
+func (d *subagentDestination) readSettings(read func(get func(string) string) bool) bool {
+	if d.engine.Scope == nil {
+		return read(d.engine.Getenv)
 	}
+	return d.engine.Scope.TryReadInstanceSettings(read)
+}
+
+// withWriteAdmission keeps the settings read lock while it acquires the socket
+// and writes. A settings mutation can therefore wait for the send, while the
+// send never waits for a settings mutation while holding the socket.
+func (d *subagentDestination) withWriteAdmission(ctx context.Context, turn *llm.SessionTurn, socket *sync.Mutex, write func() error) error {
+	for ctx.Err() == nil && d.current() && d.principalAllowed(ctx) {
+		state := 0 // 0 unavailable, 1 denied, 2 socket busy, 3 admitted
+		var writeErr error
+		settings := d.readSettings(func(get func(string) string) bool {
+			if !d.policyAllowed(ctx, get) {
+				state = 1
+				return true
+			}
+			if !socket.TryLock() {
+				state = 2
+				return true
+			}
+			defer socket.Unlock()
+			if ctx.Err() != nil || !d.current() {
+				state = 1
+				return true
+			}
+			state = 3
+			writeErr = turn.WithAuthority(write)
+			return true
+		})
+		if settings && state != 0 {
+			if state == 1 {
+				return context.Canceled
+			}
+			if state == 3 {
+				return writeErr
+			}
+			// The socket is busy. Waiting outside the settings read lock keeps
+			// ordinary writers and settings updates independent.
+			select {
+			case <-ctx.Done():
+				return context.Canceled
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return context.Canceled
+		case <-d.conn.Context().Done():
+			return context.Canceled
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return context.Canceled
+}
+
+func (d *subagentDestination) principalAllowed(ctx context.Context) bool {
 	if d.engine.Security == nil {
 		return true
 	}
@@ -87,7 +152,7 @@ func (d *subagentDestination) allowed(ctx context.Context) bool {
 	principal, err := security.NewPrincipal(platform, strconv.FormatInt(d.event.UserID, 10))
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return err == nil && d.engine.Security.CheckAccessContext(checkCtx, principal) == nil && ctx.Err() == nil && d.livePolicy()
+	return err == nil && d.engine.Security.CheckAccessContext(checkCtx, principal) == nil
 }
 
 // complete is called on the engine's detached completion worker. Reserving

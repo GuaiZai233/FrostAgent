@@ -6,11 +6,97 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/gorilla/websocket"
 )
+
+func TestSubagentWriteDuringSQLSettingsUpdate(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	db, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SQL.SetMaxOpenConns(1)
+	config, err := instanceconfig.OpenDatabase(db, "fixture-instance", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := runtimescope.New(config, nil, logs.General)
+	defer scope.Cancel()
+	engine := newTestEngine(nil)
+	engine.Scope = scope
+	conn := qqCrossSessionConnection(t, func(model.OneBotAction) oneBotAPIResponse { return qqOK(1) })
+	conn.Scope = scope
+	event := model.OneBotEvent{MessageType: "private", UserID: 11}
+	session := engine.SessionManager.GetOrCreate(conn.historyKey(event))
+	dest := newSubagentDestination(conn, engine, session, session.Epoch(), oneBotSenderLane(event.UserID), event, nil)
+	job, cancel := context.WithCancel(context.WithValue(ctx, subagentWriteDestinationKey{}, dest))
+	defer cancel()
+	turn := session.ReserveSubagentCompletionTurn(job, dest.lane, dest.epoch)
+	if !turn.WaitForCompletion() {
+		t.Fatal("reservation failed")
+	}
+	defer turn.Done()
+
+	hold, err := db.SQL.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := db.SQL.Stats().WaitCount
+	updateDone := make(chan error, 1)
+	go func() { updateDone <- config.Update("SILENT_IGNORE_USER_IDS", "11", false) }()
+	for db.SQL.Stats().WaitCount == before {
+		select {
+		case <-ctx.Done():
+			hold.Close()
+			t.Fatal("settings update did not reach the occupied SQL pool")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	completionDone := make(chan error, 1)
+	go func() {
+		_, _, writeErr := conn.writeTurnMessagePending(websocket.TextMessage, []byte(`{"action":"stale"}`), turn)
+		completionDone <- writeErr
+	}()
+	ordinaryDone := make(chan error, 1)
+	go func() { ordinaryDone <- conn.WriteMessage(websocket.TextMessage, []byte(`{"action":"unrelated"}`)) }()
+	select {
+	case err := <-ordinaryDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		hold.Close()
+		t.Fatal("settings lookup blocked unrelated socket write")
+	}
+	cancel()
+	select {
+	case err := <-completionDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled completion returned %v", err)
+		}
+	case <-ctx.Done():
+		hold.Close()
+		t.Fatal("canceled completion did not return")
+	}
+	hold.Close()
+	select {
+	case err := <-updateDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("settings update did not finish after releasing SQL connection")
+	}
+}
 
 func TestSubagentWriteDuringAccessLookup(t *testing.T) {
 	for _, revoke := range []string{"cancel", "ignore"} {
