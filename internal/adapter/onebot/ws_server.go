@@ -212,13 +212,29 @@ type subagentWriteDestinationKey struct{}
 // writeTurnMessagePending leaves delivery completion to the caller, allowing
 // ACK-backed actions to publish their platform result instead of the socket write.
 func (c *wsConnection) writeTurnMessagePending(messageType int, data []byte, turn *llm.SessionTurn) (key string, reply *previousErrorReply, err error) {
-	c.writeMu.Lock()
+	destination, _ := turn.Context().Value(subagentWriteDestinationKey{}).(*subagentDestination)
+	if destination == nil {
+		c.writeMu.Lock()
+	} else {
+		// Admission must follow a fresh access decision. If another frame owns
+		// the socket, let it finish and repeat the check outside the write lock.
+		for {
+			if !destination.allowed(turn.Context()) {
+				return "", nil, context.Canceled
+			}
+			if c.writeMu.TryLock() {
+				break
+			}
+			c.writeMu.Lock()
+			c.writeMu.Unlock()
+		}
+	}
 	defer c.writeMu.Unlock()
 	if c.conn == nil || c.isClosed() {
 		return "", nil, fmt.Errorf("websocket connection is closed")
 	}
 	err = turn.WithAuthority(func() error {
-		if destination, ok := turn.Context().Value(subagentWriteDestinationKey{}).(*subagentDestination); ok && !destination.allowed() {
+		if destination != nil && !destination.livePolicy() {
 			return context.Canceled
 		}
 		if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
@@ -410,7 +426,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	// Temporary and completion runs own their billing, never a sender-lane ledger.
 	var independentBilling *llm.BillingRunState
 	validDelivery := func() bool {
-		return wake == nil || (wake.ctx.Err() == nil && wake.destination.allowed())
+		return wake == nil || (wake.ctx.Err() == nil && wake.destination.allowed(turn.Context()))
 	}
 	sendAction := func(action model.OneBotAction) (oneBotAPIResponse, error) {
 		if !validDelivery() {
@@ -433,7 +449,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 		var receipt string
 		if wake != nil {
-			if wake.destination.allowed() {
+			if wake.destination.allowed(turn.Context()) {
 				receipt = engine.UnreportedBillingReceipt(wake.ctx, independentBilling)
 			}
 		} else if tempChat != nil {

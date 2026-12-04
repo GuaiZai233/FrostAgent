@@ -65,22 +65,29 @@ func (d *subagentDestination) current() bool {
 	return ok && current == d.session
 }
 
-func (d *subagentDestination) allowed() bool {
+func (d *subagentDestination) livePolicy() bool {
 	if !d.current() || (d.event.MessageType == "group" && d.engine.Getenv("GROUP_REPLY_ON_MENTION") == "false") {
 		return false
 	}
 	actor := strconv.FormatInt(d.event.UserID, 10)
-	platform := "onebot"
-	if d.conn.mock {
-		platform = "mock"
-	} else if silentignore.Parse(d.engine.Getenv).Ignored(platform, actor) {
+	return d.conn.mock || !silentignore.Parse(d.engine.Getenv).Ignored("onebot", actor)
+}
+
+func (d *subagentDestination) allowed(ctx context.Context) bool {
+	if ctx.Err() != nil || !d.livePolicy() {
 		return false
 	}
 	if d.engine.Security == nil {
 		return true
 	}
-	principal, err := security.NewPrincipal(platform, actor)
-	return err == nil && d.engine.Security.CheckAccess(principal) == nil
+	platform := "onebot"
+	if d.conn.mock {
+		platform = "mock"
+	}
+	principal, err := security.NewPrincipal(platform, strconv.FormatInt(d.event.UserID, 10))
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return err == nil && d.engine.Security.CheckAccessContext(checkCtx, principal) == nil && ctx.Err() == nil && d.livePolicy()
 }
 
 // complete is called on the engine's detached completion worker. Reserving
@@ -97,7 +104,7 @@ func (d *subagentDestination) complete(ctx context.Context, ticket llm.SubagentT
 		return
 	}
 	defer turn.Done()
-	if ctx.Err() != nil || turn.Interrupted() || !d.allowed() {
+	if ctx.Err() != nil || turn.Interrupted() || !d.allowed(turn.Context()) {
 		return
 	}
 	var snapshot *modelrouter.Snapshot
