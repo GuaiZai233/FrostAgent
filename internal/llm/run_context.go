@@ -75,6 +75,15 @@ type RunContext struct {
 	ReplyToBotMentionOnly bool
 	Epoch                 uint64
 
+	// SubagentScope is the adapter's connection/session lifetime, not the
+	// dialogue attempt lifetime. A canceled scope revokes accepted jobs.
+	SubagentScope context.Context
+	// SubagentCompletion consumes the report and the child's independent billing
+	// ledger. A callback can wait for dialogue scheduling without holding a
+	// worker slot; it must revalidate cancellation before any delivery.
+	SubagentCompletion func(context.Context, SubagentTicket, SubagentReport, *BillingRunState)
+	subagentLifetime   subagentLifetime
+
 	// TempChat marks a "/tempchat" run. Nothing it reads is written back: no
 	// session history, group buffer, memory, extraction, tool history or prompt
 	// trace. nil for every other run.

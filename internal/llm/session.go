@@ -194,6 +194,9 @@ type SessionTurn struct {
 	messageSeq      uint64
 	skillState      *SessionContext
 	authorityMu     sync.Mutex
+	session         *SessionContext
+	completion      bool // Protected, transcript-free delivery turn.
+	completionKey   string
 }
 
 func (t *SessionTurn) Wait() {
@@ -295,18 +298,21 @@ type SessionContext struct {
 	turnTail           chan struct{}
 	resetMu            sync.Mutex // 串行化会话重置与在途屏障等待
 
-	activeCancel       context.CancelFunc
-	activeRunID        uint64
-	sequences          map[string]*executionSequence
-	epoch              uint64
-	nextExtractionID   uint64
-	extractionCancels  map[uint64]context.CancelFunc
-	extractionBarriers map[uint64]*sessionExtractionBarrier
-	historySeq         []uint64
-	nextMsgSeq         uint64
-	privateCompacting  bool
-	privateCompactID   uint64
-	privateCompact     *privateCompactInspection
+	activeCancel         context.CancelFunc
+	activeRunID          uint64
+	sequences            map[string]*executionSequence
+	epoch                uint64
+	subagentEpochCtx     context.Context
+	subagentEpochCancel  context.CancelFunc
+	subagentEpochRetired bool // This object was removed, even if its key is recreated.
+	nextExtractionID     uint64
+	extractionCancels    map[uint64]context.CancelFunc
+	extractionBarriers   map[uint64]*sessionExtractionBarrier
+	historySeq           []uint64
+	nextMsgSeq           uint64
+	privateCompacting    bool
+	privateCompactID     uint64
+	privateCompact       *privateCompactInspection
 
 	groupCompactSummary     string
 	groupCompactBuffer      []groupCompactItem
@@ -525,7 +531,7 @@ func (s *SessionContext) ReserveTurn() *SessionTurn {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
 
-	turn := &SessionTurn{wait: s.turnTail, done: make(chan struct{}), epoch: s.Epoch()}
+	turn := &SessionTurn{wait: s.turnTail, done: make(chan struct{}), epoch: s.Epoch(), session: s}
 	if s.RecoveryError() != nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -1068,6 +1074,7 @@ func (s *SessionContext) ResetSession(groupSummaryStore *groupsummary.Store) err
 	defer s.resetMu.Unlock()
 
 	s.mu.Lock()
+	s.cancelSubagentEpochLocked()
 	s.cancelSequencesLocked()
 	s.sequences = nil
 	if s.activeCancel != nil {
@@ -2671,6 +2678,10 @@ func (sm *SessionManager) Cleanup() {
 	for id, s := range sm.sessions {
 		s.mu.Lock()
 		expired := now.Sub(s.UpdatedAt) > sm.TTL && s.activeCancel == nil && !s.hasLiveSequencesLocked()
+		if expired {
+			s.subagentEpochRetired = true
+			s.cancelSubagentEpochLocked()
+		}
 		updatedAt := s.UpdatedAt
 		s.unlockCheckpoint()
 		if expired {
@@ -2909,8 +2920,14 @@ func (sm *SessionManager) Delete(sessionID string) {
 		return
 	}
 	if ok {
-		session.CancelActiveRun()
 		session.mu.Lock()
+		session.subagentEpochRetired = true
+		session.cancelSubagentEpochLocked()
+		session.cancelSequencesLocked()
+		if session.activeCancel != nil {
+			session.activeCancel()
+			session.activeCancel = nil
+		}
 		session.checkpointDeleted = true
 		session.unlockCheckpoint()
 	}

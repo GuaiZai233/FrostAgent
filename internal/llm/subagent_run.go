@@ -586,6 +586,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 			agent:    def.Name,
 			owner:    runCtx.ActorUserID,
 			epoch:    originEpoch,
+			lifetime: runCtx.subagentLifetime.epoch,
 			messages: messages,
 			notice:   notices.SecurityNotice,
 		}, time.Now())
@@ -1127,6 +1128,9 @@ func redactSubagentCalls(messages []core.ChatMessage, idx int, ids map[string]bo
 }
 
 func (e *Engine) subagentEpochStale(runCtx RunContext) bool {
+	if runCtx.subagentLifetime.epoch != nil {
+		return runCtx.subagentLifetime.epoch.Err() != nil
+	}
 	if runCtx.SessionID == "" || runCtx.Epoch == 0 || e.SessionManager == nil {
 		return false
 	}
@@ -1447,7 +1451,7 @@ func (e *Engine) withoutUnavailableSubagentTool(tools []core.Tool, runCtx RunCon
 			break
 		}
 	}
-	if idx < 0 || e.SubagentRouteError(runCtx) == nil {
+	if idx < 0 || (runCtx.SubagentCompletion != nil && e.SubagentRouteError(runCtx) == nil) {
 		return tools
 	}
 	return append(append([]core.Tool(nil), tools[:idx]...), tools[idx+1:]...)

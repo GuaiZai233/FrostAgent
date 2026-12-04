@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ type subagentSavedRun struct {
 	// epoch is the session epoch at save time. A session reset changes the
 	// epoch, which makes the run unresumable.
 	epoch    uint64
+	lifetime context.Context // Invalidated even if a removed session's ID and epoch are reused.
 	messages []core.ChatMessage
 	// notice holds the security warnings raised during the run; they are
 	// shown again, outside the transcript, when the run is resumed.
@@ -41,6 +43,10 @@ type subagentSavedRun struct {
 	// explicitOnly survives a claim/restore. A newer unsaved run superseded
 	// this checkpoint for latest, but its explicit run ID is still valid.
 	explicitOnly bool
+}
+
+func (run subagentSavedRun) validAt(now time.Time) bool {
+	return now.Sub(run.savedAt) < subagentResumeTTL && !subagentScopeCanceled(run.lifetime)
 }
 
 // subagentRunStore keeps recent subagent transcripts per session. The zero
@@ -135,7 +141,7 @@ func (s *subagentRunStore) beginLocked(key subagentRunKey) (release func()) {
 func (s *subagentRunStore) pruneLocked(now time.Time) {
 	kept := s.runs[:0]
 	for _, run := range s.runs {
-		if now.Sub(run.savedAt) < subagentResumeTTL {
+		if run.validAt(now) {
 			kept = append(kept, run)
 		}
 	}
@@ -163,6 +169,9 @@ func (s *subagentRunStore) put(session string, run subagentSavedRun, now time.Ti
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
+	if !run.validAt(now) {
+		return false
+	}
 	s.nextSeq++
 	run.seq = s.nextSeq
 	// Drop an older copy of the same run, then keep the newest runs of this
@@ -197,7 +206,7 @@ func (s *subagentRunStore) restore(run subagentSavedRun, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
-	if now.Sub(run.savedAt) >= subagentResumeTTL {
+	if !run.validAt(now) {
 		return false
 	}
 	if cutoff, ok := s.activeCutoff[subagentRunKey{run.session, run.owner, run.agent}]; ok && run.seq <= cutoff {

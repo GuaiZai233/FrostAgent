@@ -133,7 +133,7 @@ func (p *PublicReplyLog) RecordFinalProgress(text string, turn *SessionTurn) {
 		p.session.mu.Lock()
 		defer p.session.unlockCheckpoint()
 		message := p.updateFinalLocked(text, !p.hasUncomparableDelivery())
-		if turn == nil || turn.lane == nil {
+		if turn == nil || turn.lane == nil || turn.completion {
 			return
 		}
 		lane := turn.lane

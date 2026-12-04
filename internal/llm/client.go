@@ -14,6 +14,8 @@ import (
 // openai 兼容协议结构体
 
 type ChatMessage struct {
+	// Adapter-only, transient; never deserialize this marker from a transcript.
+	SyntheticToolCall bool `json:"-"`
 	// Inspection metadata; checkpointed separately, never sent to a model.
 	RecordedAt time.Time `json:"-"`
 	// ImageKeys lists console preview keys per image placeholder in Content

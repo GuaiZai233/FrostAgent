@@ -353,7 +353,11 @@ func TestRunSubagentUnavailableProvider(t *testing.T) {
 		t.Fatalf("filtered tools = %v", got)
 	}
 	engine.SubagentProvider = &scriptedSubagentProvider{}
-	if got := engine.withoutUnavailableSubagentTool(tools, RunContext{}); len(got) != 2 {
+	if got := engine.withoutUnavailableSubagentTool(tools, RunContext{}); len(got) != 1 {
+		t.Fatalf("subagent tool was shown without a completion hook: %v", subagentToolNames(got))
+	}
+	run := RunContext{SubagentCompletion: func(context.Context, SubagentTicket, SubagentReport, *BillingRunState) {}}
+	if got := engine.withoutUnavailableSubagentTool(tools, run); len(got) != 2 {
 		t.Fatalf("available subagent tool was hidden: %v", subagentToolNames(got))
 	}
 }
