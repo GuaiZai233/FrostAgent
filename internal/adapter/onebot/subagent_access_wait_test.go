@@ -2,6 +2,7 @@ package onebot
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -15,6 +16,17 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func singleConnectionTestPool(t *testing.T, db *storage.DB) *sql.DB {
+	t.Helper()
+	// The SQLite fixture uses *sql.DB even when storage exposes an interface.
+	pool, ok := any(db.SQL).(*sql.DB)
+	if !ok {
+		t.Fatalf("expected a SQLite connection pool, got %T", db.SQL)
+	}
+	pool.SetMaxOpenConns(1)
+	return pool
+}
+
 func TestSubagentWriteDuringSQLSettingsUpdate(t *testing.T) {
 	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
@@ -23,7 +35,7 @@ func TestSubagentWriteDuringSQLSettingsUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	db.SQL.SetMaxOpenConns(1)
+	pool := singleConnectionTestPool(t, db)
 	config, err := instanceconfig.OpenDatabase(db, "fixture-instance", false)
 	if err != nil {
 		t.Fatal(err)
@@ -45,15 +57,15 @@ func TestSubagentWriteDuringSQLSettingsUpdate(t *testing.T) {
 	}
 	defer turn.Done()
 
-	hold, err := db.SQL.Conn(ctx)
+	hold, err := pool.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer hold.Close()
-	before := db.SQL.Stats().WaitCount
+	before := pool.Stats().WaitCount
 	updateDone := make(chan error, 1)
 	go func() { updateDone <- config.Update("SILENT_IGNORE_USER_IDS", "11", false) }()
-	for db.SQL.Stats().WaitCount == before {
+	for pool.Stats().WaitCount == before {
 		select {
 		case <-ctx.Done():
 			hold.Close()
@@ -143,7 +155,7 @@ func TestSubagentWriteDuringAccessLookup(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			db.SQL.SetMaxOpenConns(1)
+			pool := singleConnectionTestPool(t, db)
 			conn := qqCrossSessionConnection(t, func(model.OneBotAction) oneBotAPIResponse { return qqOK(1) })
 			engine := newTestEngine(nil)
 			engine.Scope = newTestScopeWithEnv(t, nil)
@@ -160,18 +172,18 @@ func TestSubagentWriteDuringAccessLookup(t *testing.T) {
 				t.Fatal("reservation failed")
 			}
 			defer turn.Done()
-			held, err := db.SQL.Conn(ctx)
+			held, err := pool.Conn(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer held.Close()
-			before := db.SQL.Stats().WaitCount
+			before := pool.Stats().WaitCount
 			done := make(chan error, 1)
 			go func() {
 				_, _, err := conn.writeTurnMessagePending(websocket.TextMessage, []byte(`{"action":"stale"}`), turn)
 				done <- err
 			}()
-			for db.SQL.Stats().WaitCount == before {
+			for pool.Stats().WaitCount == before {
 				select {
 				case <-ctx.Done():
 					t.Fatal("completion did not reach access lookup")
