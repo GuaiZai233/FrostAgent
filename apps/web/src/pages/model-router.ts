@@ -229,7 +229,10 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
     container.innerHTML = `
       <div class="page-container fade-in">
         <header class="page-header">
-          <div>${api.hasInstance ? '' : '<p class="text-xs text-muted">请先选择实例以配置路由。</p>'}</div>
+          <div>
+            <h1 class="page-title">模型路由器</h1>
+            ${api.hasInstance ? '' : '<p class="text-xs text-muted">请先选择实例以配置路由。</p>'}
+          </div>
           <div class="flex items-center gap-2 flex-wrap">
             <button class="btn btn-outline btn-sm" id="router-discard" ${busy ? 'disabled' : ''}>放弃改动</button>
             <button class="btn btn-primary btn-sm" id="router-publish" ${busy ? 'disabled' : ''}>${icon('play', 'w-3.5 h-3.5')} 发布配置</button>
