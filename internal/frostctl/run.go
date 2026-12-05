@@ -55,25 +55,13 @@ func Run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 	var data any
 	switch inv.Command.Name {
 	case "help", "schema":
-		data, err = SelectSchema(inv.Args)
+		var commands []Command
+		commands, err = SelectSchema(inv.Args)
 		if err == nil && inv.Command.Name == "help" && inv.Value("output") == "table" {
-			for _, c := range data.([]Command) {
-				fmt.Fprintf(out, "%-30s %s\n", c.Name, c.Description)
-				if len(inv.Args) > 0 {
-					for _, f := range c.Flags {
-						required := ""
-						if f.Required {
-							required = " (required)"
-						}
-						fmt.Fprintf(out, "  --%-20s %s%s\n", f.Name, f.Description, required)
-					}
-					for _, constraint := range c.Constraints {
-						fmt.Fprintf(out, "  constraint: %s\n", constraint.Message)
-					}
-				}
-			}
+			writeHelp(out, strings.Join(inv.Args, " "), commands)
 			return 0
 		}
+		data = commands
 	case "version":
 		if !inv.Bool("server") {
 			data = map[string]any{"version": buildinfo.DisplayVersion(), "commit": buildinfo.SourceCommit(), "program": "frostctl"}
