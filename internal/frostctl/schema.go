@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -252,6 +253,14 @@ func Parse(args []string) (Invocation, error) {
 		args = []string{"help"}
 	}
 	commands := Commands()
+	// Only a standalone suffix on a command path is an alias for help.
+	// Do not scan action arguments or flag values for --help.
+	if args[len(args)-1] == "--help" {
+		path := args[:len(args)-1]
+		if isCommandPath(commands, path) {
+			args = append([]string{"help"}, path...)
+		}
+	}
 	var selected *Command
 	var words []string
 	var values map[string][]string
@@ -295,25 +304,9 @@ func Parse(args []string) (Invocation, error) {
 		}
 		if f.Type == "int" {
 			n, err := strconv.Atoi(vs[0])
-			switch {
-			case selected.Name == "security audit list" && key == "limit":
-				if err != nil || n < 1 || n > 1000 {
-					return inv, errors.New("--limit must be between 1 and 1000")
-				}
-			case key == "offset":
-				// The audit query caps skipped rows; other offsets follow the
-				// server-returned cursor and only need to fit the int32 RPC field.
-				limit := math.MaxInt32
-				if selected.Name == "security audit list" {
-					limit = 10000
-				}
-				if err != nil || n < 0 || n > limit {
-					return inv, fmt.Errorf("--offset must be between 0 and %d", limit)
-				}
-			default:
-				if err != nil || n < 1 || n > 10000 {
-					return inv, fmt.Errorf("--%s must be between 1 and 10000", key)
-				}
+			min, max := intFlagBounds(selected.Name, key)
+			if err != nil || n < min || n > max {
+				return inv, fmt.Errorf("--%s must be between %d and %d", key, min, max)
 			}
 		}
 		if f.Type == "duration" {
@@ -341,11 +334,8 @@ func Parse(args []string) (Invocation, error) {
 	if inv.Value("instance") != "" && inv.Value("scope") != "" && inv.Value("scope") != "instance" {
 		return inv, errors.New("--instance conflicts with --scope")
 	}
-	if scope := inv.Value("scope"); scope != "" {
-		valid := scope == "global" && (selected.Scope == "config" || selected.Scope == "global") || scope == "instance" && (selected.Scope == "config" || selected.Scope == "logs") || scope == "control-plane" && selected.Scope == "logs"
-		if !valid {
-			return inv, errors.New("invalid resource scope")
-		}
+	if scope := inv.Value("scope"); scope != "" && !slices.Contains(resourceScopes(selected.Scope), scope) {
+		return inv, errors.New("invalid resource scope")
 	}
 	if selected.Name == "doctor" {
 		checks := values["check"]
@@ -373,6 +363,47 @@ func Parse(args []string) (Invocation, error) {
 
 	return inv, nil
 }
+
+func isCommandPath(commands []Command, path []string) bool {
+	if len(path) == 0 {
+		return true
+	}
+	for _, c := range commands {
+		parts := strings.Fields(c.Name)
+		if len(path) <= len(parts) && slices.Equal(path, parts[:len(path)]) {
+			return true
+		}
+	}
+	return false
+}
+
+func intFlagBounds(command, flag string) (min, max int) {
+	switch {
+	case command == "security audit list" && flag == "limit":
+		return 1, 1000
+	case command == "security audit list" && flag == "offset":
+		return 0, 10000
+	case flag == "offset":
+		// Other offsets follow the server-returned cursor and must fit an int32.
+		return 0, math.MaxInt32
+	default:
+		return 1, 10000
+	}
+}
+
+func resourceScopes(scope string) []string {
+	switch scope {
+	case "config":
+		return []string{"instance", "global"}
+	case "logs":
+		return []string{"instance", "control-plane"}
+	case "global":
+		return []string{"global"}
+	default:
+		return nil
+	}
+}
+
 func SelectSchema(path []string) ([]Command, error) {
 	prefix := strings.Join(path, " ")
 	out := []Command{}
