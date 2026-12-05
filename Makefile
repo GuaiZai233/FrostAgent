@@ -5,11 +5,12 @@ VITE ?= $(PNPM) --filter @frostagent/web exec vite
 ESLINT ?= $(PNPM) exec eslint
 BUF ?= buf
 GO ?= go
+GOEXE := $(shell $(GO) env GOEXE 2>/dev/null)
 BUILD_COMMIT := $(shell git rev-parse --verify HEAD 2>/dev/null)
 BUILD_LDFLAGS := -X github.com/GuaiZai233/FrostAgent/internal/buildinfo.Commit=$(BUILD_COMMIT)
 TOOLS_BIN := $(CURDIR)/.tools/bin
-PROTOC_GEN_GO := $(TOOLS_BIN)/protoc-gen-go
-PROTOC_GEN_CONNECT_GO := $(TOOLS_BIN)/protoc-gen-connect-go
+PROTOC_GEN_GO := $(TOOLS_BIN)/protoc-gen-go$(GOEXE)
+PROTOC_GEN_CONNECT_GO := $(TOOLS_BIN)/protoc-gen-connect-go$(GOEXE)
 
 export PATH := $(TOOLS_BIN):$(CURDIR)/node_modules/.bin:$(PATH)
 
@@ -24,8 +25,8 @@ build: build-api
 
 build-api: build-web proto-generate-go
 	mkdir -p ./bin
-	$(GO) build -ldflags="$(BUILD_LDFLAGS)" -o ./bin/app ./cmd/app
-	$(GO) build -ldflags="$(BUILD_LDFLAGS)" -o ./bin/frostctl ./cmd/frostctl
+	$(GO) build -ldflags="$(BUILD_LDFLAGS)" -o ./bin/app$(GOEXE) ./cmd/app
+	$(GO) build -ldflags="$(BUILD_LDFLAGS)" -o ./bin/frostctl$(GOEXE) ./cmd/frostctl
 
 check-web: proto-generate-web
 	$(PNPM) --filter @frostagent/web run check
@@ -91,7 +92,7 @@ ci: check-web build test lint vet
 
 build-frostctl:
 	mkdir -p ./bin
-	$(GO) build -ldflags="$(BUILD_LDFLAGS)" -o ./bin/frostctl ./cmd/frostctl
+	$(GO) build -ldflags="$(BUILD_LDFLAGS)" -o ./bin/frostctl$(GOEXE) ./cmd/frostctl
 
 .PHONY: package
 package: build-web proto-generate-go
