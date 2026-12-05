@@ -28,6 +28,9 @@ FrostAgent is an AI role-playing and agent orchestration framework written in Go
   <a href="https://scorecard.dev/viewer/?uri=github.com/GuaiZai233/FrostAgent"><img src="https://api.scorecard.dev/projects/github.com/GuaiZai233/FrostAgent/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
+> [!WARNING]
+> This project is currently in pre-release, and breaking changes may still occur. Please use with caution in production environments!
+
 ## Quick Start
 
 ### 1. Build the Project
