@@ -20,7 +20,7 @@ import (
 // savedTranscript takes the latest checkpoint of the coder run in s1/u1.
 func savedTranscript(t *testing.T, engine *Engine) []core.ChatMessage {
 	t.Helper()
-	saved, ok := engine.subagentRuns.take("s1", "u1", SubagentResumeLatest, subagent.Coder.Name, engine.sessionEpoch("s1"), time.Now())
+	saved, ok := engine.subagentRuns.take(subagentRunKey{session: "s1", owner: "u1", agent: subagent.Coder.Name, epoch: engine.sessionEpoch("s1")}, SubagentResumeLatest, time.Now())
 	if !ok {
 		t.Fatal("no checkpoint was saved")
 	}

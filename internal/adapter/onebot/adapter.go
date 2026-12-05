@@ -680,9 +680,10 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		var turn *llm.SessionTurn
 		if a.engine != nil && a.engine.SessionManager != nil && event.PostType == "message" &&
 			(event.MessageType == "group" || event.MessageType == "private") {
-			// A temporary conversation reads the session but is never queued in it.
+			// Temporary conversations use their own invocation-local lane, never
+			// the durable sender lane reserved for ordinary messages here.
 			if tempChat == nil && isWoken(event, a.engine, routing) {
-				lane := "sender:" + strconv.FormatInt(event.UserID, 10)
+				lane := oneBotSenderLane(event.UserID)
 				proactiveTurn := routing.WakeSignals.Proactive
 				if proactiveTurn {
 					lane = "proactive"

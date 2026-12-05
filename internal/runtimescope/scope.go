@@ -96,7 +96,21 @@ func (s *Scope) Getenv(k string) string {
 	if s.Config == nil {
 		return ""
 	}
-	value := s.Config.Get(k)
+	return s.instanceValue(k, s.Config.Get(k))
+}
+
+// TryReadInstanceSettings reads instance-only settings together without waiting
+// for a settings writer. The callback must not block or retain the getter.
+func (s *Scope) TryReadInstanceSettings(read func(get func(string) string) bool) bool {
+	if s == nil || s.Config == nil {
+		return read(s.Getenv)
+	}
+	return s.Config.TryRead(func(get func(string) string) bool {
+		return read(func(k string) string { return s.instanceValue(k, get(k)) })
+	})
+}
+
+func (s *Scope) instanceValue(k, value string) string {
 	if value == "" && s.Config.IsDatabase() {
 		if injected, ok := envinject.LookupApplied(k); ok {
 			return injected

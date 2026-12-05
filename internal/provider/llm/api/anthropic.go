@@ -86,6 +86,27 @@ func anthropicRequest(req core.ChatRequest, origin stateOrigin) (any, error) {
 	for _, tool := range req.Tools {
 		tools = append(tools, map[string]any{"name": tool.Name, "description": tool.Description, "input_schema": tool.Parameters})
 	}
+	if len(tools) == 0 {
+		// A completion can arrive after tools have been disabled. Keep the
+		// native tool_result boundary on strict endpoints. These declarations
+		// describe history only: tool_choice none prohibits new calls.
+		seen := make(map[string]bool)
+		for _, msg := range req.Messages {
+			if !msg.SyntheticToolCall {
+				continue
+			}
+			for _, tc := range msg.ToolCalls {
+				name := tc.Function.Name
+				if !seen[name] {
+					tools = append(tools, map[string]any{"name": name, "input_schema": map[string]any{"type": "object"}})
+					seen[name] = true
+				}
+			}
+		}
+		if len(tools) > 0 {
+			req.ToolChoice = "none"
+		}
+	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
 	}

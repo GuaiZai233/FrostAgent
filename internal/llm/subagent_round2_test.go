@@ -50,7 +50,7 @@ func TestRunSubagentResetDuringRunLeavesNoCheckpoint(t *testing.T) {
 	if err != nil || report.Resumable {
 		t.Fatalf("a run that outlived a reset was checkpointed: %+v err = %v", report, err)
 	}
-	if _, ok := engine.subagentRuns.take("s1", "u1", report.RunID, subagent.Coder.Name, engine.sessionEpoch("s1"), time.Now()); ok {
+	if _, ok := engine.subagentRuns.take(subagentRunKey{session: "s1", owner: "u1", agent: subagent.Coder.Name, epoch: engine.sessionEpoch("s1")}, report.RunID, time.Now()); ok {
 		t.Fatal("pre-reset transcript is resumable in the new epoch")
 	}
 }

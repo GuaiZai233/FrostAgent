@@ -61,11 +61,14 @@ type ChatStreamEvent struct {
 
 // ChatMessage represents a single message in the conversation.
 type ChatMessage struct {
-	Role          MessageRole
-	Content       any // string | []ContentPart
-	ToolCalls     []ToolCall
-	ToolCallID    string
-	ProviderState *ProviderState `json:"provider_state,omitempty"`
+	// SyntheticToolCall marks an adapter-created call pairing a runtime event
+	// with tool output. Never infer it from model-generated IDs or arguments.
+	SyntheticToolCall bool `json:"-"`
+	Role              MessageRole
+	Content           any // string | []ContentPart
+	ToolCalls         []ToolCall
+	ToolCallID        string
+	ProviderState     *ProviderState `json:"provider_state,omitempty"`
 }
 
 // ProviderState preserves opaque reasoning/signature items for tool continuations.

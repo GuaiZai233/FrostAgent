@@ -20,9 +20,9 @@ func parseSQLTime(value string) (time.Time, error) {
 	return time.Parse(time.RFC3339Nano, value)
 }
 
-func (s *AccessStore) loadSQL() (accessFile, error) {
+func (s *AccessStore) loadSQL(ctx context.Context) (accessFile, error) {
 	file := accessFile{Version: 1, Records: make(map[string]AccessRecord)}
-	rows, err := s.db.SQL.QueryContext(context.Background(), `SELECT principal_key, platform, user_id, state,
+	rows, err := s.db.SQL.QueryContext(ctx, `SELECT principal_key, platform, user_id, state,
 		reason, locked_at, updated_at, strike_times_json, last_blocked_hash, last_blocked_at
 		FROM access_records`)
 	if err != nil {

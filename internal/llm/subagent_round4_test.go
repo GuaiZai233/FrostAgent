@@ -107,7 +107,7 @@ func TestRunSubagentLatestWaitsForActiveRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Another run of the same agent is still finishing.
-	release := engine.subagentRuns.begin("s1", "u1", subagent.Coder.Name)
+	release := engine.subagentRuns.begin(subagentRunKey{session: "s1", owner: "u1", agent: subagent.Coder.Name, epoch: engine.sessionEpoch("s1")})
 	report, err := engine.RunSubagent(subagentCtx("s1", "u1"), subagent.Coder, SubagentTask{Task: "继续", ResumeRunID: SubagentResumeLatest})
 	if err != nil || report.Status != SubagentStatusFailed || !strings.Contains(report.Report, "正在收尾") {
 		t.Fatalf("latest picked a run while another was active: %+v err = %v", report, err)

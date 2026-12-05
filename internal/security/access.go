@@ -1,17 +1,19 @@
 package security
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"golang.org/x/sync/semaphore"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -77,25 +79,35 @@ type accessFile struct {
 type AccessStore struct {
 	path           string
 	db             *storage.DB
-	mu             sync.RWMutex
+	mu             *semaphore.Weighted
 	beforeSaveHook func()
 }
 
 // SetBeforeSaveHook supports deterministic concurrent restore tests.
 func (s *AccessStore) SetBeforeSaveHook(hook func()) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.Acquire(context.Background(), math.MaxInt64)
+	defer s.mu.Release(math.MaxInt64)
 	s.beforeSaveHook = hook
 }
 
-func NewAccessStore(path string) *AccessStore       { return &AccessStore{path: path} }
-func NewSQLAccessStore(db *storage.DB) *AccessStore { return &AccessStore{db: db} }
-func (s *AccessStore) Path() string                 { return s.path }
+func NewAccessStore(path string) *AccessStore {
+	return &AccessStore{path: path, mu: semaphore.NewWeighted(math.MaxInt64)}
+}
+func NewSQLAccessStore(db *storage.DB) *AccessStore {
+	return &AccessStore{db: db, mu: semaphore.NewWeighted(math.MaxInt64)}
+}
+func (s *AccessStore) Path() string { return s.path }
 
 func (s *AccessStore) IsLocked(p Principal) (bool, AccessRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	file, err := s.load()
+	return s.isLockedContext(context.Background(), p)
+}
+
+func (s *AccessStore) isLockedContext(ctx context.Context, p Principal) (bool, AccessRecord, error) {
+	if err := s.mu.Acquire(ctx, 1); err != nil {
+		return false, AccessRecord{}, err
+	}
+	defer s.mu.Release(1)
+	file, err := s.loadContext(ctx)
 	if err != nil {
 		return false, AccessRecord{}, err
 	}
@@ -107,8 +119,8 @@ func (s *AccessStore) LastBlockedHash(p Principal, cutoff time.Time) (string, er
 	if s == nil {
 		return "", nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Acquire(context.Background(), 1)
+	defer s.mu.Release(1)
 	file, err := s.load()
 	if err != nil {
 		return "", err
@@ -121,8 +133,8 @@ func (s *AccessStore) LastBlockedHash(p Principal, cutoff time.Time) (string, er
 }
 
 func (s *AccessStore) ListLocked() ([]AccessRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Acquire(context.Background(), 1)
+	defer s.mu.Release(1)
 	file, err := s.load()
 	if err != nil {
 		return nil, err
@@ -219,8 +231,8 @@ func (s *AccessStore) RecordBlockedSubmission(
 }
 
 func (s *AccessStore) update(fn func(*accessFile) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.Acquire(context.Background(), math.MaxInt64)
+	defer s.mu.Release(math.MaxInt64)
 	if s.db != nil {
 		file, err := s.load()
 		if err != nil {
@@ -251,8 +263,12 @@ func (s *AccessStore) update(fn func(*accessFile) error) error {
 }
 
 func (s *AccessStore) load() (accessFile, error) {
+	return s.loadContext(context.Background())
+}
+
+func (s *AccessStore) loadContext(ctx context.Context) (accessFile, error) {
 	if s.db != nil {
-		return s.loadSQL()
+		return s.loadSQL(ctx)
 	}
 	file := accessFile{Version: 1, Records: make(map[string]AccessRecord)}
 	data, err := os.ReadFile(s.path)

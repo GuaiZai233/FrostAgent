@@ -184,6 +184,7 @@ type Engine struct {
 	SubagentMaxIterations int
 	SubagentRunTimeout    time.Duration
 	subagentRuns          subagentRunStore
+	subagentJobs          subagentScheduler
 
 	// Security is shared by every runtime owned by the Control Plane.
 	Security        *security.Controller
@@ -1821,10 +1822,11 @@ func convertToCoreMessages(msgs []ChatMessage) []core.ChatMessage {
 	res := make([]core.ChatMessage, len(msgs))
 	for i, m := range msgs {
 		coreMsg := core.ChatMessage{
-			Role:          core.MessageRole(m.Role),
-			Content:       m.Content,
-			ToolCallID:    m.ToolCallID,
-			ProviderState: m.ProviderState,
+			SyntheticToolCall: m.SyntheticToolCall,
+			Role:              core.MessageRole(m.Role),
+			Content:           m.Content,
+			ToolCallID:        m.ToolCallID,
+			ProviderState:     m.ProviderState,
 		}
 		if len(m.ToolCalls) > 0 {
 			coreMsg.ToolCalls = make([]core.ToolCall, len(m.ToolCalls))

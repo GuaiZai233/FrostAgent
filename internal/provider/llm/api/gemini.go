@@ -141,12 +141,19 @@ func geminiRequest(req core.ChatRequest, origin stateOrigin) (any, error) {
 			}
 			parts = []any{map[string]any{"functionResponse": functionResponse}}
 		} else {
-			for _, tc := range msg.ToolCalls {
+			for i, tc := range msg.ToolCalls {
 				args, err := arguments(tc.Function.Arguments)
 				if err != nil {
 					return nil, err
 				}
-				parts = append(parts, map[string]any{"functionCall": map[string]any{"id": tc.ID, "name": tc.Function.Name, "args": args}})
+				part := map[string]any{"functionCall": map[string]any{"id": tc.ID, "name": tc.Function.Name, "args": args}}
+				if i == 0 && msg.SyntheticToolCall && msg.Role == core.RoleAssistant {
+					// Gemini requires a signature on the first function call. There
+					// is no provider signature for an adapter-authored event; use
+					// Google's documented placeholder for imported function calls.
+					part["thoughtSignature"] = base64.StdEncoding.EncodeToString([]byte("skip_thought_signature_validator"))
+				}
+				parts = append(parts, part)
 			}
 		}
 		if len(parts) == 0 {
