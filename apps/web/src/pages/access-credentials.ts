@@ -86,7 +86,13 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
       if (unmounted || pending) return;
       const token = tokenInput.value.trim();
       if (!token) {
-        clear();
+        if (getControlToken()) {
+          clear();
+        } else {
+          tokenInput.setAttribute('aria-invalid', 'true');
+          feedback.classList.add('text-destructive');
+          feedback.textContent = '请输入管理 Token';
+        }
         return;
       }
 
