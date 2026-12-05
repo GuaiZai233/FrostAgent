@@ -4,6 +4,8 @@ import { toast } from '../components/toast';
 
 export function mountAccessCredentialsPage(container: HTMLElement): () => void {
   let unmounted = false;
+  let pending: AbortController | undefined;
+  let verified = false;
 
   function render() {
     const currentToken = getControlToken();
@@ -25,20 +27,21 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
             <label for="control-token-input" class="text-xs font-medium">管理 Token</label>
             <div class="flex items-center gap-2">
               <input id="control-token-input" type="password" class="input text-xs flex-1 min-w-0"
-                placeholder="输入管理 Token（留空清除）" autocomplete="off" spellcheck="false" />
+                placeholder="输入管理 Token（留空清除）" autocomplete="off" spellcheck="false" aria-describedby="control-token-feedback" />
               <button id="toggle-token-visibility" class="btn btn-secondary btn-sm" type="button" title="切换可见性" aria-label="显示或隐藏管理 Token" aria-pressed="false">
                 ${icon('eye', 'w-3.5 h-3.5')}
               </button>
             </div>
             <div class="flex items-center justify-between gap-2 flex-wrap pt-1">
               <span id="control-token-status" class="text-xs text-muted" role="status">
-                ${currentToken ? '<span class="text-emerald-500 font-medium">✓ 已保存 Token（尚未验证）</span>' : '未设置 Token；请先填写管理凭据'}
+                ${currentToken ? `<span class="text-emerald-500 font-medium">${verified ? '✓ 已验证并保存 Token' : '已保存 Token（尚未验证）'}</span>` : '未设置 Token；请先填写管理凭据'}
               </span>
               <div class="flex gap-2">
                 ${currentToken ? '<button id="clear-token-btn" type="button" class="btn btn-ghost btn-sm text-destructive text-xs">清除</button>' : ''}
                 <button id="save-token-btn" type="button" class="btn btn-primary btn-sm text-xs">保存凭据</button>
               </div>
             </div>
+            <p id="control-token-feedback" class="text-xs" role="status" aria-live="polite"></p>
           </div>
         </section>
       </div>
@@ -52,23 +55,93 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
       tokenInput.type = tokenInput.type === 'password' ? 'text' : 'password';
       toggleButton.setAttribute('aria-pressed', String(tokenInput.type === 'text'));
     });
-    container.querySelector('#save-token-btn')!.addEventListener('click', () => {
-      if (unmounted) return;
-      setControlToken(tokenInput.value);
-      toast.success('访问凭据已保存');
-      render();
-    });
-    container.querySelector('#clear-token-btn')?.addEventListener('click', () => {
-      if (unmounted) return;
+    const saveButton = container.querySelector<HTMLButtonElement>('#save-token-btn')!;
+    const clearButton = container.querySelector<HTMLButtonElement>('#clear-token-btn');
+    const feedback = container.querySelector<HTMLElement>('#control-token-feedback')!;
+    const clear = () => {
       setControlToken('');
+      verified = false;
       toast.success('访问凭据已清除');
       render();
+    };
+    clearButton?.addEventListener('click', () => {
+      if (!unmounted && !pending) clear();
+    });
+    tokenInput.addEventListener('input', () => {
+      feedback.textContent = '';
+      tokenInput.removeAttribute('aria-invalid');
+    });
+    saveButton.addEventListener('click', async () => {
+      if (unmounted || pending) return;
+      const token = tokenInput.value.trim();
+      if (!token) {
+        clear();
+        return;
+      }
+
+      const controller = new AbortController();
+      pending = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 10_000);
+      saveButton.disabled = true;
+      saveButton.setAttribute('aria-busy', 'true');
+      saveButton.innerHTML = '<span class="spinner inline-block size-3.5" aria-hidden="true"></span> 验证中…';
+      tokenInput.readOnly = true;
+      tokenInput.removeAttribute('aria-invalid');
+      if (clearButton) clearButton.disabled = true;
+      feedback.classList.remove('text-destructive');
+      feedback.textContent = '正在验证凭据…';
+
+      let outcome: 'valid' | 'invalid' | 'unavailable' = 'unavailable';
+      try {
+        // Verify the draft directly without using the previous browser credential
+        // or raising the global authentication warning for a rejected draft.
+        const response = await fetch('/api/version', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+          mode: 'same-origin',
+          redirect: 'error',
+          signal: controller.signal,
+        });
+        if (response.status === 401 || response.status === 403) {
+          outcome = 'invalid';
+        } else if (response.ok && typeof (await response.json())?.version === 'string') {
+          outcome = 'valid';
+        }
+      } catch {
+        // Network errors, timeouts and unexpected responses are not invalid tokens.
+      } finally {
+        window.clearTimeout(timeout);
+        pending = undefined;
+      }
+      if (unmounted) return;
+      if (outcome === 'valid' && !controller.signal.aborted) {
+        setControlToken(token);
+        if (getControlToken() === token) {
+          verified = true;
+          toast.success('访问凭据已验证并保存');
+          render();
+          return;
+        }
+        feedback.textContent = '凭据已通过验证，但浏览器无法保存。';
+      } else if (outcome === 'invalid' && !controller.signal.aborted) {
+        feedback.textContent = '管理凭据无效，未保存。';
+        tokenInput.setAttribute('aria-invalid', 'true');
+      } else {
+        feedback.textContent = '暂时无法验证凭据，未保存。请检查服务连接后重试。';
+      }
+      feedback.classList.add('text-destructive');
+      saveButton.textContent = '保存凭据';
+      saveButton.disabled = false;
+      saveButton.removeAttribute('aria-busy');
+      tokenInput.readOnly = false;
+      if (clearButton) clearButton.disabled = false;
     });
   }
 
   render();
   return () => {
     unmounted = true;
+    pending?.abort();
     const tokenInput = container.querySelector<HTMLInputElement>('#control-token-input');
     if (tokenInput) {
       tokenInput.value = '';

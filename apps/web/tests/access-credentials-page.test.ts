@@ -22,6 +22,9 @@ const messages: string[] = [];
 toast.success = (message) => { messages.push(message); };
 const input = () => root.querySelector<HTMLInputElement>('#control-token-input')!;
 const button = (id: string) => root.querySelector<HTMLButtonElement>(`#${id}`)!;
+const feedback = () => root.querySelector<HTMLElement>('#control-token-feedback')!.textContent;
+const settle = () => new Promise<void>((done) => setImmediate(done));
+const versionResponse = () => Response.json({ version: 'synthetic' });
 let cleanup: (() => void) | undefined;
 try {
   instanceState.select(null);
@@ -51,15 +54,36 @@ try {
   assert.equal(input().type, 'password');
 
   const edited = 'synthetic-"<img>credential';
+  let requests = 0;
+  let complete!: (response: Response) => void;
+  globalThis.fetch = async (path, init) => {
+    requests++;
+    assert.equal(path, '/api/version');
+    assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${edited}`);
+    assert.equal(init?.cache, 'no-store');
+    assert.equal(init?.mode, 'same-origin');
+    assert.equal(init?.redirect, 'error');
+    return new Promise<Response>((resolveResponse) => { complete = resolveResponse; });
+  };
   input().value = ` ${edited} `;
   assert.equal(getControlToken(), existing, 'editing is local until Save');
   button('save-token-btn').click();
+  button('save-token-btn').click();
+  assert.equal(requests, 1, 'a pending validation must not be duplicated');
+  assert.equal(button('save-token-btn').getAttribute('aria-busy'), 'true');
+  assert.ok(button('save-token-btn').querySelector('.spinner'));
+  assert.equal(button('clear-token-btn').disabled, true);
+  assert.equal(getControlToken(), existing, 'an unverified draft must not replace the saved token');
+  assert.deepEqual(messages, []);
+  complete(versionResponse());
+  await settle();
+  assert.match(root.querySelector('#control-token-status')!.textContent!, /已验证并保存/);
   assert.equal(getControlToken(), edited, 'Save must keep the original trimming/storage contract');
   assert.equal(input().value, edited);
   assert.equal(input().type, 'password', 'Save resets visibility');
   assert.equal(root.querySelector('img'), null);
   assert.ok(!root.innerHTML.includes(edited));
-  assert.deepEqual(messages, ['访问凭据已保存']);
+  assert.deepEqual(messages, ['访问凭据已验证并保存']);
 
   let authorization: string | null = null;
   globalThis.fetch = async (_request, init) => {
@@ -76,14 +100,40 @@ try {
   assert.equal(sockets[0].protocols[1], `frostagent.control-token.${Buffer.from(edited).toString('base64url')}`);
   assert.ok(!sockets[0].url.includes(edited));
 
-  input().value = 'synthetic-unsaved-draft';
+  const draft = 'synthetic-unsaved-draft';
+  input().value = draft;
+  for (const [response, expected] of [
+    [() => new Response(null, { status: 401 }), /管理凭据无效/],
+    [() => new Response(null, { status: 503 }), /无法验证/],
+    [() => new Response('<html>Unexpected login page</html>'), /无法验证/],
+    [() => { throw new Error('test network failure'); }, /无法验证/],
+  ] as const) {
+    globalThis.fetch = async () => response();
+    button('save-token-btn').click();
+    await settle();
+    assert.match(feedback()!, expected);
+    assert.equal(getControlToken(), edited, 'failed verification keeps the previous credential');
+    assert.equal(input().value, draft, 'the draft remains available for correction');
+    assert.equal(button('save-token-btn').disabled, false);
+    assert.deepEqual(messages, ['访问凭据已验证并保存']);
+  }
+
+  let signal: AbortSignal | undefined;
+  globalThis.fetch = async (_path, init) => {
+    signal = init?.signal ?? undefined;
+    return new Promise<Response>((resolveResponse) => { complete = resolveResponse; });
+  };
   const staleInput = input();
   const staleSave = button('save-token-btn');
+  staleSave.click();
   cleanup();
+  assert.equal(signal?.aborted, true, 'leaving aborts the pending request');
   assert.equal(staleInput.value, '', 'leaving clears the detached credential input');
+  complete(versionResponse());
+  await settle();
   staleInput.value = 'synthetic-stale-write';
   staleSave.click();
-  assert.equal(getControlToken(), edited, 'an unmounted page must not save credentials');
+  assert.equal(getControlToken(), edited, 'a successful response after unmount must not save');
   cleanup = mountAccessCredentialsPage(root);
   assert.equal(input().value, edited, 'remount retains only the saved value');
   button('clear-token-btn').click();
@@ -94,7 +144,10 @@ try {
   assert.match(root.querySelector('#control-token-status')!.textContent!, /未设置/);
   assert.equal(messages.at(-1), '访问凭据已清除');
   input().value = existing;
+  globalThis.fetch = async () => versionResponse();
   button('save-token-btn').click();
+  await settle();
+  assert.equal(getControlToken(), existing);
   input().value = '   ';
   button('save-token-btn').click();
   assert.equal(getControlToken(), '', 'saving a blank token must still clear it');
