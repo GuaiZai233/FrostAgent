@@ -416,7 +416,7 @@ FrostAgent 管理后台采用超轻量、零运行时 UI 框架（Vanilla TypeSc
   - 界面全局采用 110% 基础缩放比例（CSS `zoom: 1.1`），优化桌面视距与字号阅读体验。
 - **单二进制静态嵌入与开发体验**：
   - Vite 构建产物直接输出至 `internal/frontend/dist`，由 Go 1.16+ `embed.FS` 单二进制内嵌打包分发；
-  - 秒级极速热重载开发服务器与轻量 Makefile 自动化集成。
+  - 秒级极速热重载开发服务器与轻量 Makefile 自动化集成，Makefile 通过 Go 的 `GOEXE` 自动为 Windows 构建产物和本地 Protobuf 插件追加 `.exe` 后缀，避免生成的 PE 文件被系统当作未知文件打开。
 
 ### 管理面与网络信任边界 (Management API & Network Trust Boundary)
 
