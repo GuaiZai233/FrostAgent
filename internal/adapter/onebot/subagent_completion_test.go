@@ -259,3 +259,68 @@ func TestOneBotSubagentCompletionRejectsCrossSessionSend(t *testing.T) {
 		})
 	}
 }
+
+// A completion is a new model wake, not a second delivery of the originating
+// turn. The model must receive the report and may choose stay_silent when the
+// earlier progress message already made the result visible.
+func TestOneBotSubagentCompletionWakeCanStaySilentOrReply(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		silent bool
+	}{
+		{name: "stay silent", silent: true},
+		{name: "reply with result", silent: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const sessionID = "private:fixture-completion-wake"
+			var sawReport bool
+			engine := newTestEngine(runtimeInjectionProvider(func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+				last := req.Messages[len(req.Messages)-1]
+				if !strings.Contains(fmt.Sprint(req.Messages), "fixture progress") {
+					return nil, fmt.Errorf("completion wake lost prior progress: %+v", req.Messages)
+				}
+				if last.Role != core.RoleTool || !strings.Contains(fmt.Sprint(last.Content), "fixture completion report") {
+					return nil, fmt.Errorf("completion report was not the wake input: %+v", last)
+				}
+				sawReport = true
+				if tc.silent {
+					return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{
+						ID: "completion-silent", Type: "function", Function: core.ToolCallFunction{Name: llm.StaySilentToolName, Arguments: `{}`},
+					}}}}, nil
+				}
+				return subagentFixtureAnswer("fixture completion result")
+			}))
+			if tc.silent {
+				silent := tools.StaySilentTool()
+				engine.ToolRegistry[silent.Name()] = silent
+			}
+
+			session := engine.SessionManager.GetOrCreate(sessionID)
+			session.AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "fixture original input"})
+			session.AddMessage(core.ChatMessage{Role: core.RoleAssistant, Content: "fixture progress"})
+			turn := session.ReserveSubagentCompletionTurn(context.Background(), "sender:fixture", session.Epoch())
+			if turn == nil || !turn.WaitForCompletion() {
+				t.Fatal("completion wake did not reserve its FIFO slot")
+			}
+			defer turn.Done()
+			wake := &subagentWake{
+				destination: &subagentDestination{session: session},
+				ticket:      llm.SubagentTicket{TaskID: "sat-fixture-completion", Agent: "Coder"},
+				report:      llm.SubagentReport{RunID: "run-fixture-completion", Status: llm.SubagentStatusOK, Report: "fixture completion report"},
+			}
+			result := engine.RunMessagesWithContext(wake.messages(), llm.RunContext{
+				Turn: turn, SessionID: sessionID, Epoch: session.Epoch(), Mock: true,
+			})
+			if !sawReport {
+				t.Fatal("completion wake did not invoke the model")
+			}
+			if tc.silent {
+				if !result.Silent || result.Content != "" {
+					t.Fatalf("completion wake should honor model-selected silence: %+v", result)
+				}
+			} else if result.Silent || result.Content != "fixture completion result" {
+				t.Fatalf("completion wake lost model result: %+v", result)
+			}
+		})
+	}
+}
