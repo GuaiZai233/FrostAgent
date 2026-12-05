@@ -40,17 +40,31 @@ MCP_ENFORCE_LOCAL_TOKEN 和 ALLOW_REMOTE_MCP_MANAGEMENT 保留已保存的值，
 
 升级前先在旧部署设置管理 Token，并让面板和自动化发送 Authorization: Bearer。
 新部署无 Token 时可以启动，管理 HTTP 返回 401；静态面板保留访问凭据入口和初始化引导。
-IPC 可用时可通过它初始化；IPC 不可用时，原生部署和容器均可使用部署环境
-FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN 可一次性写入 SQL（32–4096 个不含空格的
-可打印 ASCII 字符），已有 MCP_CONTROL_TOKEN 或 ADMIN_TOKEN 时不覆盖。
-环境变量不用于后续轮换；通过本机 IPC 从标准输入设置：
+运行中的服务若本机 IPC 可用，使用一次性初始化命令：
 
 ```sh
-frostctl config secret set MCP_CONTROL_TOKEN --scope global --stdin
+frostctl bootstrap init
 ```
 
-该命令从 stdin 读到 EOF。避免把真实 Token 写入命令参数或终端历史。
-HTTP 只认可当前 SQL 配置；Token 轮换和切换数据库后旧 Token 失效。
+后端仅在两个全局令牌都为空时生成 64 字符十六进制 Token。请在私人终端运行命令，将唯一一次显示的 Token 填入面板的「设置 → 访问凭据」并保存。不要将输出贴入部署报告或 CI 日志。
+已有 `MCP_CONTROL_TOKEN` 或 `ADMIN_TOKEN` 时，命令不修改也不显示现有 Token，退出码为 1，JSON 错误码为 `already_configured`。`--remote` 仍需已有的 HTTPS 管理凭据，不能用于绕过首次认证。
+如需更换已有 Token，请通过设置 API 写入新值：
+
+```sh
+printf '%s\n' '<new-token>' | frostctl config secret set MCP_CONTROL_TOKEN --scope global --stdin
+```
+
+PowerShell 可使用：
+
+```powershell
+'<new-token>' | frostctl config secret set MCP_CONTROL_TOKEN --scope global --stdin
+```
+
+IPC 不可用时，原生部署和容器均可使用部署环境 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN`
+一次性写入 SQL（32–4096 个不含空格的可打印 ASCII 字符），已有 MCP_CONTROL_TOKEN
+或 ADMIN_TOKEN 时不覆盖。POSIX shell 可用 `unset FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN`，
+PowerShell 可用 `Remove-Item Env:FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 清除启动后的环境副本。
+环境变量不用于后续轮换。HTTP 只认可当前 SQL 配置；Token 轮换和切换数据库后旧 Token 失效。
 IPC 身份在轮换后仍有效。
 
 升级已有普通用户部署时，优先在升级前保存管理 Token；若已升级且无 Token，

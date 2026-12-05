@@ -682,6 +682,12 @@ func copyFile(src, dst string) error {
 // UpdateEnvVars validates the whole draft before writing. The instance gateway
 // applies the resulting runtime and listener changes once after this RPC.
 func (s *Service) UpdateEnvVars(ctx context.Context, req *connect.Request[v1.UpdateEnvVarsRequest]) (*connect.Response[v1.UpdateEnvVarsResponse], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updateEnvVarsLocked(ctx, req)
+}
+
+func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[v1.UpdateEnvVarsRequest]) (*connect.Response[v1.UpdateEnvVarsResponse], error) {
 	type change struct {
 		key, value, previous string
 		clear, existed       bool
@@ -701,8 +707,6 @@ func (s *Service) UpdateEnvVars(ctx context.Context, req *connect.Request[v1.Upd
 	if len(req.Msg.Updates)+len(req.Msg.ClearKeys) > len(knownEnvVars) {
 		return failure(errors.New("too many setting changes"))
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.databaseStateError(); err != nil {
 		return failure(err)
 	}

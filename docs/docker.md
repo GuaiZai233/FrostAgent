@@ -10,6 +10,16 @@
 本地 Host、私有来源 IP、Cloudflare/代理请求头都不能替代令牌认证。
 Host/Origin 检查仍然生效，适配器端口 `11023` 仍不提供管理路由。
 
+对于已经运行且本机 IPC 可用的服务，优先执行：
+
+```bash
+docker compose exec --user 0 frostagent frostctl bootstrap init
+```
+
+将命令只显示一次的 Token 填入「设置 → 访问凭据」。原生部署直接运行 `frostctl bootstrap init`。
+
+如果不能使用本机 IPC，可改用启动时环境变量初始化（与上述命令二选一）：
+
 1. 复制 `docker.env.example` 为部署目录的 `.env`，保留已有环境文件内容。
 2. 将 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 设置为随机令牌：32–4096 个可打印
    ASCII 字符，无内部空格。可用 `openssl rand -hex 32` 生成并妥善保存。
@@ -25,8 +35,8 @@ Host/Origin 检查仍然生效，适配器端口 `11023` 仍不提供管理路�
 如果 SQL 中已有非空 `MCP_CONTROL_TOKEN`，或作为回退的 `ADMIN_TOKEN`，初始化输入
 不会覆盖它，也无需继续提供。网页应填写 SQL 中实际生效的令牌。
 没有现有令牌且初始化输入缺失时，后端继续运行，HTTP 管理返回 401；
-可通过容器内 UID 0 的 `frostctl config secret set MCP_CONTROL_TOKEN --scope global --stdin`
-初始化。不合法的非空输入仍在绑定端口前报错。不会生成默认密码或在日志中输出令牌。
+可通过容器内 UID 0 的 `frostctl bootstrap init` 初始化。不合法的非空输入仍在绑定端口前报错。
+不会生成默认密码或在日志中输出令牌。
 
 初始化输入仅在进程启动或切换到无令牌的目标数据库时用于一次 SQL 写入，
 不是应用设置的环境变量覆盖机制，
