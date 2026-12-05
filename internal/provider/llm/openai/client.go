@@ -17,9 +17,12 @@ import (
 
 // OpenAI-compatible structures for API communication.
 type chatRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
-	Tools    []any         `json:"tools,omitempty"`
+	Model     string        `json:"model"`
+	Messages  []chatMessage `json:"messages"`
+	Tools     []any         `json:"tools,omitempty"`
+	MaxTokens int           `json:"max_tokens,omitempty"`
+	// ToolChoice is sent only when the caller sets one.
+	ToolChoice any `json:"tool_choice,omitempty"`
 }
 
 type chatMessage struct {
@@ -41,7 +44,8 @@ type toolCall struct {
 
 type chatResponse struct {
 	Choices []struct {
-		Message chatMessage `json:"message"`
+		Message      chatMessage `json:"message"`
+		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *apiUsage `json:"usage,omitempty"`
 	Error *struct {
@@ -60,7 +64,10 @@ type Client struct {
 	HTTPClient   *http.Client
 	// ObserveUsage is called once for each decoded successful API response,
 	// even if its content cannot be used by the caller.
-	ObserveUsage func(*core.Usage)
+	// LegacyTokenLimit is kept for compatibility with callers that configure
+	// the client directly; Chat Completions uses max_tokens for all routes.
+	LegacyTokenLimit bool
+	ObserveUsage     func(*core.Usage)
 }
 
 // HTTPError preserves the upstream response body for administrator diagnostics.
@@ -123,6 +130,16 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	// Convert core request to OpenAI format
 	openAIReq := chatRequest{
 		Model: req.Model,
+	}
+	if req.BoundedOutput && req.MaxTokens > 0 {
+		openAIReq.MaxTokens = req.MaxTokens
+	}
+	if len(req.Tools) > 0 && req.ToolChoice != "" {
+		if req.ToolChoice == "auto" || req.ToolChoice == "none" {
+			openAIReq.ToolChoice = req.ToolChoice
+		} else {
+			openAIReq.ToolChoice = map[string]any{"type": "function", "function": map[string]any{"name": req.ToolChoice}}
+		}
 	}
 
 	// Convert core.Tool to OpenAI function-call format
@@ -287,8 +304,9 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 		state.Remember(&coreMsg, reasoningStateFormat, req.Model, *choice.ReasoningContent, origin)
 	}
 	return &core.ChatResponse{
-		Message: coreMsg,
-		Usage:   usage,
+		Message:         coreMsg,
+		Usage:           usage,
+		OutputTruncated: openAIResp.Choices[0].FinishReason == "length",
 	}, nil
 }
 

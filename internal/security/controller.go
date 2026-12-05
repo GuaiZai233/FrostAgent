@@ -7,6 +7,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"math"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -35,8 +36,8 @@ type Controller struct {
 // WithStateLock serializes whole-state restore with access mutations and audit
 // appends performed through this process-wide controller.
 func (c *Controller) WithStateLock(fn func() error) error {
-	c.Access.mu.Lock()
-	defer c.Access.mu.Unlock()
+	c.Access.mu.Acquire(context.Background(), math.MaxInt64)
+	defer c.Access.mu.Release(math.MaxInt64)
 	c.Audit.mu.Lock()
 	defer c.Audit.mu.Unlock()
 	return fn()
@@ -209,13 +210,17 @@ func NewControllerWithProvider(dataDir string, provider core.LLMProvider, model 
 // GateIngress applies the global lock before any stateful ingress processing,
 // then evaluates user-controlled content. Store failures are fail-closed.
 func (c *Controller) CheckAccess(p Principal) error {
+	return c.CheckAccessContext(context.Background(), p)
+}
+
+func (c *Controller) CheckAccessContext(ctx context.Context, p Principal) error {
 	if c == nil {
 		return nil
 	}
 	if c.Access == nil {
 		return errors.New("access control unavailable")
 	}
-	locked, _, err := c.Access.IsLocked(p)
+	locked, _, err := c.Access.isLockedContext(ctx, p)
 	if err != nil {
 		return err
 	}

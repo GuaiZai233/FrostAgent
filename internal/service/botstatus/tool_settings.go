@@ -14,7 +14,7 @@ import (
 )
 
 func (s *Service) SetToolEnabled(ctx context.Context, req *connect.Request[v1.SetToolEnabledRequest]) (*connect.Response[v1.SetToolEnabledResponse], error) {
-	if _, ok := s.engine.ToolRegistry[req.Msg.Name]; !ok {
+	if _, ok := s.managedTool(req.Msg.Name); !ok {
 		// Retired names only support clearing an old disable; they cannot create
 		// new switches or become callable tool registrations.
 		if _, legacy := s.legacyToolSettings()[req.Msg.Name]; !legacy || !req.Msg.Enabled {
@@ -27,7 +27,8 @@ func (s *Service) SetToolEnabled(ctx context.Context, req *connect.Request[v1.Se
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	if req.Msg.Enabled && req.Msg.Name == balancequery.ToolName {
-		if availability, ok := s.engine.ToolRegistry[req.Msg.Name].(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
+		tool, _ := s.managedTool(req.Msg.Name)
+		if availability, ok := tool.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("工具启用失败：请先点击卡片后进行配置！"))
 		}
 	}
@@ -52,6 +53,36 @@ func (s *Service) SetToolEnabled(ctx context.Context, req *connect.Request[v1.Se
 		return nil, connect.NewError(connect.CodeInternal, errors.New("保存工具开关失败"))
 	}
 	return connect.NewResponse(&v1.SetToolEnabledResponse{}), nil
+}
+
+// managedTool finds a tool the console can switch. Dialogue tools and
+// subagent-only tools share the DISABLED_TOOLS switch; a dialogue tool wins a
+// name clash.
+func (s *Service) managedTool(name string) (llm.ToolExecutor, bool) {
+	if tool, ok := s.engine.ToolRegistry[name]; ok {
+		return tool, true
+	}
+	tool, ok := s.engine.SubagentTools[name]
+	return tool, ok
+}
+
+// managedTools lists every switchable tool once, marking subagent-only ones.
+func (s *Service) managedTools() []managedToolEntry {
+	entries := make([]managedToolEntry, 0, len(s.engine.ToolRegistry)+len(s.engine.SubagentTools))
+	for _, tool := range s.engine.ToolRegistry {
+		entries = append(entries, managedToolEntry{tool: tool})
+	}
+	for name, tool := range s.engine.SubagentTools {
+		if _, shadowed := s.engine.ToolRegistry[name]; !shadowed {
+			entries = append(entries, managedToolEntry{tool: tool, subagentOnly: true})
+		}
+	}
+	return entries
+}
+
+type managedToolEntry struct {
+	tool         llm.ToolExecutor
+	subagentOnly bool
 }
 
 // legacyToolSettings only accepts retired names advertised by registered tools.

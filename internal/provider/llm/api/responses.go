@@ -105,9 +105,12 @@ func responsesRequest(req core.ChatRequest, origin stateOrigin) (any, error) {
 
 func decodeResponses(raw []byte, model string, origin stateOrigin) (*core.ChatResponse, error) {
 	var payload struct {
-		Output []json.RawMessage `json:"output"`
-		Status string            `json:"status"`
-		Error  *struct {
+		Output            []json.RawMessage `json:"output"`
+		Status            string            `json:"status"`
+		IncompleteDetails struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
+		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
 		Usage *struct {
@@ -134,6 +137,9 @@ func decodeResponses(raw []byte, model string, origin stateOrigin) (*core.ChatRe
 		return result, fmt.Errorf("API returned error: %s", payload.Error.Message)
 	}
 	if payload.Status != "" && payload.Status != "completed" {
+		// Only this specific stop reason is a token-limit outcome. Never
+		// decode or replay incomplete function calls or native state.
+		result.OutputTruncated = payload.Status == "incomplete" && payload.IncompleteDetails.Reason == "max_output_tokens"
 		return result, fmt.Errorf("Responses response status: %s", payload.Status)
 	}
 	var text strings.Builder

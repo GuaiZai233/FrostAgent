@@ -281,7 +281,7 @@ func newManager(root string, global *instanceconfig.Store, db *storage.DB, build
 }
 func (m *Manager) dir(id string) string { return filepath.Join(m.root, "instance_"+id) }
 
-var mcpBuiltinNames = []string{"send_message", "send_rich_image", "stay_silent", "use_subagent", "memory", "send_sticker", "steal_sticker", "inspect_message_image", "execute_command", "import_received_file", "load_skill", "read_skill_resource", "run_skill"}
+var mcpBuiltinNames = []string{"send_message", "send_rich_image", "stay_silent", "use_subagent", "sandbox_read_file", "sandbox_write_file", "memory", "send_sticker", "steal_sticker", "inspect_message_image", "execute_command", "import_received_file", "load_skill", "read_skill_resource", "run_skill"}
 
 func (m *Manager) ensureInstanceMCP(i *managed) {
 	i.mu.Lock()

@@ -624,3 +624,39 @@ func TestClient_Chat_PropagatesTraceIDOnTransportError(t *testing.T) {
 		t.Errorf("expected HTTP transport error log entry to carry TraceID=%q", expectedTraceID)
 	}
 }
+
+func TestClient_Chat_SendsToolChoiceOnlyWhenSet(t *testing.T) {
+	var bodies []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		bodies = append(bodies, body)
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "test-api-key")
+	tools := []core.Tool{{Name: "lookup", Parameters: map[string]any{"type": "object"}}}
+	for _, choice := range []string{"", "none", "lookup"} {
+		if _, err := client.Chat(context.Background(), core.ChatRequest{Model: "m", Tools: tools, ToolChoice: choice, Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hi"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No tools: tool_choice would be rejected by strict endpoints.
+	if _, err := client.Chat(context.Background(), core.ChatRequest{Model: "m", ToolChoice: "none", Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hi"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, set := bodies[0]["tool_choice"]; set {
+		t.Fatal("tool_choice sent without being requested")
+	}
+	if bodies[1]["tool_choice"] != "none" {
+		t.Fatalf("tool_choice = %v", bodies[1]["tool_choice"])
+	}
+	named, _ := bodies[2]["tool_choice"].(map[string]any)
+	if fn, _ := named["function"].(map[string]any); named["type"] != "function" || fn["name"] != "lookup" {
+		t.Fatalf("named tool_choice = %v", bodies[2]["tool_choice"])
+	}
+	if _, set := bodies[3]["tool_choice"]; set {
+		t.Fatal("tool_choice sent without tools")
+	}
+}

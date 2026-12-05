@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -21,6 +22,30 @@ func (e *Engine) securityAccess(run RunContext) error {
 	return e.Security.CheckAccess(p)
 }
 
+// securityAccessContext is securityAccess bound to ctx: the access store may
+// wait on a database connection, and callers with a deadline (subagent runs)
+// must not be held past it. An unfinished lookup fails closed with ctx's error.
+func (e *Engine) securityAccessContext(ctx context.Context, run RunContext) error {
+	if e.Security == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("access check panic: %v", r)
+			}
+		}()
+		done <- e.securityAccess(run)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func runPrincipal(run RunContext) (security.Principal, error) {
 	platform := run.ActorPlatform
 	if platform == "" {
@@ -30,10 +55,18 @@ func runPrincipal(run RunContext) (security.Principal, error) {
 }
 
 func (e *Engine) securityEvaluate(run RunContext, stage security.WatchdogStage, source security.WatchdogSource, content, tool string) (bool, security.WatchdogDecision) {
+	return e.securityEvaluateContext(e.Context(), run, stage, source, content, tool)
+}
+
+// securityEvaluateContext is securityEvaluate with the classifier call bound
+// to ctx. Callers with their own deadline, such as subagent runs, use it so a
+// slow classifier cannot hold them past that deadline. A cut-short review
+// fails closed like any other classifier failure.
+func (e *Engine) securityEvaluateContext(ctx context.Context, run RunContext, stage security.WatchdogStage, source security.WatchdogSource, content, tool string) (bool, security.WatchdogDecision) {
 	if e.Security == nil {
 		return false, security.WatchdogDecision{}
 	}
-	if accessErr := e.securityAccess(run); accessErr != nil {
+	if accessErr := e.securityAccessContext(ctx, run); accessErr != nil {
 		evalID := security.GenerateEvaluationID(stage)
 		if errors.Is(accessErr, security.ErrLocked) {
 			return true, security.WatchdogDecision{
@@ -98,11 +131,11 @@ func (e *Engine) securityEvaluate(run RunContext, stage security.WatchdogStage, 
 	}
 	var decision security.WatchdogDecision
 	if run.Mock {
-		decision = e.Security.Watchdog.EvaluateDryRun(p, stage, source, content, security.AuditEvent{
+		decision = e.Security.Watchdog.EvaluateDryRunWithContext(ctx, p, stage, source, content, security.AuditEvent{
 			Instance: instance, Session: run.SessionID, Tool: tool,
 		})
 	} else {
-		decision = e.Security.Watchdog.EvaluateWithContext(e.Context(), p, stage, source, content, security.AuditEvent{
+		decision = e.Security.Watchdog.EvaluateWithContext(ctx, p, stage, source, content, security.AuditEvent{
 			Instance: instance, Session: run.SessionID, Tool: tool,
 		})
 	}

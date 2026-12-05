@@ -9,14 +9,18 @@ import "encoding/json"
 // ChatRequest represents a request to an LLM.
 // 调用 LLM 时传入的所有参数,对应 OpenAI Chat Completions API 的请求体。
 type ChatRequest struct {
-	Model       string
-	Messages    []ChatMessage
-	Tools       []Tool
-	ToolChoice  string // "auto", "none", or a specific tool name
-	MaxTokens   int
-	Temperature float64
-	Route       RouteContext
-	TraceID     string
+	Model      string
+	Messages   []ChatMessage
+	Tools      []Tool
+	ToolChoice string // "auto", "none", or a specific tool name
+	MaxTokens  int
+	// BoundedOutput opts into an explicit upstream output limit and a
+	// truncated response with usage when the provider reaches that limit.
+	// Callers must not execute tool calls from truncated responses.
+	BoundedOutput bool
+	Temperature   float64
+	Route         RouteContext
+	TraceID       string
 	// UsageModule is local accounting metadata and is never sent upstream.
 	UsageModule string
 }
@@ -43,6 +47,9 @@ type RouteContext struct {
 type ChatResponse struct {
 	Message ChatMessage
 	Usage   *Usage
+	// OutputTruncated reports that the provider stopped at the output token
+	// limit, so the message may be incomplete.
+	OutputTruncated bool
 }
 
 // ChatStreamEvent represents a single streaming event.
@@ -54,11 +61,14 @@ type ChatStreamEvent struct {
 
 // ChatMessage represents a single message in the conversation.
 type ChatMessage struct {
-	Role          MessageRole
-	Content       any // string | []ContentPart
-	ToolCalls     []ToolCall
-	ToolCallID    string
-	ProviderState *ProviderState `json:"provider_state,omitempty"`
+	// SyntheticToolCall marks an adapter-created call pairing a runtime event
+	// with tool output. Never infer it from model-generated IDs or arguments.
+	SyntheticToolCall bool `json:"-"`
+	Role              MessageRole
+	Content           any // string | []ContentPart
+	ToolCalls         []ToolCall
+	ToolCallID        string
+	ProviderState     *ProviderState `json:"provider_state,omitempty"`
 }
 
 // ProviderState preserves opaque reasoning/signature items for tool continuations.
