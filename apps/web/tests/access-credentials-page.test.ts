@@ -23,6 +23,7 @@ toast.success = (message) => { messages.push(message); };
 const input = () => root.querySelector<HTMLInputElement>('#control-token-input')!;
 const button = (id: string) => root.querySelector<HTMLButtonElement>(`#${id}`)!;
 const feedback = () => root.querySelector<HTMLElement>('#control-token-feedback')!.textContent;
+const clearAction = () => root.querySelector<HTMLElement>('#clear-token-action')!;
 const settle = () => new Promise<void>((done) => setImmediate(done));
 const versionResponse = () => Response.json({ version: 'synthetic' });
 let cleanup: (() => void) | undefined;
@@ -34,6 +35,9 @@ try {
   assert.ok(entry, 'Settings must have a separate credentials entry without an instance');
   assert.equal(entry.querySelector('.settings-nav-label')?.textContent, '访问凭据');
   assert.ok(root.querySelector('a[href="#/settings?tab=frontend"]'), 'appearance entry must stay separate');
+  cleanup();
+  cleanup = mountAccessCredentialsPage(root);
+  assert.equal(dom.window.getComputedStyle(clearAction()).display, 'none', 'no clear action on an empty mount');
   cleanup();
 
   const existing = 'synthetic-legacy-credential';
@@ -144,7 +148,7 @@ try {
   assert.equal(getControlToken(), '');
   assert.equal(localStorage.getItem('frostagent_control_token'), null);
   assert.equal(input().value, '');
-  assert.ok(button('clear-token-btn').classList.contains('hidden'));
+  assert.equal(dom.window.getComputedStyle(clearAction()).display, 'none', 'clear hides the action again');
   assert.match(root.querySelector('#control-token-status')!.textContent!, /未设置/);
   assert.equal(messages.at(-1), '访问凭据已清除');
   input().value = existing;
@@ -152,7 +156,7 @@ try {
   button('save-token-btn').click();
   await settle();
   assert.equal(getControlToken(), existing);
-  assert.ok(!button('clear-token-btn').classList.contains('hidden'));
+  assert.notEqual(dom.window.getComputedStyle(clearAction()).display, 'none', 'successful save reveals the action');
   input().value = '   ';
   button('save-token-btn').click();
   assert.equal(getControlToken(), '', 'saving a blank token must still clear it');

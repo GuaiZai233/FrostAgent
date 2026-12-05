@@ -36,7 +36,9 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
                 ${currentToken ? '已保存 Token（尚未验证）' : '未设置 Token；请先填写管理凭据'}
               </span>
               <div class="flex gap-2">
-                <button id="clear-token-btn" type="button" class="btn btn-ghost btn-sm text-destructive text-xs${currentToken ? '' : ' hidden'}">清除</button>
+                <span id="clear-token-action"${currentToken ? '' : ' hidden'}>
+                  <button id="clear-token-btn" type="button" class="btn btn-ghost btn-sm text-destructive text-xs">清除</button>
+                </span>
                 <button id="save-token-btn" type="button" class="btn btn-primary btn-sm text-xs">保存凭据</button>
               </div>
             </div>
@@ -55,6 +57,7 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
       toggleButton.setAttribute('aria-pressed', String(tokenInput.type === 'text'));
     });
     const saveButton = container.querySelector<HTMLButtonElement>('#save-token-btn')!;
+    const clearAction = container.querySelector<HTMLElement>('#clear-token-action')!;
     const clearButton = container.querySelector<HTMLButtonElement>('#clear-token-btn')!;
     const status = container.querySelector<HTMLElement>('#control-token-status')!;
     const feedback = container.querySelector<HTMLElement>('#control-token-feedback')!;
@@ -64,7 +67,7 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
       tokenInput.type = 'password';
       tokenInput.removeAttribute('aria-invalid');
       toggleButton.setAttribute('aria-pressed', 'false');
-      clearButton.classList.add('hidden');
+      clearAction.hidden = true;
       status.classList.remove('text-emerald-500', 'font-medium');
       status.classList.add('text-muted');
       status.textContent = '未设置 Token；请先填写管理凭据';
@@ -133,7 +136,7 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
           tokenInput.value = token;
           tokenInput.type = 'password';
           toggleButton.setAttribute('aria-pressed', 'false');
-          clearButton.classList.remove('hidden');
+          clearAction.hidden = false;
           status.classList.remove('text-muted');
           status.classList.add('text-emerald-500', 'font-medium');
           status.textContent = '✓ 已验证并保存 Token';
