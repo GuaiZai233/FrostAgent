@@ -10,7 +10,51 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file frostagent/v1/settings.proto.
  */
 export const file_frostagent_v1_settings: GenFile = /*@__PURE__*/
-  fileDesc("Chxmcm9zdGFnZW50L3YxL3NldHRpbmdzLnByb3RvEg1mcm9zdGFnZW50LnYxIowBCgZFbnZWYXISCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJEhEKCWlzX3NlY3JldBgDIAEoCBISCgpyZXNldF9oaW50GAQgASgJEhQKDGlzX2luaGVyaXRlZBgFIAEoCBIZChFzZWNyZXRfY29uZmlndXJlZBgGIAEoCBIOCgZzb3VyY2UYByABKAkiOwoSTGlzdEVudlZhcnNSZXF1ZXN0EhYKDnJlZGFjdF9zZWNyZXRzGAEgASgIEg0KBXNjb3BlGAIgASgJIlcKE0xpc3RFbnZWYXJzUmVzcG9uc2USJwoIZW52X3ZhcnMYASADKAsyFS5mcm9zdGFnZW50LnYxLkVudlZhchIXCg9zdG9yYWdlX2JhY2tlbmQYAiABKAkiRAoTVXBkYXRlRW52VmFyUmVxdWVzdBILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAkSEQoJaXNfc2VjcmV0GAMgASgIIjYKFFVwZGF0ZUVudlZhclJlc3BvbnNlEg8KB3N1Y2Nlc3MYASABKAgSDQoFZXJyb3IYAiABKAkiiAEKFFVwZGF0ZUVudlZhcnNSZXF1ZXN0EiYKB3VwZGF0ZXMYASADKAsyFS5mcm9zdGFnZW50LnYxLkVudlZhchISCgpjbGVhcl9rZXlzGAIgAygJEg8KB2RyeV9ydW4YAyABKAgSDQoFc2NvcGUYBCABKAkSFAoMc2VjcmV0X2lucHV0GAUgASgIIqoBChVVcGRhdGVFbnZWYXJzUmVzcG9uc2USDwoHc3VjY2VzcxgBIAEoCBINCgVlcnJvchgCIAEoCRI0CgZlcnJvcnMYAyADKAsyJC5mcm9zdGFnZW50LnYxLkNvbmZpZ1ZhbGlkYXRpb25FcnJvchINCgVzdGF0ZRgEIAEoCRIsCgdjaGFuZ2VzGAUgAygLMhsuZnJvc3RhZ2VudC52MS5Db25maWdDaGFuZ2UiIgoTRGVsZXRlRW52VmFyUmVxdWVzdBILCgNrZXkYASABKAkiNgoURGVsZXRlRW52VmFyUmVzcG9uc2USDwoHc3VjY2VzcxgBIAEoCBINCgVlcnJvchgCIAEoCSIWChRHZXRSYXdFbnZGaWxlUmVxdWVzdCIoChVHZXRSYXdFbnZGaWxlUmVzcG9uc2USDwoHY29udGVudBgBIAEoCSIqChdVcGRhdGVSYXdFbnZGaWxlUmVxdWVzdBIPCgdjb250ZW50GAEgASgJIjoKGFVwZGF0ZVJhd0VudkZpbGVSZXNwb25zZRIPCgdzdWNjZXNzGAEgASgIEg0KBWVycm9yGAIgASgJIicKFkdldENvbmZpZ1NjaGVtYVJlcXVlc3QSDQoFc2NvcGUYASABKAkiRQoXR2V0Q29uZmlnU2NoZW1hUmVzcG9uc2USKgoGZmllbGRzGAEgAygLMhouZnJvc3RhZ2VudC52MS5Db25maWdGaWVsZCK4AQoLQ29uZmlnRmllbGQSCwoDa2V5GAEgASgJEgwKBHR5cGUYAiABKAkSDQoFc2NvcGUYAyABKAkSFQoNZGVmYXVsdF92YWx1ZRgEIAEoCRITCgtjb25zdHJhaW50cxgFIAEoCRIOCgZzZWNyZXQYBiABKAgSGAoQcmVzdGFydF9yZXF1aXJlZBgHIAEoCBITCgtkZXNjcmlwdGlvbhgIIAEoCRIUCgxkZWZhdWx0X2hpbnQYCSABKAkiNQoVQ29uZmlnVmFsaWRhdGlvbkVycm9yEgsKA2tleRgBIAEoCRIPCgdtZXNzYWdlGAIgASgJIpABCgxDb25maWdDaGFuZ2USCwoDa2V5GAEgASgJEg4KBmJlZm9yZRgCIAEoCRINCgVhZnRlchgDIAEoCRIPCgdyZW1vdmVkGAQgASgIEg4KBnNlY3JldBgFIAEoCBIZChFjb25maWd1cmVkX2JlZm9yZRgGIAEoCBIYChBjb25maWd1cmVkX2FmdGVyGAcgASgIMpgFCg9TZXR0aW5nc1NlcnZpY2USYAoPR2V0Q29uZmlnU2NoZW1hEiUuZnJvc3RhZ2VudC52MS5HZXRDb25maWdTY2hlbWFSZXF1ZXN0GiYuZnJvc3RhZ2VudC52MS5HZXRDb25maWdTY2hlbWFSZXNwb25zZRJUCgtMaXN0RW52VmFycxIhLmZyb3N0YWdlbnQudjEuTGlzdEVudlZhcnNSZXF1ZXN0GiIuZnJvc3RhZ2VudC52MS5MaXN0RW52VmFyc1Jlc3BvbnNlElcKDFVwZGF0ZUVudlZhchIiLmZyb3N0YWdlbnQudjEuVXBkYXRlRW52VmFyUmVxdWVzdBojLmZyb3N0YWdlbnQudjEuVXBkYXRlRW52VmFyUmVzcG9uc2USWgoNVXBkYXRlRW52VmFycxIjLmZyb3N0YWdlbnQudjEuVXBkYXRlRW52VmFyc1JlcXVlc3QaJC5mcm9zdGFnZW50LnYxLlVwZGF0ZUVudlZhcnNSZXNwb25zZRJXCgxEZWxldGVFbnZWYXISIi5mcm9zdGFnZW50LnYxLkRlbGV0ZUVudlZhclJlcXVlc3QaIy5mcm9zdGFnZW50LnYxLkRlbGV0ZUVudlZhclJlc3BvbnNlEloKDUdldFJhd0VudkZpbGUSIy5mcm9zdGFnZW50LnYxLkdldFJhd0VudkZpbGVSZXF1ZXN0GiQuZnJvc3RhZ2VudC52MS5HZXRSYXdFbnZGaWxlUmVzcG9uc2USYwoQVXBkYXRlUmF3RW52RmlsZRImLmZyb3N0YWdlbnQudjEuVXBkYXRlUmF3RW52RmlsZVJlcXVlc3QaJy5mcm9zdGFnZW50LnYxLlVwZGF0ZVJhd0VudkZpbGVSZXNwb25zZWIGcHJvdG8z");
+  fileDesc("Chxmcm9zdGFnZW50L3YxL3NldHRpbmdzLnByb3RvEg1mcm9zdGFnZW50LnYxIh8KHUluaXRpYWxpemVDb250cm9sVG9rZW5SZXF1ZXN0IlkKHkluaXRpYWxpemVDb250cm9sVG9rZW5SZXNwb25zZRIPCgV0b2tlbhgBIAEoCUgAEhwKEmFscmVhZHlfY29uZmlndXJlZBgCIAEoCEgAQggKBnJlc3VsdCKMAQoGRW52VmFyEgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCRIRCglpc19zZWNyZXQYAyABKAgSEgoKcmVzZXRfaGludBgEIAEoCRIUCgxpc19pbmhlcml0ZWQYBSABKAgSGQoRc2VjcmV0X2NvbmZpZ3VyZWQYBiABKAgSDgoGc291cmNlGAcgASgJIjsKEkxpc3RFbnZWYXJzUmVxdWVzdBIWCg5yZWRhY3Rfc2VjcmV0cxgBIAEoCBINCgVzY29wZRgCIAEoCSJXChNMaXN0RW52VmFyc1Jlc3BvbnNlEicKCGVudl92YXJzGAEgAygLMhUuZnJvc3RhZ2VudC52MS5FbnZWYXISFwoPc3RvcmFnZV9iYWNrZW5kGAIgASgJIkQKE1VwZGF0ZUVudlZhclJlcXVlc3QSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJEhEKCWlzX3NlY3JldBgDIAEoCCI2ChRVcGRhdGVFbnZWYXJSZXNwb25zZRIPCgdzdWNjZXNzGAEgASgIEg0KBWVycm9yGAIgASgJIogBChRVcGRhdGVFbnZWYXJzUmVxdWVzdBImCgd1cGRhdGVzGAEgAygLMhUuZnJvc3RhZ2VudC52MS5FbnZWYXISEgoKY2xlYXJfa2V5cxgCIAMoCRIPCgdkcnlfcnVuGAMgASgIEg0KBXNjb3BlGAQgASgJEhQKDHNlY3JldF9pbnB1dBgFIAEoCCKqAQoVVXBkYXRlRW52VmFyc1Jlc3BvbnNlEg8KB3N1Y2Nlc3MYASABKAgSDQoFZXJyb3IYAiABKAkSNAoGZXJyb3JzGAMgAygLMiQuZnJvc3RhZ2VudC52MS5Db25maWdWYWxpZGF0aW9uRXJyb3ISDQoFc3RhdGUYBCABKAkSLAoHY2hhbmdlcxgFIAMoCzIbLmZyb3N0YWdlbnQudjEuQ29uZmlnQ2hhbmdlIiIKE0RlbGV0ZUVudlZhclJlcXVlc3QSCwoDa2V5GAEgASgJIjYKFERlbGV0ZUVudlZhclJlc3BvbnNlEg8KB3N1Y2Nlc3MYASABKAgSDQoFZXJyb3IYAiABKAkiFgoUR2V0UmF3RW52RmlsZVJlcXVlc3QiKAoVR2V0UmF3RW52RmlsZVJlc3BvbnNlEg8KB2NvbnRlbnQYASABKAkiKgoXVXBkYXRlUmF3RW52RmlsZVJlcXVlc3QSDwoHY29udGVudBgBIAEoCSI6ChhVcGRhdGVSYXdFbnZGaWxlUmVzcG9uc2USDwoHc3VjY2VzcxgBIAEoCBINCgVlcnJvchgCIAEoCSInChZHZXRDb25maWdTY2hlbWFSZXF1ZXN0Eg0KBXNjb3BlGAEgASgJIkUKF0dldENvbmZpZ1NjaGVtYVJlc3BvbnNlEioKBmZpZWxkcxgBIAMoCzIaLmZyb3N0YWdlbnQudjEuQ29uZmlnRmllbGQiuAEKC0NvbmZpZ0ZpZWxkEgsKA2tleRgBIAEoCRIMCgR0eXBlGAIgASgJEg0KBXNjb3BlGAMgASgJEhUKDWRlZmF1bHRfdmFsdWUYBCABKAkSEwoLY29uc3RyYWludHMYBSABKAkSDgoGc2VjcmV0GAYgASgIEhgKEHJlc3RhcnRfcmVxdWlyZWQYByABKAgSEwoLZGVzY3JpcHRpb24YCCABKAkSFAoMZGVmYXVsdF9oaW50GAkgASgJIjUKFUNvbmZpZ1ZhbGlkYXRpb25FcnJvchILCgNrZXkYASABKAkSDwoHbWVzc2FnZRgCIAEoCSKQAQoMQ29uZmlnQ2hhbmdlEgsKA2tleRgBIAEoCRIOCgZiZWZvcmUYAiABKAkSDQoFYWZ0ZXIYAyABKAkSDwoHcmVtb3ZlZBgEIAEoCBIOCgZzZWNyZXQYBSABKAgSGQoRY29uZmlndXJlZF9iZWZvcmUYBiABKAgSGAoQY29uZmlndXJlZF9hZnRlchgHIAEoCDKPBgoPU2V0dGluZ3NTZXJ2aWNlEmAKD0dldENvbmZpZ1NjaGVtYRIlLmZyb3N0YWdlbnQudjEuR2V0Q29uZmlnU2NoZW1hUmVxdWVzdBomLmZyb3N0YWdlbnQudjEuR2V0Q29uZmlnU2NoZW1hUmVzcG9uc2USVAoLTGlzdEVudlZhcnMSIS5mcm9zdGFnZW50LnYxLkxpc3RFbnZWYXJzUmVxdWVzdBoiLmZyb3N0YWdlbnQudjEuTGlzdEVudlZhcnNSZXNwb25zZRJ1ChZJbml0aWFsaXplQ29udHJvbFRva2VuEiwuZnJvc3RhZ2VudC52MS5Jbml0aWFsaXplQ29udHJvbFRva2VuUmVxdWVzdBotLmZyb3N0YWdlbnQudjEuSW5pdGlhbGl6ZUNvbnRyb2xUb2tlblJlc3BvbnNlElcKDFVwZGF0ZUVudlZhchIiLmZyb3N0YWdlbnQudjEuVXBkYXRlRW52VmFyUmVxdWVzdBojLmZyb3N0YWdlbnQudjEuVXBkYXRlRW52VmFyUmVzcG9uc2USWgoNVXBkYXRlRW52VmFycxIjLmZyb3N0YWdlbnQudjEuVXBkYXRlRW52VmFyc1JlcXVlc3QaJC5mcm9zdGFnZW50LnYxLlVwZGF0ZUVudlZhcnNSZXNwb25zZRJXCgxEZWxldGVFbnZWYXISIi5mcm9zdGFnZW50LnYxLkRlbGV0ZUVudlZhclJlcXVlc3QaIy5mcm9zdGFnZW50LnYxLkRlbGV0ZUVudlZhclJlc3BvbnNlEloKDUdldFJhd0VudkZpbGUSIy5mcm9zdGFnZW50LnYxLkdldFJhd0VudkZpbGVSZXF1ZXN0GiQuZnJvc3RhZ2VudC52MS5HZXRSYXdFbnZGaWxlUmVzcG9uc2USYwoQVXBkYXRlUmF3RW52RmlsZRImLmZyb3N0YWdlbnQudjEuVXBkYXRlUmF3RW52RmlsZVJlcXVlc3QaJy5mcm9zdGFnZW50LnYxLlVwZGF0ZVJhd0VudkZpbGVSZXNwb25zZWIGcHJvdG8z");
+
+/**
+ * @generated from message frostagent.v1.InitializeControlTokenRequest
+ */
+export type InitializeControlTokenRequest = Message<"frostagent.v1.InitializeControlTokenRequest"> & {
+};
+
+/**
+ * Describes the message frostagent.v1.InitializeControlTokenRequest.
+ * Use `create(InitializeControlTokenRequestSchema)` to create a new message.
+ */
+export const InitializeControlTokenRequestSchema: GenMessage<InitializeControlTokenRequest> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_settings, 0);
+
+/**
+ * @generated from message frostagent.v1.InitializeControlTokenResponse
+ */
+export type InitializeControlTokenResponse = Message<"frostagent.v1.InitializeControlTokenResponse"> & {
+  /**
+   * @generated from oneof frostagent.v1.InitializeControlTokenResponse.result
+   */
+  result: {
+    /**
+     * Only the caller that created the credential receives it.
+     *
+     * @generated from field: string token = 1;
+     */
+    value: string;
+    case: "token";
+  } | {
+    /**
+     * @generated from field: bool already_configured = 2;
+     */
+    value: boolean;
+    case: "alreadyConfigured";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message frostagent.v1.InitializeControlTokenResponse.
+ * Use `create(InitializeControlTokenResponseSchema)` to create a new message.
+ */
+export const InitializeControlTokenResponseSchema: GenMessage<InitializeControlTokenResponse> = /*@__PURE__*/
+  messageDesc(file_frostagent_v1_settings, 1);
 
 /**
  * @generated from message frostagent.v1.EnvVar
@@ -61,7 +105,7 @@ export type EnvVar = Message<"frostagent.v1.EnvVar"> & {
  * Use `create(EnvVarSchema)` to create a new message.
  */
 export const EnvVarSchema: GenMessage<EnvVar> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 0);
+  messageDesc(file_frostagent_v1_settings, 2);
 
 /**
  * @generated from message frostagent.v1.ListEnvVarsRequest
@@ -83,7 +127,7 @@ export type ListEnvVarsRequest = Message<"frostagent.v1.ListEnvVarsRequest"> & {
  * Use `create(ListEnvVarsRequestSchema)` to create a new message.
  */
 export const ListEnvVarsRequestSchema: GenMessage<ListEnvVarsRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 1);
+  messageDesc(file_frostagent_v1_settings, 3);
 
 /**
  * @generated from message frostagent.v1.ListEnvVarsResponse
@@ -105,7 +149,7 @@ export type ListEnvVarsResponse = Message<"frostagent.v1.ListEnvVarsResponse"> &
  * Use `create(ListEnvVarsResponseSchema)` to create a new message.
  */
 export const ListEnvVarsResponseSchema: GenMessage<ListEnvVarsResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 2);
+  messageDesc(file_frostagent_v1_settings, 4);
 
 /**
  * @generated from message frostagent.v1.UpdateEnvVarRequest
@@ -132,7 +176,7 @@ export type UpdateEnvVarRequest = Message<"frostagent.v1.UpdateEnvVarRequest"> &
  * Use `create(UpdateEnvVarRequestSchema)` to create a new message.
  */
 export const UpdateEnvVarRequestSchema: GenMessage<UpdateEnvVarRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 3);
+  messageDesc(file_frostagent_v1_settings, 5);
 
 /**
  * @generated from message frostagent.v1.UpdateEnvVarResponse
@@ -154,7 +198,7 @@ export type UpdateEnvVarResponse = Message<"frostagent.v1.UpdateEnvVarResponse">
  * Use `create(UpdateEnvVarResponseSchema)` to create a new message.
  */
 export const UpdateEnvVarResponseSchema: GenMessage<UpdateEnvVarResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 4);
+  messageDesc(file_frostagent_v1_settings, 6);
 
 /**
  * @generated from message frostagent.v1.UpdateEnvVarsRequest
@@ -191,7 +235,7 @@ export type UpdateEnvVarsRequest = Message<"frostagent.v1.UpdateEnvVarsRequest">
  * Use `create(UpdateEnvVarsRequestSchema)` to create a new message.
  */
 export const UpdateEnvVarsRequestSchema: GenMessage<UpdateEnvVarsRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 5);
+  messageDesc(file_frostagent_v1_settings, 7);
 
 /**
  * @generated from message frostagent.v1.UpdateEnvVarsResponse
@@ -228,7 +272,7 @@ export type UpdateEnvVarsResponse = Message<"frostagent.v1.UpdateEnvVarsResponse
  * Use `create(UpdateEnvVarsResponseSchema)` to create a new message.
  */
 export const UpdateEnvVarsResponseSchema: GenMessage<UpdateEnvVarsResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 6);
+  messageDesc(file_frostagent_v1_settings, 8);
 
 /**
  * @generated from message frostagent.v1.DeleteEnvVarRequest
@@ -245,7 +289,7 @@ export type DeleteEnvVarRequest = Message<"frostagent.v1.DeleteEnvVarRequest"> &
  * Use `create(DeleteEnvVarRequestSchema)` to create a new message.
  */
 export const DeleteEnvVarRequestSchema: GenMessage<DeleteEnvVarRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 7);
+  messageDesc(file_frostagent_v1_settings, 9);
 
 /**
  * @generated from message frostagent.v1.DeleteEnvVarResponse
@@ -267,7 +311,7 @@ export type DeleteEnvVarResponse = Message<"frostagent.v1.DeleteEnvVarResponse">
  * Use `create(DeleteEnvVarResponseSchema)` to create a new message.
  */
 export const DeleteEnvVarResponseSchema: GenMessage<DeleteEnvVarResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 8);
+  messageDesc(file_frostagent_v1_settings, 10);
 
 /**
  * @generated from message frostagent.v1.GetRawEnvFileRequest
@@ -280,7 +324,7 @@ export type GetRawEnvFileRequest = Message<"frostagent.v1.GetRawEnvFileRequest">
  * Use `create(GetRawEnvFileRequestSchema)` to create a new message.
  */
 export const GetRawEnvFileRequestSchema: GenMessage<GetRawEnvFileRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 9);
+  messageDesc(file_frostagent_v1_settings, 11);
 
 /**
  * @generated from message frostagent.v1.GetRawEnvFileResponse
@@ -297,7 +341,7 @@ export type GetRawEnvFileResponse = Message<"frostagent.v1.GetRawEnvFileResponse
  * Use `create(GetRawEnvFileResponseSchema)` to create a new message.
  */
 export const GetRawEnvFileResponseSchema: GenMessage<GetRawEnvFileResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 10);
+  messageDesc(file_frostagent_v1_settings, 12);
 
 /**
  * @generated from message frostagent.v1.UpdateRawEnvFileRequest
@@ -314,7 +358,7 @@ export type UpdateRawEnvFileRequest = Message<"frostagent.v1.UpdateRawEnvFileReq
  * Use `create(UpdateRawEnvFileRequestSchema)` to create a new message.
  */
 export const UpdateRawEnvFileRequestSchema: GenMessage<UpdateRawEnvFileRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 11);
+  messageDesc(file_frostagent_v1_settings, 13);
 
 /**
  * @generated from message frostagent.v1.UpdateRawEnvFileResponse
@@ -336,7 +380,7 @@ export type UpdateRawEnvFileResponse = Message<"frostagent.v1.UpdateRawEnvFileRe
  * Use `create(UpdateRawEnvFileResponseSchema)` to create a new message.
  */
 export const UpdateRawEnvFileResponseSchema: GenMessage<UpdateRawEnvFileResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 12);
+  messageDesc(file_frostagent_v1_settings, 14);
 
 /**
  * @generated from message frostagent.v1.GetConfigSchemaRequest
@@ -353,7 +397,7 @@ export type GetConfigSchemaRequest = Message<"frostagent.v1.GetConfigSchemaReque
  * Use `create(GetConfigSchemaRequestSchema)` to create a new message.
  */
 export const GetConfigSchemaRequestSchema: GenMessage<GetConfigSchemaRequest> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 13);
+  messageDesc(file_frostagent_v1_settings, 15);
 
 /**
  * @generated from message frostagent.v1.GetConfigSchemaResponse
@@ -370,7 +414,7 @@ export type GetConfigSchemaResponse = Message<"frostagent.v1.GetConfigSchemaResp
  * Use `create(GetConfigSchemaResponseSchema)` to create a new message.
  */
 export const GetConfigSchemaResponseSchema: GenMessage<GetConfigSchemaResponse> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 14);
+  messageDesc(file_frostagent_v1_settings, 16);
 
 /**
  * @generated from message frostagent.v1.ConfigField
@@ -427,7 +471,7 @@ export type ConfigField = Message<"frostagent.v1.ConfigField"> & {
  * Use `create(ConfigFieldSchema)` to create a new message.
  */
 export const ConfigFieldSchema: GenMessage<ConfigField> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 15);
+  messageDesc(file_frostagent_v1_settings, 17);
 
 /**
  * @generated from message frostagent.v1.ConfigValidationError
@@ -449,7 +493,7 @@ export type ConfigValidationError = Message<"frostagent.v1.ConfigValidationError
  * Use `create(ConfigValidationErrorSchema)` to create a new message.
  */
 export const ConfigValidationErrorSchema: GenMessage<ConfigValidationError> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 16);
+  messageDesc(file_frostagent_v1_settings, 18);
 
 /**
  * @generated from message frostagent.v1.ConfigChange
@@ -496,7 +540,7 @@ export type ConfigChange = Message<"frostagent.v1.ConfigChange"> & {
  * Use `create(ConfigChangeSchema)` to create a new message.
  */
 export const ConfigChangeSchema: GenMessage<ConfigChange> = /*@__PURE__*/
-  messageDesc(file_frostagent_v1_settings, 17);
+  messageDesc(file_frostagent_v1_settings, 19);
 
 /**
  * SettingsService manages environment variable configuration.
@@ -519,6 +563,14 @@ export const SettingsService: GenService<{
     methodKind: "unary";
     input: typeof ListEnvVarsRequestSchema;
     output: typeof ListEnvVarsResponseSchema;
+  },
+  /**
+   * @generated from rpc frostagent.v1.SettingsService.InitializeControlToken
+   */
+  initializeControlToken: {
+    methodKind: "unary";
+    input: typeof InitializeControlTokenRequestSchema;
+    output: typeof InitializeControlTokenResponseSchema;
   },
   /**
    * @generated from rpc frostagent.v1.SettingsService.UpdateEnvVar

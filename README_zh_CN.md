@@ -47,24 +47,30 @@ make build
 
 ### 3. 启动服务
 
-首次启动前，在进程环境中设置 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 为
-32–4096 个不含空格的随机可打印 ASCII 字符。它只初始化空的 SQL 管理凭据，已有 Token 优先。
-
 ```bash
 go run ./cmd/app
 ```
 
-打开 `http://localhost:11024/#/settings?tab=credentials`，保存同一 Token 后再创建实例。
-所有 HTTP 管理请求（包括本机浏览器）都需要 Token；初始化成功后移除 bootstrap 输入。
-当前账号无法启动本机 IPC 时，后端会警告并继续运行，可通过 Web/HTTPS 管理。
-升级步骤和 IPC 权限要求见 [frostctl 管理指南](docs/frostctl.md)。
+服务运行且本机 IPC 可用时，使用 frostctl 初始化首个管理 Token。命令只显示一次生成的 Token。
+
+```bash
+frostctl bootstrap init
+```
+
+将命令输出的 Token 填入 `http://localhost:11024/#/settings?tab=credentials`，再创建实例。
+所有 HTTP 管理请求（包括本机浏览器）都需要 Token。
+
+首次启动时如果本机 IPC 不可用，可在进程环境中设置 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 为
+32–4096 个不含空格的随机可打印 ASCII 字符。它只初始化空的 SQL 管理凭据，已有 Token 优先。
+初始化成功后移除 bootstrap 输入。升级步骤和 IPC 权限要求见 [frostctl 管理指南](docs/frostctl.md)。
 
 ## Docker 部署
 
-**首次部署先复制 `docker.env.example` 为 `.env`，将其中`FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 填为至少 32 位的随机 ASCII 令牌，再启动：**
+首次部署先启动服务，再通过容器内的本机 IPC 初始化令牌：
 
-```
+```bash
 docker compose up -d --build
+docker compose exec --user 0 frostagent frostctl bootstrap init
 ```
 
 打开 `http://127.0.0.1:11024/#/settings?tab=credentials`（设置 → 访问凭据），在「API / 控制平面访问凭据」中

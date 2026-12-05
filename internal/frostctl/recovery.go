@@ -25,6 +25,8 @@ func verificationCommand(inv Invocation) []string {
 		command = []string{"logs", "stats"}
 	case strings.HasPrefix(name, "instance ") && inv.Command.Scope == "id":
 		command = []string{"instance", "show", inv.Args[0]}
+	case name == "bootstrap init":
+		command = []string{"config", "list", "--scope", "global"}
 	}
 	if id := inv.Value("instance"); id != "" {
 		command = append(command, "--instance", id)

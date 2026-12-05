@@ -85,7 +85,7 @@ func runWithContext(ctx context.Context, dataDir string, listenLocal func(string
 		go func() { localErrors <- localServer.Serve(local) }()
 	}
 	if strings.TrimSpace(global.Get("MCP_CONTROL_TOKEN")) == "" && strings.TrimSpace(global.Get("ADMIN_TOKEN")) == "" {
-		logs.General.Warn(logs.SYSTEM, "HTTP management is locked until a management token is configured; use local frostctl when IPC is available, or restart with FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN to initialize the selected database")
+		logs.General.Warn(logs.SYSTEM, "HTTP management is locked until a management token is configured; run frostctl bootstrap init when local IPC is available, or restart with FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN to initialize the selected database")
 	}
 	wsMux := http.NewServeMux()
 	wsMux.Handle("/instances/", instanceWebSocketHandler(gateway))
