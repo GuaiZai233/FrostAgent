@@ -1,0 +1,26 @@
+version: 23
+from_version: 22
+id: 0023-rename-control-token
+summary: "将全局管理令牌 MCP_CONTROL_TOKEN 和 ADMIN_TOKEN 合并为 CONTROL_TOKEN（Consolidate the global management token keys）"
+requires_confirmation: true
+preserves_compatibility: false
+reversible: true
+steps:
+  - type: hook
+    hook: check_control_token_extra_env
+    description: "若额外环境变量中存在 CONTROL_TOKEN（不区分大小写），请在 v22 中重命名该条目后再升级。 If extra_env contains CONTROL_TOKEN in any letter case, rename that entry in v22 before upgrading."
+  - type: rename_setting
+    scope: global
+    from: MCP_CONTROL_TOKEN
+    also_from: ADMIN_TOKEN
+    to: CONTROL_TOKEN
+    on_conflict: error
+    description: >-
+      若 CONTROL_TOKEN 已存在，或两个旧键的值不同，升级将中止且保留原数据。
+      两个旧键的值相同则合并，仅有一个旧键则重命名。
+      回滚用当前 CONTROL_TOKEN 的值恢复 MCP_CONTROL_TOKEN 和 ADMIN_TOKEN，两个旧键的值相同。
+      只有升级前两个旧键均存在且值相同，才能无损恢复原有键分布。
+      Upgrade aborts without changing the data if CONTROL_TOKEN already exists or the legacy values differ.
+      Equal legacy values are consolidated, and a single legacy key is renamed.
+      Rollback restores both MCP_CONTROL_TOKEN and ADMIN_TOKEN with the current CONTROL_TOKEN value.
+      This restores the original key layout losslessly only if both legacy keys existed with equal values before upgrade.

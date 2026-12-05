@@ -11,8 +11,7 @@ const globalKeys = new Set([
   'SANDBOX_BASE_URL',
   'SANDBOX_AUTH_TOKEN',
   'SANDBOX_SESSION_NAMESPACE',
-  'MCP_CONTROL_TOKEN',
-  'ADMIN_TOKEN',
+  'CONTROL_TOKEN',
   'MCP_ENFORCE_LOCAL_TOKEN',
   'SECURITY_CONTROL_MODE',
 ]);
@@ -823,8 +822,8 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
         const response = await api.updateEnvVars(changes, controller.signal);
         if (!response.success) throw new Error(response.error);
         current.acknowledgeSettings(changes);
-        if (changes.some(({ key }) => key === 'MCP_CONTROL_TOKEN' || key === 'ADMIN_TOKEN')) {
-          setControlToken(current.get('MCP_CONTROL_TOKEN').trim() || current.get('ADMIN_TOKEN'));
+        if (changes.some(({ key }) => key === 'CONTROL_TOKEN')) {
+          setControlToken(current.get('CONTROL_TOKEN').trim());
         }
       }
       if (isUnmounted) return;

@@ -16,14 +16,13 @@ import (
 
 func TestSecurityAuthHonorsScopedConfigWithoutProcessEnv(t *testing.T) {
 	// Ensure process environment does not leak tokens into this test.
-	os.Unsetenv("MCP_CONTROL_TOKEN")
-	os.Unsetenv("ADMIN_TOKEN")
+	os.Unsetenv("CONTROL_TOKEN")
 	os.Unsetenv("MCP_ENFORCE_LOCAL_TOKEN")
 	os.Unsetenv("ALLOW_REMOTE_MCP_MANAGEMENT")
 
 	tmpDir := t.TempDir()
 	envPath := filepath.Join(tmpDir, ".env")
-	envContent := []byte("MCP_CONTROL_TOKEN=store-secret-token-xyz\nMCP_ENFORCE_LOCAL_TOKEN=true\n")
+	envContent := []byte("CONTROL_TOKEN=store-secret-token-xyz\nMCP_ENFORCE_LOCAL_TOKEN=true\n")
 	if err := os.WriteFile(envPath, envContent, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -106,14 +105,13 @@ func TestSecurityAuthHonorsScopedConfigWithoutProcessEnv(t *testing.T) {
 }
 
 func TestSecurityControlModeEndpoints(t *testing.T) {
-	os.Unsetenv("MCP_CONTROL_TOKEN")
-	os.Unsetenv("ADMIN_TOKEN")
+	os.Unsetenv("CONTROL_TOKEN")
 	os.Unsetenv("MCP_ENFORCE_LOCAL_TOKEN")
 	os.Unsetenv("ALLOW_REMOTE_MCP_MANAGEMENT")
 
 	tmpDir := t.TempDir()
 	envPath := filepath.Join(tmpDir, ".env")
-	envContent := []byte("MCP_CONTROL_TOKEN=mode-secret-token\nMCP_ENFORCE_LOCAL_TOKEN=true\n")
+	envContent := []byte("CONTROL_TOKEN=mode-secret-token\nMCP_ENFORCE_LOCAL_TOKEN=true\n")
 	if err := os.WriteFile(envPath, envContent, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +229,7 @@ func TestSecurityControlModeEndpoints(t *testing.T) {
 }
 
 func TestSecurityControlModeEnvironmentOverride(t *testing.T) {
-	os.Unsetenv("MCP_CONTROL_TOKEN")
-	os.Unsetenv("ADMIN_TOKEN")
+	os.Unsetenv("CONTROL_TOKEN")
 	os.Unsetenv("MCP_ENFORCE_LOCAL_TOKEN")
 	os.Unsetenv("ALLOW_REMOTE_MCP_MANAGEMENT")
 
@@ -241,7 +238,7 @@ func TestSecurityControlModeEnvironmentOverride(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	envPath := filepath.Join(tmpDir, ".env")
-	envContent := []byte("MCP_CONTROL_TOKEN=override-token\nSECURITY_CONTROL_MODE=simple\n")
+	envContent := []byte("CONTROL_TOKEN=override-token\nSECURITY_CONTROL_MODE=simple\n")
 	if err := os.WriteFile(envPath, envContent, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -278,15 +275,14 @@ func TestSecurityControlModeEnvironmentOverride(t *testing.T) {
 }
 
 func TestSecurityControlModeConcurrentUpdates(t *testing.T) {
-	os.Unsetenv("MCP_CONTROL_TOKEN")
-	os.Unsetenv("ADMIN_TOKEN")
+	os.Unsetenv("CONTROL_TOKEN")
 	os.Unsetenv("MCP_ENFORCE_LOCAL_TOKEN")
 	os.Unsetenv("ALLOW_REMOTE_MCP_MANAGEMENT")
 	os.Unsetenv("SECURITY_CONTROL_MODE")
 
 	tmpDir := t.TempDir()
 	envPath := filepath.Join(tmpDir, ".env")
-	envContent := []byte("MCP_CONTROL_TOKEN=concurrent-token\n")
+	envContent := []byte("CONTROL_TOKEN=concurrent-token\n")
 	if err := os.WriteFile(envPath, envContent, 0600); err != nil {
 		t.Fatal(err)
 	}

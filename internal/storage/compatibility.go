@@ -63,6 +63,16 @@ func validateCompatibility(version, minimum int) error {
 	return nil
 }
 
+func validateSupportedCompatibility(version, minimum, supported int) error {
+	if err := validateCompatibility(version, minimum); err != nil {
+		return err
+	}
+	if minimum > supported {
+		return fmt.Errorf("database schema version %d requires compatible schema %d or newer; this program supports %d", version, minimum, supported)
+	}
+	return nil
+}
+
 func (d *DB) prepareCompatibility(ctx context.Context, expectedVersion int) error {
 	tx, err := d.SQL.BeginTx(ctx, nil)
 	if err != nil {
@@ -96,11 +106,8 @@ func (d *DB) prepareCompatibility(ctx context.Context, expectedVersion int) erro
 		}
 		minimum = 14
 	}
-	if err := validateCompatibility(version, minimum); err != nil {
+	if err := validateSupportedCompatibility(version, minimum, SupportedSchemaVersion); err != nil {
 		return err
-	}
-	if minimum > SupportedSchemaVersion {
-		return fmt.Errorf("database schema version %d requires compatible schema %d or newer; this program supports %d", version, minimum, SchemaVersion)
 	}
 	if version > SchemaVersion {
 		if err := d.validateFutureLayout(ctx, tx); err != nil {
@@ -186,7 +193,7 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 			continue
 		}
 		switch table {
-		case "schema_meta", "storage_selection", "memory_embeddings", "memory_embedding_scopes", "module_migrations":
+		case "schema_meta", "storage_selection", "memory_embeddings", "memory_embedding_scopes", "module_migrations", "schema_migrations":
 			continue
 		case "computer_use_config", "computer_use_projects", "computer_use_tasks":
 			if _, err := d.matchColumns(ctx, q, table, compatibleComputerUseColumns[table]); err != nil {
@@ -455,7 +462,7 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 	if d.Backend == Postgres {
 		// Check the application's schema and the actual writer target OIDs
 		// when unqualified names resolve to later schemas.
-		targets := []string{"schema_meta", "memory_embedding_scopes", "memory_embeddings"}
+		targets := []string{"schema_meta", "schema_migrations", "memory_embedding_scopes", "memory_embeddings"}
 		for table := range coreColumns {
 			targets = append(targets, table)
 		}
@@ -540,7 +547,7 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 			// the unique name and can cascade into, or be blocked by, module rows.
 			instanceID := key.parent == "instances" && (key.parentColumn == "id" ||
 				(d.Backend == SQLite && strings.EqualFold(key.parentColumn, "id")))
-			if (core && !instanceID) || key.parent == "memory_embedding_scopes" || key.parent == "memory_embeddings" {
+			if (core && !instanceID) || key.parent == "schema_migrations" || key.parent == "memory_embedding_scopes" || key.parent == "memory_embeddings" {
 				return fmt.Errorf("extension table %s references mutable table %s; a newer program is required", table, key.parent)
 			}
 		}
@@ -549,7 +556,7 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 }
 
 func postgresManagedTables() []string {
-	tables := []string{"memory_embedding_scopes", "memory_embeddings"}
+	tables := []string{"schema_migrations", "memory_embedding_scopes", "memory_embeddings"}
 	for table := range compatibleCoreColumns {
 		tables = append(tables, table)
 	}

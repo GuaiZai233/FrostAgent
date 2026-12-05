@@ -38,7 +38,7 @@ func TestV1CleanupAllowsSQLiteShorthandForeignKey(t *testing.T) {
 	compatibilityClose(t, db)
 
 	db = compatibilityReopen(t, root, config)
-	assertCompatibilityVersions(t, db, 22, 22)
+	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
 	var instanceID string
 	if err := db.SQL.QueryRow(`SELECT instance_id FROM future_extension`).Scan(&instanceID); err != nil || instanceID != "synthetic-parent" {
 		t.Fatalf("extension data changed: %q, %v", instanceID, err)
@@ -128,7 +128,7 @@ func TestV1CleanupLeavesPostgresFallbackTablesAlone(t *testing.T) {
 	dsn.RawQuery = query.Encode()
 	config.DSN = dsn.String()
 	db = compatibilityReopen(t, root, config)
-	assertCompatibilityVersions(t, db, 22, 22)
+	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
 	for _, table := range retiredTables {
 		var marker string
 		if err := unrelated.QueryRow(`SELECT value FROM ` + table).Scan(&marker); err != nil || marker != "preserve me" {
@@ -152,12 +152,13 @@ func TestV1CleanupUsesPostgresMetadataSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	searchPath := quoteSchemaIdentifier(first) + "," + quoteSchemaIdentifier(active)
 	query := dsn.Query()
-	query.Set("search_path", `"`+strings.ReplaceAll(first, `"`, `""`)+`",`+active)
+	query.Set("search_path", searchPath)
 	dsn.RawQuery = query.Encode()
 	config.DSN = dsn.String()
 	db = compatibilityReopen(t, root, config)
-	assertCompatibilityVersions(t, db, 22, 22)
+	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
 
 	var current, moduleSchema string
 	var retiredExists bool
@@ -166,7 +167,7 @@ func TestV1CleanupUsesPostgresMetadataSchema(t *testing.T) {
 		WHERE c.oid=pg_catalog.to_regclass('module_payloads')`).Scan(&current, &moduleSchema, &retiredExists); err != nil {
 		t.Fatal(err)
 	}
-	if current != first || moduleSchema != active || retiredExists {
+	if current != active || moduleSchema != active || retiredExists {
 		t.Fatalf("current schema = %q, module schema = %q, retired table exists = %v", current, moduleSchema, retiredExists)
 	}
 	var tables int
@@ -174,8 +175,23 @@ func TestV1CleanupUsesPostgresMetadataSchema(t *testing.T) {
 		t.Fatalf("first search path schema changed: tables=%d, error=%v", tables, err)
 	}
 	ctx := context.Background()
-	if err := db.RequireNativeSchema(ctx, "export a complete instance backup"); err != nil {
+	const operation = "export a complete instance backup"
+	if err := db.RequireNativeSchema(ctx, operation); err != nil {
 		t.Errorf("gate rejected the migrated application schema: %v", err)
+	}
+	// Exercise the layout gate with unqualified names resolving to the first
+	// schema, independently of the connection's pinned startup path.
+	requireNativeWithOriginalPath := func() error {
+		t.Helper()
+		tx, err := db.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `SELECT pg_catalog.set_config('search_path', $1, true)`, searchPath); err != nil {
+			t.Fatal(err)
+		}
+		return db.requireNativeSchema(ctx, tx, operation)
 	}
 	// The populated table in the application schema must be inspected even
 	// when its unqualified name resolves to an empty table in the first schema.
@@ -184,20 +200,23 @@ func TestV1CleanupUsesPostgresMetadataSchema(t *testing.T) {
 	compatibilityExec(t, db, `CREATE TABLE `+appExtension+` (value TEXT NOT NULL)`)
 	compatibilityExec(t, db, `CREATE TABLE `+shadow+` (value TEXT NOT NULL)`)
 	compatibilityExec(t, db, `INSERT INTO `+appExtension+` VALUES ('must survive')`)
-	if err := db.RequireNativeSchema(ctx, "export a complete instance backup"); err == nil || !strings.Contains(err.Error(), "future_extension") {
+	if err := requireNativeWithOriginalPath(); err == nil || !strings.Contains(err.Error(), "future_extension") {
 		t.Errorf("gate did not identify the populated application table: %v", err)
 	}
 	compatibilityExec(t, db, `DROP TABLE `+appExtension)
 	compatibilityExec(t, db, `CREATE TABLE `+compatibilityQualifiedTable(first, "external_instance_data")+
 		` (instance_id TEXT REFERENCES `+compatibilityQualifiedTable(active, "instances")+` (id) ON DELETE CASCADE)`)
-	if err := db.RequireNativeSchema(ctx, "export a complete instance backup"); err == nil || !strings.Contains(err.Error(), "external_instance_data") {
+	if err := db.RequireNativeSchema(ctx, operation); err == nil || !strings.Contains(err.Error(), "external_instance_data") {
 		t.Errorf("gate did not identify the external instance FK: %v", err)
 	}
 	compatibilityExec(t, db, `DROP TABLE `+compatibilityQualifiedTable(first, "external_instance_data"))
 	compatibilityExec(t, db, `CREATE TABLE `+compatibilityQualifiedTable(first, "counters")+
 		` (LIKE `+compatibilityQualifiedTable(active, "counters")+` INCLUDING ALL)`)
-	if err := db.RequireNativeSchema(ctx, "export a complete instance backup"); err == nil || !strings.Contains(err.Error(), "counters shadowed") {
+	if err := requireNativeWithOriginalPath(); err == nil || !strings.Contains(err.Error(), "counters shadowed") {
 		t.Errorf("gate did not identify the shadowed writer relation: %v", err)
+	}
+	if err := db.RequireNativeSchema(ctx, operation); err != nil {
+		t.Errorf("gate rejected the pinned application schema: %v", err)
 	}
 }
 

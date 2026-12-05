@@ -43,15 +43,19 @@ func ImportGlobalSettings(global *instanceconfig.Store, data GlobalSettings) err
 	if err := ValidateFormat(data.FormatVersion); err != nil {
 		return err
 	}
+	values, err := normalizeSettingAliases("global", data.Values)
+	if err != nil {
+		return err
+	}
 	keys := globalExportableKeys()
-	for key, value := range data.Values {
+	for key, value := range values {
 		if !keys[key] {
 			if instanceconfig.GlobalKeys[key] && value == "" {
-				delete(data.Values, key)
+				delete(values, key)
 				continue
 			}
 			return fmt.Errorf("global setting %s is not importable", key)
 		}
 	}
-	return global.ReplaceDatabaseSubset(keys, data.Values)
+	return global.ReplaceDatabaseSubset(keys, values)
 }

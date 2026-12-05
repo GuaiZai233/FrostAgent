@@ -62,23 +62,28 @@ MCP_ENFORCE_LOCAL_TOKEN 和 ALLOW_REMOTE_MCP_MANAGEMENT 保留已保存的值，
 frostctl bootstrap init
 ```
 
-后端仅在两个全局令牌都为空时生成 64 字符十六进制 Token。请在私人终端运行命令，将唯一一次显示的 Token 填入面板的「设置 → 访问凭据」并保存。不要将输出贴入部署报告或 CI 日志。
-已有 `MCP_CONTROL_TOKEN` 或 `ADMIN_TOKEN` 时，命令不修改也不显示现有 Token，退出码为 1，JSON 错误码为 `already_configured`。`--remote` 仍需已有的 HTTPS 管理凭据，不能用于绕过首次认证。
+本机 IPC 可用时，也可从标准输入设置 `CONTROL_TOKEN`：
+
+```sh
+frostctl config secret set CONTROL_TOKEN --scope global --stdin
+```
+
+后端仅在 `CONTROL_TOKEN` 为空时生成 64 字符十六进制 Token。请在私人终端运行命令，将唯一一次显示的 Token 填入面板的「设置 → 访问凭据」并保存。不要将输出贴入部署报告或 CI 日志。
+已有 `CONTROL_TOKEN` 时，命令不修改也不显示现有 Token，退出码为 1，JSON 错误码为 `already_configured`。`--remote` 仍需已有的 HTTPS 管理凭据，不能用于绕过首次认证。
 如需更换已有 Token，请通过设置 API 写入新值：
 
 ```sh
-printf '%s\n' '<new-token>' | frostctl config secret set MCP_CONTROL_TOKEN --scope global --stdin
+printf '%s\n' '<new-token>' | frostctl config secret set CONTROL_TOKEN --scope global --stdin
 ```
 
 PowerShell 可使用：
 
 ```powershell
-'<new-token>' | frostctl config secret set MCP_CONTROL_TOKEN --scope global --stdin
+'<new-token>' | frostctl config secret set CONTROL_TOKEN --scope global --stdin
 ```
 
 IPC 不可用时，原生部署和容器均可使用部署环境 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN`
-一次性写入 SQL（32–4096 个不含空格的可打印 ASCII 字符），已有 MCP_CONTROL_TOKEN
-或 ADMIN_TOKEN 时不覆盖。POSIX shell 可用 `unset FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN`，
+一次性写入 SQL（32–4096 个不含空格的可打印 ASCII 字符），已有 `CONTROL_TOKEN` 时不覆盖。POSIX shell 可用 `unset FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN`，
 PowerShell 可用 `Remove-Item Env:FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 清除启动后的环境副本。
 环境变量不用于后续轮换。HTTP 只认可当前 SQL 配置；Token 轮换和切换数据库后旧 Token 失效。
 IPC 身份在轮换后仍有效。
@@ -88,6 +93,29 @@ IPC 身份在轮换后仍有效。
 在「设置 → 访问凭据」保存同一 Token。初始化成功后移除部署环境中的副本。
 更换数据库前也要准备目标库自己的 Token；缺失时 HTTP 会被锁定，
 可用 IPC 初始化，或保留 bootstrap 输入来初始化目标库。
+
+## 数据库迁移
+
+常规服务启动会记录迁移摘要并自动升级数据库。需要预览、手动升级或回滚时，先停止服务，再运行后端发行包中的 `frostagent`：
+
+```sh
+frostagent migrate status --data-dir /path/to/data
+frostagent migrate up --data-dir /path/to/data --dry-run
+frostagent migrate up --data-dir /path/to/data
+frostagent migrate down --to 22 --data-dir /path/to/data --dry-run
+frostagent migrate down --to 22 --data-dir /path/to/data
+```
+
+`migrate` 等同于 `migrate up`。输入 Enter 确认，输入 `n` 取消。非交互执行需提供 `--yes`。
+SQLite 变更前会创建包含 WAL 已提交数据的独立备份。该备份包含配置和密钥，请妥善保管。
+PostgreSQL 迁移与服务使用同一个连接租约，变更前需用 `pg_dump` 备份。
+
+v23 将全局 `MCP_CONTROL_TOKEN` 和 `ADMIN_TOKEN` 合并为 `CONTROL_TOKEN`，兼容下限升到 v23。
+两个旧键的值相同则合并，仅有一个旧键则重命名。若 `CONTROL_TOKEN` 已存在，或两个旧键的值不同，升级将中止并保留原数据。
+迁移只读取 SQL 设置。旧版全局设置备份中的两个旧键名都会自动映射，导入仍保留目标库中的令牌。
+回滚会将当前 `CONTROL_TOKEN` 的值写入 `MCP_CONTROL_TOKEN` 和 `ADMIN_TOKEN`。仅当升级前两个旧键均存在且值相同时，才可无损恢复原有键分布。
+要重新使用仅支持 v22 的程序，请先用当前版本回滚数据库，或恢复升级前备份。
+回滚后直接启动当前版本会再次升级。
 
 ## 远程与结果
 
@@ -139,8 +167,8 @@ frostctl logs export --instance INSTANCE_ID --file logs.jsonl
 包含保留时间范围、容量与持久化错误。实时流为尽力而为，断线可能丢失事件；
 导出失败留下 .partial 文件，并返回 complete=false。
 控制面日志、模型目录缓存和本地数据库统一使用启动时解析的绝对数据根目录。
-原生入口沿用当前工作目录下的 data；服务管理器应固定 WorkingDirectory，
-从其他目录启动会选择另一套数据。此版本没有独立的日志目录配置。
+服务和迁移命令按 `--data-dir`、`FROSTAGENT_DATA_DIR`、当前工作目录下的 `data` 顺序选择目录。
+使用默认相对路径时，服务管理器应固定 `WorkingDirectory`。
 
 security audit list 支持 --limit 1–1000（默认 100）和 --offset 0–10000，
 在服务端按实例过滤后分页，按新到旧返回。审计存储仍保留最多 1000 条事件；

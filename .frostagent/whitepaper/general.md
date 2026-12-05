@@ -49,7 +49,7 @@ Go 模块路径为 `github.com/GuaiZai233/FrostAgent`，源码与测试的内部
 
 管理域名由前置 Cloudflare Access 保护，应用层同时要求管理 Token。PR #192 添加的 Caddy、Basic Auth 管理员配置和自签名 CA/证书卷已从部署中删除，不增加应用账号。应用系统 CA 信任包仅用于出站 TLS。
 
-默认桥接 Compose 只启动 FrostAgent：管理默认监听容器内 `0.0.0.0:11024`，直接发布宿主 `127.0.0.1:11024`，不依赖 socat。所有 HTTP 管理请求均必须携带正确的管理控制令牌，私有 IP、回环地址、本地 Host 和转发头不能跳过认证。首次部署以 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 初始化 SQL 中的管理令牌，只接受 32–4096 个无空格的可打印 ASCII 字符；已有 `MCP_CONTROL_TOKEN` / `ADMIN_TOKEN` 优先且不覆盖。没有令牌时后端仍启动，管理 HTTP 返回 401；提供非法 bootstrap 输入时拒绝启动，错误不回显令牌。该变量仅用于启动或切换到无令牌的目标库时首次初始化，不是普通应用设置的环境覆盖源；目标库无令牌时 HTTP 保持锁定，已有目标库令牌保持独立。适配器监听 `0.0.0.0:11023`，宿主机发布到 `127.0.0.1:11023`；该端口仍只处理 OneBot WebSocket。
+默认桥接 Compose 只启动 FrostAgent：管理默认监听容器内 `0.0.0.0:11024`，直接发布宿主 `127.0.0.1:11024`，不依赖 socat。所有 HTTP 管理请求均必须携带正确的管理控制令牌，私有 IP、回环地址、本地 Host 和转发头不能跳过认证。首次部署以 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 初始化 SQL 中的管理令牌，只接受 32–4096 个无空格的可打印 ASCII 字符；已有 `CONTROL_TOKEN` 优先且不覆盖。没有令牌时后端仍启动，管理 HTTP 返回 401；提供非法 bootstrap 输入时拒绝启动，错误不回显令牌。该变量仅用于启动或切换到无令牌的目标库时首次初始化，不是普通应用设置的环境覆盖源；目标库无令牌时 HTTP 保持锁定，已有目标库令牌保持独立。适配器监听 `0.0.0.0:11023`，宿主机发布到 `127.0.0.1:11023`；该端口仍只处理 OneBot WebSocket。
 
 Tunnel 的运行位置由部署用户决定。容器 connector 通过可选 `compose.cloudflare.yaml` 与 FrostAgent 共享网络命名空间，回源到 `http://127.0.0.1:11024`；该回环连接同样要求浏览器提供管理 Token。宿主机 cloudflared 可在原生 Linux 上选择单独的 `compose.host.yaml`，构建时将管理与适配器默认都绑定宿主回环，并保留管理回环限制；host 模式无端口映射。标准桥接镜像不应直接用于 host 网络。
 
@@ -522,7 +522,7 @@ FrostAgent 管理后台采用超轻量、零运行时 UI 框架（Vanilla TypeSc
   - **Unix POSIX 原子重命名**：在 Linux/macOS 环境下采用标准 `os.Rename` 结合父目录 `fsync` 实现原子落盘与掉电保护。
 - **控制平面安全门禁、跨源防御与敏感凭据脱敏 (Control Plane Auth, CSRF Defense & Secret Masking)**：
   - **统一网关跨源防护与 DNS 重绑定防御 (CORS, CSRF & DNS Rebinding Defense)**：针对恶意网页利用浏览器向 `localhost` 发起跨域请求或利用 DNS 重绑定（攻击者域名解析至 `127.0.0.1`，制造 `Origin == Host == attacker.example`）绕过回环认证的安全隐患，系统在 HTTP 全局入口层（`corsMiddleware`）实施严格的 Host 与 Origin 校验。网关强制验证请求 Host 头仅限本地回环（`localhost`, `127.0.0.1`, `[::1]`）或显式配置的 `HTTP_ALLOWED_ORIGINS`，且同源自动信任仅在请求 Host 本身为回环地址时成立。非受信跨源请求直接由网关层拒绝并返回 `403 Forbidden`，从传输层杜绝网页端逃逸执行本地 stdio 进程（RCE）的风险；MCP 服务层则专注管控本地回环与远程 Bearer Token 鉴权边界；
-  - **统一管理认证与初始化**：HTTP 管理访问（包括回环）要求 `MCP_CONTROL_TOKEN` 或兼容 `ADMIN_TOKEN`，`MCP_ENFORCE_LOCAL_TOKEN` 和 `ALLOW_REMOTE_MCP_MANAGEMENT` 不再控制认证。静态面板在无 Token 或认证失败时展示「设置 → 访问凭据」引导；IPC 不可用的普通用户部署通过 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 一次性初始化，初始化后移除环境副本。迁移和权限要求见 [frostctl 管理指南](../../docs/frostctl.md)；
+  - **统一管理认证与初始化**：HTTP 管理访问（包括回环）要求 `CONTROL_TOKEN`，`MCP_ENFORCE_LOCAL_TOKEN` 和 `ALLOW_REMOTE_MCP_MANAGEMENT` 不再控制认证。静态面板在无 Token 或认证失败时展示「设置 → 访问凭据」引导；IPC 不可用的普通用户部署通过 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 一次性初始化，初始化后移除环境副本。迁移和权限要求见 [frostctl 管理指南](../../docs/frostctl.md)；
   - **敏感凭据全面脱敏防护**：在环境变量及请求头中，对包含 `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `AUTH`, `CREDENTIAL`, `PRIVATE`, `COOKIE` 以及 `Authorization` 的敏感信息在读取接口（`ListMCPServers`, `GetMCPServer`）中统一脱敏展示为 `"******"`；
   - **更新保全机制**：前端在提交配置修改时若传回脱敏占位符（`"******"`），后端自动从现有配置中保全并还原原始密钥，杜绝密钥因回传占位符而被意外覆盖破坏；
   - **上下文透传与启动错误真实反馈**：`SetServerEnabled` 完整透传 RPC 请求上下文并设置启动超时保护，当外部子进程或网络传输握手失败时，将真实错误向上传播给控制台 RPC 响应，杜绝将启动失败伪报为“成功”的操作误导。
@@ -582,7 +582,7 @@ FrostAgent 管理后台采用超轻量、零运行时 UI 框架（Vanilla TypeSc
   - **实时通信状态机**：进入页面默认保持未连接并禁用消息输入与发送控件，在聊天区域中央提供「点击连接 WebSocket」按钮按需建立连接；界面提供连接状态徽章（未连接、连接中、已连接、连接错误），支持一键重新连接、手动断开连接与清空聊天记录；
   - **切页与会话生命周期**：同一浏览器页面、同一选中实例内，控制台切页只卸下对话视图，保留配置、输入草稿、屏幕记录与原 WebSocket；离页期间继续接收回复与 OneBot ACK，因此真实模型上下文可连续。清屏只清除屏幕记录；手动断开结束连接上下文；重新连接保留屏幕记录但开始新的模型上下文；重置会话同时清屏并重新连接。切换实例（包括在其他页面操作）销毁旧视图与连接，不保留供切回恢复的会话。刷新、关闭浏览器页面或服务重启后不恢复模型上下文，未新增浏览器存储或服务端持久化；后端仍按原有连接级清理规则取消在途任务并释放临时资源；
   - **控制台同源 WebSocket 路由 (Dashboard Same-Origin WS Routing)**：Direct Chat 采用与控制台页面同源的 WebSocket 端点（`/instances/<id>/ws/<adapter>?mock=true`），经由管理服务内部统一路由（生产环境直接同源响应，开发环境通过 Vite WS 代理并配置 `changeOrigin: false` 保留原始 Host 头部转发至管理端点）。这既天然满足适配器严苛的 `CheckOrigin` 同源安全策略，又与外部独立监听地址（如 NapCat 上游直连端口）解耦，无需放宽任何全局跨域白名单配置；
-  - **Mock 管理鉴权**：独立适配器监听拒绝所有 mock 请求；管理监听上的 mock 请求遵循统一管理 Token 鉴权，Origin 仅作浏览器来源校验，不能替代身份认证。所有 HTTP 管理访问使用 `MCP_CONTROL_TOKEN`（缺省时回退 `ADMIN_TOKEN`），回环、容器 connector 和旧兼容开关均不免除此校验。浏览器从「设置 → 访问凭据」读取令牌，在同源 WebSocket 握手中提供 `frostagent.direct-chat` 与 `frostagent.control-token.<令牌 UTF-8 字节的无填充 base64url>` 子协议，服务端仅协商前者，令牌不写入 URL 或响应。反向代理若记录握手头，必须将该凭据协议按 Authorization 同等脱敏；跨不可信网络仍须使用 HTTPS/WSS。
+  - **Mock 管理鉴权**：独立适配器监听拒绝所有 mock 请求；管理监听上的 mock 请求遵循统一管理 Token 鉴权，Origin 仅作浏览器来源校验，不能替代身份认证。所有 HTTP 管理访问使用 `CONTROL_TOKEN`，回环、容器 connector 和旧兼容开关均不免除此校验。浏览器从「设置 → 访问凭据」读取令牌，在同源 WebSocket 握手中提供 `frostagent.direct-chat` 与 `frostagent.control-token.<令牌 UTF-8 字节的无填充 base64url>` 子协议，服务端仅协商前者，令牌不写入 URL 或响应。反向代理若记录握手头，必须将该凭据协议按 Authorization 同等脱敏；跨不可信网络仍须使用 HTTPS/WSS。
   - **极简对话视图**：展示清晰的双向对话气泡、时间戳、发送者标识及中间思考状态，直观反映大模型推理输出。
 
 ### 沙箱隔离与命令执行系统 (Sandbox Backend & Isolated Execution System)
@@ -642,7 +642,7 @@ FrostAgent 为智能体赋予执行 Shell 命令的能力，同时严格维持�
   - **入站回传 (ActionsCat -> FrostAgent)**：运行在隔离沙箱（Worker 容器）中的 Action 通过 ActionsCat Gateway 代理或直接调用 FrostAgent 的 `/api/v1/messages/send` 消息接口（`frostagent.sendmsg` 能力），将处理结果反向推送到指定平台与会话，形成完整的执行与响应闭环。
 - **控制平面安全代理与统一样式鉴权 (Control Plane Reverse Proxy & Scoped Auth)**：
   - 在运行时网关中注册 `/instances/{id}/api/actionscat/*` 以及全局别名 `/api/actionscat/*`（由顶层 `managementMux` 转发）；
-  - 严格复用 FrostAgent 控制面统一鉴权标准（`mcpsvc.CheckControlPlaneAuthScoped`），验证请求端点并要求远程访问携带 `MCP_CONTROL_TOKEN` 或 `ADMIN_TOKEN`，杜绝未认证调用者利用 FrostAgent 作为凭据代持代理穿透访问 ActionsCat；
+  - 严格复用 FrostAgent 控制面统一鉴权标准（`mcpsvc.CheckControlPlaneAuthScoped`），验证请求端点并要求远程访问携带 `CONTROL_TOKEN`，杜绝未认证调用者利用 FrostAgent 作为凭据代持代理穿透访问 ActionsCat；
   - 代理层采用 `http.MaxBytesReader`（10 MiB 上限）与严格的单对象 JSON 解码，对格式错误或截断的恶意载荷一律 Fail-Closed 拦截并返回 400，防止畸形请求产生非预期的触发副作用。
 - **智能体工具集与严格安全边界 (Agent Tools & Guardrails)**：
   - 向大模型暴露完整自动化部署与运行工具集，包括动作管理、版本快照、编译构建、构建激活与执行追踪；

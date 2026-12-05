@@ -20,7 +20,7 @@ var GlobalKeys = map[string]bool{
 	"WS_ALLOWED_ORIGINS": true, "HTTP_ALLOWED_ORIGINS": true,
 	"ALCYONE_BASE_URL": true, "ALCYONE_SERVICE_TOKEN": true, "ALCYONE_TIMEOUT": true,
 	"SANDBOX_ENABLED": true, "SANDBOX_ALLOW_NETWORK": true, "SANDBOX_BASE_URL": true, "SANDBOX_AUTH_TOKEN": true, "SANDBOX_SESSION_NAMESPACE": true,
-	"MCP_CONTROL_TOKEN": true, "ADMIN_TOKEN": true, "ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
+	"CONTROL_TOKEN": true, "ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
 	"DEFAULT_DIALOGUE_TEMPLATE": true,
 	"SECURITY_CONTROL_MODE":     true,
 }
@@ -37,7 +37,7 @@ var ControlPlaneRestartKeys = map[string]bool{
 	"LISTEN_ADDR": true, "WS_LISTEN_ADDR": true, "HTTP_ALLOWED_ORIGINS": true,
 	"ALCYONE_BASE_URL": true, "ALCYONE_SERVICE_TOKEN": true, "ALCYONE_TIMEOUT": true,
 	"SANDBOX_BASE_URL": true, "SANDBOX_AUTH_TOKEN": true, "SANDBOX_SESSION_NAMESPACE": true,
-	"MCP_CONTROL_TOKEN": true, "ADMIN_TOKEN": true, "ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
+	"CONTROL_TOKEN": true, "ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
 	"SECURITY_GATEWAY_TIMEOUT": true, "SECURITY_CLASSIFIER_TIMEOUT": true,
 }
 
@@ -47,6 +47,12 @@ var SharedKeys = map[string]bool{
 	"SECURITY_CLASSIFIER_TIMEOUT": true,
 }
 var keyPattern = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$")
+
+var retiredGlobalKeys = sync.OnceValue(func() map[string]string {
+	// Storage validates the same guides before opening the settings table.
+	aliases, _ := storage.LegacySettingAliases("global")
+	return aliases
+})
 
 type Store struct {
 	mu              sync.RWMutex
@@ -84,6 +90,9 @@ func OpenDatabase(db *storage.DB, instanceID string, global bool) (*Store, error
 		var key, value string
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, err
+		}
+		if _, retired := retiredGlobalKeys()[strings.ToUpper(key)]; retired {
+			continue
 		}
 		if !allowed(key, global) {
 			return nil, fmt.Errorf("invalid database setting %q", key)
@@ -192,6 +201,9 @@ func allowed(k string, global bool) bool {
 	if !keyPattern.MatchString(k) {
 		return false
 	}
+	if _, retired := retiredGlobalKeys()[strings.ToUpper(k)]; retired {
+		return false
+	}
 	if SharedKeys[k] {
 		return true
 	}
@@ -204,7 +216,7 @@ func (s *Store) Get(k string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	// Never authorize a credential whose persisted replacement is unconfirmed.
-	if s.unconfirmed && (k == "MCP_CONTROL_TOKEN" || k == "ADMIN_TOKEN") {
+	if s.unconfirmed && k == "CONTROL_TOKEN" {
 		return ""
 	}
 	if value, exists := s.overrides[k]; exists {

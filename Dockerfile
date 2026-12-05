@@ -38,6 +38,7 @@ RUN buf generate --template buf.gen.yaml
 COPY cmd/app ./cmd/app
 COPY cmd/frostctl ./cmd/frostctl
 COPY internal ./internal
+COPY migrations ./migrations
 COPY subagent ./subagent
 COPY --from=web /src/internal/frontend/dist ./internal/frontend/dist
 ARG DOCKER_WS_LISTEN_ADDR=0.0.0.0:11023

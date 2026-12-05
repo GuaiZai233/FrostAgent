@@ -56,20 +56,20 @@ func TestPostgresSettingsDraftCommitAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"saved"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-saved"}]}`)
+	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"saved"},{"key":"CONTROL_TOKEN","value":"synthetic-saved"}]}`)
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) {
 		t.Fatalf("batch commit failed: %s", response.Body.String())
 	}
 	for _, statement := range []string{
-		`CREATE FUNCTION reject_draft() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.key = 'MCP_CONTROL_TOKEN' AND NEW.value = 'synthetic-rejected' THEN RAISE EXCEPTION 'synthetic write failure'; END IF; RETURN NEW; END $$`,
+		`CREATE FUNCTION reject_draft() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.key = 'CONTROL_TOKEN' AND NEW.value = 'synthetic-rejected' THEN RAISE EXCEPTION 'synthetic write failure'; END IF; RETURN NEW; END $$`,
 		`CREATE TRIGGER reject_draft BEFORE INSERT OR UPDATE ON settings FOR EACH ROW EXECUTE FUNCTION reject_draft()`,
 	} {
 		if _, err := db.SQL.Exec(statement); err != nil {
 			t.Fatal(err)
 		}
 	}
-	response = applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"partial"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-rejected"}]}`)
-	if strings.Contains(response.Body.String(), `"success":true`) || m.instances[info.ID].config.Get("BOT_NAME") != "saved" || m.global.Get("MCP_CONTROL_TOKEN") != "synthetic-saved" {
+	response = applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"partial"},{"key":"CONTROL_TOKEN","value":"synthetic-rejected"}]}`)
+	if strings.Contains(response.Body.String(), `"success":true`) || m.instances[info.ID].config.Get("BOT_NAME") != "saved" || m.global.Get("CONTROL_TOKEN") != "synthetic-saved" {
 		t.Fatalf("SQL failure left a partial batch: %s", response.Body.String())
 	}
 	calls := 0
@@ -80,8 +80,8 @@ func TestPostgresSettingsDraftCommitAndRollback(t *testing.T) {
 		}
 		return m.ApplyGlobalSettings()
 	})
-	response = applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"partial"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-new"}]}`)
-	if response.Code == http.StatusOK || m.instances[info.ID].config.Get("BOT_NAME") != "saved" || m.global.Get("MCP_CONTROL_TOKEN") != "synthetic-saved" || calls != 2 {
+	response = applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"partial"},{"key":"CONTROL_TOKEN","value":"synthetic-new"}]}`)
+	if response.Code == http.StatusOK || m.instances[info.ID].config.Get("BOT_NAME") != "saved" || m.global.Get("CONTROL_TOKEN") != "synthetic-saved" || calls != 2 {
 		t.Fatalf("apply failure did not restore both scopes: %s", response.Body.String())
 	}
 }

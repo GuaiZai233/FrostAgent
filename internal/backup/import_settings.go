@@ -19,6 +19,14 @@ import (
 // including omitted keys; credentials in an upload are ignored and retained
 // from the destination instance, just as in the import transaction.
 func ValidateConnectionSettingsImport(db *storage.DB, instanceID string, data Settings) error {
+	values, err := normalizeSettingAliases("instance", data.Values)
+	if err != nil {
+		return err
+	}
+	return validateConnectionSettingsImport(db, instanceID, values)
+}
+
+func validateConnectionSettingsImport(db *storage.DB, instanceID string, values map[string]string) error {
 	current, err := instanceconfig.OpenDatabase(db, instanceID, false)
 	if err != nil {
 		return err
@@ -27,7 +35,7 @@ func ValidateConnectionSettingsImport(db *storage.DB, instanceID string, data Se
 		if strings.HasSuffix(key, "_WS_TOKEN") || strings.HasSuffix(key, "_WS_INBOUND_TOKEN") {
 			return current.Get(key)
 		}
-		return data.Values[key]
+		return values[key]
 	}
 	for _, adapter := range []string{"ONEBOT"} {
 		if _, err := wsclient.Load(get, adapter); err != nil {
@@ -64,7 +72,11 @@ func importSettingsWithinCatalogMutation(db *storage.DB, instanceID string, data
 	if err := ValidateFormat(data.FormatVersion); err != nil {
 		return err
 	}
-	if err := ValidateConnectionSettingsImport(db, instanceID, data); err != nil {
+	values, err := normalizeSettingAliases("instance", data.Values)
+	if err != nil {
+		return err
+	}
+	if err := validateConnectionSettingsImport(db, instanceID, values); err != nil {
 		return err
 	}
 	ctx := context.Background()
@@ -88,7 +100,7 @@ func importSettingsWithinCatalogMutation(db *storage.DB, instanceID string, data
 			WHERE scope = 'instance' AND instance_id = ? AND key = ?`), instanceID, key); err != nil {
 			return err
 		}
-		if value, exists := data.Values[key]; exists {
+		if value, exists := values[key]; exists {
 			if strings.ContainsRune(value, 0) {
 				return fmt.Errorf("setting %s contains NUL", key)
 			}

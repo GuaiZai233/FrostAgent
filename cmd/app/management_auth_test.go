@@ -24,7 +24,7 @@ func TestContainerConnectorKeepsLoopbackAuthenticationBoundary(t *testing.T) {
 	previous := instanceconfig.ManagementLoopbackOnly
 	instanceconfig.ManagementLoopbackOnly = "true"
 	t.Cleanup(func() { instanceconfig.ManagementLoopbackOnly = previous })
-	values := map[string]string{"MCP_CONTROL_TOKEN": "synthetic-control-token"}
+	values := map[string]string{"CONTROL_TOKEN": "synthetic-control-token"}
 	handler := managementAuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}), func(key string) string { return values[key] })
@@ -55,13 +55,14 @@ func TestContainerConnectorKeepsLoopbackAuthenticationBoundary(t *testing.T) {
 }
 
 func TestManagementRoutesRequireRemoteControlToken(t *testing.T) {
+	t.Setenv("ADMIN_TOKEN", "synthetic-retired-token")
 	gateway, err := newStorageGateway(context.Background(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer gateway.Close()
 	manager, _, _ := gateway.snapshot()
-	if err := manager.GlobalConfig().Update("MCP_CONTROL_TOKEN", "synthetic-control-token", false); err != nil {
+	if err := manager.GlobalConfig().Update("CONTROL_TOKEN", "synthetic-control-token", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := manager.GlobalConfig().Update("ALLOW_REMOTE_MCP_MANAGEMENT", "true", false); err != nil {
@@ -82,13 +83,13 @@ func TestManagementRoutesRequireRemoteControlToken(t *testing.T) {
 		{http.MethodGet, "/api/storage", ""},
 		{http.MethodPost, "/api/storage", `{}`},
 		{http.MethodPost, "/instances/" + info.ID + "/frostagent.v1.SettingsService/ListEnvVars", `{}`},
-		{http.MethodPost, "/instances/" + info.ID + "/frostagent.v1.SettingsService/UpdateEnvVar", `{"key":"MCP_CONTROL_TOKEN","value":"attacker-token"}`},
-		{http.MethodPost, "/instances/" + info.ID + "/frostagent.v1.SettingsService/DeleteEnvVar", `{"key":"MCP_CONTROL_TOKEN"}`},
+		{http.MethodPost, "/instances/" + info.ID + "/frostagent.v1.SettingsService/UpdateEnvVar", `{"key":"CONTROL_TOKEN","value":"attacker-token"}`},
+		{http.MethodPost, "/instances/" + info.ID + "/frostagent.v1.SettingsService/DeleteEnvVar", `{"key":"CONTROL_TOKEN"}`},
 		{http.MethodPost, "/frostagent.v1.LogService/ListLogs", `{}`},
 		{http.MethodGet, "/api/security/locked", ""},
 	}
 	for _, tc := range cases {
-		for _, token := range []string{"", "Bearer incorrect-token"} {
+		for _, token := range []string{"", "Bearer incorrect-token", "Bearer synthetic-retired-token"} {
 			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			request.RemoteAddr = "198.51.100.10:12345"
 			request.Header.Set("Authorization", token)
@@ -100,7 +101,7 @@ func TestManagementRoutesRequireRemoteControlToken(t *testing.T) {
 			}
 		}
 	}
-	if got := manager.GlobalConfig().Get("MCP_CONTROL_TOKEN"); got != "synthetic-control-token" {
+	if got := manager.GlobalConfig().Get("CONTROL_TOKEN"); got != "synthetic-control-token" {
 		t.Fatalf("unauthorized request changed control token: %q", got)
 	}
 	for _, path := range []string{"/api/instances", "/api/storage", "/api/instances/global/extra-env", "/api/instances/global/backup/settings"} {
@@ -119,11 +120,12 @@ func TestManagementRoutesRequireRemoteControlToken(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	mux.ServeHTTP(response, request)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "synthetic-control-token") {
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "synthetic-control-token") ||
+		strings.Contains(response.Body.String(), "ADMIN_TOKEN") || strings.Contains(response.Body.String(), "MCP_CONTROL_TOKEN") {
 		t.Fatalf("authorized settings read: %d %s", response.Code, response.Body.String())
 	}
 	rotation := httptest.NewRequest(http.MethodPost, "/instances/"+info.ID+"/frostagent.v1.SettingsService/UpdateEnvVar",
-		strings.NewReader(`{"key":"MCP_CONTROL_TOKEN","value":"rotated-token"}`))
+		strings.NewReader(`{"key":"CONTROL_TOKEN","value":"rotated-token"}`))
 	rotation.RemoteAddr = "198.51.100.10:12345"
 	rotation.Header.Set("Authorization", "Bearer synthetic-control-token")
 	rotation.Header.Set("Content-Type", "application/json")
@@ -159,10 +161,10 @@ func TestGatewayRechecksSelectedDatabaseAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.Close()
-	if err := old.GlobalConfig().Update("MCP_CONTROL_TOKEN", "old-database-token", false); err != nil {
+	if err := old.GlobalConfig().Update("CONTROL_TOKEN", "old-database-token", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := next.GlobalConfig().Update("MCP_CONTROL_TOKEN", "new-database-token", false); err != nil {
+	if err := next.GlobalConfig().Update("CONTROL_TOKEN", "new-database-token", false); err != nil {
 		t.Fatal(err)
 	}
 	info, err := next.Create("New Database")
@@ -211,7 +213,7 @@ func TestGatewayRechecksSelectedDatabaseAuthorization(t *testing.T) {
 }
 
 func TestManagementAuthLocalProxyAndAdapterBoundaries(t *testing.T) {
-	values := map[string]string{"MCP_CONTROL_TOKEN": "synthetic-control-token", "ALLOW_REMOTE_MCP_MANAGEMENT": "true"}
+	values := map[string]string{"CONTROL_TOKEN": "synthetic-control-token", "ALLOW_REMOTE_MCP_MANAGEMENT": "true"}
 	handler := managementAuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}), func(key string) string { return values[key] })
@@ -248,7 +250,7 @@ func TestManagementAuthLocalProxyAndAdapterBoundaries(t *testing.T) {
 			t.Fatalf("proxy with rewritten Host bypassed authentication (%s): %d", header, response.Code)
 		}
 	}
-	values["MCP_CONTROL_TOKEN"] = ""
+	values["CONTROL_TOKEN"] = ""
 	request := httptest.NewRequest(http.MethodGet, "/api/instances", nil)
 	request.RemoteAddr = "198.51.100.10:12345"
 	request.Header.Set("Authorization", "Bearer arbitrary-token")
@@ -261,8 +263,8 @@ func TestManagementAuthLocalProxyAndAdapterBoundaries(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer synthetic-admin-token")
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusNoContent {
-		t.Fatalf("admin token fallback rejected: %d", response.Code)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("retired admin token was accepted: %d", response.Code)
 	}
 	values["MCP_ENFORCE_LOCAL_TOKEN"] = "true"
 	request.RemoteAddr = "127.0.0.1:12345"

@@ -214,15 +214,14 @@ func TestMCPServiceRPCs(t *testing.T) {
 
 func TestControlPlaneSecurityBoundary(t *testing.T) {
 
-	t.Setenv("MCP_CONTROL_TOKEN", "")
-	t.Setenv("ADMIN_TOKEN", "")
+	t.Setenv("CONTROL_TOKEN", "")
 	t.Setenv("ALLOW_REMOTE_MCP_MANAGEMENT", "true")
 	for _, peer := range []string{"127.0.0.1:12345", "[::1]:12345", "198.51.100.4:12345", ""} {
 		if err := CheckControlPlaneAuth(peer, http.Header{}); err == nil {
 			t.Fatal("HTTP management allowed without configured token")
 		}
 	}
-	t.Setenv("MCP_CONTROL_TOKEN", "super-secret-token")
+	t.Setenv("CONTROL_TOKEN", "super-secret-token")
 	for _, peer := range []string{"127.0.0.1:12345", "[::1]:12345", "198.51.100.4:12345", ""} {
 		for _, token := range []string{"", "Bearer wrong", "Bearer super-secret-token"} {
 			header := http.Header{"Authorization": []string{token}}

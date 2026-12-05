@@ -76,6 +76,7 @@ func testPostgresDialogueCompatibilityColumn(t *testing.T, identity bool) {
 					`ALTER TABLE memory_entries ADD COLUMN visibility TEXT NOT NULL DEFAULT ''`,
 					`ALTER TABLE provider_endpoints DROP COLUMN api_format`,
 					`DROP TABLE chat_history`,
+					`DROP TABLE schema_migrations`,
 					`UPDATE schema_meta SET version=15`,
 					`ALTER TABLE schema_meta DROP COLUMN min_compatible_version`,
 				} {

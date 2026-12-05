@@ -11,7 +11,7 @@ func TestHTTPAndIPCIdentityBoundaries(t *testing.T) {
 		for _, supplied := range []string{"", "Bearer wrong", "Bearer synthetic-token"} {
 			header := http.Header{"Authorization": []string{supplied}, "X-FrostAgent-Local-Admin": []string{"true"}}
 			get := func(key string) string {
-				if key == "MCP_CONTROL_TOKEN" {
+				if key == "CONTROL_TOKEN" {
 					return configured
 				}
 				return "true"

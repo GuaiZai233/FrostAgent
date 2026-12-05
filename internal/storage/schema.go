@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	migrationguide "github.com/GuaiZai233/FrostAgent/migrations"
 )
 
 // schemaStatements are the immutable v7 baseline. JSON is retained only for
@@ -207,16 +210,17 @@ var migrations = []migration{
 }
 
 func (d *DB) initSchema(ctx context.Context) error {
-	var version int
-	err := d.SQL.QueryRowContext(ctx, `SELECT version FROM schema_meta WHERE id = 1`).Scan(&version)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) && !isMissingSchemaTable(err) {
-		return fmt.Errorf("read schema version: %w", err)
+	state, err := d.migrationStatus(ctx)
+	if err != nil {
+		return err
 	}
-	if errors.Is(err, sql.ErrNoRows) || isMissingSchemaTable(err) {
-		return d.createSchema(ctx)
-	}
-	if version < 7 {
-		return fmt.Errorf("database schema version %d predates the v7 SQL baseline", version)
+	return d.upgradeSchema(ctx, state, nil)
+}
+
+func (d *DB) upgradeSchema(ctx context.Context, state MigrationState, applied func(migrationguide.Manifest)) error {
+	version := state.Version
+	if version == 0 {
+		return d.createSchema(ctx, state.Pending, applied)
 	}
 	if err := d.prepareCompatibility(ctx, version); err != nil {
 		return err
@@ -237,18 +241,45 @@ func (d *DB) initSchema(ctx context.Context) error {
 		}
 		version = step.version
 	}
+	return d.applyYAMLSequence(ctx, version, state.Pending, applied)
+}
+
+func (d *DB) applyYAMLSequence(ctx context.Context, version int, pending []migrationguide.Manifest, applied func(migrationguide.Manifest)) error {
+	for _, manifest := range pending {
+		applying := fmt.Sprintf("Applying schema migration v%d (%s): %s", manifest.Version, manifest.ID, manifest.Summary)
+		logs.General.InfoWithConsoleSummary(logs.SYSTEM, applying, applying)
+		if err := d.applyYAMLMigration(ctx, manifest); err != nil {
+			return err
+		}
+		completed := fmt.Sprintf("Applied schema migration v%d (%s)", manifest.Version, manifest.ID)
+		logs.General.InfoWithConsoleSummary(logs.SYSTEM, completed, completed)
+		if applied != nil {
+			applied(manifest)
+		}
+		version = manifest.Version
+	}
 	if version != SchemaVersion {
 		return fmt.Errorf("missing migration from schema version %d", version)
 	}
 	return nil
 }
 
-func (d *DB) createSchema(ctx context.Context) error {
+func (d *DB) createSchema(ctx context.Context, pending []migrationguide.Manifest, applied func(migrationguide.Manifest)) error {
+	if err := d.createV1Baseline(ctx); err != nil {
+		return err
+	}
+	return d.applyYAMLSequence(ctx, v1BaselineVersion, pending, applied)
+}
+
+func (d *DB) createV1Baseline(ctx context.Context) error {
 	tx, err := d.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := d.setMigrationSearchPath(ctx, tx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_meta (id INTEGER PRIMARY KEY, version INTEGER NOT NULL)`); err != nil {
 		return fmt.Errorf("create schema metadata: %w", err)
 	}
@@ -292,7 +323,7 @@ func (d *DB) createSchema(ctx context.Context) error {
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, d.Bind(`INSERT INTO schema_meta(id, version, min_compatible_version) VALUES (1, ?, ?)`), SchemaVersion, minimumCompatible); err != nil {
+	if _, err := tx.ExecContext(ctx, d.Bind(`INSERT INTO schema_meta(id, version, min_compatible_version) VALUES (1, ?, ?)`), v1BaselineVersion, minimumCompatible); err != nil {
 		return fmt.Errorf("write schema version: %w", err)
 	}
 	if err := createModulePayloads(ctx, tx); err != nil {
@@ -307,6 +338,9 @@ func (d *DB) applyMigration(ctx context.Context, step migration) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := d.setMigrationSearchPath(ctx, tx); err != nil {
+		return err
+	}
 	var version, minimumCompatible int
 	if err := tx.QueryRowContext(ctx, `SELECT version, min_compatible_version FROM schema_meta WHERE id = 1`).Scan(&version, &minimumCompatible); err != nil {
 		return fmt.Errorf("read schema version for migration: %w", err)
@@ -354,13 +388,4 @@ func (d *DB) applyMigration(ctx context.Context, step migration) error {
 		return fmt.Errorf("advance schema version to %d: %w", step.version, err)
 	}
 	return tx.Commit()
-}
-
-func isMissingSchemaTable(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := err.Error()
-	return strings.Contains(message, "no such table: schema_meta") ||
-		strings.Contains(message, `relation "schema_meta" does not exist`)
 }

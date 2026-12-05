@@ -28,10 +28,7 @@ func LocalAdmin(ctx context.Context) bool {
 func CheckToken(header http.Header, getenv func(string) string) error {
 	token := ""
 	if getenv != nil {
-		token = strings.TrimSpace(getenv("MCP_CONTROL_TOKEN"))
-		if token == "" {
-			token = strings.TrimSpace(getenv("ADMIN_TOKEN"))
-		}
+		token = strings.TrimSpace(getenv("CONTROL_TOKEN"))
 	}
 	if token == "" || subtle.ConstantTimeCompare([]byte(header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 		return errors.New("management token required or invalid")

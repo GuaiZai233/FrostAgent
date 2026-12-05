@@ -258,16 +258,16 @@ class LocalPanelGuardTests(unittest.TestCase):
                     self.assertEqual(http_request('127.0.0.1', 8088), {'status': 0, 'body': ''})
 
     def test_token_setup_uses_credential_rpc_not_settings_import(self):
-        exported = {'format_version': 1, 'settings': {'MCP_CONTROL_TOKEN': ''}}
+        exported = {'format_version': 1, 'settings': {'CONTROL_TOKEN': ''}}
         api = Mock(side_effect=[{'success': True}, exported, {'success': True}])
         enable_local_token(api, 'a1b2c3d4')
         self.assertEqual(api.call_args_list, [
             call('/instances/a1b2c3d4/frostagent.v1.SettingsService/UpdateEnvVar',
-                 {'key': 'MCP_CONTROL_TOKEN', 'value': TOKEN}),
+                 {'key': 'CONTROL_TOKEN', 'value': TOKEN}),
             call('/api/instances/global/backup/settings', headers=BEARER),
             call('/api/instances/global/import/settings', {
                 'format_version': 1, 'settings': {
-                    'MCP_CONTROL_TOKEN': '', 'MCP_ENFORCE_LOCAL_TOKEN': 'true'}}, headers=BEARER),
+                    'CONTROL_TOKEN': '', 'MCP_ENFORCE_LOCAL_TOKEN': 'true'}}, headers=BEARER),
         ])
 
     def test_published_ports_are_rediscovered_after_restart(self):

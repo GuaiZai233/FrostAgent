@@ -55,7 +55,7 @@ var hotGlobalSettings = map[string]bool{
 	"WS_ALLOWED_ORIGINS": true, "SANDBOX_ENABLED": true, "SANDBOX_ALLOW_NETWORK": true,
 	"SANDBOX_BASE_URL": true, "SANDBOX_AUTH_TOKEN": true,
 	"SANDBOX_SESSION_NAMESPACE": true, "SECURITY_CONTROL_MODE": true,
-	"MCP_CONTROL_TOKEN": true, "ADMIN_TOKEN": true,
+	"CONTROL_TOKEN":               true,
 	"ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
 }
 

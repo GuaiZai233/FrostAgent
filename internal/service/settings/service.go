@@ -13,6 +13,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/replyformat"
 	"github.com/GuaiZai233/FrostAgent/internal/richimage"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 	"maps"
 	"math"
@@ -122,8 +123,7 @@ var knownEnvVars = map[string]envEntry{
 	"SANDBOX_BASE_URL":                     {"Sandbox Gateway 地址", false, true, false},
 	"SANDBOX_AUTH_TOKEN":                   {"Sandbox Gateway 认证 Token", true, true, false},
 	"SANDBOX_SESSION_NAMESPACE":            {"Sandbox 会话基础命名空间", false, true, false},
-	"MCP_CONTROL_TOKEN":                    {"MCP 管理面认证 Token", true, true, false},
-	"ADMIN_TOKEN":                          {"MCP 管理面兼容认证 Token", true, true, false},
+	"CONTROL_TOKEN":                        {"MCP 管理面认证 Token", true, true, false},
 	"MCP_ENFORCE_LOCAL_TOKEN":              {"兼容字段，已停用；所有 HTTP 管理请求始终要求 Token", false, true, false},
 	"BILLING_MAX_OUTPUT_TOKENS":            {"计费预扣款最大预留输出 Token", false, true, false},
 	"BILLING_SAFETY_MULTIPLIER":            {"计费预扣款输入 Token 安全倍率", false, true, false},
@@ -140,11 +140,19 @@ var knownEnvVars = map[string]envEntry{
 	"ACTIONSCAT_DISPATCH_TOKEN":            {"ActionsCat 事件调度 Token（可选，默认复用管理 Token）", true, true, false},
 }
 
-// IsManagedKey reports whether a key already belongs to the structured
-// application settings catalog rather than additional process environment.
+var retiredGlobalSettingKeys = sync.OnceValue(func() map[string]string {
+	// Storage validates the same embedded guides before serving settings.
+	aliases, _ := storage.LegacySettingAliases("global")
+	return aliases
+})
+
+// IsManagedKey reserves active settings and their retired global names so
+// neither can be introduced into additional process environment.
 func IsManagedKey(key string) bool {
-	_, ok := knownEnvVars[strings.ToUpper(key)]
-	return ok
+	key = strings.ToUpper(key)
+	_, known := knownEnvVars[key]
+	_, retired := retiredGlobalSettingKeys()[key]
+	return known || retired
 }
 
 // ExportableValueKeys lists classified non-secret setting values. Unknown

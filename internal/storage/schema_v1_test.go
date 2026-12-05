@@ -35,7 +35,7 @@ func TestV1CleanupMigration(t *testing.T) {
 			}
 			defer db.Close()
 			assertMigratedProviders(t, db)
-			assertCompatibilityVersions(t, db, v1BaselineVersion, v1BaselineVersion)
+			assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
 			for _, table := range []string{"dialogues", "memory_entries"} {
 				columns, err := db.tableColumns(context.Background(), db.SQL, table)
 				if err != nil || !reflect.DeepEqual(columns, fresh[table]) {
@@ -89,7 +89,7 @@ func TestV1CleanupPreservesRecentSchemaData(t *testing.T) {
 
 				db = compatibilityReopen(t, root, config)
 				defer db.Close()
-				assertCompatibilityVersions(t, db, v1BaselineVersion, v1BaselineVersion)
+				assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
 				assertMigrationFixture(t, db)
 				for query, want := range map[string]string{
 					`SELECT record_json FROM tool_history WHERE ref_id='synthetic-reference'`:                `{"preserved":true}`,

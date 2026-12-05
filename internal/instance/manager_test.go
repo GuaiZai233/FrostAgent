@@ -338,7 +338,7 @@ func TestMCPIsIsolatedPerInstanceAndHasNoRootEndpoint(t *testing.T) {
 func TestInstanceMCPAuthUsesCurrentSQLSettings(t *testing.T) {
 	m := testManager(t)
 	info := create(t, m, "mcp-auth")
-	if err := m.global.Update("MCP_CONTROL_TOKEN", "synthetic-control-token", false); err != nil {
+	if err := m.global.Update("CONTROL_TOKEN", "synthetic-control-token", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.global.Update("MCP_ENFORCE_LOCAL_TOKEN", "true", false); err != nil {

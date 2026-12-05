@@ -29,7 +29,11 @@ func PreviewRestore(ctx context.Context, db *storage.DB, decoded DecodedInstance
 		return modelrouter.ImportImpact{}, fmt.Errorf("backup requires database schema compatibility %d; this backend supports up to %d",
 			manifest.DatabaseMinimumCompatibleVersion, storage.SupportedSchemaVersion)
 	}
-	for key, value := range decoded.Settings.Values {
+	values, err := normalizeSettingAliases("instance", decoded.Settings.Values)
+	if err != nil {
+		return modelrouter.ImportImpact{}, err
+	}
+	for key, value := range values {
 		if strings.ContainsRune(value, 0) {
 			return modelrouter.ImportImpact{}, fmt.Errorf("setting %s contains NUL", key)
 		}
@@ -38,7 +42,7 @@ func PreviewRestore(ctx context.Context, db *storage.DB, decoded DecodedInstance
 		if strings.HasSuffix(key, "_TOKEN") {
 			return ""
 		}
-		return decoded.Settings.Values[key]
+		return values[key]
 	}, "ONEBOT"); err != nil {
 		return modelrouter.ImportImpact{}, fmt.Errorf("invalid imported connection settings: %w", err)
 	}

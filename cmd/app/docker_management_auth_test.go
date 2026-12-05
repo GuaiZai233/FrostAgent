@@ -61,7 +61,7 @@ func TestDockerBridgeCannotClaimLoopbackConnector(t *testing.T) {
 	previous := instanceconfig.ContainerManagement
 	instanceconfig.ContainerManagement = "true"
 	t.Cleanup(func() { instanceconfig.ContainerManagement = previous })
-	values := map[string]string{"MCP_CONTROL_TOKEN": "synthetic-control-token"}
+	values := map[string]string{"CONTROL_TOKEN": "synthetic-control-token"}
 	handler := managementAuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}), func(key string) string { return values[key] })

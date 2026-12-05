@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/GuaiZai233/FrostAgent/internal/backup"
-	"github.com/GuaiZai233/FrostAgent/internal/envinject"
-	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/GuaiZai233/FrostAgent/internal/backup"
+	"github.com/GuaiZai233/FrostAgent/internal/envinject"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 )
 
 func localSettingsRequest(method, path string, body io.Reader) *http.Request {
@@ -20,13 +23,74 @@ func localSettingsRequest(method, path string, body io.Reader) *http.Request {
 	return request.WithContext(managementauth.WithLocalAdmin(request.Context()))
 }
 
+func TestGlobalExtraEnvGetFiltersManagedRows(t *testing.T) {
+	m, err := NewDatabase(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	ctx := context.Background()
+	if _, err := m.db.SQL.ExecContext(ctx, m.db.Bind(`INSERT INTO settings(scope, instance_id, key, value)
+		VALUES (?, ?, ?, ?), (?, ?, ?, ?)`),
+		"extra_env", "", "MCP_CONTROL_TOKEN", "synthetic-retired-value",
+		"extra_env", "", "CUSTOM_ENV_KEY", "synthetic-custom-value"); err != nil {
+		t.Fatal(err)
+	}
+
+	response := httptest.NewRecorder()
+	m.ServeHTTP(response, localSettingsRequest(http.MethodGet, "/api/instances/global/extra-env", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("get extra env: %d %s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Entries []envinject.Entry `json:"entries"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Entries) != 1 || payload.Entries[0] != (envinject.Entry{
+		Key: "CUSTOM_ENV_KEY", Value: "synthetic-custom-value",
+	}) {
+		t.Fatalf("unexpected extra env entries: %#v", payload.Entries)
+	}
+}
+
+func TestGlobalExtraEnvGetOmitsManagedNameFromDatabase(t *testing.T) {
+	m, err := NewDatabase(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	ctx := context.Background()
+	if _, err := m.db.SQL.ExecContext(ctx, m.db.Bind(`INSERT INTO settings(scope, instance_id, key, value)
+		VALUES (?, ?, ?, ?), (?, ?, ?, ?)`),
+		"extra_env", "", "ADMIN_TOKEN", "synthetic-retired-admin",
+		"extra_env", "", "SYNTHETIC_TEST_KEY", "synthetic-neutral-value"); err != nil {
+		t.Fatal(err)
+	}
+
+	response := httptest.NewRecorder()
+	m.ServeHTTP(response, localSettingsRequest(http.MethodGet, "/api/instances/global/extra-env", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("get extra env: %d %s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "ADMIN_TOKEN") || strings.Contains(response.Body.String(), "synthetic-retired-admin") {
+		t.Fatalf("get extra env exposed managed key: %s", response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "SYNTHETIC_TEST_KEY") {
+		t.Fatalf("get extra env omitted ordinary key: %s", response.Body.String())
+	}
+}
+
 func TestSensitiveGlobalSettingsRoutesRequireControlPlaneAuth(t *testing.T) {
 	m, err := NewDatabase(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if err := m.global.Update("MCP_CONTROL_TOKEN", "synthetic-control-token", false); err != nil {
+	if err := m.global.Update("CONTROL_TOKEN", "synthetic-control-token", false); err != nil {
 		t.Fatal(err)
 	}
 	const key = "SYNTHETIC_AUTH_PROVIDER_TOKEN"
@@ -157,13 +221,92 @@ func TestGlobalSettingsBackupRestoresExtraEnvAndKeepsLegacyImports(t *testing.T)
 	if err := m.global.Update("LISTEN_ADDR", "127.0.0.1:19191", false); err != nil {
 		t.Fatal(err)
 	}
-	invalid := map[string]string{"BOT_NAME": "unwanted"}
-	data.ExtraEnv = &invalid
-	if response := importSettings(data); response.Code == http.StatusOK {
-		t.Fatal("managed setting was accepted as extra environment")
+	for _, key := range []string{"BOT_NAME", "MCP_CONTROL_TOKEN", "ADMIN_TOKEN", "admin_token"} {
+		invalid := map[string]string{key: "synthetic-unwanted"}
+		data.ExtraEnv = &invalid
+		if response := importSettings(data); response.Code == http.StatusOK || !strings.Contains(response.Body.String(), key+" belongs to managed settings") {
+			t.Errorf("managed setting %s import: %d %s", key, response.Code, response.Body.String())
+		}
 	}
 	if m.global.Get("LISTEN_ADDR") != "127.0.0.1:19191" {
 		t.Fatal("invalid extra environment changed global settings")
+	}
+}
+
+func TestGlobalSettingsBackupFiltersLegacyControlTokenInExtraEnv(t *testing.T) {
+	ctx := context.Background()
+	m, err := NewDatabase(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.global.Update("CONTROL_TOKEN", "synthetic-current-control-token", false); err != nil {
+		t.Fatal(err)
+	}
+	// Seed an inconsistent v23 database directly to exercise defensive export filtering.
+	if err := envinject.Put(ctx, m.db, "CONTROL_TOKEN", "synthetic-persisted-extra"); err != nil {
+		t.Fatal(err)
+	}
+	if err := envinject.Put(ctx, m.db, "CUSTOM_KEY", "synthetic-ok"); err != nil {
+		t.Fatal(err)
+	}
+
+	export := httptest.NewRecorder()
+	m.ServeHTTP(export, localSettingsRequest(http.MethodGet, "/api/instances/global/backup/settings", nil))
+	if export.Code != http.StatusOK {
+		t.Fatalf("export: %d %s", export.Code, export.Body.String())
+	}
+	var data backup.GlobalSettings
+	if err := json.Unmarshal(export.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.ExtraEnv == nil || len(*data.ExtraEnv) != 1 || (*data.ExtraEnv)["CUSTOM_KEY"] != "synthetic-ok" {
+		t.Fatal("export included a managed key or omitted the custom extra_env entry")
+	}
+	if strings.Contains(export.Body.String(), "synthetic-persisted-extra") {
+		t.Fatal("export exposed the legacy extra_env value")
+	}
+
+	for _, tc := range []struct{ name, body string }{
+		{"filtered re-export", export.Body.String()},
+		{"legacy backup", `{"format_version":1,"settings":{"MCP_CONTROL_TOKEN":""},"extra_env":{"CONTROL_TOKEN":"synthetic-legacy-extra","CUSTOM_KEY":"synthetic-ok"}}`},
+		{"legacy backup with lowercase key", `{"format_version":1,"settings":{},"extra_env":{"control_token":"synthetic-legacy-extra","CUSTOM_KEY":"synthetic-ok"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := envinject.Put(ctx, m.db, "CUSTOM_KEY", "synthetic-stale"); err != nil {
+				t.Fatal(err)
+			}
+			var beforeLogID uint64
+			for _, entry := range logs.General.Snapshot() {
+				beforeLogID = max(beforeLogID, entry.ID)
+			}
+			response := httptest.NewRecorder()
+			request := localSettingsRequest(http.MethodPost, "/api/instances/global/import/settings", strings.NewReader(tc.body))
+			m.ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("import: %d %s", response.Code, response.Body.String())
+			}
+			entries, err := envinject.List(ctx, m.db)
+			if err != nil || len(entries) != 1 || entries[0] != (envinject.Entry{Key: "CUSTOM_KEY", Value: "synthetic-ok"}) {
+				t.Fatalf("import did not restore only the custom extra_env entry: %v", err)
+			}
+			if m.global.Get("CONTROL_TOKEN") != "synthetic-current-control-token" {
+				t.Fatal("import changed the global management token")
+			}
+			warned := false
+			for _, entry := range logs.General.Snapshot() {
+				if entry.ID <= beforeLogID {
+					continue
+				}
+				if strings.Contains(entry.Content, "synthetic-legacy-extra") {
+					t.Error("restore logged the legacy extra_env value")
+				}
+				warned = warned || (entry.Level == logs.WARN && strings.Contains(entry.Content, "legacy extra_env CONTROL_TOKEN"))
+			}
+			if strings.Contains(tc.body, "synthetic-legacy-extra") && !warned {
+				t.Error("restore did not warn about dropping the legacy entry")
+			}
+		})
 	}
 }
 

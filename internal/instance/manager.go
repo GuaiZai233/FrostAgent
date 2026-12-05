@@ -1113,7 +1113,9 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 		}
 		extra := make(map[string]string, len(entries))
 		for _, entry := range entries {
-			extra[entry.Key] = entry.Value
+			if !settingssvc.IsManagedKey(entry.Key) {
+				extra[entry.Key] = entry.Value
+			}
 		}
 		settings.ExtraEnv = &extra
 		data, err := json.MarshalIndent(settings, "", "  ")
@@ -1134,9 +1136,16 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
-		var previousExtra map[string]string
+		var previousExtra, extra map[string]string
 		if data.ExtraEnv != nil {
+			extra = make(map[string]string, len(*data.ExtraEnv))
 			for key, value := range *data.ExtraEnv {
+				// Before v23 this name was allowed in extra_env. Never use
+				// that legacy value as a management credential.
+				if strings.EqualFold(key, "CONTROL_TOKEN") {
+					logs.General.Warn(logs.SYSTEM, "Skipping legacy extra_env CONTROL_TOKEN during global settings restore")
+					continue
+				}
 				if settingssvc.IsManagedKey(key) {
 					writeError(w, fmt.Errorf("%s belongs to managed settings", key))
 					return
@@ -1145,6 +1154,7 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 					writeError(w, err)
 					return
 				}
+				extra[key] = value
 			}
 			entries, err := envinject.List(r.Context(), m.db)
 			if err != nil {
@@ -1161,7 +1171,7 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if data.ExtraEnv != nil {
-			if err := envinject.Replace(r.Context(), m.db, *data.ExtraEnv); err != nil {
+			if err := envinject.Replace(r.Context(), m.db, extra); err != nil {
 				writeError(w, errors.Join(err, m.restoreGlobalSnapshot(before)))
 				return
 			}
