@@ -4,6 +4,22 @@
 /usr/local/bin/frostctl；原生包由 make package 或 CI 的 Backend Packages
 任务生成。使用 frostctl version 和 frostctl version --server 核对版本。
 
+## 命令帮助
+
+`frostctl`、`frostctl --help` 和 `frostctl help` 均显示帮助首页。可逐级查阅命令组和具体命令：
+
+```sh
+frostctl model endpoint --help
+frostctl model endpoint add --help
+frostctl help model endpoint add
+frostctl help model endpoint add --output json
+frostctl schema model endpoint --output json
+```
+
+简写 `--help` 必须紧跟在命令路径末尾，不带执行命令的位置参数或选项。
+独立的 `--` 不作为选项终止符；如果某个选项的值以 `--` 开头，使用 `--选项=值`，
+例如 `--value=--help` 传入字面值，不会打开帮助。
+
 ## 本机连接与升级
 
 省略 --remote 时始终连接本机 IPC，不保存默认远程目标，也不回退到 HTTP。
