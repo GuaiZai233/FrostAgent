@@ -31,14 +31,16 @@ type subagentDestination struct {
 	sessionID string
 	lane      string
 	epoch     uint64
+	lifetime  context.Context
 	event     model.OneBotEvent // identity/routing only, not a received message
 	tempChat  *llm.TempChat
 	tempInput []llm.ChatMessage // frozen, private input of this /tempchat invocation
 }
 
 func newSubagentDestination(conn *wsConnection, engine *llm.Engine, session *llm.SessionContext, epoch uint64, lane string, event model.OneBotEvent, tempChat *llm.TempChat) *subagentDestination {
+	lifetime, _ := session.SubagentEpochLifetime(epoch)
 	return &subagentDestination{
-		conn: conn, engine: engine, session: session, sessionID: conn.historyKey(event), lane: lane, epoch: epoch,
+		conn: conn, engine: engine, session: session, sessionID: conn.historyKey(event), lane: lane, epoch: epoch, lifetime: lifetime,
 		event:    model.OneBotEvent{SelfID: event.SelfID, UserID: event.UserID, GroupID: event.GroupID, MessageType: event.MessageType},
 		tempChat: tempChat,
 	}
@@ -59,86 +61,65 @@ func (c *wsConnection) beginSubagentCompletion() bool {
 }
 
 func (d *subagentDestination) current() bool {
-	if d.conn.isClosed() || d.conn.Context().Err() != nil || d.session.Epoch() != d.epoch {
+	if !d.active() {
 		return false
 	}
 	current, ok := d.engine.SessionManager.Get(d.sessionID)
 	return ok && current == d.session
 }
 
+func (d *subagentDestination) active() bool {
+	return d.lifetime != nil && d.lifetime.Err() == nil && !d.conn.isClosed() && d.conn.Context().Err() == nil
+}
+
 func (d *subagentDestination) allowed(ctx context.Context) bool {
-	if ctx.Err() != nil || !d.current() || !d.policyAllowed(ctx, d.engine.Getenv) {
-		return false
-	}
-	return d.principalAllowed(ctx)
+	return d.admit(ctx, nil)
 }
 
-func (d *subagentDestination) policyAllowed(ctx context.Context, get func(string) string) bool {
-	if ctx.Err() != nil || !d.current() {
-		return false
-	}
+// admit takes the optional socket lock under a consistent settings read. Neither
+// policy updates nor unrelated sends wait on each other's I/O. If admission has
+// to wait for either resource, check principal access again before trying to send.
+func (d *subagentDestination) admit(ctx context.Context, socket *sync.Mutex) bool {
 	actor := strconv.FormatInt(d.event.UserID, 10)
-	return !(d.event.MessageType == "group" && get("GROUP_REPLY_ON_MENTION") == "false") &&
-		(d.conn.mock || !silentignore.Parse(get).Ignored("onebot", actor))
-}
-
-func (d *subagentDestination) readSettings(read func(get func(string) string) bool) bool {
-	if d.engine.Scope == nil {
-		return read(d.engine.Getenv)
-	}
-	return d.engine.Scope.TryReadInstanceSettings(read)
-}
-
-// withWriteAdmission keeps the settings read lock while it acquires the socket
-// and writes. A settings mutation can therefore wait for the send, while the
-// send never waits for a settings mutation while holding the socket.
-func (d *subagentDestination) withWriteAdmission(ctx context.Context, turn *llm.SessionTurn, socket *sync.Mutex, write func() error) error {
 	for ctx.Err() == nil && d.current() && d.principalAllowed(ctx) {
-		state := 0 // 0 unavailable, 1 denied, 2 socket busy, 3 admitted
-		var writeErr error
-		settings := d.readSettings(func(get func(string) string) bool {
-			if !d.policyAllowed(ctx, get) {
-				state = 1
-				return true
+		var denied, socketBusy bool
+		if d.engine.TryReadInstanceSettings(func(get func(string) string) bool {
+			denied = d.event.MessageType == "group" && get("GROUP_REPLY_ON_MENTION") == "false" ||
+				!d.conn.mock && silentignore.Parse(get).Ignored("onebot", actor) || ctx.Err() != nil || !d.active()
+			if denied {
+				return false
 			}
-			if !socket.TryLock() {
-				state = 2
-				return true
-			}
-			defer socket.Unlock()
-			if ctx.Err() != nil || !d.current() {
-				state = 1
-				return true
-			}
-			state = 3
-			writeErr = turn.WithAuthority(write)
+			socketBusy = socket != nil && !socket.TryLock()
+			return !socketBusy
+		}) {
 			return true
-		})
-		if settings && state != 0 {
-			if state == 1 {
-				return context.Canceled
-			}
-			if state == 3 {
-				return writeErr
-			}
-			// The socket is busy. Waiting outside the settings read lock keeps
-			// ordinary writers and settings updates independent.
+		}
+		if denied {
+			return false
+		}
+		// Probe only the contended resource. A blocked writer or settings update
+		// must not generate repeated SQL access queries or delay cancellation.
+		for {
 			select {
 			case <-ctx.Done():
-				return context.Canceled
+				return false
+			case <-d.lifetime.Done():
+				return false
+			case <-d.conn.Context().Done():
+				return false
 			case <-time.After(10 * time.Millisecond):
 			}
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return context.Canceled
-		case <-d.conn.Context().Done():
-			return context.Canceled
-		case <-time.After(10 * time.Millisecond):
+			if socketBusy {
+				if socket.TryLock() {
+					socket.Unlock()
+					break
+				}
+			} else if d.engine.TryReadInstanceSettings(func(func(string) string) bool { return true }) {
+				break
+			}
 		}
 	}
-	return context.Canceled
+	return false
 }
 
 func (d *subagentDestination) principalAllowed(ctx context.Context) bool {

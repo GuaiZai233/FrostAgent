@@ -213,9 +213,18 @@ type subagentWriteDestinationKey struct{}
 // ACK-backed actions to publish their platform result instead of the socket write.
 func (c *wsConnection) writeTurnMessagePending(messageType int, data []byte, turn *llm.SessionTurn) (key string, reply *previousErrorReply, err error) {
 	destination, _ := turn.Context().Value(subagentWriteDestinationKey{}).(*subagentDestination)
-	write := func() error {
-		if c.conn == nil || c.isClosed() {
-			return fmt.Errorf("websocket connection is closed")
+	if destination == nil {
+		c.writeMu.Lock()
+	} else if !destination.admit(turn.Context(), &c.writeMu) {
+		return "", nil, context.Canceled
+	}
+	defer c.writeMu.Unlock()
+	if c.conn == nil || c.isClosed() {
+		return "", nil, fmt.Errorf("websocket connection is closed")
+	}
+	err = turn.WithAuthority(func() error {
+		if destination != nil && !destination.active() {
+			return context.Canceled
 		}
 		if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			return err
@@ -225,14 +234,7 @@ func (c *wsConnection) writeTurnMessagePending(messageType int, data []byte, tur
 			key, reply = c.beginOutgoingError(data)
 		}
 		return c.conn.WriteMessage(messageType, data)
-	}
-	if destination != nil {
-		err = destination.withWriteAdmission(turn.Context(), turn, &c.writeMu, write)
-		return key, reply, err
-	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	err = turn.WithAuthority(write)
+	})
 	return key, reply, err
 }
 

@@ -136,7 +136,7 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 		if run.Turn != nil && run.Turn.session != nil && run.Turn.session != session {
 			return nil, context.Canceled
 		}
-		run.subagentLifetime.epoch, run.Epoch = session.subagentEpochLifetime(run.Epoch)
+		run.subagentLifetime.epoch, run.Epoch = session.SubagentEpochLifetime(run.Epoch)
 		if run.subagentLifetime.epoch == nil {
 			return nil, context.Canceled
 		}
@@ -288,9 +288,9 @@ func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}
 	}
 }
 
-// subagentEpochLifetime is independent of every dialogue turn. All jobs from
+// SubagentEpochLifetime is independent of every dialogue turn. All jobs from
 // the same session epoch share its reset signal, not the current lane's signal.
-func (s *SessionContext) subagentEpochLifetime(expected uint64) (context.Context, uint64) {
+func (s *SessionContext) SubagentEpochLifetime(expected uint64) (context.Context, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.subagentEpochRetired || s.RecoveryError() != nil {

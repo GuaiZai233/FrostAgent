@@ -49,6 +49,7 @@ func TestSubagentWriteDuringSQLSettingsUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer hold.Close()
 	before := db.SQL.Stats().WaitCount
 	updateDone := make(chan error, 1)
 	go func() { updateDone <- config.Update("SILENT_IGNORE_USER_IDS", "11", false) }()
@@ -95,6 +96,40 @@ func TestSubagentWriteDuringSQLSettingsUpdate(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("settings update did not finish after releasing SQL connection")
+	}
+}
+
+func TestSubagentSettingsCanChangeAfterFrameAdmission(t *testing.T) {
+	scope := newTestScopeWithEnv(t, nil)
+	defer scope.Cancel()
+	engine := newTestEngine(nil)
+	engine.Scope = scope
+	conn := qqCrossSessionConnection(t, func(model.OneBotAction) oneBotAPIResponse { return qqOK(1) })
+	conn.Scope = scope
+	event := model.OneBotEvent{MessageType: "private", UserID: 11}
+	session := engine.SessionManager.GetOrCreate(conn.historyKey(event))
+	dest := newSubagentDestination(conn, engine, session, session.Epoch(), oneBotSenderLane(event.UserID), event, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !dest.admit(ctx, &conn.writeMu) {
+		t.Fatal("first frame was not admitted")
+	}
+	// Keep the admitted frame in flight while the policy changes.
+	updated := make(chan error, 1)
+	go func() { updated <- scope.Config.Update("SILENT_IGNORE_USER_IDS", "11", false) }()
+	select {
+	case err := <-updated:
+		conn.writeMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		conn.writeMu.Unlock()
+		t.Fatal("in-flight frame prevented settings update")
+	}
+	if dest.admit(ctx, &conn.writeMu) {
+		conn.writeMu.Unlock()
+		t.Fatal("next frame admitted after policy changed")
 	}
 }
 
