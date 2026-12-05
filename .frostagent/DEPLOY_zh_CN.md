@@ -57,7 +57,8 @@ FrostAgent 首次启动会初始化默认 SQLite 数据库，但不会自动创�
 
 服务启动后，请继续指导我完成必要的初始化：
 
-- 访问管理界面并创建实例。
+- 若尚无管理令牌，请用户在私人终端使用本机管理员权限运行 `frostctl bootstrap init`（Docker Compose：`docker compose exec --user 0 frostagent frostctl bootstrap init`）。不要让用户把令牌贴到对话或部署报告中。
+- 在管理界面的「设置 → 访问凭据」输入并保存新生成或原有的令牌，再创建实例。
 - 配置模型供应商、API 凭据和模型路由。
 - 根据需要启用实例，并配置 OneBot 连接。
 - 验证实际模型调用及消息处理链路。

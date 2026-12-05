@@ -18,7 +18,7 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
           <div>
             <h2 class="text-sm font-semibold text-foreground">API / 控制平面访问凭据</h2>
             <p class="text-xs text-muted mt-0.5">所有管理访问（包括本机浏览器）均需要管理 Token。请填写服务端已有的管理控制令牌。</p>
-            <p class="text-xs text-muted mt-1">首次部署若未配置 Token，请由部署者通过本机 frostctl 初始化；本机管理不可用时，设置 FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN 后重启服务，再在此填写同一 Token。</p>
+            <p class="text-xs text-muted mt-1">运行中的服务优先由部署者执行 <code>frostctl bootstrap init</code> 初始化；本机管理不可用时，设置 FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN 后重启服务，再在此填写生成的 Token。</p>
             <p class="text-xs text-muted mt-1">凭据仅保存在当前浏览器，用于访问此站点的管理 API 和直接对话；此处不会修改服务端令牌。</p>
           </div>
 

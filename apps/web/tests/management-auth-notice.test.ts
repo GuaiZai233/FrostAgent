@@ -11,6 +11,7 @@ const cleanup = mountManagementAuthNotice(root);
 try {
   assert.equal(root.hidden, false);
   assert.match(root.textContent!, /本机浏览器/);
+  assert.match(root.textContent!, /frostctl bootstrap init/);
   assert.match(root.textContent!, /FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN/);
   assert.equal(query<HTMLAnchorElement>(root, 'a').hash, '#/settings?tab=credentials');
   setControlToken('synthetic-control-token');

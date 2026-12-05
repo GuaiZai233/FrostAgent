@@ -6,11 +6,22 @@ package frostagent.v1;
 service SettingsService {
   rpc GetConfigSchema(GetConfigSchemaRequest) returns (GetConfigSchemaResponse);
   rpc ListEnvVars(ListEnvVarsRequest) returns (ListEnvVarsResponse);
+  rpc InitializeControlToken(InitializeControlTokenRequest) returns (InitializeControlTokenResponse);
   rpc UpdateEnvVar(UpdateEnvVarRequest) returns (UpdateEnvVarResponse);
   rpc UpdateEnvVars(UpdateEnvVarsRequest) returns (UpdateEnvVarsResponse);
   rpc DeleteEnvVar(DeleteEnvVarRequest) returns (DeleteEnvVarResponse);
   rpc GetRawEnvFile(GetRawEnvFileRequest) returns (GetRawEnvFileResponse);
   rpc UpdateRawEnvFile(UpdateRawEnvFileRequest) returns (UpdateRawEnvFileResponse);
+}
+
+message InitializeControlTokenRequest {}
+
+message InitializeControlTokenResponse {
+  oneof result {
+    // Only the caller that created the credential receives it.
+    string token = 1;
+    bool already_configured = 2;
+  }
 }
 
 message EnvVar {
