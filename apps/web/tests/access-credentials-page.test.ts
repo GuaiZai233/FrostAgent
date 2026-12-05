@@ -152,7 +152,25 @@ try {
   assert.equal(dom.window.getComputedStyle(clearAction()).display, 'none', 'clear hides the action again');
   assert.match(root.querySelector('#control-token-status')!.textContent!, /未设置/);
   assert.equal(messages.at(-1), '访问凭据已清除');
+
+  const messagesAfterClear = [...messages];
+  let requestsAfterClear = 0;
+  globalThis.fetch = async () => {
+    requestsAfterClear++;
+    return versionResponse();
+  };
+  button('save-token-btn').click();
+  await settle();
+  assert.equal(requestsAfterClear, 0, 'saving with no token must not contact the server');
+  assert.equal(getControlToken(), '');
+  assert.deepEqual(messages, messagesAfterClear, 'empty Save must not announce another clear');
+  assert.equal(feedback(), '请输入管理 Token');
+  assert.equal(input().getAttribute('aria-invalid'), 'true');
+
   input().value = existing;
+  input().dispatchEvent(new Event('input'));
+  assert.equal(feedback(), '', 'editing dismisses the empty Save feedback');
+  assert.equal(input().hasAttribute('aria-invalid'), false);
   globalThis.fetch = async () => versionResponse();
   button('save-token-btn').click();
   await settle();
@@ -161,6 +179,8 @@ try {
   input().value = '   ';
   button('save-token-btn').click();
   assert.equal(getControlToken(), '', 'saving a blank token must still clear it');
+  assert.equal(feedback(), '访问凭据已清除');
+  assert.equal(messages.at(-1), '访问凭据已清除');
   cleanup();
 
   localStorage.setItem('frostagent_control_token', existing);
