@@ -75,8 +75,12 @@ try {
   assert.equal(button('clear-token-btn').disabled, true);
   assert.equal(getControlToken(), existing, 'an unverified draft must not replace the saved token');
   assert.deepEqual(messages, []);
+  const liveRegion = root.querySelector('#control-token-feedback')!;
+  assert.match(liveRegion.textContent!, /正在验证/);
   complete(versionResponse());
   await settle();
+  assert.equal(root.querySelector('#control-token-feedback'), liveRegion, 'keep the live region mounted on success');
+  assert.equal(liveRegion.textContent, '访问凭据已验证并保存');
   assert.match(root.querySelector('#control-token-status')!.textContent!, /已验证并保存/);
   assert.equal(getControlToken(), edited, 'Save must keep the original trimming/storage contract');
   assert.equal(input().value, edited);
@@ -140,7 +144,7 @@ try {
   assert.equal(getControlToken(), '');
   assert.equal(localStorage.getItem('frostagent_control_token'), null);
   assert.equal(input().value, '');
-  assert.equal(root.querySelector('#clear-token-btn'), null);
+  assert.ok(button('clear-token-btn').classList.contains('hidden'));
   assert.match(root.querySelector('#control-token-status')!.textContent!, /未设置/);
   assert.equal(messages.at(-1), '访问凭据已清除');
   input().value = existing;
@@ -148,6 +152,7 @@ try {
   button('save-token-btn').click();
   await settle();
   assert.equal(getControlToken(), existing);
+  assert.ok(!button('clear-token-btn').classList.contains('hidden'));
   input().value = '   ';
   button('save-token-btn').click();
   assert.equal(getControlToken(), '', 'saving a blank token must still clear it');

@@ -5,7 +5,6 @@ import { toast } from '../components/toast';
 export function mountAccessCredentialsPage(container: HTMLElement): () => void {
   let unmounted = false;
   let pending: AbortController | undefined;
-  let verified = false;
 
   function render() {
     const currentToken = getControlToken();
@@ -33,11 +32,11 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
               </button>
             </div>
             <div class="flex items-center justify-between gap-2 flex-wrap pt-1">
-              <span id="control-token-status" class="text-xs text-muted" role="status">
-                ${currentToken ? `<span class="text-emerald-500 font-medium">${verified ? '✓ 已验证并保存 Token' : '已保存 Token（尚未验证）'}</span>` : '未设置 Token；请先填写管理凭据'}
+              <span id="control-token-status" class="text-xs ${currentToken ? 'text-emerald-500 font-medium' : 'text-muted'}">
+                ${currentToken ? '已保存 Token（尚未验证）' : '未设置 Token；请先填写管理凭据'}
               </span>
               <div class="flex gap-2">
-                ${currentToken ? '<button id="clear-token-btn" type="button" class="btn btn-ghost btn-sm text-destructive text-xs">清除</button>' : ''}
+                <button id="clear-token-btn" type="button" class="btn btn-ghost btn-sm text-destructive text-xs${currentToken ? '' : ' hidden'}">清除</button>
                 <button id="save-token-btn" type="button" class="btn btn-primary btn-sm text-xs">保存凭据</button>
               </div>
             </div>
@@ -56,15 +55,24 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
       toggleButton.setAttribute('aria-pressed', String(tokenInput.type === 'text'));
     });
     const saveButton = container.querySelector<HTMLButtonElement>('#save-token-btn')!;
-    const clearButton = container.querySelector<HTMLButtonElement>('#clear-token-btn');
+    const clearButton = container.querySelector<HTMLButtonElement>('#clear-token-btn')!;
+    const status = container.querySelector<HTMLElement>('#control-token-status')!;
     const feedback = container.querySelector<HTMLElement>('#control-token-feedback')!;
     const clear = () => {
       setControlToken('');
-      verified = false;
+      tokenInput.value = '';
+      tokenInput.type = 'password';
+      tokenInput.removeAttribute('aria-invalid');
+      toggleButton.setAttribute('aria-pressed', 'false');
+      clearButton.classList.add('hidden');
+      status.classList.remove('text-emerald-500', 'font-medium');
+      status.classList.add('text-muted');
+      status.textContent = '未设置 Token；请先填写管理凭据';
+      feedback.classList.remove('text-destructive');
+      feedback.textContent = '访问凭据已清除';
       toast.success('访问凭据已清除');
-      render();
     };
-    clearButton?.addEventListener('click', () => {
+    clearButton.addEventListener('click', () => {
       if (!unmounted && !pending) clear();
     });
     tokenInput.addEventListener('input', () => {
@@ -87,7 +95,7 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
       saveButton.innerHTML = '<span class="spinner inline-block size-3.5" aria-hidden="true"></span> 验证中…';
       tokenInput.readOnly = true;
       tokenInput.removeAttribute('aria-invalid');
-      if (clearButton) clearButton.disabled = true;
+      clearButton.disabled = true;
       feedback.classList.remove('text-destructive');
       feedback.textContent = '正在验证凭据…';
 
@@ -114,12 +122,23 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
         pending = undefined;
       }
       if (unmounted) return;
+      saveButton.textContent = '保存凭据';
+      saveButton.disabled = false;
+      saveButton.removeAttribute('aria-busy');
+      tokenInput.readOnly = false;
+      clearButton.disabled = false;
       if (outcome === 'valid' && !controller.signal.aborted) {
         setControlToken(token);
         if (getControlToken() === token) {
-          verified = true;
-          toast.success('访问凭据已验证并保存');
-          render();
+          tokenInput.value = token;
+          tokenInput.type = 'password';
+          toggleButton.setAttribute('aria-pressed', 'false');
+          clearButton.classList.remove('hidden');
+          status.classList.remove('text-muted');
+          status.classList.add('text-emerald-500', 'font-medium');
+          status.textContent = '✓ 已验证并保存 Token';
+          feedback.textContent = '访问凭据已验证并保存';
+          toast.success(feedback.textContent);
           return;
         }
         feedback.textContent = '凭据已通过验证，但浏览器无法保存。';
@@ -130,11 +149,6 @@ export function mountAccessCredentialsPage(container: HTMLElement): () => void {
         feedback.textContent = '暂时无法验证凭据，未保存。请检查服务连接后重试。';
       }
       feedback.classList.add('text-destructive');
-      saveButton.textContent = '保存凭据';
-      saveButton.disabled = false;
-      saveButton.removeAttribute('aria-busy');
-      tokenInput.readOnly = false;
-      if (clearButton) clearButton.disabled = false;
     });
   }
 
