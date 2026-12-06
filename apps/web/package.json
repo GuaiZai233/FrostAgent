@@ -16,7 +16,7 @@
     "@connectrpc/connect-web": "2.1.2",
     "@frostagent/proto": "workspace:*",
     "basecoat-css": "^1.0.2",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.0",
     "lucide": "^1.33.0",
     "marked": "18.1.1"
   },
