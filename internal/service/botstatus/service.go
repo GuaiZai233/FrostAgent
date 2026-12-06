@@ -65,14 +65,19 @@ func (s *Service) GetOverview(
 
 	// Build tool list
 	var toolInfos []*v1.ToolInfo
-	for _, t := range s.engine.ToolRegistry {
+	for _, entry := range s.managedTools() {
+		t := entry.tool
 		available := true
 		if availability, ok := t.(interface{ IsEnabled() bool }); ok {
 			available = availability.IsEnabled()
 		}
+		description := t.Description()
+		if entry.subagentOnly {
+			description = "（仅子Agent使用）" + description
+		}
 		toolInfos = append(toolInfos, &v1.ToolInfo{
 			Name:         t.Name(),
-			Description:  t.Description(),
+			Description:  description,
 			Enabled:      s.engine.ToolEnabled(t.Name()),
 			Available:    available,
 			Configurable: t.Name() == balancequery.ToolName || t.Name() == qqextend.ToolName || t.Name() == timesleep.ToolName,

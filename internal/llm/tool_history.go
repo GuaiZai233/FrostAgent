@@ -61,11 +61,25 @@ func (e *Engine) saveToolHistory(ctx context.Context, record toolhistory.Record)
 	return nil
 }
 
-func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, call ToolCall) (core.ToolExecutionResult, error) {
+// executeRecordedTool runs a tool and archives the call. ready, when given,
+// is checked right before the tool starts (after the initial archive write);
+// its error aborts the call as not started.
+func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, call ToolCall, ready ...func() error) (core.ToolExecutionResult, error) {
+	checkReady := func() error {
+		for _, check := range ready {
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	run, _ := RunContextFromContext(ctx)
 	scope, allowed := ToolHistoryScope(run)
 	// A temporary conversation may read the archive but never adds to it.
 	if e.ToolHistory == nil || !allowed || run.TempChat != nil {
+		if err := checkReady(); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
 		return executeInterruptibleTool(ctx, tool, call)
 	}
 	runID := run.ToolHistoryRunID
@@ -80,6 +94,11 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 	}
 	var claimed atomic.Bool
 	wrapped := recordedTool{ToolExecutor: tool, execute: func(execCtx context.Context) (core.ToolExecutionResult, error) {
+		// Checked before claiming, so a refused call leaves an unstarted
+		// record that is discarded below.
+		if err := checkReady(); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
 		if runCanceled(execCtx) || !claimed.CompareAndSwap(false, true) {
 			return core.ToolExecutionResult{}, context.Canceled
 		}

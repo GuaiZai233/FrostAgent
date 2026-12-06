@@ -86,6 +86,27 @@ func anthropicRequest(req core.ChatRequest, origin stateOrigin) (any, error) {
 	for _, tool := range req.Tools {
 		tools = append(tools, map[string]any{"name": tool.Name, "description": tool.Description, "input_schema": tool.Parameters})
 	}
+	if len(tools) == 0 {
+		// A completion can arrive after tools have been disabled. Keep the
+		// native tool_result boundary on strict endpoints. These declarations
+		// describe history only: tool_choice none prohibits new calls.
+		seen := make(map[string]bool)
+		for _, msg := range req.Messages {
+			if !msg.SyntheticToolCall {
+				continue
+			}
+			for _, tc := range msg.ToolCalls {
+				name := tc.Function.Name
+				if !seen[name] {
+					tools = append(tools, map[string]any{"name": name, "input_schema": map[string]any{"type": "object"}})
+					seen[name] = true
+				}
+			}
+		}
+		if len(tools) > 0 {
+			req.ToolChoice = "none"
+		}
+	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
 	}
@@ -101,9 +122,10 @@ func anthropicRequest(req core.ChatRequest, origin stateOrigin) (any, error) {
 
 func decodeAnthropic(raw []byte, model string, origin stateOrigin) (*core.ChatResponse, error) {
 	var payload struct {
-		Type    string            `json:"type"`
-		Content []json.RawMessage `json:"content"`
-		Error   *struct {
+		Type       string            `json:"type"`
+		Content    []json.RawMessage `json:"content"`
+		StopReason string            `json:"stop_reason"`
+		Error      *struct {
 			Message string `json:"message"`
 		} `json:"error"`
 		Usage *struct {
@@ -116,7 +138,7 @@ func decodeAnthropic(raw []byte, model string, origin stateOrigin) (*core.ChatRe
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("decode Anthropic response: %w", err)
 	}
-	result := &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant}}
+	result := &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant}, OutputTruncated: payload.StopReason == "max_tokens"}
 	if payload.Usage != nil {
 		input := payload.Usage.Input
 		if input != nil {

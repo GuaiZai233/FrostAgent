@@ -12,6 +12,7 @@ import (
 // memory ownership and the sandbox namespace remain on the parent session.
 type executionSequence struct {
 	mu              sync.Mutex
+	completionOnly  bool // Can be reclaimed when idle; never held dialogue state.
 	tail            *SessionTurn
 	active          *SessionTurn
 	transcript      []ChatMessage
@@ -32,37 +33,113 @@ func (s *SessionContext) ReserveSequenceTurn(key string, interrupt, proactive bo
 	if s.epoch == 0 {
 		s.epoch = 1
 	}
+	return s.reserveSequenceTurnLocked(context.Background(), key, interrupt, proactive, false)
+}
+
+// ReserveSubagentCompletionTurn queues a wake-up in the sender's lane without
+// interrupting ordinary turns, and is itself protected from ordinary wakes.
+// A stale epoch cannot reserve authority; reset still cancels existing turns.
+// Delivery workers use WaitForCompletion to abandon a revoked reservation.
+func (s *SessionContext) ReserveSubagentCompletionTurn(ctx context.Context, key string, epoch uint64) *SessionTurn {
+	if s == nil || ctx.Err() != nil || key == "" || epoch == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch || s.subagentEpochRetired || s.RecoveryError() != nil {
+		return nil
+	}
+	return s.reserveSequenceTurnLocked(ctx, key, false, false, true)
+}
+
+func (s *SessionContext) reserveSequenceTurnLocked(parent context.Context, key string, interrupt, proactive, completion bool) *SessionTurn {
 	if s.sequences == nil {
 		s.sequences = make(map[string]*executionSequence)
 	}
 	lane := s.sequences[key]
 	if lane == nil {
-		lane = &executionSequence{skills: &SessionContext{epoch: s.epoch}, proactive: proactive, messageIDs: make(map[uint64]bool)}
+		lane = &executionSequence{skills: &SessionContext{epoch: s.epoch}, proactive: proactive, messageIDs: make(map[uint64]bool), completionOnly: completion}
 		s.sequences[key] = lane
 	}
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
-	t := &SessionTurn{done: make(chan struct{}), epoch: s.epoch, lane: lane, ctx: ctx}
+	ctx, cancel := context.WithCancel(parent)
+	t := &SessionTurn{done: make(chan struct{}), epoch: s.epoch, lane: lane, ctx: ctx, session: s}
+	if completion {
+		t.completion, t.completionKey = true, key
+		t.skillState = &SessionContext{epoch: s.epoch}
+	} else {
+		lane.completionOnly = false
+	}
 	t.cancel = func() { t.authorityMu.Lock(); defer t.authorityMu.Unlock(); cancel() }
 	if s.RecoveryError() != nil {
 		t.cancel()
 	}
 	if lane.tail != nil {
 		t.wait = lane.tail.done
+		lane.tail.next = t
 	}
 	if interrupt {
 		if lane.active != nil {
 			lane.active.cancel()
 		}
-		// Pending turns still prepare and retain their inputs, but never call the model.
+		// Pending dialogue turns still prepare and retain their inputs, but
+		// never call the model. A completion is independent of an injection.
 		for old := lane.tail; old != nil; old = old.previous {
-			old.cancel()
+			if !old.completion {
+				old.cancel()
+			}
 		}
 	}
 	t.previous = lane.tail
 	lane.tail = t
 	return t
+}
+
+// WaitForCompletion waits for a reserved completion's FIFO slot or revocation.
+// A false return releases the reservation; on true the caller must defer Done.
+func (t *SessionTurn) WaitForCompletion() bool {
+	if t == nil || !t.completion {
+		return false
+	}
+	if !t.waitSequence(t.ctx.Done()) || t.Interrupted() {
+		t.Done()
+		return false
+	}
+	return true
+}
+
+func (t *SessionTurn) waitSequence(canceled <-chan struct{}) bool {
+	for {
+		t.lane.mu.Lock()
+		wait := t.wait
+		t.lane.mu.Unlock()
+		if wait == nil {
+			return true
+		}
+		select {
+		case <-canceled:
+			return false
+		case <-wait:
+			// A queued completion can finish out of order. Recheck the link:
+			// its successor now waits for the nearest remaining predecessor.
+		}
+	}
+}
+
+// unlinkTurnLocked removes a reservation without waiting or leaving a forwarding
+// goroutine behind. Done closes t.done after this to notify existing waiters.
+func (lane *executionSequence) unlinkTurnLocked(t *SessionTurn) {
+	if t.previous != nil {
+		t.previous.next = t.next
+	}
+	if t.next != nil {
+		t.next.previous = t.previous
+		t.next.wait = t.wait
+	} else {
+		lane.tail = t.previous
+	}
+	t.previous, t.next, t.wait = nil, nil, nil
 }
 
 func (t *SessionTurn) Context() context.Context {
@@ -94,7 +171,7 @@ func (t *SessionTurn) WithAuthority(write func() error) error {
 // UnreportedReceipt also covers adapter rejection before PrepareTurnMessages.
 // The terminal owner must not discard an inherited billing ledger on early exit.
 func (t *SessionTurn) UnreportedReceipt(engine *Engine) string {
-	if t == nil || t.lane == nil || t.Interrupted() {
+	if t == nil || t.lane == nil || t.completion || t.Interrupted() {
 		return ""
 	}
 	t.lane.mu.Lock()
@@ -143,7 +220,7 @@ func (t *SessionTurn) SkillSession() *SessionContext {
 func (s *SessionContext) PrepareTurnMessages(t *SessionTurn, durable, prompt string, billing *BillingRunState) ([]ChatMessage, *BillingRunState, uint64) {
 	s.mu.Lock()
 	defer s.unlockCheckpoint()
-	if t != nil && t.epoch != s.epoch {
+	if t != nil && (t.epoch != s.epoch || t.completion) {
 		return nil, billing, 0
 	}
 	s.UpdatedAt = time.Now()
@@ -224,7 +301,7 @@ func (s *SessionContext) PrepareTurnMessages(t *SessionTurn, durable, prompt str
 }
 
 func (t *SessionTurn) saveTranscript(messages []ChatMessage) {
-	if t == nil || t.lane == nil {
+	if t == nil || t.lane == nil || t.completion {
 		return
 	}
 	// System/Skills instructions are rebuilt from live state at the next injection.
@@ -255,6 +332,10 @@ func (t *SessionTurn) finishSequence() {
 	if t.lane == nil {
 		return
 	}
+	if t.completion {
+		t.finishSubagentCompletion()
+		return
+	}
 	lane := t.lane
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
@@ -272,10 +353,25 @@ func (t *SessionTurn) finishSequence() {
 		lane.memoryWritten = false
 		lane.skillInputs = nil
 	}
-	if lane.tail == t {
-		lane.tail = nil
+	lane.unlinkTurnLocked(t)
+	t.cancel()
+}
+
+func (t *SessionTurn) finishSubagentCompletion() {
+	s, lane := t.session, t.lane
+	if s == nil || lane == nil {
+		return
 	}
-	t.previous = nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	// Never touch another turn's interrupted state; a later ordinary turn
+	// can be waiting on this completion to take over that dialogue.
+	lane.unlinkTurnLocked(t)
+	if lane.tail == nil && lane.completionOnly && s.sequences[t.completionKey] == lane {
+		delete(s.sequences, t.completionKey)
+	}
 	t.cancel()
 }
 
@@ -334,7 +430,7 @@ func cloneMessages(messages []ChatMessage) []ChatMessage {
 }
 
 func (t *SessionTurn) memoryState(written bool) bool {
-	if t == nil || t.lane == nil {
+	if t == nil || t.lane == nil || t.completion {
 		return written
 	}
 	t.lane.mu.Lock()
@@ -345,5 +441,5 @@ func (t *SessionTurn) memoryState(written bool) bool {
 
 func runCanceled(ctx context.Context) bool {
 	run, _ := RunContextFromContext(ctx)
-	return ctx.Err() != nil || run.Turn.Interrupted()
+	return ctx.Err() != nil || run.Turn.Interrupted() || run.subagentLifetime.canceled()
 }

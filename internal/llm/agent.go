@@ -89,7 +89,7 @@ type AgentRunResult struct {
 	OutputBlocked    bool
 	Usage            core.Usage
 	Error            error
-	LLMFailed        bool          // Dialogue route resolution or provider call failed; excludes security, billing, and tool errors.
+	LLMFailed        bool          // Dialogue route or model response failed; excludes security, billing, and tool errors.
 	Transcript       []ChatMessage // Request-private checkpoint; never committed as public history.
 }
 
@@ -175,6 +175,16 @@ type Engine struct {
 
 	// Sandbox integration (optional, nil = sandbox disabled)
 	SandboxBackend sandbox.Backend
+
+	// Subagent integration (optional, nil provider = use_subagent unavailable).
+	// SubagentTools holds tools only subagents may call; they never reach the
+	// main model's tool list.
+	SubagentProvider      core.LLMProvider
+	SubagentTools         map[string]ToolExecutor
+	SubagentMaxIterations int
+	SubagentRunTimeout    time.Duration
+	subagentRuns          subagentRunStore
+	subagentJobs          subagentScheduler
 
 	// Security is shared by every runtime owned by the Control Plane.
 	Security        *security.Controller
@@ -894,7 +904,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 	var totalUsage core.Usage
 
 	runCtx, hasRunCtx := RunContextFromContext(ctx)
-	billingActive := hasRunCtx && !runCtx.Mock && runCtx.Billing != nil && runCtx.Billing.BillingActive && e.BillingClient != nil && e.BillingConfig.Enabled
+	billingActive := e.billingEnabledFor(runCtx, hasRunCtx)
 	startedTools := make(map[string]bool)
 	defer func() {
 		result.MemoryWritten = runCtx.Turn.memoryState(result.MemoryWritten || memoryWritten)
@@ -1081,6 +1091,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		if hasRunCtx && runCtx.TempChat != nil {
 			modelTools = tempChatTools(modelTools, runCtx.TempChat)
 		}
+		modelTools = e.withoutUnavailableSubagentTool(modelTools, runCtx)
 
 		// Build transient constraints from current availability so a disabled
 		// tool cannot leave an impossible instruction in later model requests.
@@ -1155,95 +1166,21 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 		var reservationID string
 		if billingActive {
-			amountMinor, err := billing.EstimateReservationAmount(
-				modelName,
-				coreMsgs,
-				modelTools,
-				e.BillingConfig.MaxOutputTokens,
-				e.BillingConfig.SafetyMultiplier,
-				e.BillingConfig.Price(modelName),
-			)
+			reservation, err := e.reserveLLMCall(e.Context(), runCtx, modelName, coreMsgs, modelTools, fmt.Sprintf("iter %d", i+1))
 			if err != nil {
 				return AgentRunResult{
-					Content:       e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), fmt.Errorf("计费预估失败 (fail-closed, iter %d): %w", i+1, err), runCtx.SessionID),
+					Content:       e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID),
 					MemoryWritten: memoryWritten,
 					Usage:         totalUsage,
-					Error:         err,
+					Error:         billingCause(err),
 				}
 			}
-			if amountMinor < 1 {
-				amountMinor = 1
-			}
-
-			platform := strings.TrimSpace(runCtx.Billing.Platform)
-			if platform == "" {
-				platform = "qq"
-			}
-			taskID := strings.TrimSpace(runCtx.Billing.TaskID)
-			if taskID == "" {
-				if runCtx.Billing.ExternalID != "" {
-					taskID = fmt.Sprintf("%s_%s_%d", platform, runCtx.Billing.ExternalID, time.Now().UnixNano())
-				} else {
-					taskID = fmt.Sprintf("%s_anon_%d", platform, time.Now().UnixNano())
-				}
-			}
-			callIndex := runCtx.Billing.NextCall()
-			callID := fmt.Sprintf("call_%s_%d", taskID, callIndex)
-			idempotencyKey := fmt.Sprintf("res_%s_%s_%d", platform, taskID, callIndex)
-
-			reserveReq := billing.LLMReserveRequest{
-				Platform:       platform,
-				ExternalID:     runCtx.Billing.ExternalID,
-				DisplayName:    runCtx.Billing.DisplayName,
-				TaskID:         taskID,
-				CallID:         callID,
-				AmountMinor:    amountMinor,
-				IdempotencyKey: idempotencyKey,
-			}
-
-			bCtx, bCancel := context.WithTimeout(e.Context(), e.BillingConfig.Timeout)
-			res, err := e.BillingClient.ReserveLLM(bCtx, reserveReq)
-			bCancel()
-
-			if err != nil {
-				if errors.Is(err, billing.ErrInsufficientFunds) {
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%s] 雪花余额不足，停止思考循环 (iter %d)", runCtx.Billing.ExternalID, i+1))
-					var balMinor int64 = 0
-					if cCtx, cCancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout); cCancel != nil {
-						if bRes, bErr := e.BillingClient.Balance(cCtx, runCtx.Billing.Platform, runCtx.Billing.ExternalID); bErr == nil && bRes != nil {
-							balMinor = bRes.BalanceMinor
-						}
-						cCancel()
-					}
-					runCtx.Billing.setBalance(balMinor, false)
-					var replyMsg string
-					if i == 0 {
-						replyMsg = billing.FormatInsufficientFundsMessage(balMinor)
-					} else {
-						replyMsg = "对话中断：" + billing.FormatInsufficientFundsMessage(balMinor)
-					}
-					return AgentRunResult{
-						Content:       e.Log().ReportError(logs.SYSTEM, replyMsg, billing.ErrInsufficientFunds, runCtx.SessionID),
-						MemoryWritten: memoryWritten,
-						Usage:         totalUsage,
-						Error:         billing.ErrInsufficientFunds,
-					}
-				}
-				return AgentRunResult{
-					Content:       e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), fmt.Errorf("Alcyone 计费服务预扣款失败 (fail-closed, iter %d): %w", i+1, err), runCtx.SessionID),
-					MemoryWritten: memoryWritten,
-					Usage:         totalUsage,
-					Error:         err,
-				}
-			}
-
-			if res.Decision == billing.DecisionInsufficient {
-				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%s] 雪花余额不足 (%d minor)，停止思考循环 (iter %d)", runCtx.Billing.ExternalID, res.BalanceMinor, i+1))
+			if reservation.Insufficient {
 				var replyMsg string
 				if i == 0 {
-					replyMsg = billing.FormatInsufficientFundsMessage(res.BalanceMinor)
+					replyMsg = billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
 				} else {
-					replyMsg = "对话中断：" + billing.FormatInsufficientFundsMessage(res.BalanceMinor)
+					replyMsg = "对话中断：" + billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
 				}
 				return AgentRunResult{
 					Content:       e.Log().ReportError(logs.SYSTEM, replyMsg, billing.ErrInsufficientFunds, runCtx.SessionID),
@@ -1252,14 +1189,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					Error:         billing.ErrInsufficientFunds,
 				}
 			}
-
-			if res.Decision == billing.DecisionReserved {
-				reservationID = res.ReservationID
-			}
-			if res.Decision == billing.DecisionWelcome {
-				reservationID = ""
-			}
-			runCtx.Billing.setBalance(res.BalanceMinor, res.Decision == billing.DecisionWelcome)
+			reservationID = reservation.ID
 		}
 
 		// 调用 internal/llm 包向大模型发送 HTTP 请求
@@ -1282,7 +1212,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		if billingActive {
 			callBilling = runCtx.Billing
 		}
-		resp, err, commitErr := e.chatAndSettle(ctx, chatReq, reservationID, callBilling)
+		resp, err, commitErr := e.chatAndSettle(ctx, e.Provider, chatReq, reservationID, callBilling)
 		if err != nil {
 			return AgentRunResult{
 				Content:       e.Log().ReportError(logs.LLM_RESPONSE, "LLM 响应失败："+llmErrorType(err), err, runCtx.SessionID),
@@ -1324,6 +1254,31 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 		if commitErr != nil && len(responseMsg.ToolCalls) > 0 {
 			return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "计费结算失败：已终止后续工具执行", commitErr, runCtx.SessionID), MemoryWritten: memoryWritten, Usage: totalUsage, Error: commitErr}
+		}
+
+		if resp.OutputTruncated {
+			text, _ := responseMsg.Content.(string)
+			if len(responseMsg.ToolCalls) > 0 {
+				// The output limit may have cut the batch short: none of it runs.
+				// Only the text is kept, and the model is asked to try again.
+				if strings.TrimSpace(text) != "" {
+					messages = append(messages, ChatMessage{Role: string(core.RoleAssistant), Content: text})
+				}
+				messages = append(messages, ChatMessage{Role: string(core.RoleUser), Content: "系统提示：上一条回复达到了模型输出长度上限，其中的工具调用可能不完整，本批调用均未执行。请缩小单次输出后重新调用。"})
+				continue
+			}
+			if strings.TrimSpace(text) == "" {
+				// Thinking can exhaust the output budget before any visible answer.
+				// Usage is already settled; do not retry an otherwise identical call.
+				err := errors.New("model output reached the token limit before producing visible text")
+				return AgentRunResult{
+					Content:       e.Log().ReportError(logs.LLM_RESPONSE, "LLM 响应失败：模型达到输出长度上限，未能生成可见回复", err, runCtx.SessionID),
+					LLMFailed:     true,
+					MemoryWritten: memoryWritten,
+					Usage:         totalUsage,
+					Error:         err,
+				}
+			}
 		}
 
 		messages = append(messages, *responseMsg)
@@ -1516,7 +1471,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			if tool, exists := e.findToolExecutor(tc.Function.Name); exists && !(hasRunCtx && tempChatToolBlocked(tc.Function.Name, runCtx.TempChat)) {
 				var err error
 				startedTools[tc.ID] = true
-				execution, err = e.executeRecordedTool(ctx, tool, tc)
+				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(ctx, tc.Function.Name, runCtx), tool, tc)
 				if errors.Is(err, errToolHistoryStorage) {
 					return AgentRunResult{Error: err, MemoryWritten: memoryWritten, Usage: totalUsage}
 				}
@@ -1867,10 +1822,11 @@ func convertToCoreMessages(msgs []ChatMessage) []core.ChatMessage {
 	res := make([]core.ChatMessage, len(msgs))
 	for i, m := range msgs {
 		coreMsg := core.ChatMessage{
-			Role:          core.MessageRole(m.Role),
-			Content:       m.Content,
-			ToolCallID:    m.ToolCallID,
-			ProviderState: m.ProviderState,
+			SyntheticToolCall: m.SyntheticToolCall,
+			Role:              core.MessageRole(m.Role),
+			Content:           m.Content,
+			ToolCallID:        m.ToolCallID,
+			ProviderState:     m.ProviderState,
 		}
 		if len(m.ToolCalls) > 0 {
 			coreMsg.ToolCalls = make([]core.ToolCall, len(m.ToolCalls))
@@ -1908,6 +1864,22 @@ func formatToolCallLog(name string, args string) string {
 
 func formatToolResultLog(_ string, result string) string {
 	return fmt.Sprintf("【工具执行结果】%s", result)
+}
+
+// withCurrentSecurityNotice hands use_subagent the warnings merged during this
+// run. The context still carries the RunContext from the start of the run, so
+// without this a subagent would not see a warning raised on earlier tool calls
+// or on its own delegation arguments. Other tools keep the context unchanged.
+func withCurrentSecurityNotice(ctx context.Context, tool string, current RunContext) context.Context {
+	if tool != SubagentToolName {
+		return ctx
+	}
+	carried, ok := RunContextFromContext(ctx)
+	if !ok || carried.SecurityNotice == current.SecurityNotice {
+		return ctx
+	}
+	carried.SecurityNotice = current.SecurityNotice
+	return withRunContext(ctx, carried)
 }
 
 func mergeSecurityNotice(runCtx *RunContext, notice string) {

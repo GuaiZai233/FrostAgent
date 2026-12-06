@@ -203,6 +203,20 @@ func allowed(k string, global bool) bool {
 func (s *Store) Get(k string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.getLocked(k)
+}
+
+// TryRead calls read with a consistent view unless a settings writer is pending.
+// The getter is valid only inside read, which must not block or reenter the store.
+func (s *Store) TryRead(read func(get func(string) string) bool) bool {
+	if !s.mu.TryRLock() {
+		return false
+	}
+	defer s.mu.RUnlock()
+	return read(s.getLocked)
+}
+
+func (s *Store) getLocked(k string) string {
 	// Never authorize a credential whose persisted replacement is unconfirmed.
 	if s.unconfirmed && (k == "MCP_CONTROL_TOKEN" || k == "ADMIN_TOKEN") {
 		return ""

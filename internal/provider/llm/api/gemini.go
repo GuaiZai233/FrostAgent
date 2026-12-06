@@ -141,12 +141,19 @@ func geminiRequest(req core.ChatRequest, origin stateOrigin) (any, error) {
 			}
 			parts = []any{map[string]any{"functionResponse": functionResponse}}
 		} else {
-			for _, tc := range msg.ToolCalls {
+			for i, tc := range msg.ToolCalls {
 				args, err := arguments(tc.Function.Arguments)
 				if err != nil {
 					return nil, err
 				}
-				parts = append(parts, map[string]any{"functionCall": map[string]any{"id": tc.ID, "name": tc.Function.Name, "args": args}})
+				part := map[string]any{"functionCall": map[string]any{"id": tc.ID, "name": tc.Function.Name, "args": args}}
+				if i == 0 && msg.SyntheticToolCall && msg.Role == core.RoleAssistant {
+					// Gemini requires a signature on the first function call. There
+					// is no provider signature for an adapter-authored event; use
+					// Google's documented placeholder for imported function calls.
+					part["thoughtSignature"] = base64.StdEncoding.EncodeToString([]byte("skip_thought_signature_validator"))
+				}
+				parts = append(parts, part)
 			}
 		}
 		if len(parts) == 0 {
@@ -211,8 +218,13 @@ func decodeGemini(raw []byte, model string, origin stateOrigin) (*core.ChatRespo
 	result := &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant}}
 	if payload.Usage != nil {
 		output := payload.Usage.Output
-		if output != nil && payload.Usage.Thoughts != nil {
-			value := *output + *payload.Usage.Thoughts
+		if payload.Usage.Thoughts != nil {
+			// Thought tokens are billed as output even when the candidate
+			// count is omitted (a reply that thought and produced nothing).
+			value := *payload.Usage.Thoughts
+			if output != nil {
+				value += *output
+			}
 			output = &value
 		}
 		result.Usage = tokenUsage(payload.Usage.Input, output, payload.Usage.Total, payload.Usage.Cached)
@@ -224,6 +236,7 @@ func decodeGemini(raw []byte, model string, origin stateOrigin) (*core.ChatRespo
 		return result, fmt.Errorf("no candidates in Gemini response")
 	}
 	candidate := payload.Candidates[0]
+	result.OutputTruncated = candidate.FinishReason == "MAX_TOKENS"
 	if candidate.FinishReason != "" && candidate.FinishReason != "STOP" && candidate.FinishReason != "MAX_TOKENS" {
 		return result, fmt.Errorf("Gemini response blocked: %s", candidate.FinishReason)
 	}
@@ -262,6 +275,13 @@ func decodeGemini(raw []byte, model string, origin stateOrigin) (*core.ChatRespo
 		}
 	}
 	result.Message.Content = text.String()
+	if text.Len() == 0 && len(result.Message.ToolCalls) == 0 && result.OutputTruncated {
+		// The output limit was spent before any visible text (for example on
+		// thinking). The tokens were consumed, so the response and its usage
+		// are returned as a truncated, empty answer instead of a failure that
+		// would release the billing hold.
+		return result, nil
+	}
 	if text.Len() == 0 && len(result.Message.ToolCalls) == 0 {
 		return result, fmt.Errorf("no message or tool calls in Gemini response")
 	}

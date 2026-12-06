@@ -221,8 +221,6 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		registry[banUserTool.Name()] = banUserTool
 	}
 
-	subAgentTool := tools.SubAgentTool(subagentProvider)
-	registry[subAgentTool.Name()] = subAgentTool
 	var dynamicSandbox *sandbox.DynamicBackend
 	if sandboxManager != nil {
 		dynamicSandbox = sandbox.NewDynamicBackend(func() sandbox.Config {
@@ -309,9 +307,14 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		Version:        version,
 		MCPManager:     mcpManager,
 		Skills:         skillStore,
-		SandboxBackend: dynamicSandbox,
-		Security:       securityController,
-		InstanceID:     instanceID,
+		SandboxBackend: sandboxBackend(dynamicSandbox),
+		// Subagent components
+		SubagentProvider:      subagentProvider,
+		SubagentTools:         make(map[string]llm.ToolExecutor),
+		SubagentMaxIterations: positiveIntFromEnv(scope, "SUBAGENT_MAX_ITERATIONS", 0),
+		SubagentRunTimeout:    durationFromEnv(scope, "SUBAGENT_RUN_TIMEOUT", llm.DefaultSubagentRunTimeout),
+		Security:              securityController,
+		InstanceID:            instanceID,
 		// Billing components
 		BillingClient: billingClient,
 		BillingConfig: billingCfg,
@@ -360,6 +363,15 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	// the routed vision/dialogue providers and the shared security controller.
 	inspectImageTool := tools.InspectMessageImageTool(engine)
 	engine.ToolRegistry[inspectImageTool.Name()] = inspectImageTool
+	// use_subagent runs its loop on the engine (billing, security, sandbox).
+	// The sandbox file tools are subagent-only and never reach the main model.
+	if dynamicSandbox != nil {
+		for _, tool := range []tools.Tool{tools.SandboxReadFileTool(dynamicSandbox), tools.SandboxWriteFileTool(dynamicSandbox)} {
+			engine.SubagentTools[tool.Name()] = tool
+		}
+	}
+	subAgentTool := tools.SubAgentTool(engine)
+	engine.ToolRegistry[subAgentTool.Name()] = subAgentTool
 	mux := http.NewServeMux()
 	if skillStore != nil {
 		mux.Handle("/api/skills", skillservice.New(skillStore, mcpGetenv))
@@ -588,6 +600,16 @@ func durationFromEnv(scope *runtimescope.Scope, name string, fallback time.Durat
 		return fallback
 	}
 	return value
+}
+
+// sandboxBackend keeps a missing sandbox as a nil interface. Storing a nil
+// *DynamicBackend directly would make the engine's nil check pass and panic
+// on the first Exec.
+func sandboxBackend(backend *sandbox.DynamicBackend) sandbox.Backend {
+	if backend == nil {
+		return nil
+	}
+	return backend
 }
 
 func positiveIntFromEnv(scope *runtimescope.Scope, name string, fallback int) int {
