@@ -17,7 +17,7 @@ import (
 )
 
 func TestBootstrapInit(t *testing.T) {
-	for _, existing := range []string{"", "MCP_CONTROL_TOKEN", "ADMIN_TOKEN"} {
+	for _, existing := range []string{"", "CONTROL_TOKEN"} {
 		t.Run("existing_"+existing, func(t *testing.T) {
 			db, err := storage.Open(context.Background(), t.TempDir())
 			if err != nil {
@@ -37,10 +37,10 @@ func TestBootstrapInit(t *testing.T) {
 			_, handler := pbconnect.NewSettingsServiceHandler(settings.NewScoped(nil, global, nil))
 			server := httptest.NewServer(handler)
 			defer server.Close()
-			before := global.Get("MCP_CONTROL_TOKEN")
+			before := global.Get("CONTROL_TOKEN")
 			if existing == "" {
 				code, out, diag := runAgainst(t, server, "bootstrap", "init")
-				before = global.Get("MCP_CONTROL_TOKEN")
+				before = global.Get("CONTROL_TOKEN")
 				_, err := hex.DecodeString(before)
 				if err != nil || len(before) != 64 || code != 0 || diag != "" || out != "FrostAgent token initialization complete. You can now enter this token into the Web Dashboard.\nYour token is shown below (displayed only once):\n"+before+"\n" {
 					t.Fatal("first initialization did not display the persisted token exactly once")
@@ -48,10 +48,10 @@ func TestBootstrapInit(t *testing.T) {
 			}
 			code, out, diag := runAgainst(t, server, "bootstrap", "init", "--output", "json")
 			var result Result
-			if code != 1 || diag != "" || json.Unmarshal([]byte(out), &result) != nil || result.Status != "failed" || result.Error == nil || result.Error.Code != "already_configured" || result.Data != nil || !strings.Contains(result.Error.Message, "config secret set MCP_CONTROL_TOKEN --scope global --stdin") {
+			if code != 1 || diag != "" || json.Unmarshal([]byte(out), &result) != nil || result.Status != "failed" || result.Error == nil || result.Error.Code != "already_configured" || result.Data != nil || !strings.Contains(result.Error.Message, "config secret set CONTROL_TOKEN --scope global --stdin") {
 				t.Fatal("configured result missing failure status or reset guidance")
 			}
-			if global.Get("MCP_CONTROL_TOKEN") != before || existing != "" && global.Get(existing) != original || strings.Contains(out, original) || before != "" && strings.Contains(out, before) {
+			if global.Get("CONTROL_TOKEN") != before || existing != "" && global.Get(existing) != original || strings.Contains(out, original) || before != "" && strings.Contains(out, before) {
 				t.Fatal("configured credential changed or was disclosed")
 			}
 		})
@@ -127,7 +127,7 @@ func TestConcurrentBootstrapHasOneWinner(t *testing.T) {
 		r := <-results
 		if r.err == nil {
 			winners++
-			if r.data.(bootstrapInitResult).Token != global.Get("MCP_CONTROL_TOKEN") {
+			if r.data.(bootstrapInitResult).Token != global.Get("CONTROL_TOKEN") {
 				t.Fatal("winner's token was overwritten")
 			}
 			continue
@@ -139,5 +139,35 @@ func TestConcurrentBootstrapHasOneWinner(t *testing.T) {
 	}
 	if winners != 1 {
 		t.Fatalf("got %d successful initializations", winners)
+	}
+}
+
+func TestBootstrapInitIgnoresRetiredTokenKeys(t *testing.T) {
+	db, err := storage.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const legacy = "synthetic-retired-credential"
+	for _, key := range []string{"MCP_CONTROL_TOKEN", "ADMIN_TOKEN"} {
+		if _, err := db.SQL.ExecContext(context.Background(), db.Bind(`INSERT INTO settings(scope, instance_id, key, value) VALUES (?, ?, ?, ?)`), "global", "", key, legacy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	global, err := instanceconfig.OpenDatabase(db, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, handler := pbconnect.NewSettingsServiceHandler(settings.NewScoped(nil, global, nil))
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	code, out, diag := runAgainst(t, server, "bootstrap", "init")
+	token := global.Get("CONTROL_TOKEN")
+	if _, herr := hex.DecodeString(token); herr != nil || code != 0 || diag != "" || len(token) != 64 || !strings.Contains(out, token) {
+		t.Fatal("legacy keys blocked initialization or the token was not persisted to CONTROL_TOKEN")
+	}
+	var kept int
+	if err := db.SQL.QueryRowContext(context.Background(), db.Bind(`SELECT COUNT(*) FROM settings WHERE scope = ? AND instance_id = ? AND key IN (?, ?) AND value = ?`), "global", "", "MCP_CONTROL_TOKEN", "ADMIN_TOKEN", legacy).Scan(&kept); err != nil || kept != 2 {
+		t.Fatal("retired keys were modified during initialization")
 	}
 }

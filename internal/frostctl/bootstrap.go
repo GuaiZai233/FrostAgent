@@ -31,9 +31,9 @@ func executeBootstrap(ctx context.Context, c *client) (any, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
 	if err == nil && len(body) <= 4096 && protojson.Unmarshal(body, &result) == nil {
 		if result.GetAlreadyConfigured() {
-			reset := `printf '%s\n' 'Your_Token_Here' | frostctl config secret set MCP_CONTROL_TOKEN --scope global --stdin`
+			reset := `printf '%s\n' 'Your_Token_Here' | frostctl config secret set CONTROL_TOKEN --scope global --stdin`
 			if runtime.GOOS == "windows" {
-				reset = `"Your_Token_Here" | .\bin\frostctl.exe config secret set MCP_CONTROL_TOKEN --scope global --stdin`
+				reset = `"Your_Token_Here" | .\bin\frostctl.exe config secret set CONTROL_TOKEN --scope global --stdin`
 			}
 			return nil, &commandError{Code: "already_configured", Status: "failed", Message: "CONTROL_TOKEN is already configured. Running the initialization command now will have no effect and will not change the existing token.\nTo reset the token, run the following command on the backend host:\n" + reset}
 		}

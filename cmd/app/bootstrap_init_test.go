@@ -34,18 +34,18 @@ func TestBootstrapIPCUnlocksHTTPOnlyAfterSuccessfulApply(t *testing.T) {
 		mux.ServeHTTP(w, r)
 		return w
 	}
-	if w := call(false, ""); w.Code != http.StatusUnauthorized || manager.GlobalConfig().Get("MCP_CONTROL_TOKEN") != "" {
+	if w := call(false, ""); w.Code != http.StatusUnauthorized || manager.GlobalConfig().Get("CONTROL_TOKEN") != "" {
 		t.Fatal("unauthenticated HTTP was allowed to initialize")
 	}
 	var attempted string
 	manager.SetGlobalApplyHook(func() error {
-		if token := manager.GlobalConfig().Get("MCP_CONTROL_TOKEN"); token != "" {
+		if token := manager.GlobalConfig().Get("CONTROL_TOKEN"); token != "" {
 			attempted = token
 			return errors.New("synthetic apply failure: " + token)
 		}
 		return nil
 	})
-	if w := call(true, ""); w.Code == http.StatusOK || attempted == "" || strings.Contains(w.Body.String(), attempted) || manager.GlobalConfig().Get("MCP_CONTROL_TOKEN") != "" {
+	if w := call(true, ""); w.Code == http.StatusOK || attempted == "" || strings.Contains(w.Body.String(), attempted) || manager.GlobalConfig().Get("CONTROL_TOKEN") != "" {
 		t.Fatal("apply failure did not roll back without disclosing the token")
 	}
 	manager.SetGlobalApplyHook(func() error { return nil })
