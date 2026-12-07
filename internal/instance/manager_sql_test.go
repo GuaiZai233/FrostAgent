@@ -596,7 +596,7 @@ func TestSQLGlobalSettingsRefreshSharedDependencies(t *testing.T) {
 	if err := m.global.Update("ALCYONE_TIMEOUT", "8s", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.global.Update("MCP_CONTROL_TOKEN", "synthetic-token", false); err != nil {
+	if err := m.global.Update("CONTROL_TOKEN", "synthetic-token", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ApplyGlobalSettings(); err != nil {
@@ -613,7 +613,7 @@ func TestSQLGlobalSettingsRefreshSharedDependencies(t *testing.T) {
 	if err != nil || groupStore != previousGroupStore || previousSession.GroupStore() != groupStore {
 		t.Fatalf("group store lock was not retained with the session: %v", err)
 	}
-	if got := m.ControlPlaneGetenv()("MCP_CONTROL_TOKEN"); got != "synthetic-token" {
+	if got := m.ControlPlaneGetenv()("CONTROL_TOKEN"); got != "synthetic-token" {
 		t.Fatal("control-plane token did not change immediately")
 	}
 }

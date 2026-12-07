@@ -29,19 +29,35 @@ type storageGateway struct {
 	apply      func(*instance.Manager) error
 }
 
+func loadStorageSelection(ctx context.Context, root string, recoverHotJournal bool) (storage.Config, error) {
+	config, err := storage.LoadBootstrapConfig(ctx, root)
+	if recoverHotJournal && storage.IsSQLiteReadOnlyRollback(err) {
+		if err := storage.RecoverSQLiteHotJournal(ctx, root); err != nil {
+			return storage.Config{}, err
+		}
+		return storage.LoadBootstrapConfig(ctx, root)
+	}
+	return config, err
+}
+
 func newStorageGateway(ctx context.Context, root string) (*storageGateway, error) {
-	bootstrap, err := storage.OpenBootstrap(ctx, root)
+	releaseSelection, err := storage.AcquireSelectionLease(ctx, root)
 	if err != nil {
 		return nil, err
 	}
-	config, err := bootstrap.Load(ctx)
+	defer releaseSelection()
+
+	config, err := loadStorageSelection(ctx, root, true)
 	if err != nil {
-		bootstrap.Close()
 		return nil, err
 	}
 	manager, err := openSelectedManager(ctx, root, config, true)
 	if err != nil {
-		bootstrap.Close()
+		return nil, err
+	}
+	bootstrap, err := storage.OpenBootstrap(ctx, root)
+	if err != nil {
+		manager.Close()
 		return nil, err
 	}
 	return &storageGateway{root: root, bootstrap: bootstrap, current: manager,
@@ -189,6 +205,11 @@ func (g *storageGateway) switchToLocked(ctx context.Context, requested storage.C
 	if config == previous {
 		return g.bootstrap.Save(ctx, requested)
 	}
+	switchLease, err := g.bootstrap.BeginSwitch(ctx)
+	if err != nil {
+		return err
+	}
+	defer switchLease.Close()
 	// Drain the old manager before opening a new PostgreSQL connection; the
 	// single-process lease also covers a DSN edit targeting the same database.
 	g.mu.Lock()
@@ -210,7 +231,7 @@ func (g *storageGateway) switchToLocked(ctx context.Context, requested storage.C
 		err = g.apply(manager)
 	}
 	if err == nil {
-		err = g.bootstrap.Save(ctx, requested)
+		err = switchLease.Save(ctx, requested)
 	}
 	if err != nil {
 		if manager != nil {

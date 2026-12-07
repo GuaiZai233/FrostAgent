@@ -15,10 +15,10 @@ var compatibleComputerUseColumns = map[string]string{
 	"computer_use_tasks":    "instance_id=text id=text generation=bigint metadata_json=text",
 }
 
-var computerUseSchema = []string{
-	`CREATE TABLE IF NOT EXISTS computer_use_config (instance_id TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE, config_json TEXT NOT NULL)`,
-	`CREATE TABLE IF NOT EXISTS computer_use_projects (instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE, id TEXT NOT NULL, metadata_json TEXT NOT NULL, PRIMARY KEY(instance_id,id))`,
-	`CREATE TABLE IF NOT EXISTS computer_use_tasks (instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE, id TEXT NOT NULL, generation BIGINT NOT NULL, metadata_json TEXT NOT NULL, PRIMARY KEY(instance_id,id))`,
+var computerUseSchema = []struct{ table, statement string }{
+	{"computer_use_config", `CREATE TABLE IF NOT EXISTS computer_use_config (instance_id TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE, config_json TEXT NOT NULL)`},
+	{"computer_use_projects", `CREATE TABLE IF NOT EXISTS computer_use_projects (instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE, id TEXT NOT NULL, metadata_json TEXT NOT NULL, PRIMARY KEY(instance_id,id))`},
+	{"computer_use_tasks", `CREATE TABLE IF NOT EXISTS computer_use_tasks (instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE, id TEXT NOT NULL, generation BIGINT NOT NULL, metadata_json TEXT NOT NULL, PRIMARY KEY(instance_id,id))`},
 }
 
 func (d *DB) ensureEndpointMetadataTx(ctx context.Context, tx *sql.Tx) error {
@@ -51,6 +51,33 @@ func (d *DB) ensureCompatibilityModules(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Resolve module tables on the runtime search path before restricting core
+	// migration writes to the application schema.
+	missing := make(map[string]bool)
+	for _, schema := range computerUseSchema {
+		table := schema.table
+		columns, err := d.tableColumns(ctx, tx, table)
+		if err != nil {
+			return err
+		}
+		exists := len(columns) != 0
+		if !exists && d.Backend == Postgres {
+			// PostgreSQL also permits tables with zero columns.
+			if err := tx.QueryRowContext(ctx, `SELECT pg_catalog.to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil {
+				return err
+			}
+		}
+		if !exists {
+			missing[table] = true
+			continue
+		}
+		if err := matchColumnLayout(table, columns, compatibleComputerUseColumns[table]); err != nil {
+			return err
+		}
+	}
+	if err := d.setMigrationSearchPath(ctx, tx); err != nil {
+		return err
+	}
 	columns, err := d.tableColumns(ctx, tx, "module_migrations")
 	if err != nil {
 		return err
@@ -60,7 +87,6 @@ func (d *DB) ensureCompatibilityModules(ctx context.Context) error {
 		if err := tx.QueryRowContext(ctx, d.Bind(`SELECT COUNT(*) FROM module_migrations WHERE id IN (?, ?)`), endpointMetadataMigration, computerUseMetadataMigration).Scan(&count); err != nil {
 			return err
 		}
-		ready := count == 2
 		endpointColumns, err := d.tableColumns(ctx, tx, "provider_endpoints")
 		if err != nil {
 			return err
@@ -71,21 +97,7 @@ func (d *DB) ensureCompatibilityModules(ctx context.Context) error {
 				formatFound = true
 			}
 		}
-		ready = ready && formatFound
-		for table, expected := range compatibleComputerUseColumns {
-			found, err := d.tableColumns(ctx, tx, table)
-			if err != nil {
-				return err
-			}
-			if len(found) == 0 {
-				ready = false
-				continue
-			}
-			if err := matchColumnLayout(table, found, expected); err != nil {
-				return err
-			}
-		}
-		if ready {
+		if count == 2 && formatFound && len(missing) == 0 {
 			return tx.Commit()
 		}
 	}
@@ -95,13 +107,14 @@ func (d *DB) ensureCompatibilityModules(ctx context.Context) error {
 	if err := d.ensureEndpointMetadataTx(ctx, tx); err != nil {
 		return err
 	}
-	for _, statement := range computerUseSchema {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
+	for _, schema := range computerUseSchema {
+		if !missing[schema.table] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, schema.statement); err != nil {
 			return err
 		}
-	}
-	for table, expected := range compatibleComputerUseColumns {
-		if _, err := d.matchColumns(ctx, tx, table, expected); err != nil {
+		if _, err := d.matchColumns(ctx, tx, schema.table, compatibleComputerUseColumns[schema.table]); err != nil {
 			return err
 		}
 	}

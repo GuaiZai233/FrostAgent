@@ -22,7 +22,7 @@ func (s *Service) InitializeControlToken(ctx context.Context, _ *connect.Request
 	if s.databaseStateError() != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("management credential state unavailable"))
 	}
-	if strings.TrimSpace(s.global.Get("MCP_CONTROL_TOKEN")) != "" || strings.TrimSpace(s.global.Get("ADMIN_TOKEN")) != "" {
+	if strings.TrimSpace(s.global.Get("CONTROL_TOKEN")) != "" {
 		return connect.NewResponse(&v1.InitializeControlTokenResponse{Result: &v1.InitializeControlTokenResponse_AlreadyConfigured{AlreadyConfigured: true}}), nil
 	}
 	var random [32]byte
@@ -32,7 +32,7 @@ func (s *Service) InitializeControlToken(ctx context.Context, _ *connect.Request
 	token := hex.EncodeToString(random[:])
 	write, err := s.updateEnvVarsLocked(ctx, connect.NewRequest(&v1.UpdateEnvVarsRequest{
 		Scope: "global", SecretInput: true,
-		Updates: []*v1.EnvVar{{Key: "MCP_CONTROL_TOKEN", Value: token, IsSecret: true}},
+		Updates: []*v1.EnvVar{{Key: "CONTROL_TOKEN", Value: token, IsSecret: true}},
 	}))
 	if err != nil || write.Msg.State == "unknown" {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("control token initialization could not be confirmed"))

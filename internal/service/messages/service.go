@@ -98,10 +98,7 @@ func (s *Service) checkAuth(r *http.Request) error {
 		token = strings.TrimSpace(s.getenv("API_KEY"))
 	}
 	if token == "" {
-		token = strings.TrimSpace(s.getenv("ADMIN_TOKEN"))
-	}
-	if token == "" {
-		token = strings.TrimSpace(s.getenv("MCP_CONTROL_TOKEN"))
+		token = strings.TrimSpace(s.getenv("CONTROL_TOKEN"))
 	}
 
 	// FAIL-CLOSED INVARIANT:

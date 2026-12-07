@@ -60,7 +60,11 @@ func TestPostgresMigrationSchemaCompatibilityRewriteRules(t *testing.T) {
 					if test.shadowed {
 						compatibilityExec(t, db, `CREATE TABLE `+target+` AS TABLE `+test.table)
 					} else {
-						compatibilityExec(t, db, `ALTER TABLE `+test.table+` SET SCHEMA "`+strings.ReplaceAll(moduleSchema, `"`, `""`)+`"`)
+						compatibilityExec(t, db, `ALTER TABLE `+test.table+` SET SCHEMA `+quoteSchemaIdentifier(moduleSchema))
+						if test.table == "schema_meta" && !test.legacy {
+							// Applied YAML history belongs to the metadata schema.
+							compatibilityExec(t, db, `ALTER TABLE schema_migrations SET SCHEMA `+quoteSchemaIdentifier(moduleSchema))
+						}
 					}
 				}
 				event := "DELETE"

@@ -12,8 +12,12 @@ func (d *DB) detectEmbeddingStorage(ctx context.Context) error {
 	if d.Backend != Postgres {
 		return nil
 	}
+	schema, err := postgresApplicationSchemaName(ctx, d.SQL)
+	if err != nil {
+		return fmt.Errorf("find application schema for embedding storage: %w", err)
+	}
 	var exists bool
-	if err := d.SQL.QueryRowContext(ctx, `SELECT pg_catalog.to_regclass('memory_embeddings') IS NOT NULL`).Scan(&exists); err != nil {
+	if err := d.SQL.QueryRowContext(ctx, `SELECT pg_catalog.to_regclass($1) IS NOT NULL`, quoteSchemaIdentifier(schema)+`.memory_embeddings`).Scan(&exists); err != nil {
 		return fmt.Errorf("detect existing embedding storage: %w", err)
 	}
 	d.EmbeddingStorageReady.Store(exists)
@@ -39,6 +43,9 @@ func (d *DB) EnsureEmbeddingStorage(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer tx.Rollback()
+	if err := d.setMigrationSearchPath(ctx, tx); err != nil {
+		return "", err
+	}
 	var vectorsExist, vectorColumnExists bool
 	if err := tx.QueryRowContext(ctx, `SELECT pg_catalog.to_regclass('memory_embeddings') IS NOT NULL,
 		EXISTS (SELECT 1 FROM pg_catalog.pg_attribute

@@ -16,7 +16,7 @@ FrostAgent 作为对话智能体与自然语言中枢，通过与 ActionsCat 建
 ### 1.2 核心设计原则
 
 1. **最小权限与控制面鉴权对齐 (Control-Plane Auth Alignment)**：
-   - ActionsCat HTTP 代理路由严格继承 FrostAgent 控制面统一鉴权标准（`MCP_CONTROL_TOKEN` / `ADMIN_TOKEN`），杜绝因代理暴露造成无认证凭据代持（Credentialed Proxy）。
+   - ActionsCat HTTP 代理路由严格继承 FrostAgent 控制面统一鉴权标准（`CONTROL_TOKEN`），杜绝因代理暴露造成无认证凭据代持（Credentialed Proxy）。
    - 本地回环与远程 HTTP 管理访问均要求管理 Token；`MCP_ENFORCE_LOCAL_TOKEN` 不再影响认证。
 2. **管理写权限严格门禁 (Management Mutation Gate)**：
    - 区分“动作执行（Run）”与“管理面修改（Create/Version/Build/Activate/Deploy）”。

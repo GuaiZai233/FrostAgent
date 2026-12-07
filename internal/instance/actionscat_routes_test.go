@@ -9,7 +9,7 @@ import (
 
 func TestManager_ActionsCatControlPlaneAuth(t *testing.T) {
 	testEnv := map[string]string{
-		"MCP_CONTROL_TOKEN": "ctrl_secret_token_888",
+		"CONTROL_TOKEN": "ctrl_secret_token_888",
 	}
 
 	m := testManager(t)

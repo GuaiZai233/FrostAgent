@@ -39,10 +39,11 @@ func TestDockerStartupRejectsUnsafeConfiguration(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Chdir(t.TempDir())
+			dataDir := t.TempDir()
+			t.Chdir(dataDir)
 			t.Setenv(dockerBootstrapTokenKey, tc.token)
 			instanceconfig.DefaultListenAddr, instanceconfig.DefaultWSListenAddr = tc.management, tc.adapter
-			if err := run(); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+			if err := run([]string{"--data-dir", dataDir}); err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("startup error=%v, want error containing %q", err, tc.wantError)
 			}
 		})
@@ -56,8 +57,8 @@ func TestDockerControlTokenBootstrap(t *testing.T) {
 	})
 	const token = "synthetic-bootstrap-token-with-at-least-32-bytes"
 	for _, tc := range []struct {
-		name, bootstrap, existing, admin string
-		container, loopback, wantError   bool
+		name, bootstrap, existing      string
+		container, loopback, wantError bool
 	}{
 		{name: "first startup", container: true, bootstrap: token},
 		{name: "missing credential allows IPC setup", container: true},
@@ -69,7 +70,6 @@ func TestDockerControlTokenBootstrap(t *testing.T) {
 		{name: "control character", container: true, bootstrap: token + "\tinvalid", wantError: true},
 		{name: "internal space", container: true, bootstrap: token + " invalid", wantError: true},
 		{name: "existing token wins", container: true, existing: "synthetic-existing-token", bootstrap: token},
-		{name: "existing admin wins", container: true, admin: "synthetic-admin-token", bootstrap: token},
 		{name: "existing token needs no bootstrap", container: true, existing: "synthetic-existing-token"},
 		{name: "native startup", bootstrap: token},
 		{name: "host namespace startup", container: true, loopback: true},
@@ -89,14 +89,13 @@ func TestDockerControlTokenBootstrap(t *testing.T) {
 			}
 			manager, _, _ := gateway.snapshot()
 			global := manager.GlobalConfig()
-			for key, value := range map[string]string{"MCP_CONTROL_TOKEN": tc.existing, "ADMIN_TOKEN": tc.admin} {
-				if value != "" {
-					if err := global.Update(key, value, false); err != nil {
-						t.Fatal(err)
-					}
+			if tc.existing != "" {
+				if err := global.Update("CONTROL_TOKEN", tc.existing, false); err != nil {
+					t.Fatal(err)
 				}
 			}
-			err = initializeDockerControlToken(global, func(string) string { return tc.bootstrap })
+			env := map[string]string{dockerBootstrapTokenKey: tc.bootstrap, "ADMIN_TOKEN": "synthetic-retired-token"}
+			err = initializeDockerControlToken(global, func(key string) string { return env[key] })
 			if (err != nil) != tc.wantError {
 				t.Fatalf("bootstrap error=%v, wantError=%t", err, tc.wantError)
 			}
@@ -104,10 +103,10 @@ func TestDockerControlTokenBootstrap(t *testing.T) {
 				t.Fatal("bootstrap error disclosed credential")
 			}
 			want := tc.existing
-			if !tc.wantError && tc.existing == "" && tc.admin == "" {
+			if !tc.wantError && tc.existing == "" {
 				want = tc.bootstrap
 			}
-			if global.Get("MCP_CONTROL_TOKEN") != want {
+			if global.Get("CONTROL_TOKEN") != want {
 				t.Fatal("saved token changed unexpectedly")
 			}
 			gateway.Close()
@@ -117,7 +116,7 @@ func TestDockerControlTokenBootstrap(t *testing.T) {
 			}
 			defer gateway.Close()
 			manager, _, _ = gateway.snapshot()
-			if manager.GlobalConfig().Get("MCP_CONTROL_TOKEN") != want || manager.GlobalConfig().Get("ADMIN_TOKEN") != tc.admin {
+			if manager.GlobalConfig().Get("CONTROL_TOKEN") != want {
 				t.Fatal("bootstrap did not preserve SQL credentials across restart")
 			}
 		})
@@ -165,7 +164,7 @@ func TestDockerControlTokenDatabaseSwitch(t *testing.T) {
 	const original = "synthetic-original-control-token-with-32-bytes"
 	const bootstrap = "synthetic-target-control-token-with-32-bytes"
 	manager, _, _ := gateway.snapshot()
-	if err := manager.GlobalConfig().Update("MCP_CONTROL_TOKEN", original, false); err != nil {
+	if err := manager.GlobalConfig().Update("CONTROL_TOKEN", original, false); err != nil {
 		t.Fatal(err)
 	}
 	input := ""
@@ -173,7 +172,7 @@ func TestDockerControlTokenDatabaseSwitch(t *testing.T) {
 		return initializeDockerControlToken(next.GlobalConfig(), func(string) string { return input })
 	}
 	gateway.apply = func(next *instance.Manager) error {
-		if input != "" && next.GlobalConfig().Get("MCP_CONTROL_TOKEN") == "" {
+		if input != "" && next.GlobalConfig().Get("CONTROL_TOKEN") == "" {
 			t.Error("listeners were applied before target credential initialization")
 		}
 		return next.ApplyGlobalSettings()

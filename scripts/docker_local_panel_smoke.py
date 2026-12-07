@@ -264,10 +264,10 @@ def prepare_test_config(config, project, ports=None):
 def enable_local_token(api, instance_id):
     # Credentials use SettingsService; global backup/import deliberately excludes them.
     assert api(f'/instances/{instance_id}/frostagent.v1.SettingsService/UpdateEnvVar',
-               {'key': 'MCP_CONTROL_TOKEN', 'value': TOKEN}).get('success')
+               {'key': 'CONTROL_TOKEN', 'value': TOKEN}).get('success')
     bearer = {'Authorization': 'Bearer ' + TOKEN}
     settings = api('/api/instances/global/backup/settings', headers=bearer)
-    assert not settings['settings'].get('MCP_CONTROL_TOKEN'), 'backup exposed the control token'
+    assert not settings['settings'].get('CONTROL_TOKEN'), 'backup exposed the control token'
     settings['settings']['MCP_ENFORCE_LOCAL_TOKEN'] = 'true'
     assert api('/api/instances/global/import/settings', settings, headers=bearer).get('success')
 

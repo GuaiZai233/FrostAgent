@@ -121,7 +121,7 @@ def exercise_image_run():
             time.sleep(1)
         else:
             raise AssertionError('local IPC did not become ready without an HTTP token')
-        initialized = subprocess.run(('docker', 'exec', '--user', '0', '-i', app, 'frostctl', 'config', 'secret', 'set', 'MCP_CONTROL_TOKEN', '--scope', 'global', '--stdin'), input=BOOTSTRAP_TOKEN, text=True, capture_output=True)
+        initialized = subprocess.run(('docker', 'exec', '--user', '0', '-i', app, 'frostctl', 'config', 'secret', 'set', 'CONTROL_TOKEN', '--scope', 'global', '--stdin'), input=BOOTSTRAP_TOKEN, text=True, capture_output=True)
         assert initialized.returncode == 0, initialized.stderr
 
         def read(path='/', payload=None, headers=None):
@@ -248,7 +248,7 @@ def exercise(root, temporary, host_mode=False):
         assert not instance.get('error'), instance
         instance_id = instance['id']
         assert api(f'/instances/{instance_id}/frostagent.v1.SettingsService/UpdateEnvVar',
-                   {'key': 'MCP_CONTROL_TOKEN', 'value': 'synthetic-control-token'}, FORWARDED).get('success')
+                   {'key': 'CONTROL_TOKEN', 'value': 'synthetic-control-token'}, FORWARDED).get('success')
         management_token = 'synthetic-control-token'
         assert read('/api/instances', headers=FORWARDED)['status'] == 401
         if not host_mode:

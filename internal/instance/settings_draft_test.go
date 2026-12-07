@@ -131,14 +131,14 @@ func TestSQLSettingsDraftAppliesOnceWithoutRebuildingHotRuntime(t *testing.T) {
 	runtime := m.instances[info.ID].runtime
 	applyCount := 0
 	m.SetGlobalApplyHook(func() error { applyCount++; return m.ApplyGlobalSettings() })
-	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"Draft Bot"},{"key":"BOT_ALIASES","value":"Draft,Fox"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-control-token"}],"clearKeys":["MAX_CONTEXT_MESSAGES"]}`)
+	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"Draft Bot"},{"key":"BOT_ALIASES","value":"Draft,Fox"},{"key":"CONTROL_TOKEN","value":"synthetic-control-token"}],"clearKeys":["MAX_CONTEXT_MESSAGES"]}`)
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) {
 		t.Fatalf("save failed: %d %s", response.Code, response.Body.String())
 	}
 	if applyCount != 1 || m.instances[info.ID].runtime != runtime || runtime.Scope.Context().Err() != nil {
 		t.Fatalf("draft applied incorrectly: applies=%d runtime changed=%v", applyCount, m.instances[info.ID].runtime != runtime)
 	}
-	if runtime.Scope.Getenv("BOT_NAME") != "Draft Bot" || runtime.Scope.Getenv("BOT_ALIASES") != "Draft,Fox" || m.global.Get("MCP_CONTROL_TOKEN") != "synthetic-control-token" {
+	if runtime.Scope.Getenv("BOT_NAME") != "Draft Bot" || runtime.Scope.Getenv("BOT_ALIASES") != "Draft,Fox" || m.global.Get("CONTROL_TOKEN") != "synthetic-control-token" {
 		t.Fatal("batch did not apply both scopes")
 	}
 	if _, exists := m.instances[info.ID].config.Snapshot()["MAX_CONTEXT_MESSAGES"]; exists {
@@ -168,15 +168,15 @@ func TestSQLSettingsDraftValidationAndWriteFailuresAreAtomic(t *testing.T) {
 		}
 	}
 	if _, err := m.db.SQL.Exec(`CREATE TRIGGER reject_draft_token BEFORE INSERT ON settings
-		WHEN NEW.key = 'MCP_CONTROL_TOKEN' BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`); err != nil {
+		WHEN NEW.key = 'CONTROL_TOKEN' BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"bad"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-token"}]}`)
+	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"bad"},{"key":"CONTROL_TOKEN","value":"synthetic-token"}]}`)
 	if strings.Contains(response.Body.String(), `"success":true`) || m.instances[info.ID].config.Get("BOT_NAME") != before {
 		t.Fatalf("write failure changed runtime cache: %s", response.Body.String())
 	}
 	reopened, err := instanceconfig.OpenDatabase(m.db, info.ID, false)
-	if err != nil || reopened.Get("BOT_NAME") != before || m.global.Get("MCP_CONTROL_TOKEN") != "" {
+	if err != nil || reopened.Get("BOT_NAME") != before || m.global.Get("CONTROL_TOKEN") != "" {
 		t.Fatalf("write failure persisted part of the draft: %v", err)
 	}
 }
@@ -203,12 +203,12 @@ func TestSQLSettingsDraftApplyFailureRestoresBothScopes(t *testing.T) {
 				}
 				return m.ApplyGlobalSettings()
 			})
-			body := `{"updates":[{"key":"BOT_NAME","value":"changed"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-token"}]}`
+			body := `{"updates":[{"key":"BOT_NAME","value":"changed"},{"key":"CONTROL_TOKEN","value":"synthetic-token"}]}`
 			if reload {
-				body = `{"updates":[{"key":"BOT_NAME","value":"changed"},{"key":"AGENT_MAX_ITERATIONS","value":"42"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-token"}]}`
+				body = `{"updates":[{"key":"BOT_NAME","value":"changed"},{"key":"AGENT_MAX_ITERATIONS","value":"42"},{"key":"CONTROL_TOKEN","value":"synthetic-token"}]}`
 			}
 			response := applySettingsDraft(m, info.ID, body)
-			if response.Code == http.StatusOK || m.global.Get("MCP_CONTROL_TOKEN") != "" || m.instances[info.ID].config.Get("BOT_NAME") != beforeName ||
+			if response.Code == http.StatusOK || m.global.Get("CONTROL_TOKEN") != "" || m.instances[info.ID].config.Get("BOT_NAME") != beforeName ||
 				m.instances[info.ID].config.Get("AGENT_MAX_ITERATIONS") != beforeIterations || applyCount != 2 {
 				t.Fatalf("apply failure did not restore both scopes: %d %s calls=%d", response.Code, response.Body.String(), applyCount)
 			}
@@ -234,8 +234,8 @@ func TestSQLSettingsDraftRuntimeFailureRestoresGlobalScope(t *testing.T) {
 		}
 		return builder(manager, item, config, enabled)
 	}
-	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"AGENT_MAX_ITERATIONS","value":"42"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-token"}]}`)
-	if response.Code == http.StatusOK || m.instances[info.ID].config.Get("AGENT_MAX_ITERATIONS") != before || m.global.Get("MCP_CONTROL_TOKEN") != "" {
+	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"AGENT_MAX_ITERATIONS","value":"42"},{"key":"CONTROL_TOKEN","value":"synthetic-token"}]}`)
+	if response.Code == http.StatusOK || m.instances[info.ID].config.Get("AGENT_MAX_ITERATIONS") != before || m.global.Get("CONTROL_TOKEN") != "" {
 		t.Fatalf("runtime failure left part of the draft: %d %s", response.Code, response.Body.String())
 	}
 }
@@ -276,7 +276,7 @@ func TestSQLSettingsDraftRollbackCannotOverwriteAnotherInstanceSave(t *testing.T
 	first := make(chan *httptest.ResponseRecorder, 1)
 	second := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		first <- applySettingsDraft(m, a.ID, `{"updates":[{"key":"MCP_CONTROL_TOKEN","value":"synthetic-first"}]}`)
+		first <- applySettingsDraft(m, a.ID, `{"updates":[{"key":"CONTROL_TOKEN","value":"synthetic-first"}]}`)
 	}()
 	select {
 	case <-applying:
@@ -288,7 +288,7 @@ func TestSQLSettingsDraftRollbackCannotOverwriteAnotherInstanceSave(t *testing.T
 		t.Fatal("draft released the global write lock before application and rollback")
 	}
 	go func() {
-		second <- applySettingsDraft(m, b.ID, `{"updates":[{"key":"MCP_CONTROL_TOKEN","value":"synthetic-second"}]}`)
+		second <- applySettingsDraft(m, b.ID, `{"updates":[{"key":"CONTROL_TOKEN","value":"synthetic-second"}]}`)
 	}()
 	close(release)
 	select {
@@ -307,7 +307,7 @@ func TestSQLSettingsDraftRollbackCannotOverwriteAnotherInstanceSave(t *testing.T
 	case <-time.After(10 * time.Second):
 		t.Fatal("second draft remained blocked")
 	}
-	if calls != 3 || m.global.Get("MCP_CONTROL_TOKEN") != "synthetic-second" {
+	if calls != 3 || m.global.Get("CONTROL_TOKEN") != "synthetic-second" {
 		t.Fatalf("rollback lost the successful draft: applies=%d", calls)
 	}
 }

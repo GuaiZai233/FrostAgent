@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/directchat"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsauth"
@@ -23,12 +25,25 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/mattn/go-isatty"
 )
 
-func run() error {
+func run(args []string) error {
+	opts, err := parseAppArgs(args, os.Getenv, os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runWithContext(ctx, "data", managementipc.Listen)
+	if opts.migration != "" {
+		fd := os.Stdin.Fd()
+		return runMigrationCommand(ctx, opts, os.Stdin, isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd), os.Stdout)
+	}
+	return runWithContext(ctx, opts.dataDir, managementipc.Listen)
 }
 
 func runWithContext(ctx context.Context, dataDir string, listenLocal func(string) (net.Listener, error)) error {
@@ -84,7 +99,7 @@ func runWithContext(ctx context.Context, dataDir string, listenLocal func(string
 		localErrors = make(chan error, 1)
 		go func() { localErrors <- localServer.Serve(local) }()
 	}
-	if strings.TrimSpace(global.Get("MCP_CONTROL_TOKEN")) == "" && strings.TrimSpace(global.Get("ADMIN_TOKEN")) == "" {
+	if strings.TrimSpace(global.Get("CONTROL_TOKEN")) == "" {
 		logs.General.Warn(logs.SYSTEM, "HTTP management is locked until a management token is configured; run frostctl bootstrap init when local IPC is available, or restart with FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN to initialize the selected database")
 	}
 	wsMux := http.NewServeMux()
@@ -316,7 +331,7 @@ func instanceWebSocketHandler(next http.Handler) http.Handler {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

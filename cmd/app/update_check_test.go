@@ -19,7 +19,7 @@ func TestVersionAndUpdatesWithoutInstanceRemainAuthenticated(t *testing.T) {
 	}
 	defer gateway.Close()
 	manager, _, _ := gateway.snapshot()
-	for key, value := range map[string]string{"MCP_CONTROL_TOKEN": "synthetic-control-token", "ALLOW_REMOTE_MCP_MANAGEMENT": "true"} {
+	for key, value := range map[string]string{"CONTROL_TOKEN": "synthetic-control-token", "ALLOW_REMOTE_MCP_MANAGEMENT": "true"} {
 		if err := manager.GlobalConfig().Update(key, value, false); err != nil {
 			t.Fatal(err)
 		}
@@ -66,7 +66,7 @@ func TestVersionAndUpdatesWithoutInstanceRemainAuthenticated(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("calls = %d", calls.Load())
 	}
-	if err := manager.GlobalConfig().Update("MCP_CONTROL_TOKEN", "rotated-synthetic-token", false); err != nil {
+	if err := manager.GlobalConfig().Update("CONTROL_TOKEN", "rotated-synthetic-token", false); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/api/version", "/api/update-check"} {

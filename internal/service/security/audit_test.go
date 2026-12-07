@@ -29,7 +29,7 @@ func TestAuditHTTPPaginationValidationAndScope(t *testing.T) {
 		}
 	}
 	svc := NewScoped(controller, func(key string) string {
-		if key == "MCP_CONTROL_TOKEN" {
+		if key == "CONTROL_TOKEN" {
 			return "synthetic-token"
 		}
 		return ""

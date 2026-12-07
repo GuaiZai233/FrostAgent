@@ -79,7 +79,7 @@ func TestAdapterListenerMockIsolationPreservesDirectChat(t *testing.T) {
 				t.Fatal(err)
 			}
 			const controlToken = "synthetic-listener-control-token"
-			if err := manager.GlobalConfig().Update("MCP_CONTROL_TOKEN", controlToken, false); err != nil {
+			if err := manager.GlobalConfig().Update("CONTROL_TOKEN", controlToken, false); err != nil {
 				t.Fatal(err)
 			}
 			management := httptest.NewServer(managementMux(gateway))

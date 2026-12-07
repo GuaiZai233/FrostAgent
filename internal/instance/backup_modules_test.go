@@ -33,15 +33,19 @@ func TestRestoreModuleMemberRequiredSinceSchema22(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Manifest.DatabaseSchemaVersion != storage.ModulePayloadSchemaVersion ||
+	if decoded.Manifest.DatabaseSchemaVersion != storage.SchemaVersion ||
 		len(decoded.Modules) != 1 || !bytes.Equal(decoded.Modules[0].Data, payload.Data) {
 		t.Fatalf("bad test fixture: schema %d with %d module records", decoded.Manifest.DatabaseSchemaVersion, len(decoded.Modules))
 	}
 	withoutModules := removeBackupModuleMember(t, archive)
 
 	t.Run("schema 22", func(t *testing.T) {
+		schema22 := rewriteBackupMember(t, withoutModules, "manifest.json", func(manifest map[string]any) {
+			manifest["database_schema_version"] = storage.ModulePayloadSchemaVersion
+			manifest["database_minimum_compatible_version"] = storage.ModulePayloadSchemaVersion
+		})
 		before, _ := m.List()
-		_, err := m.RestoreInstanceZIP("Synthetic missing module member", withoutModules)
+		_, err := m.RestoreInstanceZIP("Synthetic missing module member", schema22)
 		if err == nil || !strings.Contains(err.Error(), `required ZIP member "modules.json" is missing`) {
 			t.Fatalf("got %v, want missing module member error", err)
 		}

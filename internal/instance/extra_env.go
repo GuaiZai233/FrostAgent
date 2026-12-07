@@ -19,7 +19,13 @@ func (m *Manager) serveExtraEnv(w http.ResponseWriter, r *http.Request, path str
 				writeError(w, err)
 				return
 			}
-			writeJSON(w, map[string]any{"entries": entries})
+			visible := entries[:0]
+			for _, entry := range entries {
+				if !settingssvc.IsManagedKey(entry.Key) {
+					visible = append(visible, entry)
+				}
+			}
+			writeJSON(w, map[string]any{"entries": visible})
 		case http.MethodPut:
 			var input envinject.Entry
 			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 20<<10)).Decode(&input); err != nil {
@@ -49,7 +55,9 @@ func (m *Manager) serveExtraEnv(w http.ResponseWriter, r *http.Request, path str
 		return
 	}
 	key := strings.TrimPrefix(path, base+"/")
-	if strings.Contains(key, "/") || settingssvc.IsManagedKey(key) {
+	// A key newly declared managed can still have an older extra_env row.
+	// Deletion only affects that extra environment row.
+	if strings.Contains(key, "/") {
 		http.Error(w, "无效的环境变量名", http.StatusBadRequest)
 		return
 	}

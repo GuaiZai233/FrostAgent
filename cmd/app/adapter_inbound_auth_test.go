@@ -39,7 +39,7 @@ func TestRealAdapterInboundAuthenticationAcrossListeners(t *testing.T) {
 			}
 			const control = "synthetic-control-token"
 			const outbound = "synthetic-outbound-token"
-			for key, value := range map[string]string{"MCP_CONTROL_TOKEN": control, "WS_LISTEN_ADDR": "127.0.0.1:11023"} {
+			for key, value := range map[string]string{"CONTROL_TOKEN": control, "WS_LISTEN_ADDR": "127.0.0.1:11023"} {
 				if err := manager.GlobalConfig().Update(key, value, false); err != nil {
 					t.Fatal(err)
 				}

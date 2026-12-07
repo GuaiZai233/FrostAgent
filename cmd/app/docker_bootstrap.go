@@ -12,7 +12,7 @@ const dockerBootstrapTokenKey = "FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN"
 // initializeDockerControlToken seeds any deployment's selected SQL credential.
 // It is a one-time bootstrap input, never an override of an existing credential.
 func initializeDockerControlToken(global *instanceconfig.Store, getenv func(string) string) error {
-	if strings.TrimSpace(global.Get("MCP_CONTROL_TOKEN")) != "" || strings.TrimSpace(global.Get("ADMIN_TOKEN")) != "" {
+	if strings.TrimSpace(global.Get("CONTROL_TOKEN")) != "" {
 		return nil
 	}
 	token := strings.TrimSpace(getenv(dockerBootstrapTokenKey))
@@ -26,5 +26,5 @@ func initializeDockerControlToken(global *instanceconfig.Store, getenv func(stri
 	if !valid {
 		return fmt.Errorf("Invalid management bootstrap token: set %s to 32-4096 random printable ASCII characters without spaces for the first startup; existing SQL tokens are preserved", dockerBootstrapTokenKey)
 	}
-	return global.Update("MCP_CONTROL_TOKEN", token, false)
+	return global.Update("CONTROL_TOKEN", token, false)
 }

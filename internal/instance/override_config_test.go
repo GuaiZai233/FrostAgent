@@ -87,7 +87,7 @@ func TestOverrideConfigSerializesWithSQLDraftRollback(t *testing.T) {
 		}
 		return m.ApplyGlobalSettings()
 	})
-	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"SYSTEM_PROMPT","value":"draft"},{"key":"MCP_CONTROL_TOKEN","value":"synthetic-draft-token"}]}`)
+	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"SYSTEM_PROMPT","value":"draft"},{"key":"CONTROL_TOKEN","value":"synthetic-draft-token"}]}`)
 	if response.Code == http.StatusOK || rt.Engine.Getenv("SYSTEM_PROMPT") != "original" {
 		t.Fatalf("draft did not roll back: %d %s", response.Code, response.Body.String())
 	}

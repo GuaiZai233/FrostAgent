@@ -62,6 +62,8 @@ func fixtureSecretInsert(db *DB) string {
 
 // Only used on fresh disposable test databases to reconstruct historical schemas.
 func prepareOldSchema(t *testing.T, db *DB, version int) {
+	t.Helper()
+	compatibilityExec(t, db, `DROP TABLE IF EXISTS schema_migrations`)
 	if version < 22 {
 		restoreLegacyColumns(t, db)
 	}

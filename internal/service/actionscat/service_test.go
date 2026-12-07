@@ -514,7 +514,7 @@ func TestService_ControlPlaneAuth(t *testing.T) {
 	cl := actclient.New(func(k string) string { return "" })
 
 	env := map[string]string{
-		"MCP_CONTROL_TOKEN": "secret_token_123",
+		"CONTROL_TOKEN": "secret_token_123",
 	}
 	getenv := func(k string) string {
 		return env[k]

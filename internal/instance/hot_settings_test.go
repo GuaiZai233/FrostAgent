@@ -69,8 +69,8 @@ func TestSQLHotSettingsKeepRunningRuntime(t *testing.T) {
 	if got := m.sandbox.Get().BaseURL; got != "https://synthetic-sandbox.example" {
 		t.Fatalf("sandbox manager still sees old endpoint %q", got)
 	}
-	update("MCP_CONTROL_TOKEN", "synthetic-control-token")
-	if got := m.ControlPlaneGetenv()("MCP_CONTROL_TOKEN"); got != "synthetic-control-token" {
+	update("CONTROL_TOKEN", "synthetic-control-token")
+	if got := m.ControlPlaneGetenv()("CONTROL_TOKEN"); got != "synthetic-control-token" {
 		t.Fatalf("control plane still sees old token %q", got)
 	}
 }
@@ -135,17 +135,13 @@ func TestSQLExtraEnvRouteRejectsManagedSettingKeys(t *testing.T) {
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "SYNTHETIC_EXTERNAL_TOKEN") {
 		t.Fatalf("extra env entry unavailable: %d %s", response.Code, response.Body.String())
 	}
-	response = httptest.NewRecorder()
-	m.ServeHTTP(response, localSettingsRequest(http.MethodPut, "/api/instances/global/extra-env",
-		strings.NewReader(`{"key":"BOT_NAME","value":"unexpected"}`)))
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("managed setting key was accepted as extra env: %d", response.Code)
-	}
-	response = httptest.NewRecorder()
-	m.ServeHTTP(response, localSettingsRequest(http.MethodPut, "/api/instances/global/extra-env",
-		strings.NewReader(`{"key":"bot_name","value":"unexpected"}`)))
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("case variant of managed key was accepted: %d", response.Code)
+	for _, key := range []string{"BOT_NAME", "bot_name", "CONTROL_TOKEN", "control_token"} {
+		response = httptest.NewRecorder()
+		m.ServeHTTP(response, localSettingsRequest(http.MethodPut, "/api/instances/global/extra-env",
+			strings.NewReader(`{"key":"`+key+`","value":"unexpected"}`)))
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("managed setting key %s was accepted as extra env: %d", key, response.Code)
+		}
 	}
 	response = httptest.NewRecorder()
 	m.ServeHTTP(response, localSettingsRequest(http.MethodDelete,

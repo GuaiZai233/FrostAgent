@@ -32,10 +32,10 @@ docker compose exec --user 0 frostagent frostctl bootstrap init
 4. 打开 http://127.0.0.1:11024/#/settings?tab=credentials（设置 → 访问凭据），在「API / 控制平面访问凭据」
    中填写同一令牌并保存，刷新页面。此页面无需先创建或选择实例。
 
-如果 SQL 中已有非空 `MCP_CONTROL_TOKEN`，或作为回退的 `ADMIN_TOKEN`，初始化输入
-不会覆盖它，也无需继续提供。网页应填写 SQL 中实际生效的令牌。
+如果 SQL 中已有非空 `CONTROL_TOKEN`，初始化输入不会覆盖它，也无需继续提供。
+网页应填写 SQL 中实际生效的令牌。
 没有现有令牌且初始化输入缺失时，后端继续运行，HTTP 管理返回 401；
-可通过容器内 UID 0 的 `frostctl bootstrap init` 初始化。不合法的非空输入仍在绑定端口前报错。
+可通过容器内 UID 0 的 `frostctl bootstrap init` 初始化，写入的键为 `CONTROL_TOKEN`。不合法的非空输入仍在绑定端口前报错。
 不会生成默认密码或在日志中输出令牌。
 
 初始化输入仅在进程启动或切换到无令牌的目标数据库时用于一次 SQL 写入，
@@ -96,8 +96,25 @@ docker compose ps
 docker compose logs --tail 100 frostagent
 ```
 
-不要用 `docker compose down -v` 更新，它会删除应用数据卷。数据库升级后，
-回退旧镜像前须确认兼容性，不能手工调低 schema 版本。
+不要用 `docker compose down -v` 更新，它会删除应用数据卷。正常启动会在日志中列出迁移摘要并自动升级。
+从 v22 升级到 v23 时，SQL 中的 `MCP_CONTROL_TOKEN` 和 `ADMIN_TOKEN` 退役，合并为唯一的管理令牌设置 `CONTROL_TOKEN`。
+两个旧键的值相同则合并，仅有一个旧键则重命名。若 `CONTROL_TOKEN` 已存在，或两个旧键的值不同，升级将中止并保留原数据。
+迁移只读取数据库，容器启动也不读取 `ADMIN_TOKEN` 环境变量作为管理令牌。若令牌只保存在部署环境中，请通过 `FROSTAGENT_BOOTSTRAP_CONTROL_TOKEN` 初始化。
+升级后的数据库要求二进制支持 v23。回退旧镜像前应先用新镜像执行迁移回滚，或恢复升级前的备份。
+迁移回滚会将当前 `CONTROL_TOKEN` 的值写入两个旧键。仅当升级前两个旧键均存在且值相同时，才可无损恢复原有键分布。
+
+需要先预览时，使用目标版本的 Compose 配置及数据卷。停止运行中的服务后执行：
+
+```bash
+docker compose stop frostagent
+docker compose run --rm frostagent migrate status
+docker compose run --rm frostagent migrate up --dry-run
+docker compose run --rm frostagent migrate up
+```
+
+`migrate up` 和 `migrate down --to 22` 会请求交互确认，自动化可加 `--yes`。
+`migrate` 和服务都可用 `--data-dir` 或 `FROSTAGENT_DATA_DIR` 选择数据目录。默认使用 `/app/data`。
+SQLite 迁移命令会在该目录创建 `frostagent.db.bak-v<版本>-<时间>` 备份。PostgreSQL 需先用 `pg_dump` 备份。
 
 ## 旧部署迁移到直接映射
 

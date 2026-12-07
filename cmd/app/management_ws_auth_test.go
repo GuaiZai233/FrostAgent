@@ -48,9 +48,9 @@ func TestManagementMockAuthenticationBoundary(t *testing.T) {
 						instanceconfig.ManagementLoopbackOnly = "true"
 					}
 					t.Cleanup(func() { instanceconfig.ManagementLoopbackOnly = previous })
-					values := map[string]string{"MCP_CONTROL_TOKEN": token, "ALLOW_REMOTE_MCP_MANAGEMENT": "true"}
+					values := map[string]string{"CONTROL_TOKEN": token, "ALLOW_REMOTE_MCP_MANAGEMENT": "true"}
 					if tc.noToken {
-						values["MCP_CONTROL_TOKEN"] = ""
+						values["CONTROL_TOKEN"] = ""
 					}
 					if tc.enforceLocal {
 						values["MCP_ENFORCE_LOCAL_TOKEN"] = "true"
@@ -96,7 +96,7 @@ func TestManagementMockAuthenticationBoundary(t *testing.T) {
 }
 
 func TestManagementMockTokenRotationAndAdminFallback(t *testing.T) {
-	values := map[string]string{"MCP_CONTROL_TOKEN": "synthetic-old-token"}
+	values := map[string]string{"CONTROL_TOKEN": "synthetic-old-token"}
 	handler := managementAuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}), func(key string) string { return values[key] })
@@ -118,15 +118,15 @@ func TestManagementMockTokenRotationAndAdminFallback(t *testing.T) {
 	}
 	setProtocol("synthetic-old-token")
 	assertStatus(http.StatusNoContent)
-	values["MCP_CONTROL_TOKEN"] = "synthetic-new-token"
+	values["CONTROL_TOKEN"] = "synthetic-new-token"
 	assertStatus(http.StatusUnauthorized)
 	setProtocol("synthetic-new-token")
 	assertStatus(http.StatusNoContent)
-	delete(values, "MCP_CONTROL_TOKEN")
+	delete(values, "CONTROL_TOKEN")
 	values["ADMIN_TOKEN"] = "synthetic-admin-token"
 	assertStatus(http.StatusUnauthorized)
 	setProtocol("synthetic-admin-token")
-	assertStatus(http.StatusNoContent)
+	assertStatus(http.StatusUnauthorized)
 }
 
 func TestDirectChatCredentialParsingIsLimitedToMockWebSockets(t *testing.T) {

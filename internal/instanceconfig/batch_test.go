@@ -29,10 +29,8 @@ func TestDatabaseCommitAcknowledgementLoss(t *testing.T) {
 			}
 			instance, _ := OpenDatabase(db, "synthetic", false)
 			global, _ := OpenDatabase(db, "", true)
-			for key, value := range map[string]string{"MCP_CONTROL_TOKEN": "synthetic-old", "ADMIN_TOKEN": "synthetic-legacy"} {
-				if err := global.Update(key, value, false); err != nil {
-					t.Fatal(err)
-				}
+			if err := global.Update("CONTROL_TOKEN", "synthetic-old", false); err != nil {
+				t.Fatal(err)
 			}
 			persisted := db.SQL
 			fault := sqlfault.Install(t, db, filepath.Join(root, "frostagent.db"))
@@ -42,7 +40,7 @@ func TestDatabaseCommitAcknowledgementLoss(t *testing.T) {
 			fault.AfterCommit = cancel
 			err = ApplyDatabaseChanges(ctx, []DatabaseChange{
 				{Store: instance, Key: "BOT_NAME", Value: "Synthetic new"},
-				{Store: global, Key: "MCP_CONTROL_TOKEN", Value: "synthetic-new"},
+				{Store: global, Key: "CONTROL_TOKEN", Value: "synthetic-new"},
 			})
 			if !errors.Is(err, ErrOutcomeUnknown) || fault.Commits.Load() != 1 {
 				t.Fatalf("commit result = %v; commits = %d", err, fault.Commits.Load())
@@ -52,7 +50,7 @@ func TestDatabaseCommitAcknowledgementLoss(t *testing.T) {
 				t.Fatalf("fixture did not commit the real SQL write: %q %v", actual, err)
 			}
 			if !failReadback {
-				if instance.Get("BOT_NAME") != "Synthetic new" || global.Get("MCP_CONTROL_TOKEN") != "synthetic-new" || instance.Error() != nil || global.Error() != nil {
+				if instance.Get("BOT_NAME") != "Synthetic new" || global.Get("CONTROL_TOKEN") != "synthetic-new" || instance.Error() != nil || global.Error() != nil {
 					t.Fatal("independent readback did not refresh both scopes after request cancellation")
 				}
 				return
@@ -60,7 +58,7 @@ func TestDatabaseCommitAcknowledgementLoss(t *testing.T) {
 			if !errors.Is(instance.Error(), ErrStateUnavailable) || !errors.Is(global.Error(), ErrStateUnavailable) || instance.Snapshot()["BOT_NAME"] != "" {
 				t.Fatal("partial or stale readback was not isolated")
 			}
-			if global.Get("MCP_CONTROL_TOKEN") != "" || global.Get("ADMIN_TOKEN") != "" {
+			if global.Get("CONTROL_TOKEN") != "" {
 				t.Fatal("unconfirmed credentials still authorize")
 			}
 			for _, write := range []func() error{

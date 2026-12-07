@@ -23,8 +23,8 @@ func TestManagementAuthImportToggleAndDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := New(skillstore.NewStore(db, "synthetic-instance"), func(key string) string {
-		if key == "ADMIN_TOKEN" {
-			return "synthetic-admin-token"
+		if key == "CONTROL_TOKEN" {
+			return "synthetic-control-token"
 		}
 		return ""
 	})
@@ -42,7 +42,7 @@ func TestManagementAuthImportToggleAndDelete(t *testing.T) {
 		request := httptest.NewRequest(method, path, bytes.NewReader(body))
 		request.RemoteAddr = "192.0.2.1:1234"
 		if auth {
-			request.Header.Set("Authorization", "Bearer synthetic-admin-token")
+			request.Header.Set("Authorization", "Bearer synthetic-control-token")
 		}
 		response := httptest.NewRecorder()
 		service.ServeHTTP(response, request)

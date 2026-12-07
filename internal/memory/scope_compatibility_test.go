@@ -41,6 +41,7 @@ func TestLegacySQLMemoryScopesSurviveV1Cleanup(t *testing.T) {
 		`ALTER TABLE memory_entries ADD COLUMN visibility TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE dialogues ADD COLUMN scene TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE dialogues ADD COLUMN relation TEXT NOT NULL DEFAULT ''`,
+		`DROP TABLE schema_migrations`,
 		`UPDATE schema_meta SET version=21, min_compatible_version=21`,
 	} {
 		if _, err := db.SQL.Exec(statement); err != nil {

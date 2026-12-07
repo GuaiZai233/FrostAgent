@@ -327,6 +327,10 @@ func compatibilityExec(t *testing.T, db *DB, statement string, args ...any) {
 }
 
 func compatibilityMetadata(t *testing.T, db *DB, version int, declared bool, floor any) {
+	t.Helper()
+	if version <= v1BaselineVersion {
+		compatibilityExec(t, db, `DROP TABLE IF EXISTS schema_migrations`)
+	}
 	if version < 22 {
 		restoreLegacyColumns(t, db)
 	}

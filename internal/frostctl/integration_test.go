@@ -195,7 +195,7 @@ func TestSupportZIPUsesFilteredMetadataAndMarksPartialFailure(t *testing.T) {
 		case r.URL.Path == "/api/instances":
 			value = map[string]any{"instances": []any{}}
 		case strings.HasSuffix(r.URL.Path, "ListEnvVars"):
-			value = map[string]any{"envVars": []any{map[string]any{"key": "ADMIN_TOKEN", "value": "synthetic-secret", "secretConfigured": true}}}
+			value = map[string]any{"envVars": []any{map[string]any{"key": "CONTROL_TOKEN", "value": "synthetic-secret", "secretConfigured": true}}}
 		case strings.HasSuffix(r.URL.Path, "ListLogs"):
 			var request map[string]any
 			json.NewDecoder(r.Body).Decode(&request)
