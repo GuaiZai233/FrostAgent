@@ -703,20 +703,25 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	}
 	changes := make([]change, 0, len(req.Msg.Updates)+len(req.Msg.ClearKeys))
 	seen := make(map[string]bool)
-	failure := func(err error) (*connect.Response[v1.UpdateEnvVarsResponse], error) {
+	failure := func(err error) *connect.Response[v1.UpdateEnvVarsResponse] {
 		state := "failed"
 		if errors.Is(err, instanceconfig.ErrOutcomeUnknown) {
 			state = "unknown"
 		}
 		response := connect.NewResponse(&v1.UpdateEnvVarsResponse{Error: err.Error(), State: state})
 		response.Header().Set(WriteStateHeader, state)
-		return response, nil
+		return response
+	}
+	validationFailure := func(err error) *connect.Response[v1.UpdateEnvVarsResponse] {
+		response := failure(err)
+		response.Msg.Errors = []*v1.ConfigValidationError{{Message: response.Msg.Error}}
+		return response
 	}
 	if len(req.Msg.Updates)+len(req.Msg.ClearKeys) > len(knownEnvVars) {
-		return failure(errors.New("too many setting changes"))
+		return failure(errors.New("too many setting changes")), nil
 	}
 	if err := s.databaseStateError(); err != nil {
-		return failure(err)
+		return failure(err), nil
 	}
 	add := func(key, value string, clear bool) error {
 		key = strings.TrimSpace(key)
@@ -779,15 +784,15 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 		}
 	}
 	if err := s.validateConnectionChanges(connectionChanges); err != nil {
-		return failure(err)
+		return validationFailure(err), nil
 	}
 	if req.Msg.Scope != "" {
 		if err := s.validateScopedCandidate(connectionChanges); err != nil {
-			return failure(err)
+			return validationFailure(err), nil
 		}
 	}
 	if err := s.validateListenerChanges(connectionChanges); err != nil {
-		return failure(err)
+		return validationFailure(err), nil
 	}
 	diff := []*v1.ConfigChange{}
 	for _, change := range changes {
@@ -807,7 +812,7 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	for _, change := range changes {
 		if !change.clear {
 			if err := s.validateEmbeddingUpdate(ctx, change.key, change.value); err != nil {
-				return failure(err)
+				return failure(err), nil
 			}
 		}
 	}
@@ -819,7 +824,7 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	}
 	if hasDatabase {
 		if err := instanceconfig.ApplyDatabaseChanges(ctx, databaseChanges); err != nil {
-			return failure(err)
+			return failure(err), nil
 		}
 	} else {
 		for index, change := range changes {
@@ -831,14 +836,14 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 				for _, previous := range changes[:index] {
 					err = errors.Join(err, previous.store.Update(previous.key, previous.previous, !previous.existed))
 				}
-				return failure(err)
+				return failure(err), nil
 			}
 		}
 	}
 	for _, key := range []string{"SANDBOX_ENABLED", "SANDBOX_ALLOW_NETWORK"} {
 		if seen[key] {
 			if err := s.refreshSandboxFlag(ctx, key); err != nil {
-				return failure(err)
+				return failure(err), nil
 			}
 		}
 	}

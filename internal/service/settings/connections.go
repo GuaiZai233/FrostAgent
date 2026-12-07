@@ -1,14 +1,34 @@
 package settings
 
 import (
+	"errors"
 	"fmt"
-	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"os"
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
+	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 )
+
+func sandboxConfigError(err error) error {
+	if errors.Is(err, sandbox.ErrSharedOwner) {
+		return fmt.Errorf("开启「允许沙箱联网」前，请将「沙箱会话命名空间」设为本部署独有的名称（例如 my-frostagent），默认名称 %s 不可用于联网", sandbox.DefaultSessionNamespace)
+	}
+	// Config.Validate prefixes its remaining errors with the affected setting.
+	// Use only the key so the response never echoes values such as a gateway URL.
+	key, _, _ := strings.Cut(err.Error(), " ")
+	switch key {
+	case "SANDBOX_BASE_URL":
+		return errors.New("请在「沙箱网关地址」填写有效的 HTTP 或 HTTPS 地址，例如 https://sandbox.example.com")
+	case "SANDBOX_AUTH_TOKEN":
+		return errors.New("开启「启用隔离命令执行」前，请填写「沙箱网关 Token」")
+	case "SANDBOX_SESSION_NAMESPACE":
+		return errors.New("请在「沙箱会话命名空间」填写本部署独有的名称，例如 my-frostagent")
+	default:
+		return errors.New("沙箱配置校验未通过，请检查「沙箱」中的设置")
+	}
+}
 
 // Validate the final adapter configuration before any setting is committed.
 // In particular, a draft may set the mode and its required URL together, but
@@ -65,7 +85,7 @@ func (s *Service) validateSandboxNetworkChange(changes map[string]*string) error
 	}
 	cfg := sandbox.LoadConfig(get)
 	if cfg.AllowNetwork && cfg.SharedOwner() {
-		return sandbox.ErrSharedOwner
+		return sandboxConfigError(sandbox.ErrSharedOwner)
 	}
 	return nil
 }
@@ -89,10 +109,8 @@ func (s *Service) validateScopedCandidate(changes map[string]*string) error {
 			return os.Getenv(key)
 		}
 		cfg := sandbox.LoadConfig(get)
-		if cfg.Enabled {
-			if err := cfg.Validate(); err != nil {
-				return err
-			}
+		if err := cfg.Validate(); err != nil {
+			return sandboxConfigError(err)
 		}
 	}
 

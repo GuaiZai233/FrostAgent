@@ -2,6 +2,8 @@ package settings
 
 import (
 	"context"
+	"maps"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -99,6 +101,78 @@ func TestConnectionSettingsValidateFinalDraftBeforeWriting(t *testing.T) {
 			}))
 			if err != nil || !response.Msg.Success || config.Get(enabled) != "true" {
 				t.Fatalf("valid atomic re-enable failed: %v %v", response, err)
+			}
+		})
+	}
+}
+
+func TestSandboxValidationReturnsLocalizedSettingsErrors(t *testing.T) {
+	t.Setenv("FA_SANDBOX_AUTH_TOKEN", "")
+	const secret = "synthetic-sandbox-secret"
+	namespaceHint := []string{"「允许沙箱联网」", "「沙箱会话命名空间」", "frostagent", "my-frostagent"}
+	for _, tc := range []struct {
+		name     string
+		scope    string
+		initial  map[string]string
+		key      string
+		value    string
+		wantText []string
+	}{
+		{
+			name: "network switch with default namespace", key: "SANDBOX_ALLOW_NETWORK", value: "true",
+			wantText: namespaceHint,
+		},
+		{
+			name: "enable sandbox with shared network owner", scope: "global",
+			initial: map[string]string{"SANDBOX_ALLOW_NETWORK": "true", "SANDBOX_AUTH_TOKEN": secret},
+			key:     "SANDBOX_ENABLED", value: "true", wantText: namespaceHint,
+		},
+		{
+			name: "invalid gateway address", scope: "global",
+			initial: map[string]string{"SANDBOX_ENABLED": "true", "SANDBOX_AUTH_TOKEN": secret},
+			key:     "SANDBOX_BASE_URL", value: "ftp://user:" + secret + "@gateway.invalid",
+			wantText: []string{"「沙箱网关地址」", "HTTP 或 HTTPS"},
+		},
+		{
+			name: "enable sandbox without token", scope: "global", key: "SANDBOX_ENABLED", value: "true",
+			wantText: []string{"「启用隔离命令执行」", "请填写「沙箱网关 Token」"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := instanceconfig.Open(filepath.Join(t.TempDir(), "global.env"), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for key, value := range tc.initial {
+				if err := store.Update(key, value, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := store.Snapshot()
+			svc := NewScoped(nil, store, nil)
+			response, err := svc.UpdateEnvVars(context.Background(), connect.NewRequest(&v1.UpdateEnvVarsRequest{
+				Scope: tc.scope, Updates: []*v1.EnvVar{{Key: tc.key, Value: tc.value}},
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := response.Msg
+			if msg.Success || msg.State != "failed" || response.Header().Get(WriteStateHeader) != "failed" {
+				t.Fatalf("expected failed validation, got %v", msg)
+			}
+			for _, text := range tc.wantText {
+				if !strings.Contains(msg.Error, text) {
+					t.Errorf("error %q is missing %q", msg.Error, text)
+				}
+			}
+			if strings.Contains(msg.Error, "SANDBOX_") || strings.Contains(msg.Error, secret) {
+				t.Errorf("error exposes raw configuration details: %q", msg.Error)
+			}
+			if len(msg.Errors) != 1 || msg.Errors[0].Message != msg.Error {
+				t.Errorf("validation details should carry the localized error: %v", msg.Errors)
+			}
+			if !maps.Equal(store.Snapshot(), before) {
+				t.Error("validation failure changed the saved settings")
 			}
 		})
 	}
