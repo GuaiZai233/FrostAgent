@@ -18,6 +18,8 @@
 !cmd/app/**
 !internal/
 !internal/**
+!migrations/
+!migrations/**
 !subagent/
 !subagent/**
 !apps/
