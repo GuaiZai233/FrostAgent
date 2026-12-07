@@ -63,12 +63,14 @@ func (s *Service) GetSessionHistory(ctx context.Context, req *connect.Request[v1
 		return nil, connect.NewError(connect.CodeInternal, errors.New("archive coverage unavailable"))
 	}
 	response := &v1.GetSessionHistoryResponse{NextPageToken: page.NextCursor, Coverage: archiveCoverage(coverage)}
+	routes := s.modelRouterSnapshot()
 	for _, record := range page.Records {
 		response.Records = append(response.Records, &v1.SessionChatRecord{
 			Id: record.ID, MessageId: record.MessageID, SenderId: record.SenderID,
 			SenderName: record.SenderName, Role: record.Role, Content: record.Content,
 			OccurredAt: record.OccurredAt.Format(time.RFC3339Nano), ReplyTo: record.ReplyTo,
 			DeliveryStatus: record.DeliveryStatus, Model: record.Model, ImageDescription: record.ImageDescription,
+			ModelDisplayName: routes.ResolveModelDisplayName(record.Model),
 		})
 	}
 	return connect.NewResponse(response), nil

@@ -18,8 +18,8 @@ func fixedFrostInfoSource() FrostAgentInfoSource {
 		StartedAt: func() time.Time { return started },
 		Now:       func() time.Time { return started.Add(2*24*time.Hour + 3*time.Hour + 4*time.Minute + 30*time.Second) },
 		Platforms: func() []string { return []string{"onebot"} },
-		DialogueModel: func(context.Context) (string, error) {
-			return "upstream-chat-model", nil
+		DialogueModel: func(context.Context) (string, string, error) {
+			return "upstream-chat-model", "Chat Display Name", nil
 		},
 		Features: func() map[string]bool {
 			return map[string]bool{FeatureMemory: true, FeatureMCP: true}
@@ -111,21 +111,21 @@ func TestFrostAgentInfoOverviewDefaultsWithoutSources(t *testing.T) {
 	}
 }
 
-func TestFrostAgentInfoModelReturnsOnlyUpstreamName(t *testing.T) {
+func TestFrostAgentInfoModelReturnsUpstreamAndDisplayNames(t *testing.T) {
 	tool := FrostAgentInfoTool(fixedFrostInfoSource())
 	raw, err := tool.Execute(`{"section":"model"}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw != `{"available":true,"upstream_model":"upstream-chat-model"}` {
+	if raw != `{"available":true,"upstream_model":"upstream-chat-model","display_name":"Chat Display Name"}` {
 		t.Fatalf("model = %s", raw)
 	}
 }
 
 func TestFrostAgentInfoModelDoesNotEchoResolverErrors(t *testing.T) {
 	secret := "https://internal.example/v1?key=synthetic-secret"
-	source := FrostAgentInfoSource{DialogueModel: func(context.Context) (string, error) {
-		return "", errors.New(secret)
+	source := FrostAgentInfoSource{DialogueModel: func(context.Context) (string, string, error) {
+		return "", "", errors.New(secret)
 	}}
 	raw, err := FrostAgentInfoTool(source).Execute(`{"section":"model"}`)
 	if err != nil {

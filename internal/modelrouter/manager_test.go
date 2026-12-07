@@ -43,6 +43,30 @@ func TestFollowDialogueUsesEffectiveGroupDialogue(t *testing.T) {
 	}
 }
 
+func TestResolveModelDisplayName(t *testing.T) {
+	snapshot := &Snapshot{config: Configuration{Models: []Model{
+		{UpstreamModel: "fixture-chat[1m]", DisplayName: "Fixture Chat", Enabled: true},
+		{UpstreamModel: "fixture-retired", DisplayName: "Retired Model"},
+		{UpstreamModel: "fixture-shared", DisplayName: "First", Enabled: true},
+		{UpstreamModel: "fixture-shared", DisplayName: "Second"},
+	}}}
+	for upstream, want := range map[string]string{
+		"fixture-chat[1m]": "Fixture Chat",
+		"fixture-retired":  "Retired Model",
+		"fixture-shared":   "fixture-shared",
+		"fixture-unknown":  "fixture-unknown",
+		"":                 "",
+	} {
+		if got := snapshot.ResolveModelDisplayName(upstream); got != want {
+			t.Errorf("ResolveModelDisplayName(%q) = %q, want %q", upstream, got, want)
+		}
+	}
+	var unavailable *Snapshot
+	if got := unavailable.ResolveModelDisplayName("fixture-chat[1m]"); got != "fixture-chat[1m]" {
+		t.Errorf("missing snapshot resolved to %q", got)
+	}
+}
+
 func TestResolvedTargetCarriesModelCapabilities(t *testing.T) {
 	cfg := defaultConfiguration()
 	cfg.Endpoints = []Endpoint{{ID: "endpoint", DisplayName: "Endpoint", BaseURL: "https://example.com/v1", Enabled: true}}

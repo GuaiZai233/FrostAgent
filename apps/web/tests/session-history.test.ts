@@ -55,8 +55,8 @@ try {
       if (pending) return new Promise(resolve => { pending = resolve; });
       if (after) return { records: [], nextPageToken: '' };
       return token
-        ? { records: [{ ...record, id: 'older', content: 'older original' }], nextPageToken: '' }
-        : { records: [record, { ...record, role: 'assistant', senderName: '', senderId: '', content: toolLikeOriginal, deliveryStatus: 'sent', model: 'fixture-model', imageDescription: '' }, { ...record, id: 'legacy-reply', role: 'assistant', content: 'legacy reply', imageDescription: '', model: '' }], nextPageToken: 'next-fixture' };
+        ? { records: [{ ...record, id: 'older', role: 'assistant', content: 'older original', model: 'raw-only-model' }], nextPageToken: '' }
+        : { records: [record, { ...record, role: 'assistant', senderName: '', senderId: '', content: toolLikeOriginal, deliveryStatus: 'sent', model: 'fixture-model', modelDisplayName: 'Fixture <Chat>', imageDescription: '' }, { ...record, id: 'legacy-reply', role: 'assistant', content: 'legacy reply', imageDescription: '', model: '' }], nextPageToken: 'next-fixture' };
     },
   } as unknown as Pick<ReturnType<typeof createInstanceAPI>, 'getSessionHistory'>;
 
@@ -73,7 +73,9 @@ try {
   assert.match(records.innerHTML, /回复 #&lt;source&gt;/);
   assert.match(records.textContent!, /Configured Bot/);
   assert.match(records.textContent!, /未经平台确认/);
-  assert.ok(records.textContent!.includes('Bot (fixture-model)'), 'archived reply shows its recorded model');
+  const badge = query(records, '.msg-role-badge.badge-purple');
+  assert.equal(badge.textContent, 'Bot (Fixture <Chat>)');
+  assert.match(badge.title, /^fixture-model\n/);
   assert.ok(records.textContent!.includes('Bot (未记录)'), 'legacy reply must not claim the current model');
   assert.doesNotMatch(records.textContent!, /未知模型/);
   assert.match(records.innerHTML, /图片识别结果/);
@@ -89,6 +91,7 @@ try {
   await settle();
   assert.equal(calls.at(-1)!.token, 'next-fixture');
   assert.match(records.textContent!, /older original/);
+  assert.match(records.textContent!, /Bot \(raw-only-model\)/);
   assert.equal(query(dialog, '.dialog-body').scrollTop, 0, 'page navigation must keep date filters in view');
   assert.equal(query(dialog, '#history-next').disabled, true);
   assert.equal(query(dialog, '#history-prev').disabled, false);

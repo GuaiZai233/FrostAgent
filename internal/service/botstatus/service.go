@@ -116,18 +116,20 @@ func (s *Service) GetOverview(
 		return toolInfos[i].Name < toolInfos[j].Name
 	})
 
+	currentModel, currentModelDisplayName := s.currentModelNames()
 	resp := &v1.GetOverviewResponse{
-		BotName:                envOrDefault(s.engine, "BOT_NAME", "助手"),
-		Version:                s.version,
-		UptimeSeconds:          uptime,
-		TotalMessagesProcessed: s.engine.TotalMessagesProcessed.Load(),
-		ActiveSessions:         activeSessions,
-		CurrentModel:           currentModelName(s.engine),
-		Status:                 status,
-		Tools:                  toolInfos,
-		WsListenAddr:           s.wsListenAddr,
-		TokenUsage:             s.tokenUsage(ctx),
-		StorageUsage:           s.storageUsage(ctx),
+		BotName:                 envOrDefault(s.engine, "BOT_NAME", "助手"),
+		Version:                 s.version,
+		UptimeSeconds:           uptime,
+		TotalMessagesProcessed:  s.engine.TotalMessagesProcessed.Load(),
+		ActiveSessions:          activeSessions,
+		CurrentModel:            currentModel,
+		CurrentModelDisplayName: currentModelDisplayName,
+		Status:                  status,
+		Tools:                   toolInfos,
+		WsListenAddr:            s.wsListenAddr,
+		TokenUsage:              s.tokenUsage(ctx),
+		StorageUsage:            s.storageUsage(ctx),
 	}
 
 	return connect.NewResponse(resp), nil
@@ -147,15 +149,23 @@ func defaultString(value, fallback string) string {
 	return fallback
 }
 
-func currentModelName(engine *llm.Engine) string {
-	if engine == nil || engine.ModelRouter == nil {
-		return "未配置"
+func (s *Service) modelRouterSnapshot() *modelrouter.Snapshot {
+	if s.engine == nil || s.engine.ModelRouter == nil {
+		return nil
 	}
-	target, err := engine.ModelRouter.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{})
+	return s.engine.ModelRouter.Snapshot()
+}
+
+func (s *Service) currentModelNames() (upstreamModel, displayName string) {
+	routes := s.modelRouterSnapshot()
+	if routes == nil {
+		return "未配置", ""
+	}
+	target, err := routes.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{})
 	if err != nil {
-		return "已禁用"
+		return "已禁用", ""
 	}
-	return target.UpstreamModel
+	return target.UpstreamModel, routes.ResolveModelDisplayName(target.UpstreamModel)
 }
 
 // GetSessions merges active sessions with durable group summaries before
@@ -449,6 +459,9 @@ func (s *Service) GetSessionContext(
 				lastSysPrompt, lastModel := sess.LastPromptTrace()
 				resp.SystemPrompt = lastSysPrompt
 				resp.Model = lastModel
+				if lastModel != "" {
+					resp.ModelDisplayName = s.modelRouterSnapshot().ResolveModelDisplayName(lastModel)
+				}
 				lastUserPrompt = sess.LastUserPrompt()
 				actualRequest, requestAt := sess.LastActualRequest()
 				resp.ActualRequestJson = actualRequest

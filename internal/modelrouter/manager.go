@@ -514,6 +514,29 @@ func (s *Snapshot) Resolve(workload Workload, scope Scope) (Target, error) {
 	return resolveConfiguration(s.config, workload, scope)
 }
 
+// ResolveModelDisplayName looks up an upstream model in this catalog snapshot.
+// Missing or ambiguous mappings fall back to the original upstream name.
+func (s *Snapshot) ResolveModelDisplayName(upstreamModel string) string {
+	if s == nil || s.err != nil || upstreamModel == "" {
+		return upstreamModel
+	}
+	var match *Model
+	for i := range s.config.Models {
+		model := &s.config.Models[i]
+		if model.UpstreamModel != upstreamModel {
+			continue
+		}
+		if match != nil {
+			return upstreamModel
+		}
+		match = model
+	}
+	if match != nil && match.DisplayName != "" {
+		return match.DisplayName
+	}
+	return upstreamModel
+}
+
 func (s *Snapshot) LoadError() error {
 	if s == nil {
 		return fmt.Errorf("model router snapshot is unavailable")

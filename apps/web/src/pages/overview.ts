@@ -173,7 +173,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
             <div class="min-w-0">
               <p class="text-xs text-muted font-medium">当前模型</p>
               <p class="text-sm font-bold truncate text-foreground" title="${escapeHtml(data.currentModel || '-')}">
-                ${escapeHtml(data.currentModel || '-')}
+                ${escapeHtml(data.currentModelDisplayName || data.currentModel || '-')}
               </p>
             </div>
           </article>

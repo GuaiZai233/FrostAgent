@@ -6,7 +6,12 @@ import { toast } from './toast';
 import { openDialog } from './dialog';
 import { bindToolArguments, extractToolActivityBlock, parseToolHistoryNote, readTargetFromArguments, refFromToolResult, renderToolActivity, type ToolActivity, type ToolActivityEntry, type ToolArgumentsLoader } from './tool-activity';
 
-export interface GroupMessageItem {
+interface ModelNames {
+  model?: string;
+  modelDisplayName?: string;
+}
+
+export interface GroupMessageItem extends ModelNames {
   id?: string;
   time?: string;
   sender?: string;
@@ -20,7 +25,7 @@ export interface GroupMessageItem {
   imageDescription?: string;
   /** Media model transcription of audio/video in this message. */
   mediaDescription?: string;
-  /** Model recorded with an archived assistant reply; "" when it was not recorded. */
+  /** Upstream model recorded with an archived assistant reply; empty when unrecorded. */
   model?: string;
   toolActivity?: ToolActivity;
   isSummarized?: boolean;
@@ -109,10 +114,9 @@ function looksLikeAssistantIdentity(value: string, botName?: string): boolean {
   );
 }
 
-export interface ParsedPrompt {
+export interface ParsedPrompt extends ModelNames {
   sessionKind?: 'group' | 'private';
   botName?: string;
-  model?: string;
   systemPrompt?: string;
   userMessage?: string;
   runningSummary?: string;
@@ -487,6 +491,7 @@ export function buildInspectorDataFromSessionContext(context: {
   actualRequestJson?: string;
   systemPrompt?: string;
   model?: string;
+  modelDisplayName?: string;
   recentStructuredMessages?: StructuredGroupMessage[];
   history?: Array<{ role: string; content: string; toolHistoryRunId?: string }>;
 }, instanceBotName?: string): ParsedPrompt {
@@ -549,6 +554,7 @@ export function buildInspectorDataFromSessionContext(context: {
     botName: configuredBotName || undefined,
     raw: context.actualRequestJson || context.promptText || '',
     model: context.model,
+    modelDisplayName: context.modelDisplayName,
     systemPrompt: context.systemPrompt,
     runningSummary: context.runningSummary,
     compactDisabled: !privateSession && !!context.groupCompactDisabled,
@@ -967,7 +973,7 @@ export function renderPromptInspector(
             </div>
             <div class="prompt-section-body">
               <div class="group-messages-container">
-                ${renderSummaryGroups(parsed.summaryGroups, parsed.model, chatLabel, botName)}
+                ${renderSummaryGroups(parsed.summaryGroups, parsed, chatLabel, botName)}
               </div>
             </div>
           </div>
@@ -1015,7 +1021,7 @@ export function renderPromptInspector(
           <div class="prompt-section">
             <div class="prompt-section-header"><div class="prompt-section-title">${icon('code', 'w-3.5 h-3.5')}<span>实际请求对话与工具记录</span></div></div>
             <div class="prompt-section-body"><div class="group-messages-container">
-              ${parsed.requestMessages.map((msg) => renderSingleMessageRow(msg, false, parsed.model, botName)).join('')}
+              ${parsed.requestMessages.map((msg) => renderSingleMessageRow(msg, false, parsed, botName)).join('')}
             </div></div>
           </div>` : ''}
 
@@ -1033,7 +1039,7 @@ export function renderPromptInspector(
             </div>
             <div class="prompt-section-body">
               <div class="group-messages-container">
-                ${parsed.recentMessages.map((msg) => renderSingleMessageRow(msg, false, parsed.model, botName)).join('')}
+                ${parsed.recentMessages.map((msg) => renderSingleMessageRow(msg, false, parsed, botName)).join('')}
               </div>
             </div>
           </div>
@@ -1209,14 +1215,14 @@ export function renderPromptInspector(
  */
 function renderSummaryGroups(
   summaryGroups: SummaryGroupInfo[],
-  model?: string,
+  contextModel?: ModelNames,
   chatLabel = '群聊',
   botName = DEFAULT_BOT_NAME,
 ): string {
   return summaryGroups
     .map((group, idx) => {
       const messages = group.parsedMessages || (group.messages || []).map((line) => parseMessageLine(line, botName));
-      return renderSummaryGroupBlock(messages, group, idx, model, chatLabel, botName);
+      return renderSummaryGroupBlock(messages, group, idx, contextModel, chatLabel, botName);
     })
     .join('');
 }
@@ -1228,11 +1234,11 @@ function renderSummaryGroupBlock(
   messages: GroupMessageItem[],
   group: SummaryGroupInfo,
   groupIdx: number,
-  model?: string,
+  contextModel?: ModelNames,
   chatLabel = '群聊',
   botName = DEFAULT_BOT_NAME,
 ): string {
-  const rowsHtml = messages.map((m) => renderSingleMessageRow(m, true, model, botName)).join('');
+  const rowsHtml = messages.map((m) => renderSingleMessageRow(m, true, contextModel, botName)).join('');
 
   return `
     <div class="summary-group-wrapper" data-group-index="${groupIdx}">
@@ -1265,7 +1271,7 @@ function renderSummaryGroupBlock(
 export function renderSingleMessageRow(
   msg: GroupMessageItem,
   isSummarized: boolean,
-  model?: string,
+  contextModel?: ModelNames,
   botName = DEFAULT_BOT_NAME,
   interpretToolNotes = true,
 ): string {
@@ -1276,17 +1282,20 @@ export function renderSingleMessageRow(
   const roleClass = isAssistant ? 'is-assistant' : 'is-user';
   const defaultSender = isAssistant ? botName : '用户';
   const displaySender = msg.sender || defaultSender;
-  const recordedModel = msg.model;
-  const modelBadge = recordedModel === undefined
-    ? { label: model || '未知模型', title: '当前上下文模型，历史回复当时使用的模型可能不同' }
-    : { label: recordedModel || '未记录', title: '生成该回复时记录的模型；早期记录未保存' };
+  const isArchivedReply = msg.model !== undefined;
+  const names = isArchivedReply ? msg : contextModel;
+  const modelLabel = names?.modelDisplayName || names?.model || (isArchivedReply ? '未记录' : '未知模型');
+  const modelNote = isArchivedReply
+    ? '生成该回复时记录的模型；早期记录未保存'
+    : '当前上下文模型，历史回复当时使用的模型可能不同';
+  const modelTitle = names?.model ? `${names.model}\n${modelNote}` : modelNote;
 
   return `
     <div class="group-msg-row ${uncompactedClass} ${roleClass}" ${msg.id ? `data-msg-id="${escapeHtml(msg.id)}"` : ''}>
       <div class="msg-meta">
         ${
           isAssistant
-            ? `<span class="badge badge-purple msg-role-badge text-[10px] py-0 px-1 font-medium" title="${escapeHtml(modelBadge.title)}">Bot (${escapeHtml(modelBadge.label)})</span>`
+            ? `<span class="badge badge-purple msg-role-badge text-[10px] py-0 px-1 font-medium" title="${escapeHtml(modelTitle)}">Bot (${escapeHtml(modelLabel)})</span>`
             : `<span class="badge badge-outline msg-role-badge text-[10px] py-0 px-1 font-medium text-muted">User</span>`
         }
         ${msg.time ? `<span class="msg-time">${escapeHtml(formatMessageTime(msg.time))}</span>` : ''}

@@ -89,6 +89,71 @@ func TestSessionHistoryInspection(t *testing.T) {
 	}
 }
 
+func TestSessionHistoryResolvesModelDisplayNamesLive(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const instanceID = "fixture-instance"
+	stamp := time.Now()
+	if err := db.CreateInstance(ctx, storage.InstanceRecord{ID: instanceID, Name: "Fixture", CreatedAt: stamp}, 2); err != nil {
+		t.Fatal(err)
+	}
+	store := chathistory.NewStore(db, instanceID)
+	models := map[string]string{"known": "fixture-chat[1m]", "shared": "fixture-shared", "unknown": "fixture-unknown", "legacy": ""}
+	for id, upstream := range models {
+		record := chathistory.Record{
+			Scope: chathistory.Scope{Platform: "qq", MessageType: "private", TargetID: "fixture-user"},
+			ID:    id, MessageID: id, Role: "assistant", Content: "fixture reply", OccurredAt: stamp,
+			DeliveryStatus: "sent", Model: upstream,
+		}
+		if err := store.Save(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	router := newDisplayNameTestRouter(t)
+	service := New(&llm.Engine{ModelRouter: router, ChatHistory: chathistory.NewRecorder(store, nil, nil)}, "test", "")
+	assertModels := func(knownDisplay string) {
+		t.Helper()
+		response, err := service.GetSessionHistory(ctx, connect.NewRequest(&v1.GetSessionHistoryRequest{SessionId: "private:fixture-user"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(response.Msg.Records) != len(models) {
+			t.Fatalf("got %d archive records, want %d", len(response.Msg.Records), len(models))
+		}
+		for _, record := range response.Msg.Records {
+			upstream, ok := models[record.Id]
+			display := upstream
+			if record.Id == "known" {
+				display = knownDisplay
+			}
+			if !ok || record.Model != upstream || record.ModelDisplayName != display {
+				t.Errorf("archive record %q model = %q / %q, want %q / %q", record.Id, record.Model, record.ModelDisplayName, upstream, display)
+			}
+		}
+	}
+
+	assertModels("Fixture Chat")
+	cfg := router.Draft()
+	for i := range cfg.Models {
+		if cfg.Models[i].ID == "known" {
+			cfg.Models[i].DisplayName = "Renamed Fixture"
+		}
+	}
+	if err := router.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	assertModels("Fixture Chat")
+	if _, err := router.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	assertModels("Renamed Fixture")
+}
+
 func TestSessionHistoryMockIdentityUsesTrustedFlag(t *testing.T) {
 	ctx := context.Background()
 	db, err := storage.Open(ctx, t.TempDir())

@@ -53,20 +53,20 @@ func TestDialogueModelForRunHonorsGroupOverrideOverGlobal(t *testing.T) {
 		cfg.GroupOverrides = []modelrouter.GroupOverride{groupDialogueOverride("group")}
 	})
 
-	got, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "123"}), router)
+	got, display, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "123"}), router)
 	if err != nil {
 		t.Fatalf("group request: %v", err)
 	}
-	if got != "group-upstream" {
-		t.Fatalf("group request reported %q, want the group override model", got)
+	if got != "group-upstream" || display != "Group" {
+		t.Fatalf("group request reported %q / %q, want the group override model", got, display)
 	}
 
-	got, err = DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "999"}), router)
+	got, display, err = DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "999"}), router)
 	if err != nil {
 		t.Fatalf("other group request: %v", err)
 	}
-	if got != "global-upstream" {
-		t.Fatalf("unrelated group reported %q, want the global model", got)
+	if got != "global-upstream" || display != "Global" {
+		t.Fatalf("unrelated group reported %q / %q, want the global model", got, display)
 	}
 }
 
@@ -76,15 +76,15 @@ func TestDialogueModelForRunReportsGroupOnlyBinding(t *testing.T) {
 		cfg.GroupOverrides = []modelrouter.GroupOverride{groupDialogueOverride("group")}
 	})
 
-	got, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "123"}), router)
+	got, display, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "123"}), router)
 	if err != nil {
 		t.Fatalf("group-only binding reported unavailable: %v", err)
 	}
-	if got != "group-upstream" {
-		t.Fatalf("group-only binding reported %q", got)
+	if got != "group-upstream" || display != "Group" {
+		t.Fatalf("group-only binding reported %q / %q", got, display)
 	}
 
-	if _, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "999"}), router); err == nil {
+	if _, _, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "999"}), router); err == nil {
 		t.Fatal("ungrouped request should be disabled when only the group binding is enabled")
 	}
 }
@@ -94,17 +94,17 @@ func TestDialogueModelForRunWithoutRequestUsesGlobalRoute(t *testing.T) {
 		cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "global"}
 		cfg.GroupOverrides = []modelrouter.GroupOverride{groupDialogueOverride("group")}
 	})
-	got, err := DialogueModelForRun(context.Background(), router)
+	got, display, err := DialogueModelForRun(context.Background(), router)
 	if err != nil {
 		t.Fatalf("out-of-band query: %v", err)
 	}
-	if got != "global-upstream" {
-		t.Fatalf("out-of-band query reported %q, want the global model", got)
+	if got != "global-upstream" || display != "Global" {
+		t.Fatalf("out-of-band query reported %q / %q, want the global model", got, display)
 	}
 }
 
 func TestDialogueModelForRunWithoutRouterIsUnavailable(t *testing.T) {
-	if _, err := DialogueModelForRun(context.Background(), nil); err == nil {
+	if _, _, err := DialogueModelForRun(context.Background(), nil); err == nil {
 		t.Fatal("nil router should be reported as unavailable")
 	}
 }

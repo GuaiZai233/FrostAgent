@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 
 	"connectrpc.com/connect"
@@ -75,6 +76,59 @@ func TestGetOverviewUsesEffectiveInstanceAndControlPlaneSettings(t *testing.T) {
 				t.Fatalf("WS address = %q, want %q", response.Msg.GetWsListenAddr(), wantWSAddress)
 			}
 		})
+	}
+}
+
+func newDisplayNameTestRouter(t *testing.T) *modelrouter.Manager {
+	t.Helper()
+	router := modelrouter.New(filepath.Join(t.TempDir(), "router.json"))
+	cfg := router.Draft()
+	cfg.Endpoints = []modelrouter.Endpoint{{ID: "fixture", DisplayName: "Fixture Endpoint", BaseURL: "https://example.com/v1", Enabled: true}}
+	cfg.Models = []modelrouter.Model{
+		{ID: "known", DisplayName: "Fixture Chat", EndpointID: "fixture", UpstreamModel: "fixture-chat[1m]", Enabled: true},
+		{ID: "shared-a", DisplayName: "Fixture A", EndpointID: "fixture", UpstreamModel: "fixture-shared", Enabled: true},
+		{ID: "shared-b", DisplayName: "Fixture B", EndpointID: "fixture", UpstreamModel: "fixture-shared", Enabled: true},
+	}
+	cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "known"}
+	if err := router.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	return router
+}
+
+func TestGetOverviewReportsUpstreamAndDisplayNames(t *testing.T) {
+	service := New(&llm.Engine{ModelRouter: newDisplayNameTestRouter(t)}, "test", "")
+	response, err := service.GetOverview(context.Background(), connect.NewRequest(&v1.GetOverviewRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Msg.CurrentModel != "fixture-chat[1m]" || response.Msg.CurrentModelDisplayName != "Fixture Chat" {
+		t.Fatalf("overview model = %q / %q", response.Msg.CurrentModel, response.Msg.CurrentModelDisplayName)
+	}
+}
+
+func TestGetSessionContextReportsUpstreamAndDisplayNames(t *testing.T) {
+	const sessionID = "private:fixture-user"
+	sessions := llm.NewSessionManager()
+	session := sessions.GetOrCreate(sessionID)
+	service := New(&llm.Engine{ModelRouter: newDisplayNameTestRouter(t), SessionManager: sessions}, "test", "")
+	for upstream, display := range map[string]string{
+		"fixture-chat[1m]": "Fixture Chat",
+		"fixture-shared":   "fixture-shared",
+		"fixture-unknown":  "fixture-unknown",
+		"":                 "",
+	} {
+		session.SetLastPromptTrace("fixture prompt", upstream)
+		response, err := service.GetSessionContext(context.Background(), connect.NewRequest(&v1.GetSessionContextRequest{SessionId: sessionID}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.Msg.Model != upstream || response.Msg.ModelDisplayName != display {
+			t.Errorf("session model = %q / %q, want %q / %q", response.Msg.Model, response.Msg.ModelDisplayName, upstream, display)
+		}
 	}
 }
 
