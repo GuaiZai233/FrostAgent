@@ -49,4 +49,6 @@
 - Gemini generateContent：音视频均使用 `inlineData`。
 - Anthropic Messages 与 OpenAI Responses 不支持音视频输入：主对话模型即使勾选了 `audio` / `video` 也不会被直接发送音视频；
   配置为「多模态（全链路）」时转述会失败并按无法读取处理。
-- 需要流式输出的模型（如 DashScope 上的 Qwen-Omni）暂不支持。
+- 使用 DashScope 上的 Qwen-Omni 等需要流式输出的模型时，请在模型路由中勾选 `stream` 能力标签，并使用 Chat Completions 兼容端点。
+  客户端会聚合完整响应后再处理结果，QQ 仍然一次性收到回复。流式请求发往 DashScope 官方端点上的 Qwen-Omni 系列模型时，
+  `input_audio.data` 会加上 `data:;base64,` 前缀。其他 Chat Completions 请求继续发送裸 Base64。

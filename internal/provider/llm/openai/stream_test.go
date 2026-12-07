@@ -1,0 +1,113 @@
+package openai
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+)
+
+func TestChatStreamAggregatesDeltasAndUsage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if !req.Stream || req.StreamOptions == nil || !req.StreamOptions.IncludeUsage || r.Header.Get("Accept") != "text/event-stream" {
+			t.Errorf("expected streaming with usage, got %+v, Accept=%q", req, r.Header.Get("Accept"))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, transportChunk := range []string{
+			": heartbeat\r\n\r\nid: fixture\r\nda",
+			"ta: {\"choices\":[{\"index\":0,\"delta\":\r\n",
+			`data: {"role":"assistant","content":"He","reasoning_content":"step ","tool_calls":[{"index":1,"id":"call-B","type":"function","function":{"name":"lookup","arguments":"{\"id\":"}}]}}],"usage":null}` + "\r\n\r\n",
+			`data: {"choices":[{"index":0,"delta":{"content":"llo","reasoning_content":"one","tool_calls":[{"index":0,"id":"call-A","type":"function","function":{"name":"search","arguments":"{\"q\":\"fr"}},{"index":1,"function":{"arguments":"2}"}}]}}]}` + "\n\n",
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ost\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n",
+			`data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0}}}` + "\n\ndata: [DO",
+			"NE]\n\n",
+		} {
+			fmt.Fprint(w, transportChunk)
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "")
+	client.Stream = true
+	var observed []*core.Usage
+	client.ObserveUsage = func(usage *core.Usage) { observed = append(observed, usage) }
+	resp, err := client.Chat(context.Background(), core.ChatRequest{Model: "test-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := resp.Message
+	if msg.Content != "Hello" || msg.Role != core.RoleAssistant || resp.OutputTruncated {
+		t.Fatalf("unexpected assistant response: %+v", resp)
+	}
+	if msg.ProviderState == nil || string(msg.ProviderState.Content) != `"step one"` {
+		t.Fatalf("unexpected reasoning state: %+v", msg.ProviderState)
+	}
+	wantTools := []core.ToolCall{
+		{ID: "call-A", Type: "function", Function: core.ToolCallFunction{Name: "search", Arguments: `{"q":"frost"}`}},
+		{ID: "call-B", Type: "function", Function: core.ToolCallFunction{Name: "lookup", Arguments: `{"id":2}`}},
+	}
+	if len(msg.ToolCalls) != len(wantTools) || msg.ToolCalls[0] != wantTools[0] || msg.ToolCalls[1] != wantTools[1] {
+		t.Fatalf("tool calls = %+v, want %+v", msg.ToolCalls, wantTools)
+	}
+	usage := resp.Usage
+	if usage == nil || usage.PromptTokens != 12 || usage.CompletionTokens != 6 || usage.TotalTokens != 18 || usage.CachedPromptTokens == nil || *usage.CachedPromptTokens != 0 {
+		t.Fatalf("unexpected usage: %+v", usage)
+	}
+	if len(observed) != 1 || observed[0] != usage {
+		t.Fatalf("expected one usage observation, got %+v", observed)
+	}
+}
+
+func TestChatStreamRejectsFailures(t *testing.T) {
+	const partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+	const finished = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"non-2xx", http.StatusBadGateway, `{"error":{"message":"upstream unavailable"}}`, "upstream unavailable"},
+		{"error envelope", http.StatusOK, partial + "data: {\"error\":{\"message\":\"stream lost\"}}\n\n" + done, "stream lost"},
+		{"named error", http.StatusOK, partial + "event: error\ndata: {\"message\":\"request failed\"}\n\n", "request failed"},
+		{"provider error code", http.StatusOK, partial + "data: {\"code\":\"InternalError\",\"message\":\"request failed\"}\n\n", "request failed"},
+		{"error finish", http.StatusOK, partial + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n" + done, "finished with an error"},
+		{"malformed json", http.StatusOK, partial + "data: {\n\n" + done, "decode Chat Completions stream event"},
+		{"missing DONE", http.StatusOK, partial + finished, "before [DONE]"},
+		{"missing finish reason", http.StatusOK, partial + done, "without a finish reason"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "")
+			client.Stream = true
+			client.ObserveUsage = func(*core.Usage) { t.Error("failed stream observed usage") }
+			resp, err := client.Chat(context.Background(), core.ChatRequest{Model: "test-model", Tools: []core.Tool{{Name: "stay_silent"}}})
+			if resp != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Chat returned response=%+v error=%v, want error containing %q", resp, err, tc.want)
+			}
+			if tc.status != http.StatusOK {
+				var upstream *HTTPError
+				if !errors.As(err, &upstream) || upstream.StatusCode != tc.status || upstream.Body != tc.body {
+					t.Fatalf("lost upstream HTTP error details: %#v", err)
+				}
+			}
+		})
+	}
+}

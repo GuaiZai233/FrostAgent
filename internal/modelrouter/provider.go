@@ -83,6 +83,7 @@ func (p *routedProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.
 	req.Model = target.UpstreamModel
 	client := api.NewClient(target.BaseURL, apiKey, api.Format(target.APIFormat), p.timeout)
 	client.EndpointID = target.EndpointID
+	client.Stream = target.HasCapability("stream")
 	client.Logger = p.manager.Log()
 	module := string(p.workload)
 	if req.UsageModule != "" {
@@ -178,6 +179,7 @@ func (m *Manager) TestActiveModel(ctx context.Context, modelID, endpointID strin
 func (m *Manager) testEndpoint(ctx context.Context, endpoint Endpoint, model Model, apiKey string) (string, time.Duration, error) {
 	client := api.NewClient(endpoint.BaseURL, apiKey, api.Format(endpoint.APIFormat), 0)
 	client.EndpointID = endpoint.ID
+	client.Stream = hasCapability(model.Capabilities, "stream")
 	client.Logger = m.Log()
 	started := time.Now()
 	for _, capability := range model.Capabilities {

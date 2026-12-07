@@ -151,11 +151,15 @@ type Target struct {
 // Capability labels are administrator metadata, so matching ignores case and
 // surrounding whitespace.
 func (t Target) HasCapability(capability string) bool {
+	return hasCapability(t.Capabilities, capability)
+}
+
+func hasCapability(capabilities []string, capability string) bool {
 	want := strings.ToLower(strings.TrimSpace(capability))
 	if want == "" {
 		return false
 	}
-	for _, value := range t.Capabilities {
+	for _, value := range capabilities {
 		if strings.ToLower(strings.TrimSpace(value)) == want {
 			return true
 		}
