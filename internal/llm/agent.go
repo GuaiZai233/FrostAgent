@@ -174,7 +174,8 @@ type Engine struct {
 	Skills     *skills.Store
 
 	// Sandbox integration (optional, nil = sandbox disabled)
-	SandboxBackend sandbox.Backend
+	SandboxBackend  sandbox.Backend
+	sandboxSessions sandboxSessions
 
 	// Subagent integration (optional, nil provider = use_subagent unavailable).
 	// SubagentTools holds tools only subagents may call; they never reach the

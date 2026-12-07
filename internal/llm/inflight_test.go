@@ -52,7 +52,7 @@ func TestInterruptibleWorkersWithoutTurn(t *testing.T) {
 				return "tool-result", nil
 			}}
 			call := ToolCall{ID: "test-call", Type: "function", Function: ToolCallFunction{Name: tool.Name(), Arguments: "{}"}}
-			result, err := executeInterruptibleTool(tc.ctx, tool, call)
+			result, err := (&Engine{}).executeInterruptibleTool(tc.ctx, tool, call)
 			if err != nil || result.Content != "tool-result" || toolCalls.Load() != 1 {
 				t.Fatalf("tool result = %+v, err = %v, calls = %d", result, err, toolCalls.Load())
 			}

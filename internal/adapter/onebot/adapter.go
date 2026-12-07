@@ -678,11 +678,15 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 			continue
 		}
 		var turn *llm.SessionTurn
+		var sandboxUse llm.SandboxSessionUse
 		if a.engine != nil && a.engine.SessionManager != nil && event.PostType == "message" &&
-			(event.MessageType == "group" || event.MessageType == "private") {
+			(event.MessageType == "group" || event.MessageType == "private") && isWoken(event, a.engine, routing) {
+			if !wsConn.mock {
+				sandboxUse = a.engine.ReserveSandboxSession(wsConn.historyKey(event))
+			}
 			// Temporary conversations use their own invocation-local lane, never
 			// the durable sender lane reserved for ordinary messages here.
-			if tempChat == nil && isWoken(event, a.engine, routing) {
+			if tempChat == nil {
 				lane := oneBotSenderLane(event.UserID)
 				proactiveTurn := routing.WakeSignals.Proactive
 				if proactiveTurn {
@@ -719,6 +723,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 						if turn != nil {
 							turn.Done()
 						}
+						sandboxUse.Done()
 						continue
 					}
 				}
@@ -750,12 +755,20 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		wsConn.inFlight.Add(1)
 		if !a.engine.Go(func() {
 			defer wsConn.inFlight.Done()
+			defer sandboxUse.Done()
+			if !sandboxUse.Wait(a.engine.Context()) {
+				if turn != nil {
+					turn.Done()
+				}
+				return
+			}
 			processEvent(wsConn, event, a.engine, turn, routeSnapshot, warningNotice, routing, botLoopSoft, tempChatOptions)
 		}) {
 			wsConn.inFlight.Done()
 			if turn != nil {
 				turn.Done()
 			}
+			sandboxUse.Done()
 		}
 	}
 }

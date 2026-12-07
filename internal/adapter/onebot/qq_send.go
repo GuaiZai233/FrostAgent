@@ -216,6 +216,11 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 				if engine == nil {
 					return nil, fmt.Errorf("沙箱文件读取不可用")
 				}
+				use := engine.ReserveSandboxSession(sourceSessionID)
+				defer use.Done()
+				if !use.Wait(ctx) {
+					return nil, ctx.Err()
+				}
 				return sandbox.ReadFile(ctx, engine.SandboxBackend, sourceSessionID, name, limit)
 			},
 			call: func(action model.OneBotAction) (oneBotAPIResponse, error) {

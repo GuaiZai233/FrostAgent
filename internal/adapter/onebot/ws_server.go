@@ -404,6 +404,15 @@ func (w *subagentWake) failureNotice(err error) string {
 
 // reply records terminal silence without sending or batching memory.
 func reply(action string, type1 string, id string, echo string, event model.OneBotEvent, engine *llm.Engine, conn *wsConnection, replyContext resolvedReplyContext, responseContext string, routeSnapshot *modelrouter.Snapshot, startEpoch uint64, turn *llm.SessionTurn, wakeSignals GroupWakeSignals, botLoopSoft bool, tempChat *llm.TempChat, wake *subagentWake, notice string) {
+	// Routing settings may have changed since intake, so also protect replies
+	// that did not have a reservation when the adapter read the event.
+	if !conn.mock {
+		use := engine.ReserveSandboxSession(conn.historyKey(event))
+		defer use.Done()
+		if !use.Wait(engine.Context()) {
+			return
+		}
+	}
 	var billingReported atomic.Bool
 	origin := tempChatOrigin(tempChat)
 	var tempParent *llm.SessionTurn
