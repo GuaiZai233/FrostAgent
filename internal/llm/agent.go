@@ -1069,7 +1069,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 			sess.SetLastUserPromptAtEpoch(traceEpoch, lastUser)
 		}
-		modelTools := e.EffectiveTools()
+		modelTools := e.effectiveTools(ctx)
 		if hasRunCtx && runCtx.Proactive {
 			var proactiveTools []core.Tool
 			for _, t := range modelTools {
@@ -1758,6 +1758,10 @@ func (e *Engine) findToolExecutor(name string) (ToolExecutor, bool) {
 
 // EffectiveTools returns the current effective tool definitions (builtins + enabled MCP tools).
 func (e *Engine) EffectiveTools() []core.Tool {
+	return e.effectiveTools(context.Background())
+}
+
+func (e *Engine) effectiveTools(ctx context.Context) []core.Tool {
 	if e == nil {
 		return nil
 	}
@@ -1767,7 +1771,11 @@ func (e *Engine) EffectiveTools() []core.Tool {
 			if !e.ToolEnabled(t.Name()) {
 				continue
 			}
-			if availability, ok := t.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
+			if availability, ok := t.(interface{ IsEnabledForContext(context.Context) bool }); ok {
+				if !availability.IsEnabledForContext(ctx) {
+					continue
+				}
+			} else if availability, ok := t.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
 				continue
 			}
 			modelTools = append(modelTools, core.Tool{

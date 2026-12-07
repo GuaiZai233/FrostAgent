@@ -41,11 +41,6 @@ func IsContainImage(segments []MessageSegment) bool {
 	return false
 }
 
-func ProcessImage(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext) string {
-	text, _ := processImage(ctx, segments, provider, route, false)
-	return text
-}
-
 // ProcessImageWithFallback includes available image bytes from the same quoted
 // message and deduplicates decoded content when lookup sources contain them too.
 func ProcessImageWithFallback(ctx context.Context, segments, forwarded []MessageSegment, provider core.LLMProvider, route core.RouteContext) string {
@@ -113,37 +108,6 @@ func processImage(ctx context.Context, segments []MessageSegment, provider core.
 		return description, description != "" && description != llm.VisionEmptyPlaceholder
 	}
 	return combinedText, false
-}
-
-// ImageContentParts converts trusted inbound image segments into OpenAI
-// compatible content parts for a vision-capable dialogue model. Failed image
-// loads are skipped so the caller can retain the textual [图片] placeholder.
-func ImageContentParts(ctx context.Context, segments []MessageSegment) []core.ContentPart {
-	parts := make([]core.ContentPart, 0)
-	for _, seg := range segments {
-		if seg.Type != "image" && seg.Type != "mface" {
-			continue
-		}
-		source := SegmentImageSource(seg)
-		if strings.TrimSpace(source) == "" {
-			continue
-		}
-		encoded, err := imageSourceToBase64(source, ctx)
-		if err != nil || strings.TrimSpace(encoded) == "" {
-			continue
-		}
-		mimeType := "image/jpeg"
-		if data, decodeErr := base64.StdEncoding.DecodeString(encoded); decodeErr == nil {
-			if detected := http.DetectContentType(data); strings.HasPrefix(detected, "image/") {
-				mimeType = detected
-			}
-		}
-		parts = append(parts, core.ContentPart{
-			Type:     string(core.ContentPartTypeImage),
-			ImageURL: &core.ImageURL{URL: "data:" + mimeType + ";base64," + encoded},
-		})
-	}
-	return parts
 }
 
 // IsMarketFaceSegment reports whether a OneBot segment represents a QQ
@@ -280,7 +244,7 @@ func imageSourceToBase64(source string, contexts ...context.Context) (string, er
 	return base64.StdEncoding.EncodeToString(imgBytes), nil
 }
 
-// ProcessImageDescribed is ProcessImage that also reports whether the returned
+// ProcessImageDescribed processes inbound images and reports whether the returned
 // text is a vision model transcription. Without readable images the caller's
 // own caption is returned unchanged and described is false.
 func ProcessImageDescribed(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext) (string, bool) {

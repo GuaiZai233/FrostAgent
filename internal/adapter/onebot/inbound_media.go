@@ -38,30 +38,12 @@ func newInboundMediaBudget() *inboundMediaBudget {
 	return &inboundMediaBudget{remaining: maxInboundMediaBytes}
 }
 
-// inboundMediaKinds selects which media kinds a consumer can accept.
-type inboundMediaKinds struct {
-	audio, video bool
-}
-
-func (k inboundMediaKinds) accepts(kind content.MediaKind) bool {
-	return (kind == content.MediaAudio && k.audio) || (kind == content.MediaVideo && k.video)
-}
-
-func (k inboundMediaKinds) any() bool {
-	return k.audio || k.video
-}
-
-// loadInboundMedia reads accepted audio/video segments into request-local
-// content parts. failed counts media segments that are present but could not be
-// read, were rejected, or were not accepted by the consumer.
-func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotEvent, segments []content.MessageSegment, kinds inboundMediaKinds, budget *inboundMediaBudget) (parts []core.ContentPart, failed int) {
+// loadInboundMedia reads audio/video segments into request-local content parts.
+// failed counts media segments that are present but could not be read.
+func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotEvent, segments []content.MessageSegment, budget *inboundMediaBudget) (parts []core.ContentPart, failed int) {
 	for _, seg := range segments {
 		kind := content.SegmentMediaKind(seg)
 		if kind == content.MediaNone {
-			continue
-		}
-		if !kinds.accepts(kind) {
-			failed++
 			continue
 		}
 		if budget.items >= maxInboundMediaItems {

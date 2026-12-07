@@ -3,7 +3,6 @@ package onebot
 import (
 	"encoding/base64"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,19 +23,20 @@ func TestOneBotMediaRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		message      string
-		capabilities []string
-		mediaRoute   bool
+		mode         modelrouter.BindingMode
+		unavailable  bool
 		getRecord    map[string]any // nil: the action fails
 		wantFormat   string         // input_audio format seen by the consuming model
 		wantData     string
 		wantGuidance string
 	}{
-		{name: "placeholder", message: inlineVoice, wantGuidance: parity.NoMediaGuidance},
-		{name: "dialogue audio", message: inlineVoice, capabilities: []string{"audio"}, wantFormat: "wav", wantData: wav},
-		{name: "dialogue without video capability", message: `[{"type":"video","data":{"file":"base64://` + wav + `"}}]`, capabilities: []string{"audio"}, wantGuidance: parity.MediaUnavailableGuidance},
-		{name: "dedicated media", message: inlineVoice, mediaRoute: true, wantFormat: "wav", wantData: wav},
-		{name: "transcoded record", message: remoteVoice, mediaRoute: true, getRecord: map[string]any{"base64": mp3, "file": "/synthetic/onebot/voice.mp3"}, wantFormat: "mp3", wantData: mp3},
-		{name: "unreadable record", message: remoteVoice, mediaRoute: true, wantGuidance: parity.MediaUnavailableGuidance},
+		{name: "unconfigured with audio-capable dialogue", message: inlineVoice, wantGuidance: parity.NoMediaGuidance},
+		{name: "disabled with video-capable dialogue", mode: modelrouter.BindingDisabled, message: `[{"type":"video","data":{"file":"base64://` + wav + `"}}]`, wantGuidance: parity.NoMediaGuidance},
+		{name: "follow dialogue", message: inlineVoice, mode: modelrouter.BindingFollowDialogue, wantFormat: "wav", wantData: wav},
+		{name: "dedicated media", message: inlineVoice, mode: modelrouter.BindingModel, wantFormat: "wav", wantData: wav},
+		{name: "unavailable dedicated media", message: inlineVoice, mode: modelrouter.BindingModel, unavailable: true, wantGuidance: parity.MediaRouteUnavailableGuidance},
+		{name: "transcoded record", message: remoteVoice, mode: modelrouter.BindingModel, getRecord: map[string]any{"base64": mp3, "file": "/synthetic/onebot/voice.mp3"}, wantFormat: "mp3", wantData: mp3},
+		{name: "unreadable record", message: remoteVoice, mode: modelrouter.BindingModel, wantGuidance: parity.MediaUnavailableGuidance},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dialogue := &mockLLMProvider{}
@@ -44,20 +44,7 @@ func TestOneBotMediaRouting(t *testing.T) {
 			engine := newTestEngine(dialogue)
 			engine.MediaProvider = media
 			engine.Scope = newTestScopeWithEnv(t, map[string]string{"BOT_NAME": "synthetic-bot", "BOT_ALIASES": ""})
-			engine.ModelRouter = modelrouter.New(filepath.Join(t.TempDir(), "router.json"), engine.Scope)
-			cfg := engine.ModelRouter.Draft()
-			cfg.Endpoints = []modelrouter.Endpoint{{ID: "endpoint", DisplayName: "Endpoint", BaseURL: "https://example.com/v1", Enabled: true}}
-			cfg.Models = []modelrouter.Model{{ID: "model", DisplayName: "Model", EndpointID: "endpoint", UpstreamModel: "synthetic-model", Enabled: true, Capabilities: append([]string{"text"}, tc.capabilities...)}}
-			cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "model"}
-			if tc.mediaRoute {
-				cfg.GlobalBindings[modelrouter.WorkloadMedia] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "model"}
-			}
-			if err := engine.ModelRouter.SaveDraft(cfg); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := engine.ModelRouter.Publish(); err != nil {
-				t.Fatal(err)
-			}
+			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadMedia, tc.mode, tc.unavailable)
 			srv, url := startReplyWSTestServer(t, engine)
 			defer srv.Close()
 			conn, _, err := websocket.DefaultDialer.Dial(url, nil)
@@ -103,16 +90,9 @@ func TestOneBotMediaRouting(t *testing.T) {
 			}
 			messages := dialogue.requests[0].Messages
 			last := messages[len(messages)-1].Content
-			prompt, _ := last.(string)
-			if !tc.mediaRoute && tc.wantFormat != "" {
-				parts, ok := last.([]core.ContentPart)
-				if !ok || len(parts) != 2 || parts[1].InputAudio == nil || parts[1].InputAudio.Format != tc.wantFormat || parts[1].InputAudio.Data != tc.wantData {
-					t.Fatalf("dialogue lost audio payload: %+v", last)
-				}
-				prompt = parts[0].Text
-			}
-			if _, ok := last.([]core.ContentPart); ok && (tc.mediaRoute || tc.wantFormat == "") {
-				t.Fatalf("media must not reach the dialogue model: %+v", last)
+			prompt, ok := last.(string)
+			if !ok {
+				t.Fatalf("dialogue request inlined media: %+v", last)
 			}
 			if !strings.Contains(prompt, "[语音]") && !strings.Contains(prompt, "[视频]") {
 				t.Fatalf("media placeholder missing: %s", prompt)
@@ -125,7 +105,10 @@ func TestOneBotMediaRouting(t *testing.T) {
 			}
 
 			wantMediaCalls := 0
-			if tc.mediaRoute && tc.wantFormat != "" {
+			if tc.wantFormat != "" {
+				if len(media.requests) != 1 {
+					t.Fatalf("media calls=%d want=1", len(media.requests))
+				}
 				wantMediaCalls = 1
 				if media.requests[0].UsageModule != "vision" {
 					t.Fatalf("media usage module=%q, want the rollback-safe vision module", media.requests[0].UsageModule)

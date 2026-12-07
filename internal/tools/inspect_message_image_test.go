@@ -220,8 +220,8 @@ func TestInspectMessageImageToolIsProactiveSafeAndVisibilityGated(t *testing.T) 
 	if !tool.IsEnabled() {
 		t.Fatal("inspect_message_image should be enabled when a model provider exists")
 	}
-	if !InspectMessageImageTool(&llm.Engine{Provider: &inspectImageProviderStub{}}).IsEnabled() {
-		t.Fatal("inspect_message_image must be enabled with only the dialogue provider")
+	if InspectMessageImageTool(&llm.Engine{Provider: &inspectImageProviderStub{}}).IsEnabled() {
+		t.Fatal("the dialogue provider alone must not enable image inspection")
 	}
 
 	empty := InspectMessageImageTool(&llm.Engine{})
@@ -289,7 +289,7 @@ func inspectImageRouterSnapshot(t *testing.T, disabledGroup string) *modelrouter
 	return manager.Snapshot()
 }
 
-func TestInspectMessageImageToolFallsBackWhenVisionRouteDisabled(t *testing.T) {
+func TestInspectMessageImageToolDisabledByGroupOverride(t *testing.T) {
 	snapshot := inspectImageRouterSnapshot(t, "42")
 	vision := &inspectImageProviderStub{reply: "视觉模型结果"}
 	dialogue := &inspectImageProviderStub{reply: "对话模型结果"}
@@ -302,15 +302,16 @@ func TestInspectMessageImageToolFallsBackWhenVisionRouteDisabled(t *testing.T) {
 		},
 	}
 
+	tool := InspectMessageImageTool(engine)
+	if tool.IsEnabledForContext(llm.WithRunContext(context.Background(), runContext)) {
+		t.Fatal("disabled group vision route exposed image inspection")
+	}
 	content, err := runInspectMessageImage(t, engine, runContext, `{"message_id":"9004"}`)
 	if err != nil {
 		t.Fatalf("inspect image: %v", err)
 	}
-	if !strings.Contains(content, "对话模型结果") {
-		t.Fatalf("disabled vision route must fall back to dialogue: %q", content)
-	}
-	if vision.count() != 0 || dialogue.count() != 1 {
-		t.Fatalf("provider calls vision=%d dialogue=%d, want 0/1", vision.count(), dialogue.count())
+	if !strings.Contains(content, "视觉能力已禁用") || vision.count() != 0 || dialogue.count() != 0 {
+		t.Fatalf("disabled route used an image provider: content=%q vision=%d dialogue=%d", content, vision.count(), dialogue.count())
 	}
 
 	runContext.RouteScope.GroupID = "43"
@@ -318,31 +319,25 @@ func TestInspectMessageImageToolFallsBackWhenVisionRouteDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("inspect image with enabled route: %v", err)
 	}
-	if !strings.Contains(content, "视觉模型结果") || vision.count() != 1 || dialogue.count() != 1 {
+	if !strings.Contains(content, "视觉模型结果") || vision.count() != 1 || dialogue.count() != 0 {
 		t.Fatalf("enabled vision route was not used: content=%q vision=%d dialogue=%d", content, vision.count(), dialogue.count())
 	}
 }
 
-func TestInspectMessageImageToolFallsBackWithoutVisionProvider(t *testing.T) {
-	dialogue := &inspectImageProviderStub{reply: "主模型识别的图片内容"}
+func TestInspectMessageImageToolDoesNotFallBackToDialogue(t *testing.T) {
+	dialogue := &inspectImageProviderStub{}
 	engine := &llm.Engine{Provider: dialogue}
 	content, err := runInspectMessageImage(t, engine, llm.RunContext{
 		LoadObservedImage: func(context.Context, string, int) ([]byte, error) {
+			t.Error("vision disabled but the tool attempted to load the image")
 			return testPNGImage, nil
 		},
 	}, `{"message_id":"synthetic-message"}`)
 	if err != nil {
 		t.Fatalf("inspect image: %v", err)
 	}
-	if !strings.Contains(content, dialogue.reply) || dialogue.count() != 1 {
-		t.Fatalf("dialogue fallback failed: content=%q calls=%d", content, dialogue.count())
-	}
-	request, err := json.Marshal(dialogue.requests[0].Messages)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(request), "data:image/png;base64,"+base64.StdEncoding.EncodeToString(testPNGImage)) {
-		t.Fatalf("dialogue fallback did not receive image bytes: %s", request)
+	if !strings.Contains(content, "视觉能力已禁用") || dialogue.count() != 0 {
+		t.Fatalf("dialogue fallback must be disabled: content=%q calls=%d", content, dialogue.count())
 	}
 }
 
@@ -354,11 +349,11 @@ func TestInspectMessageImageToolUsesScopedRouteSnapshot(t *testing.T) {
 		dialogueOff bool
 		wantModel   string
 	}{
-		{name: "unconfigured", wantModel: "group-dialogue"},
-		{name: "disabled", vision: modelrouter.Binding{Mode: modelrouter.BindingDisabled}, wantModel: "group-dialogue"},
+		{name: "unconfigured"},
+		{name: "disabled", vision: modelrouter.Binding{Mode: modelrouter.BindingDisabled}},
 		{name: "dedicated", vision: modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "vision"}, wantModel: "vision"},
 		{name: "follow dialogue", vision: modelrouter.Binding{Mode: modelrouter.BindingFollowDialogue}, wantModel: "group-dialogue"},
-		{name: "group disables dedicated", vision: modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "vision"}, groupVision: modelrouter.Binding{Mode: modelrouter.BindingDisabled}, wantModel: "group-dialogue"},
+		{name: "group disables dedicated", vision: modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "vision"}, groupVision: modelrouter.Binding{Mode: modelrouter.BindingDisabled}},
 		{name: "dialogue disabled", dialogueOff: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -425,18 +420,27 @@ func TestInspectMessageImageToolUsesScopedRouteSnapshot(t *testing.T) {
 				Provider:       manager.Provider(modelrouter.WorkloadDialogue, false, time.Second),
 				VisionProvider: manager.Provider(modelrouter.WorkloadVision, false, time.Second),
 			}
-			content, err := runInspectMessageImage(t, engine, llm.RunContext{
+			runContext := llm.RunContext{
 				RouteScope: modelrouter.Scope{Platform: "onebot", GroupID: "7"}, RouteSnapshot: snapshot,
-				LoadObservedImage: func(context.Context, string, int) ([]byte, error) { return testPNGImage, nil },
-			}, `{"message_id":"synthetic-message"}`)
+				LoadObservedImage: func(context.Context, string, int) ([]byte, error) {
+					if tc.wantModel == "" {
+						t.Error("disabled route attempted to load an image")
+					}
+					return testPNGImage, nil
+				},
+			}
+			if enabled := InspectMessageImageTool(engine).IsEnabledForContext(llm.WithRunContext(context.Background(), runContext)); enabled != (tc.wantModel != "") {
+				t.Fatalf("scoped tool enabled=%v want=%v", enabled, tc.wantModel != "")
+			}
+			content, err := runInspectMessageImage(t, engine, runContext, `{"message_id":"synthetic-message"}`)
 			if err != nil {
 				t.Fatal(err)
 			}
 			modelsMu.Lock()
 			defer modelsMu.Unlock()
 			if tc.wantModel == "" {
-				if len(models) != 0 || !strings.Contains(content, "模型不可用") {
-					t.Fatalf("disabled dialogue was called: models=%v content=%q", models, content)
+				if len(models) != 0 || !strings.Contains(content, "视觉能力已禁用") {
+					t.Fatalf("expected disabled vision: models=%v content=%q", models, content)
 				}
 			} else if len(models) != 1 || models[0] != tc.wantModel || !strings.Contains(content, "described by "+tc.wantModel) {
 				t.Fatalf("models=%v content=%q, want %s", models, content, tc.wantModel)

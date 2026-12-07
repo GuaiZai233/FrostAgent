@@ -160,7 +160,7 @@ func (d *subagentDestination) complete(ctx context.Context, ticket llm.SubagentT
 			d.engine.PauseOnStorageError(err)
 			return
 		}
-		if snapshot.IsDisabled(modelrouter.WorkloadDialogue, oneBotRouteScope(d.event)) {
+		if snapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(d.event)) {
 			return
 		}
 	}

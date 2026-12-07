@@ -620,7 +620,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 			routeSnapshot = a.engine.ModelRouter.Snapshot()
 		}
 		botLoopEligible := isWoken(event, a.engine, routing) && (routeSnapshot == nil ||
-			(routeSnapshot.LoadError() == nil && !routeSnapshot.IsDisabled(modelrouter.WorkloadDialogue, oneBotRouteScope(event))))
+			(routeSnapshot.LoadError() == nil && !routeSnapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(event))))
 		var botLoopExceeded bool
 		if event.PokeID != "" {
 			var admitted bool
@@ -669,7 +669,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 				a.engine.PauseOnStorageError(err)
 				continue
 			}
-			if routeSnapshot.IsDisabled(modelrouter.WorkloadDialogue, oneBotRouteScope(event)) {
+			if routeSnapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(event)) {
 				continue
 			}
 		}

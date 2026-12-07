@@ -60,12 +60,21 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 			"required":             []string{"message_id"},
 			"additionalProperties": false,
 		},
-		enabled: func() bool {
-			return engine != nil && (engine.VisionProvider != nil || engine.Provider != nil)
+		configuredForContext: func(ctx context.Context) bool {
+			runContext, _ := llm.RunContextFromContext(ctx)
+			_, err := inspectImageProvider(engine, &runContext)
+			return err == nil
 		},
-		disabledError:    fmt.Errorf("图片识别功能未启用"),
 		proactiveAllowed: true,
 		executeResult: func(ctx context.Context, args string) (core.ToolExecutionResult, error) {
+			runContext, _ := llm.RunContextFromContext(ctx)
+			provider, err := inspectImageProvider(engine, &runContext)
+			if errors.Is(err, modelrouter.ErrDisabled) {
+				return textResult("视觉能力已禁用，无法识别图片。"), nil
+			}
+			if err != nil {
+				return textResult(engine.Log().ReportError(logs.TOOL, "图片识别模型不可用", err, runContext.SessionID)), nil
+			}
 			var payload struct {
 				MessageID  string `json:"message_id"`
 				ImageIndex int    `json:"image_index"`
@@ -85,20 +94,12 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 				return textResult(""), fmt.Errorf("image_index 不能小于 0")
 			}
 
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok || runContext.LoadObservedImage == nil {
+			if runContext.LoadObservedImage == nil {
 				return textResult("当前会话无法回溯消息图片。"), nil
 			}
 
 			if engine.ModelRouter != nil {
-				if runContext.RouteSnapshot == nil {
-					runContext.RouteSnapshot = engine.ModelRouter.Snapshot()
-				}
 				ctx = engine.ModelRouter.WithSnapshot(ctx, runContext.RouteSnapshot)
-			}
-			provider, modelSource := inspectImageProvider(engine, runContext)
-			if provider == nil {
-				return textResult("图片识别模型不可用。"), nil
 			}
 			if inspectImageQuotaExceeded(engine, runContext) {
 				return textResult(fmt.Sprintf("本轮图片识别次数已达上限（%d 次）。", inspectImageQuotaLimit(engine))), nil
@@ -144,10 +145,9 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 			description = strings.TrimSpace(description)
 			if description == "" {
 				engine.Log().Warn(logs.TOOL, fmt.Sprintf(
-					"inspect_message_image: 模型未返回图片描述 message=%s index=%d source=%s",
+					"inspect_message_image: 模型未返回图片描述 message=%s index=%d",
 					messageID,
 					payload.ImageIndex,
-					modelSource,
 				))
 				return textResult(engine.Log().ReportError(logs.TOOL, "图片识别失败：模型未返回可用内容", nil, runContext.SessionID)), nil
 			}
@@ -163,10 +163,9 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 			}
 
 			engine.Log().Info(logs.TOOL, fmt.Sprintf(
-				"inspect_message_image: 已识别消息图片 message=%s index=%d source=%s bytes=%d",
+				"inspect_message_image: 已识别消息图片 message=%s index=%d bytes=%d",
 				messageID,
 				payload.ImageIndex,
-				modelSource,
 				len(data),
 			))
 			return textResult(fmt.Sprintf(
@@ -179,30 +178,28 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 	}
 }
 
-// inspectImageProvider prefers the configured image-description workload and
-// otherwise uses the current dialogue model. Disabling the dedicated workload
-// only disables that preprocessing route, not the dialogue model's image access.
-func inspectImageProvider(engine *llm.Engine, runContext llm.RunContext) (core.LLMProvider, string) {
+// inspectImageProvider checks the scoped vision route and pins the snapshot
+// used to select the provider for the inspection call.
+func inspectImageProvider(engine *llm.Engine, runContext *llm.RunContext) (core.LLMProvider, error) {
 	if engine == nil {
-		return nil, ""
+		return nil, modelrouter.ErrDisabled
 	}
-	if snapshot := runContext.RouteSnapshot; snapshot != nil {
-		_, err := snapshot.Resolve(modelrouter.WorkloadVision, runContext.RouteScope)
-		if err == nil {
-			return engine.VisionProvider, "vision"
-		}
-		// A configured route that cannot be resolved must report failure rather
-		// than silently selecting a different model.
-		if !errors.Is(err, modelrouter.ErrDisabled) {
-			return nil, ""
-		}
-		if _, err := snapshot.Resolve(modelrouter.WorkloadDialogue, runContext.RouteScope); err != nil {
-			return nil, ""
-		}
-	} else if engine.VisionProvider != nil {
-		return engine.VisionProvider, "vision"
+	if runContext.RouteSnapshot == nil && engine.ModelRouter != nil {
+		runContext.RouteSnapshot = engine.ModelRouter.Snapshot()
 	}
-	return engine.Provider, "dialogue"
+	snapshot := runContext.RouteSnapshot
+	if snapshot != nil {
+		if _, err := snapshot.Resolve(modelrouter.WorkloadVision, runContext.RouteScope); err != nil {
+			return nil, err
+		}
+	}
+	if engine.VisionProvider != nil {
+		return engine.VisionProvider, nil
+	}
+	if snapshot == nil {
+		return nil, modelrouter.ErrDisabled
+	}
+	return nil, errors.New("vision provider is unavailable")
 }
 
 func inspectImageQuotaLimit(engine *llm.Engine) int {

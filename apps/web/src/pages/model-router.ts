@@ -358,31 +358,17 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
             ${workloadHint(workload.value)}
           </div>`;
         }).join('')}
-      </div>
-      ${dialogueModelHasCapability('vision')
-        ? '<div class="card p-3 mt-3 text-xs text-muted flex gap-2" role="note"><span aria-hidden="true">ⓘ</span><span>主对话模型已勾选识图能力，当多模态模型 Disable 时，图片内容会直接输入主对话模型。</span></div>'
-        : ''}
-      ${dialogueModelHasCapability('audio') || dialogueModelHasCapability('video')
-        ? '<div class="card p-3 mt-3 text-xs text-muted flex gap-2" role="note"><span aria-hidden="true">ⓘ</span><span>主对话模型已勾选音频/视频能力，当多模态（全链路）模型 Disable 时，语音、音频和视频内容会直接输入主对话模型。</span></div>'
-        : ''}`;
+      </div>`;
   }
 
   function workloadHint(workload: ModelWorkload): string {
     if (workload === ModelWorkload.VISION) {
-      return '<p class="text-xs text-muted mt-2">仅用于图片内容转述，如果配置，将默认使用该模型处理图片后，再传入主模型。</p>';
+      return '<p class="text-xs text-muted mt-2">图片识别须选择跟随主对话模型或指定模型。选定的模型会单独转述图片，再将转述文本交给主对话。禁用时仅提供图片占位符和不可用提示，图片识别工具也会停用。</p>';
     }
     if (workload === ModelWorkload.MEDIA) {
-      return '<p class="text-xs text-muted mt-2">仅用于转述音频、视频等多模态内容，如果配置，将默认使用该模型处理内容后，再传入主模型。</p>';
+      return '<p class="text-xs text-muted mt-2">音视频转述须选择跟随主对话模型或指定模型。选定的模型会单独转述音视频，再将转述文本交给主对话。禁用时仅提供音视频占位符和不可用提示。</p>';
     }
     return '';
-  }
-
-  function dialogueModelHasCapability(capability: string): boolean {
-    const binding = bindingFor(draft.globalBindings, ModelWorkload.DIALOGUE);
-    if (binding?.mode !== ModelBindingMode.MODEL) return false;
-    // Match the backend's Target.HasCapability: trim and lowercase before comparing.
-    return draft.models.some((model) => model.id === binding.modelId
-      && model.capabilities.some((value) => value.trim().toLowerCase() === capability));
   }
 
   function renderGroups(): string {

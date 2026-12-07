@@ -521,7 +521,9 @@ func (s *Snapshot) LoadError() error {
 	return s.err
 }
 
-func (s *Snapshot) IsDisabled(workload Workload, scope Scope) bool {
+// IsUnavailable reports whether a route fails to resolve for any reason.
+// Use Resolve to distinguish a disabled workload from a broken route.
+func (s *Snapshot) IsUnavailable(workload Workload, scope Scope) bool {
 	_, err := s.Resolve(workload, scope)
 	return err != nil
 }
@@ -550,8 +552,11 @@ func (m *Manager) Effective(scope Scope) []EffectiveBinding {
 
 func resolveConfiguration(cfg Configuration, workload Workload, scope Scope) (Target, error) {
 	binding, _ := effectiveBinding(cfg, workload, scope)
-	if binding.Mode != BindingModel || binding.ModelID == "" {
+	if binding.Mode != BindingModel {
 		return Target{}, ErrDisabled
+	}
+	if binding.ModelID == "" {
+		return Target{}, fmt.Errorf("%s model binding has no model target", workload)
 	}
 	var model *Model
 	for i := range cfg.Models {

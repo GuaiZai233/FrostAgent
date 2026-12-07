@@ -29,7 +29,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
-	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 
 	"github.com/gorilla/websocket"
@@ -501,22 +500,6 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 	}
 	forceStickerSilence := wakeSignals.Proactive && wakeSignals.StickerOnly
-	visionEnabled := engine != nil && engine.VisionProvider != nil && !forceStickerSilence
-	if visionEnabled && routeSnapshot != nil {
-		visionEnabled = !routeSnapshot.IsDisabled(modelrouter.WorkloadVision, routeScope)
-	}
-	dialogueSupportsVision := dialogueModelSupportsVision(engine, routeSnapshot, routeScope)
-	directVision := !visionEnabled && dialogueSupportsVision && !forceStickerSilence
-	var directImageParts []core.ContentPart
-	if directVision {
-		directImageParts = content.ImageContentParts(routeCtx, segments)
-	}
-	noVisionGuidance := (currentHasImage || replyHasImage) && !visionEnabled && !dialogueSupportsVision && !forceStickerSilence
-
-	// Audio and video follow the image routing: transcribe with the media
-	// workload when it is configured, otherwise send the media natively to a
-	// dialogue model that advertises the capability. Media bytes stay in this
-	// turn's memory only and are never persisted.
 	currentHasMedia := content.ContainsMedia(segments)
 	replyHasMedia := false
 	for _, quote := range quoteNodes {
@@ -525,19 +508,19 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			break
 		}
 	}
-	mediaEnabled := engine != nil && engine.MediaProvider != nil && !forceStickerSilence
-	if mediaEnabled && routeSnapshot != nil {
-		mediaEnabled = !routeSnapshot.IsDisabled(modelrouter.WorkloadMedia, routeScope)
+	var visionEnabled, mediaEnabled bool
+	var visionGuidance, mediaGuidance string
+	if (currentHasImage || replyHasImage) && !forceStickerSilence {
+		visionGuidance = attachmentRouteGuidance(engine, routeSnapshot, routeScope, modelrouter.WorkloadVision,
+			engine.VisionProvider, parity.NoVisionGuidance, parity.VisionRouteUnavailableGuidance)
+		visionEnabled = visionGuidance == ""
 	}
-	var directMediaKinds inboundMediaKinds
-	if !mediaEnabled && !forceStickerSilence {
-		directMediaKinds = dialogueModelMediaKinds(engine, routeSnapshot, routeScope)
+	if (currentHasMedia || replyHasMedia) && !forceStickerSilence {
+		mediaGuidance = attachmentRouteGuidance(engine, routeSnapshot, routeScope, modelrouter.WorkloadMedia,
+			engine.MediaProvider, parity.NoMediaGuidance, parity.MediaRouteUnavailableGuidance)
+		mediaEnabled = mediaGuidance == ""
 	}
 	mediaBudget := newInboundMediaBudget()
-	var mediaGuidance string
-	if (currentHasMedia || replyHasMedia) && !mediaEnabled && !directMediaKinds.any() && !forceStickerSilence {
-		mediaGuidance = parity.NoMediaGuidance
-	}
 
 	if engine != nil && engine.SessionManager != nil {
 		if sessCore, ok := engine.SessionManager.Get(conn.historyKey(event)); ok {
@@ -548,7 +531,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 
 	// Fast-fail once before downloading or processing either current or quoted images.
-	if ((visionEnabled && (currentHasImage || replyHasImage)) || (mediaEnabled && (currentHasMedia || replyHasMedia))) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
+	if (visionEnabled || mediaEnabled) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
 		bCtx, bCancel := context.WithTimeout(runtimescope.WithContext(engine.Context(), engine.Scope), engine.BillingConfig.Timeout)
 		bal, err := engine.BillingClient.Balance(bCtx, "qq", strconv.FormatInt(event.UserID, 10))
 		bCancel()
@@ -569,41 +552,39 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 
 	// Backend silence keeps the original marker for history and memory buffering.
-	if currentHasImage && !forceStickerSilence {
-		if visionEnabled {
-			imageDesc, imageDescribed := content.ProcessImageDescribed(routeCtx, segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
-			if imageDesc != "" {
-				if engine != nil && engine.Security != nil {
-					principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
-					if pErr == nil {
-						decision := evalCtx(principal, security.SourceVisionResult, imageDesc, security.AuditEvent{
-							Instance: engine.InstanceID,
-							Session:  conn.historyKey(event),
-						})
-						if decision.IsFailure {
-							engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%d] 当前图片描述因安全审查服务异常被隔离剔除: %s", event.UserID, decision.SafeSummary))
-							imageDesc = ""
-						} else if decision.Action == security.WatchdogFilter || decision.Action == security.WatchdogBlock {
-							engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%d] 当前图片描述包含风险内容，已被脱敏替换: category=%s eval_id=%s", event.UserID, decision.Classification.Category, decision.EvaluationID))
-							imageDesc = decision.SanitizedContent
-						} else if decision.Action == security.WatchdogWarn && notice == "" {
-							notice = decision.WarningNotice
-						}
+	if currentHasImage && visionEnabled {
+		imageDesc, imageDescribed := content.ProcessImageDescribed(routeCtx, segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
+		if imageDesc != "" {
+			if engine != nil && engine.Security != nil {
+				principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
+				if pErr == nil {
+					decision := evalCtx(principal, security.SourceVisionResult, imageDesc, security.AuditEvent{
+						Instance: engine.InstanceID,
+						Session:  conn.historyKey(event),
+					})
+					if decision.IsFailure {
+						engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%d] 当前图片描述因安全审查服务异常被隔离剔除: %s", event.UserID, decision.SafeSummary))
+						imageDesc = ""
+					} else if decision.Action == security.WatchdogFilter || decision.Action == security.WatchdogBlock {
+						engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%d] 当前图片描述包含风险内容，已被脱敏替换: category=%s eval_id=%s", event.UserID, decision.Classification.Category, decision.EvaluationID))
+						imageDesc = decision.SanitizedContent
+					} else if decision.Action == security.WatchdogWarn && notice == "" {
+						notice = decision.WarningNotice
 					}
 				}
 			}
-			if imageDesc != "" {
-				memoryImageDescription = imageDesc
-				// The archive row was written before vision ran; annotate that row
-				// with the vetted transcription. A degraded caption is not one.
-				if imageDescribed && tempChat == nil {
-					conn.attachHistoryImageDescription(event.HistoryID, event, imageDesc)
-				}
-				if turn != nil {
-					turn.StagedGuard().SetImageDescription(imageDesc)
-				}
-				userText = userText + " " + llm.VisionResultLabel + imageDesc
+		}
+		if imageDesc != "" {
+			memoryImageDescription = imageDesc
+			// The archive row was written before vision ran; annotate that row
+			// with the vetted transcription. A degraded caption is not one.
+			if imageDescribed && tempChat == nil {
+				conn.attachHistoryImageDescription(event.HistoryID, event, imageDesc)
 			}
+			if turn != nil {
+				turn.StagedGuard().SetImageDescription(imageDesc)
+			}
+			userText = userText + " " + llm.VisionResultLabel + imageDesc
 		}
 	}
 	if visionEnabled {
@@ -670,7 +651,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		return description
 	}
 	transcribeMedia := func(mediaSegments []content.MessageSegment, subject string) (string, int) {
-		parts, failed := conn.loadInboundMedia(routeCtx, event, mediaSegments, inboundMediaKinds{audio: true, video: true}, mediaBudget)
+		parts, failed := conn.loadInboundMedia(routeCtx, event, mediaSegments, mediaBudget)
 		if len(parts) == 0 {
 			return "", failed
 		}
@@ -680,22 +661,14 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 		return description, failed
 	}
-	if currentHasMedia && !forceStickerSilence {
-		failed := 0
-		if mediaEnabled {
-			var description string
-			description, failed = transcribeMedia(segments, fmt.Sprintf("用户 [%d] 当前", event.UserID))
-			if description != "" {
-				memoryMediaDescription = description
-				if turn != nil {
-					turn.StagedGuard().SetMediaDescription(description)
-				}
-				userText = userText + " " + llm.MediaResultLabel + description
+	if currentHasMedia && mediaEnabled {
+		description, failed := transcribeMedia(segments, fmt.Sprintf("用户 [%d] 当前", event.UserID))
+		if description != "" {
+			memoryMediaDescription = description
+			if turn != nil {
+				turn.StagedGuard().SetMediaDescription(description)
 			}
-		} else if directMediaKinds.any() {
-			var parts []core.ContentPart
-			parts, failed = conn.loadInboundMedia(routeCtx, event, segments, directMediaKinds, mediaBudget)
-			directImageParts = append(directImageParts, parts...)
+			userText = userText + " " + llm.MediaResultLabel + description
 		}
 		if failed > 0 {
 			mediaGuidance = parity.MediaUnavailableGuidance
@@ -745,8 +718,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	if event.MetaEventType != "" {
 		contextMap["meta_event_type"] = event.MetaEventType
 	}
-	if noVisionGuidance {
-		contextMap["interaction_guidance"] = parity.NoVisionGuidance
+	if visionGuidance != "" {
+		contextMap["interaction_guidance"] = visionGuidance
 	}
 	if mediaGuidance != "" {
 		contextMap["media_guidance"] = mediaGuidance
@@ -992,30 +965,6 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				fileQuotes = quoteNodes
 			}
 			requestPrompt += fmt.Sprintf("\n\n<reply_context>\n%s\n</reply_context>", vettedReply)
-			if directVision {
-				for _, quote := range quoteNodes {
-					directImageParts = append(directImageParts, content.ImageContentParts(routeCtx, quote.Segments)...)
-				}
-			}
-			// Raw quoted media bypasses the text vetting above, so it is only
-			// forwarded when the quote passed unchanged.
-			if directMediaKinds.any() && vettedReply == originalReply {
-				for _, quote := range quoteNodes {
-					if !content.ContainsMedia(quote.Segments) {
-						continue
-					}
-					parts, failed := conn.loadInboundMedia(routeCtx, event, quote.Segments, directMediaKinds, mediaBudget)
-					directImageParts = append(directImageParts, parts...)
-					if failed > 0 && mediaGuidance == "" {
-						// system_context was already rendered; refresh it in place.
-						mediaGuidance = parity.MediaUnavailableGuidance
-						contextMap["media_guidance"] = mediaGuidance
-						refreshed, _ := json.Marshal(contextMap)
-						requestPrompt = strings.Replace(requestPrompt, string(contextBytes), string(refreshed), 1)
-						contextBytes = refreshed
-					}
-				}
-			}
 		}
 	}
 	var receivedFiles *inboundFileTurn
@@ -1093,7 +1042,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			// Temporary dialogues read but never write session history. Their
 			// detached children use a distinct FIFO, tied to this session epoch
 			// for reset revocation but unrelated to the durable sender's lane.
-			messages = session.EphemeralMessages(!tempChat.NoMemory, promptContentWithImages(requestPrompt, directImageParts))
+			messages = session.EphemeralMessages(!tempChat.NoMemory, requestPrompt)
 			if session != nil && startEpoch != 0 {
 				lane := oneBotTempChatLane()
 				tempParent = session.ReserveSubagentCompletionTurn(conn.Context(), lane, startEpoch)
@@ -1112,7 +1061,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				session.SetHistoryImageKeys(inputID, retainEventImages(event, engine))
 			}
 			if len(messages) > 0 {
-				messages[len(messages)-1].Content = promptContentWithImages(requestPrompt, directImageParts)
+				messages[len(messages)-1].Content = requestPrompt
 			}
 			if turn != nil && !wakeSignals.Proactive {
 				destination = newSubagentDestination(conn, engine, session, startEpoch, oneBotSenderLane(event.UserID), event, nil)
@@ -1360,7 +1309,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				snapshot := session.SnapshotGroupContext(engine.GroupRawLimit(), engine.GroupRawMaxChars(), strconv.FormatInt(int64(event.MessageID), 10))
 				groupContext, notice, err := engine.GroupContextPrompt(ctx, llm.RunContext{SessionID: conn.historyKey(event), ActorPlatform: securityPlatform, ActorUserID: strconv.FormatInt(event.UserID, 10), Mock: conn.mock}, snapshot)
 				prompt := requestPrompt[:groupContextStart] + groupContext + requestPrompt[groupContextEnd:]
-				return llm.PromptRefresh{Content: promptContentWithImages(prompt, directImageParts), SecurityNotice: notice}, err
+				return llm.PromptRefresh{Content: prompt, SecurityNotice: notice}, err
 			}
 		}
 		run := llm.RunContext{
@@ -1926,46 +1875,26 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	})
 }
 
-func dialogueModelSupportsVision(engine *llm.Engine, snapshot *modelrouter.Snapshot, scope modelrouter.Scope) bool {
-	if engine == nil || engine.ModelRouter == nil {
-		return false
+// attachmentRouteGuidance returns the reason an attachment cannot be processed.
+// A resolved route uses its own provider, including when it follows dialogue.
+func attachmentRouteGuidance(engine *llm.Engine, snapshot *modelrouter.Snapshot, scope modelrouter.Scope,
+	workload modelrouter.Workload, provider core.LLMProvider, disabled, unavailable string,
+) string {
+	if snapshot != nil {
+		if _, err := snapshot.Resolve(workload, scope); err != nil {
+			if errors.Is(err, modelrouter.ErrDisabled) {
+				return disabled
+			}
+			engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("%s 模型路由不可用: %v", workload, err))
+			return unavailable
+		}
+		if provider == nil {
+			return unavailable
+		}
+	} else if provider == nil {
+		return disabled
 	}
-	if snapshot == nil {
-		snapshot = engine.ModelRouter.Snapshot()
-	}
-	target, err := snapshot.Resolve(modelrouter.WorkloadDialogue, scope)
-	return err == nil && target.HasCapability("vision")
-}
-
-// dialogueModelMediaKinds reports which media kinds the dialogue model accepts
-// natively according to its capability tags.
-func dialogueModelMediaKinds(engine *llm.Engine, snapshot *modelrouter.Snapshot, scope modelrouter.Scope) inboundMediaKinds {
-	if engine == nil || engine.ModelRouter == nil {
-		return inboundMediaKinds{}
-	}
-	if snapshot == nil {
-		snapshot = engine.ModelRouter.Snapshot()
-	}
-	target, err := snapshot.Resolve(modelrouter.WorkloadDialogue, scope)
-	if err != nil {
-		return inboundMediaKinds{}
-	}
-	// Capability tags are metadata; formats that cannot serialize audio/video
-	// must not be offered media they would reject.
-	if !api.Format(target.APIFormat).SupportsInlineMedia() {
-		return inboundMediaKinds{}
-	}
-	return inboundMediaKinds{audio: target.HasCapability("audio"), video: target.HasCapability("video")}
-}
-
-func promptContentWithImages(prompt string, images []core.ContentPart) any {
-	if len(images) == 0 {
-		return prompt
-	}
-	parts := make([]core.ContentPart, 0, len(images)+1)
-	parts = append(parts, core.ContentPart{Type: string(core.ContentPartTypeText), Text: prompt})
-	parts = append(parts, images...)
-	return parts
+	return ""
 }
 
 func sendDirectReply(action, type1, id, echo string, event model.OneBotEvent, conn *wsConnection, text string, turns ...*llm.SessionTurn) {
@@ -2154,28 +2083,6 @@ func wrapGroupReply(base []tools.OneBotSegment, event model.OneBotEvent, scopes 
 	enableReply := scope.Getenv("ENABLE_REPLY_IN_GROUP_MSG") == "true"
 	enableAt := scope.Getenv("ENABLE_AT_IN_GROUP_MSG") == "true"
 	return parity.WrapGroupReplyOneBot(base, int64(event.MessageID), event.UserID, enableReply, enableAt)
-}
-
-func buildChatMessagesFromEvent(event model.OneBotEvent, engine *llm.Engine) []llm.ChatMessage {
-	raws := EventRawMessages(event)
-	messages := make([]llm.ChatMessage, 0, len(raws))
-
-	for _, raw := range raws {
-		segments := ParseMessageSegments(raw)
-		userText := extractUserText(segments, raw)
-		if content.IsContainImage(segments) {
-			provider := engine.VisionProvider
-			if provider == nil {
-				provider = engine.Provider
-			}
-			scope := oneBotRouteScope(event)
-			imageDesc := content.ProcessImage(runtimescope.WithContext(engine.Context(), engine.Scope), segments, provider, core.RouteContext{Platform: scope.Platform, GroupID: scope.GroupID})
-			userText = strings.TrimSpace(userText + " " + llm.VisionResultLabel + imageDesc)
-		}
-		messages = append(messages, llm.ChatMessage{Role: "user", Content: userText})
-	}
-
-	return messages
 }
 
 func (c *wsConnection) historyKey(event model.OneBotEvent) string {

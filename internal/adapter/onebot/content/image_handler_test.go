@@ -168,20 +168,6 @@ func TestProcessImageWithFallbackHandlesRemoteFailureAndDeduplicates(t *testing.
 	}
 }
 
-func TestImageContentPartsPreserveBase64Image(t *testing.T) {
-	encoded := base64.StdEncoding.EncodeToString([]byte("GIF89a image"))
-	parts := ImageContentParts(context.Background(), []MessageSegment{{
-		Type: "image",
-		Data: map[string]any{"file": "base64://" + encoded},
-	}})
-	if len(parts) != 1 || parts[0].ImageURL == nil {
-		t.Fatalf("expected one image content part, got %+v", parts)
-	}
-	if !strings.HasPrefix(parts[0].ImageURL.URL, "data:image/") || !strings.HasSuffix(parts[0].ImageURL.URL, encoded) {
-		t.Fatalf("unexpected image URL: %q", parts[0].ImageURL.URL)
-	}
-}
-
 func TestProcessImageDescribedRejectsDegradedCaption(t *testing.T) {
 	// The only image is unreadable, so the vision model is never called and the
 	// caption comes back unchanged; it must not be reported as a description.
