@@ -314,11 +314,15 @@ func executeModel(ctx context.Context, c *client, inv Invocation, in io.Reader) 
 	case "model endpoint remove":
 		return c.call(ctx, "POST", path+"ApplyConfiguration", map[string]any{"operation": "endpoint-remove", "endpointId": inv.Args[0]}, true)
 	case "model endpoint secret set":
+		requestPath := path + "SetEndpointSecret"
+		if err := c.preflightLocal(ctx, requestPath); err != nil {
+			return nil, err
+		}
 		secret, err := readSecret(in)
 		if err != nil {
 			return nil, err
 		}
-		return c.call(ctx, "POST", path+"SetEndpointSecret", map[string]any{"endpointId": inv.Args[0], "apiKey": secret}, true)
+		return c.call(ctx, "POST", requestPath, map[string]any{"endpointId": inv.Args[0], "apiKey": secret}, true)
 	case "model endpoint secret unset":
 		return c.call(ctx, "POST", path+"ClearEndpointSecret", map[string]any{"endpointId": inv.Args[0]}, true)
 	case "model list":
@@ -559,11 +563,15 @@ func executeConfig(ctx context.Context, c *client, inv Invocation, in io.Reader)
 		}
 		return map[string]any{"file": inv.Value("file"), "complete": true}, nil
 	}
+	requestPath := path + "UpdateEnvVars"
 	request := map[string]any{"scope": scope}
 	switch name {
 	case "set", "secret set":
 		value := inv.Value("value")
 		if name == "secret set" {
+			if err := c.preflightLocal(ctx, requestPath); err != nil {
+				return nil, err
+			}
 			var err error
 			value, err = readSecret(in)
 			if err != nil {
@@ -604,7 +612,7 @@ func executeConfig(ctx context.Context, c *client, inv Invocation, in io.Reader)
 		request["dryRun"] = name != "apply" || inv.Bool("dry-run")
 	}
 	dry, _ := request["dryRun"].(bool)
-	return c.call(ctx, "POST", path+"UpdateEnvVars", request, !dry)
+	return c.call(ctx, "POST", requestPath, request, !dry)
 }
 func executeLogs(ctx context.Context, c *client, inv Invocation, out io.Writer) (any, error) {
 	scope := "instance"

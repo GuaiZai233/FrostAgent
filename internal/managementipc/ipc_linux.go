@@ -26,9 +26,13 @@ type listener struct {
 	once sync.Once
 }
 
+func directoryError(message, path string) error {
+	return &dialError{error: fmt.Errorf("%s: %s", message, path), diagnostic: message}
+}
+
 func protectedDirectory(path string, create bool) error {
 	if !filepath.IsAbs(path) {
-		return errors.New("IPC path must be absolute")
+		return newDialError("IPC path must be absolute")
 	}
 	dir := filepath.Dir(path)
 	if create {
@@ -47,7 +51,7 @@ func protectedDirectory(path string, create bool) error {
 			immediateUID = uid
 		}
 		if current != dir && uid != 0 {
-			return fmt.Errorf("IPC ancestor is not root-owned: %s", current)
+			return directoryError("IPC ancestor is not root-owned", current)
 		}
 		if current == dir && create && uid != 0 && uid != uint32(os.Geteuid()) {
 			return errors.New("IPC directory belongs to another account")
@@ -55,10 +59,10 @@ func protectedDirectory(path string, create bool) error {
 		writable := info.Mode()&0022 != 0
 		stickyRoot := info.Mode()&os.ModeSticky != 0 && uid == 0
 		if !info.IsDir() || writable && !stickyRoot {
-			return fmt.Errorf("unsafe IPC directory: %s", current)
+			return directoryError("unsafe IPC directory", current)
 		}
 		if !create && stickyRoot && writable && immediateUID != 0 {
-			return errors.New("IPC service directory below a shared writable ancestor must be root-owned")
+			return newDialError("IPC service directory below a shared writable ancestor must be root-owned")
 		}
 		if current == string(filepath.Separator) {
 			break
@@ -149,12 +153,13 @@ func (l *listener) Close() error {
 }
 func Dial(ctx context.Context, path string) (net.Conn, error) {
 	if os.Geteuid() != 0 {
-		return nil, errors.New("local management requires UID 0")
+		return nil, newDialError("local management requires UID 0")
 	}
 	if err := protectedDirectory(path, false); err != nil {
-		return nil, err
+		return nil, systemDialError(err)
 	}
-	return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+	return conn, systemDialError(err)
 }
 
 func rootPeer(raw syscall.RawConn, lookup func(int) (*unix.Ucred, error)) bool {

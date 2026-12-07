@@ -3,11 +3,33 @@ package managementipc
 
 import (
 	"context"
-	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
+	"errors"
 	"net"
 	"net/http"
 	"os"
+
+	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 )
+
+type dialError struct {
+	error
+	diagnostic string
+}
+
+func (e *dialError) Unwrap() error { return e.error }
+
+func newDialError(message string) error {
+	return &dialError{error: errors.New(message), diagnostic: message}
+}
+
+// DialDiagnostic returns the path-free diagnostic carried by a local dial error.
+func DialDiagnostic(err error) string {
+	var dialErr *dialError
+	if errors.As(err, &dialErr) {
+		return dialErr.diagnostic
+	}
+	return ""
+}
 
 func Endpoint() string {
 	if path := os.Getenv("FROSTAGENT_IPC_PATH"); path != "" {

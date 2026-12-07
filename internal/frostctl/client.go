@@ -20,6 +20,7 @@ import (
 type client struct {
 	verification        []string
 	http                *http.Client
+	dialLocal           func(context.Context) (net.Conn, error)
 	base, origin, token string
 }
 type commandError struct {
@@ -56,12 +57,36 @@ func newClient(ctx context.Context, inv Invocation) (*client, error) {
 		}
 	} else {
 		endpoint := managementipc.Endpoint()
-		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { return managementipc.Dial(ctx, endpoint) }
+		c.dialLocal = func(ctx context.Context) (net.Conn, error) { return managementipc.Dial(ctx, endpoint) }
+		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { return c.dialLocal(ctx) }
 	}
 	c.http = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirects are forbidden") }}
 	return c, nil
 }
 func (c *client) close() { c.http.CloseIdleConnections() }
+
+func (c *client) transportFailure(err error, status, path string) *commandError {
+	message := "management request failed; check endpoint, permissions, TLS, token, and timeout"
+	if c.dialLocal != nil {
+		if diagnostic := managementipc.DialDiagnostic(err); diagnostic != "" {
+			message = diagnostic
+		}
+	}
+	return c.failure("transport", message, status, path, nil)
+}
+
+func (c *client) preflightLocal(ctx context.Context, path string) error {
+	if c.dialLocal == nil {
+		return nil
+	}
+	conn, err := c.dialLocal(ctx)
+	if err != nil {
+		return c.transportFailure(err, "failed", path)
+	}
+	conn.Close()
+	return nil
+}
+
 func (c *client) request(ctx context.Context, method, path string, body any, write bool) (*http.Response, error) {
 	var data []byte
 	var err error
@@ -100,7 +125,7 @@ func (c *client) request(ctx context.Context, method, path string, body any, wri
 		if write && sent.Load() {
 			status = "unknown"
 		}
-		return nil, c.failure("transport", "management request failed; check endpoint, permissions, TLS, token, and timeout", status, path, nil)
+		return nil, c.transportFailure(err, status, path)
 	}
 	if response.StatusCode >= 300 {
 		defer response.Body.Close()

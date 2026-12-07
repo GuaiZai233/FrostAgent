@@ -112,31 +112,31 @@ func Listen(path string) (net.Listener, error) {
 }
 func Dial(ctx context.Context, path string) (net.Conn, error) {
 	if !localPipe(path) {
-		return nil, errors.New("remote named pipes are forbidden")
+		return nil, newDialError("remote named pipes are forbidden")
 	}
 	if !administrator(windows.GetCurrentProcessToken()) {
-		return nil, errors.New("local management requires an elevated administrator terminal")
+		return nil, newDialError("local management requires an elevated administrator terminal")
 	}
 	conn, err := winio.DialPipeContext(ctx, path)
 	if err != nil {
-		return nil, err
+		return nil, systemDialError(err)
 	}
 	handle, ok := conn.(interface{ Fd() uintptr })
 	var pid uint32
 	if !ok || windows.GetNamedPipeServerProcessId(windows.Handle(handle.Fd()), &pid) != nil {
 		conn.Close()
-		return nil, errors.New("cannot verify local management server identity")
+		return nil, newDialError("cannot verify local management server identity")
 	}
 	token, err := processToken(pid)
 	if err != nil {
 		conn.Close()
-		return nil, errors.New("cannot read local management server identity")
+		return nil, newDialError("cannot read local management server identity")
 	}
 	trusted := serviceIdentity(token, pid)
 	token.Close()
 	if !trusted {
 		conn.Close()
-		return nil, errors.New("untrusted local management server")
+		return nil, newDialError("untrusted local management server")
 	}
 	return conn, nil
 }
