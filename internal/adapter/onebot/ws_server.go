@@ -29,6 +29,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
+	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 
 	"github.com/gorilla/websocket"
@@ -480,7 +481,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 	segments = conn.resolveLocalImageSegments(segments)
 
-	userText := extractUserText(segments, event.Message, engine.Scope)
+	userText := extractUserText(segments)
 	memoryText := userText
 	var memoryImageDescription string
 	var memoryMessageID string
@@ -508,18 +509,23 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			break
 		}
 	}
-	var visionEnabled, mediaEnabled bool
+	var visionMode, mediaMode modelrouter.BindingMode
+	var visionTarget, mediaTarget modelrouter.Target
 	var visionGuidance, mediaGuidance string
 	if (currentHasImage || replyHasImage) && !forceStickerSilence {
-		visionGuidance = attachmentRouteGuidance(engine, routeSnapshot, routeScope, modelrouter.WorkloadVision,
+		visionMode, visionTarget, visionGuidance = attachmentRoute(engine, routeSnapshot, routeScope, modelrouter.WorkloadVision,
 			engine.VisionProvider, parity.NoVisionGuidance, parity.VisionRouteUnavailableGuidance)
-		visionEnabled = visionGuidance == ""
+		if visionMode == modelrouter.BindingFollowDialogue && !visionTarget.HasCapability("vision") {
+			reportAttachmentRouteFailure(engine, modelrouter.WorkloadVision, fmt.Errorf("dialogue model %q lacks vision capability", visionTarget.ModelID))
+			visionMode, visionGuidance = modelrouter.BindingDisabled, parity.VisionRouteUnavailableGuidance
+		}
 	}
 	if (currentHasMedia || replyHasMedia) && !forceStickerSilence {
-		mediaGuidance = attachmentRouteGuidance(engine, routeSnapshot, routeScope, modelrouter.WorkloadMedia,
+		mediaMode, mediaTarget, mediaGuidance = attachmentRoute(engine, routeSnapshot, routeScope, modelrouter.WorkloadMedia,
 			engine.MediaProvider, parity.NoMediaGuidance, parity.MediaRouteUnavailableGuidance)
-		mediaEnabled = mediaGuidance == ""
 	}
+	visionEnabled := visionMode == modelrouter.BindingModel
+	mediaEnabled := mediaMode == modelrouter.BindingModel
 	mediaBudget := newInboundMediaBudget()
 
 	if engine != nil && engine.SessionManager != nil {
@@ -530,8 +536,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 	}
 
-	// Fast-fail once before downloading or processing either current or quoted images.
-	if (visionEnabled || mediaEnabled) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
+	// Check balance before downloading or transcribing current or quoted attachments.
+	if (visionEnabled || mediaEnabled || visionMode == modelrouter.BindingFollowDialogue || mediaMode == modelrouter.BindingFollowDialogue) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
 		bCtx, bCancel := context.WithTimeout(runtimescope.WithContext(engine.Context(), engine.Scope), engine.BillingConfig.Timeout)
 		bal, err := engine.BillingClient.Balance(bCtx, "qq", strconv.FormatInt(event.UserID, 10))
 		bCancel()
@@ -651,7 +657,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		return description
 	}
 	transcribeMedia := func(mediaSegments []content.MessageSegment, subject string) (string, int) {
-		parts, failed := conn.loadInboundMedia(routeCtx, event, mediaSegments, mediaBudget)
+		parts, failed, _ := conn.loadInboundMedia(routeCtx, event, mediaSegments, mediaBudget, inboundMediaKinds{audio: true, video: true})
 		if len(parts) == 0 {
 			return "", failed
 		}
@@ -705,6 +711,68 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 		sendDirectReply(action, type1, id, echo, event, conn, engine.Log().ReportError(logs.SYSTEM, "消息处理失败：单条消息长度过长，超出处理限制", nil, conn.historyKey(event)), turn)
 		return
+	}
+
+	var vettedReply string
+	var fileQuotes []*resolvedReplyContext
+	if replyContext.Prompt != "" {
+		vettedReply = replyContext.promptWithAncestors()
+		originalReply := vettedReply
+		if engine != nil && engine.Security != nil {
+			principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
+			if pErr == nil {
+				decision := evalCtx(principal, security.SourceUserQuote, vettedReply, security.AuditEvent{
+					Instance: engine.InstanceID,
+					Session:  conn.historyKey(event),
+				})
+				if decision.IsFailure {
+					engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("引用消息 (reply_context) 因安全审查服务异常被隔离剔除: %s", decision.SafeSummary))
+					vettedReply = ""
+				} else if decision.Action == security.WatchdogFilter || decision.Action == security.WatchdogBlock {
+					engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("引用消息 (reply_context) 包含风险内容，已被脱敏替换: category=%s eval_id=%s", decision.Classification.Category, decision.EvaluationID))
+					vettedReply = decision.SanitizedContent
+				} else if decision.Action == security.WatchdogWarn && notice == "" {
+					notice = decision.WarningNotice
+				}
+			}
+		}
+		if vettedReply != "" && vettedReply == originalReply {
+			fileQuotes = quoteNodes
+		}
+	}
+	// Only attach native parts from quotes that passed the quote text review unchanged.
+	var nativeParts []core.ContentPart
+	if visionMode == modelrouter.BindingFollowDialogue || mediaMode == modelrouter.BindingFollowDialogue {
+		var mediaKinds inboundMediaKinds
+		if mediaMode == modelrouter.BindingFollowDialogue && api.Format(mediaTarget.APIFormat).SupportsInlineMedia() {
+			mediaKinds = inboundMediaKinds{audio: mediaTarget.HasCapability("audio"), video: mediaTarget.HasCapability("video")}
+		}
+		attachmentSets := [][]content.MessageSegment{segments}
+		for _, quote := range fileQuotes {
+			attachmentSets = append(attachmentSets, quote.Segments)
+		}
+		var unsupportedMedia bool
+		for _, attachments := range attachmentSets {
+			if visionMode == modelrouter.BindingFollowDialogue {
+				parts, failed := content.ImageContentParts(routeCtx, attachments)
+				nativeParts = append(nativeParts, parts...)
+				if failed {
+					visionGuidance = parity.VisionRouteUnavailableGuidance
+				}
+			}
+			if mediaMode == modelrouter.BindingFollowDialogue {
+				parts, failed, unsupported := conn.loadInboundMedia(routeCtx, event, attachments, mediaBudget, mediaKinds)
+				nativeParts = append(nativeParts, parts...)
+				unsupportedMedia = unsupportedMedia || unsupported
+				if failed > 0 {
+					mediaGuidance = parity.MediaUnavailableGuidance
+				}
+			}
+		}
+		if unsupportedMedia {
+			reportAttachmentRouteFailure(engine, modelrouter.WorkloadMedia, fmt.Errorf("dialogue model %q or API format %q does not support the attached audio or video", mediaTarget.ModelID, mediaTarget.APIFormat))
+			mediaGuidance = parity.MediaRouteUnavailableGuidance
+		}
 	}
 
 	// 2. Build the implicit context as a JSON string, replicating the OneBotEvent structure
@@ -938,34 +1006,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		requestPrompt += fmt.Sprintf("\n\n<response_context>\n%s\n</response_context>", responseContext)
 	}
 	requestPrompt += fmt.Sprintf("\n\n<system_context>\n%s\n</system_context>", string(contextBytes))
-	var fileQuotes []*resolvedReplyContext
-	if replyContext.Prompt != "" {
-		vettedReply := replyContext.promptWithAncestors()
-		originalReply := vettedReply
-		if engine != nil && engine.Security != nil {
-			principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
-			if pErr == nil {
-				decision := evalCtx(principal, security.SourceUserQuote, vettedReply, security.AuditEvent{
-					Instance: engine.InstanceID,
-					Session:  conn.historyKey(event),
-				})
-				if decision.IsFailure {
-					engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("引用消息 (reply_context) 因安全审查服务异常被隔离剔除: %s", decision.SafeSummary))
-					vettedReply = ""
-				} else if decision.Action == security.WatchdogFilter || decision.Action == security.WatchdogBlock {
-					engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("引用消息 (reply_context) 包含风险内容，已被脱敏替换: category=%s eval_id=%s", decision.Classification.Category, decision.EvaluationID))
-					vettedReply = decision.SanitizedContent
-				} else if decision.Action == security.WatchdogWarn && notice == "" {
-					notice = decision.WarningNotice
-				}
-			}
-		}
-		if vettedReply != "" {
-			if vettedReply == originalReply {
-				fileQuotes = quoteNodes
-			}
-			requestPrompt += fmt.Sprintf("\n\n<reply_context>\n%s\n</reply_context>", vettedReply)
-		}
+	if vettedReply != "" {
+		requestPrompt += fmt.Sprintf("\n\n<reply_context>\n%s\n</reply_context>", vettedReply)
 	}
 	var receivedFiles *inboundFileTurn
 	if wake == nil {
@@ -1323,13 +1365,14 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			ActorUserID: strconv.FormatInt(event.UserID, 10),
 			MemorySource: memory.GroupMessage{Content: memoryText, ImageDescription: memoryImageDescription, MediaDescription: memoryMediaDescription,
 				MessageID: memoryMessageID, SenderID: strconv.FormatInt(event.UserID, 10)},
-			ActorPlatform:      securityPlatform,
-			AdapterID:          "onebot",
-			InstanceID:         engine.InstanceID,
-			SendHook:           sendHook,
-			RefreshPrompt:      refreshPrompt,
-			PlatformActionHook: conn.qqActionHookSent(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),
-			FinalReplyText:     plainFinalReplyText,
+			ActorPlatform:       securityPlatform,
+			AdapterID:           "onebot",
+			InstanceID:          engine.InstanceID,
+			SendHook:            sendHook,
+			RefreshPrompt:       refreshPrompt,
+			DialogueAttachments: nativeParts,
+			PlatformActionHook:  conn.qqActionHookSent(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),
+			FinalReplyText:      plainFinalReplyText,
 			CanReplyToMessage: func(messageID string) bool {
 				mid, ok := numericMessageID(messageID)
 				return ok && conn.messageSessionMatches(mid, conn.historyKey(event))
@@ -1875,26 +1918,37 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	})
 }
 
-// attachmentRouteGuidance returns the reason an attachment cannot be processed.
-// A resolved route uses its own provider, including when it follows dialogue.
-func attachmentRouteGuidance(engine *llm.Engine, snapshot *modelrouter.Snapshot, scope modelrouter.Scope,
+// attachmentRoute keeps the configured mode distinct from the resolved target.
+func attachmentRoute(engine *llm.Engine, snapshot *modelrouter.Snapshot, scope modelrouter.Scope,
 	workload modelrouter.Workload, provider core.LLMProvider, disabled, unavailable string,
-) string {
-	if snapshot != nil {
-		if _, err := snapshot.Resolve(workload, scope); err != nil {
-			if errors.Is(err, modelrouter.ErrDisabled) {
-				return disabled
-			}
-			engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("%s 模型路由不可用: %v", workload, err))
-			return unavailable
+) (modelrouter.BindingMode, modelrouter.Target, string) {
+	if snapshot == nil {
+		if provider != nil {
+			return modelrouter.BindingModel, modelrouter.Target{}, ""
 		}
-		if provider == nil {
-			return unavailable
-		}
-	} else if provider == nil {
-		return disabled
+		return modelrouter.BindingDisabled, modelrouter.Target{}, disabled
 	}
-	return ""
+	mode, err := snapshot.BindingMode(workload, scope)
+	if err == nil && mode == modelrouter.BindingDisabled {
+		return mode, modelrouter.Target{}, disabled
+	}
+	var target modelrouter.Target
+	if err == nil {
+		target, err = snapshot.Resolve(workload, scope)
+		if err == nil && ((mode == modelrouter.BindingModel && provider == nil) ||
+			(mode == modelrouter.BindingFollowDialogue && engine.Provider == nil)) {
+			err = errors.New("model provider is unavailable")
+		}
+	}
+	if err != nil {
+		reportAttachmentRouteFailure(engine, workload, err)
+		return modelrouter.BindingDisabled, modelrouter.Target{}, unavailable
+	}
+	return mode, target, ""
+}
+
+func reportAttachmentRouteFailure(engine *llm.Engine, workload modelrouter.Workload, err error) {
+	engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("%s 模型路由不可用: %v", workload, err))
 }
 
 func sendDirectReply(action, type1, id, echo string, event model.OneBotEvent, conn *wsConnection, text string, turns ...*llm.SessionTurn) {
@@ -1994,7 +2048,7 @@ func captureGroupCompactMessage(event model.OneBotEvent, engine *llm.Engine) {
 		return
 	}
 	segments := ParseMessageSegments(event.Message)
-	visibleText := extractUserText(segments, event.Message, engine.Scope)
+	visibleText := extractUserText(segments)
 	captureGroupCompactText(event, visibleText, engine)
 }
 
@@ -2041,7 +2095,7 @@ func stageGroupCompactMessage(event model.OneBotEvent, engine *llm.Engine) *llm.
 		return nil
 	}
 	segments := ParseMessageSegments(event.Message)
-	visibleText := extractUserText(segments, event.Message, engine.Scope)
+	visibleText := extractUserText(segments)
 	return stageGroupCompactText(event, visibleText, engine)
 }
 
@@ -2111,8 +2165,7 @@ func oneBotRouteScope(event model.OneBotEvent) modelrouter.Scope {
 }
 
 // extractUserText 从消息段中提取纯文本内容
-func extractUserText(segments []content.MessageSegment, raw json.RawMessage, scopes ...*runtimescope.Scope) string {
-	scope := runtimescope.First(scopes)
+func extractUserText(segments []content.MessageSegment) string {
 	var texts []string
 
 	for _, seg := range segments {
@@ -2132,11 +2185,16 @@ func extractUserText(segments []content.MessageSegment, raw json.RawMessage, sco
 		case "video":
 			texts = append(texts, "[视频] ")
 		case "file":
-			name := seg.Data["name"]
-			if name == nil {
-				name = seg.Data["file"]
+			name := fileDataString(seg.Data, "name", "file")
+			if name == "" || strings.Contains(name, "://") || strings.HasPrefix(name, "data:") || name == fileDataString(seg.Data, "base64", "url") {
+				texts = append(texts, "[文件] ")
+			} else {
+				texts = append(texts, fmt.Sprintf("[文件:%s] ", safeInboundFileName(name)))
 			}
-			texts = append(texts, fmt.Sprintf("[文件:%v] ", name))
+		case "forward", "node":
+			// Use the containing message ID to open a forward. Its transport
+			// ID and embedded node data are never part of dialogue text.
+			texts = append(texts, "[forward] ")
 		case "reply":
 			texts = append(texts, fmt.Sprintf("[回复:%v] ", seg.Data["id"]))
 		case "location":
@@ -2152,22 +2210,8 @@ func extractUserText(segments []content.MessageSegment, raw json.RawMessage, sco
 				texts = append(texts, fmt.Sprintf("[%s:%s]", seg.Type, s))
 			}
 		default:
-			bytes, err := json.Marshal(seg)
-			if err == nil {
-				texts = append(texts, string(bytes))
-			} else {
-				texts = append(texts, "[未知消息段]")
-				scope.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("Failed to marshal unknown segment: %v", err))
-			}
+			texts = append(texts, "[未知消息段] ")
 		}
-	}
-
-	if len(texts) == 0 {
-		var rawText string
-		if err := json.Unmarshal(raw, &rawText); err == nil {
-			return rawText
-		}
-		return string(raw)
 	}
 
 	return strings.TrimSpace(strings.Join(texts, ""))

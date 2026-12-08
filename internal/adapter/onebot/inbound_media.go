@@ -38,12 +38,20 @@ func newInboundMediaBudget() *inboundMediaBudget {
 	return &inboundMediaBudget{remaining: maxInboundMediaBytes}
 }
 
-// loadInboundMedia reads audio/video segments into request-local content parts.
-// failed counts media segments that are present but could not be read.
-func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotEvent, segments []content.MessageSegment, budget *inboundMediaBudget) (parts []core.ContentPart, failed int) {
+type inboundMediaKinds struct {
+	audio, video bool
+}
+
+// loadInboundMedia reads the media kinds accepted by the consumer. Unsupported
+// kinds are reported separately from load failures and never fetched.
+func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotEvent, segments []content.MessageSegment, budget *inboundMediaBudget, kinds inboundMediaKinds) (parts []core.ContentPart, failed int, unsupported bool) {
 	for _, seg := range segments {
 		kind := content.SegmentMediaKind(seg)
 		if kind == content.MediaNone {
+			continue
+		}
+		if (kind == content.MediaAudio && !kinds.audio) || (kind == content.MediaVideo && !kinds.video) {
+			unsupported = true
 			continue
 		}
 		if budget.items >= maxInboundMediaItems {
@@ -66,7 +74,7 @@ func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotE
 			c.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取%s消息段失败: %v", mediaKindLabel(kind), err))
 		}
 	}
-	return parts, failed
+	return parts, failed, unsupported
 }
 
 func mediaKindLabel(kind content.MediaKind) string {
@@ -207,16 +215,24 @@ func (c *wsConnection) fetchMediaAction(ctx context.Context, action string, para
 	return nil, fmt.Errorf("OneBot %s 未返回 Base64 或受信任的下载地址", action)
 }
 
-// redactInlineMediaForLog renders a raw OneBot message for transport logs and
-// ingress review with inline audio/video payloads replaced by size
-// placeholders. Messages without inline media are returned unchanged.
+// redactInlineMediaForLog removes embedded forward content and CQ transport
+// parameters, and replaces inline audio/video in segment arrays with size markers.
 func redactInlineMediaForLog(raw json.RawMessage) string {
 	var segments []content.MessageSegment
 	if json.Unmarshal(raw, &segments) != nil {
+		var text string
+		if json.Unmarshal(raw, &text) == nil && historyCQCode.MatchString(text) {
+			return extractUserText(ParseMessageSegments(raw))
+		}
 		return string(raw)
 	}
 	changed := false
 	for i, seg := range segments {
+		if seg.Type == "forward" || seg.Type == "node" {
+			segments[i].Data = nil
+			changed = true
+			continue
+		}
 		kind := content.SegmentMediaKind(seg)
 		if kind == content.MediaNone {
 			continue

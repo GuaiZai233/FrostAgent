@@ -215,17 +215,16 @@ try {
     },
   } as unknown as NonNullable<Parameters<typeof mountModelRouterPage>[1]>);
   await settle();
-  const visionHint = '图片识别须选择跟随主对话模型或指定模型。选定的模型会单独转述图片，再将转述文本交给主对话。禁用时仅提供图片占位符和不可用提示，图片识别工具也会停用。';
+  const visionHint = '跟随主对话模型时，图片作为原生内容随主对话请求发送，要求主模型支持识图。指定模型时，主对话接收该模型的转述文本。禁用或未配置时仅提供占位符和不可用提示，图片识别工具也会停用。';
   click(hintRoot, '[data-router-tab="global"]');
   const globalVision = hintRoot.querySelector<HTMLSelectElement>(`[data-global-workload="${ModelWorkload.VISION}"]`)!;
   assert.equal(globalVision.value, 'disabled');
   assert.equal(globalVision.nextElementSibling?.textContent, visionHint);
   assert.ok(globalVision.nextElementSibling?.classList.contains('text-muted'));
-  const mediaHint = '音视频转述须选择跟随主对话模型或指定模型。选定的模型会单独转述音视频，再将转述文本交给主对话。禁用时仅提供音视频占位符和不可用提示。';
+  const mediaHint = '跟随主对话模型时，音视频作为原生内容随主对话请求发送，要求主模型和接口格式支持对应类型。指定模型时，主对话接收该模型的转述文本。禁用或未配置时仅提供占位符和不可用提示。';
   const globalMedia = hintRoot.querySelector<HTMLSelectElement>(`[data-global-workload="${ModelWorkload.MEDIA}"]`)!;
   assert.equal(globalMedia.value, 'disabled');
   assert.equal(globalMedia.nextElementSibling?.textContent, mediaHint);
-  assert.doesNotMatch(hintRoot.textContent ?? '', /直接输入主对话模型/);
   assert.equal(globalMedia.previousElementSibling?.querySelector('strong')?.textContent, '多模态（全链路）');
   // The media workload sits right after the image workload.
   assert.equal(globalVision.closest('.card')?.nextElementSibling, globalMedia.closest('.card'));

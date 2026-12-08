@@ -88,6 +88,16 @@ func TestResolveVisionBindingModes(t *testing.T) {
 				}
 				normalizeConfiguration(&cfg)
 				snapshot := &Snapshot{config: cfg}
+				wantMode := tc.binding.Mode
+				if wantMode == "" || wantMode == BindingInherit {
+					wantMode = BindingDisabled
+					if scopeName == "group" {
+						wantMode = BindingModel
+					}
+				}
+				if mode, err := snapshot.BindingMode(WorkloadVision, scope); err != nil || mode != wantMode {
+					t.Fatalf("vision binding mode = %q, %v, want %q", mode, err, wantMode)
+				}
 				target, err := snapshot.Resolve(WorkloadVision, scope)
 				switch {
 				case tc.wantError != "":

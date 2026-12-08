@@ -203,11 +203,18 @@ func EventRawMessages(event model.OneBotEvent) []json.RawMessage {
 	return nil
 }
 
-// ParseMessageSegments 兼容解析 OneBot 消息字段。
-// 标准 OneBot 消息是 []MessageSegment；部分实现或上游适配层会传入纯字符串，
-// 这里统一转换成 text 消息段，避免多上下文/连续消息场景下解析失败后把 JSON 原文发给模型。
-// 对解析得到的消息段统一进行入站规范化（NapCat 为基线，兼容 LuckyLillia 的 subType/camelCase 等）。
+// ParseMessageSegments accepts OneBot segment arrays and CQ transport strings.
 func ParseMessageSegments(raw json.RawMessage) []content.MessageSegment {
+	return parseMessageSegments(raw, true)
+}
+
+// Reserved local commands accept plain strings and structured segments. A
+// string containing CQ syntax must retain its original command semantics.
+func parseCommandMessageSegments(raw json.RawMessage) []content.MessageSegment {
+	return parseMessageSegments(raw, false)
+}
+
+func parseMessageSegments(raw json.RawMessage, decodeCQ bool) []content.MessageSegment {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
@@ -219,10 +226,38 @@ func ParseMessageSegments(raw json.RawMessage) []content.MessageSegment {
 
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
-		return []content.MessageSegment{{Type: "text", Data: map[string]any{"text": text}}}
+		if !decodeCQ {
+			return []content.MessageSegment{{Type: "text", Data: map[string]any{"text": text}}}
+		}
+		return content.NormalizeMessageSegments(parseCQSegments(text))
 	}
 
 	return nil
+}
+
+// Tokenize before unescaping so escaped CQ examples remain ordinary text.
+func parseCQSegments(message string) []content.MessageSegment {
+	var segments []content.MessageSegment
+	appendText := func(text string) {
+		if text != "" {
+			segments = append(segments, content.MessageSegment{Type: "text", Data: map[string]any{"text": historyCQTextEscape.Replace(text)}})
+		}
+	}
+	start := 0
+	for _, match := range historyCQCode.FindAllStringIndex(message, -1) {
+		appendText(message[start:match[0]])
+		kind, params, _ := strings.Cut(message[match[0]+len("[CQ:"):match[1]-1], ",")
+		data := make(map[string]any)
+		for param := range strings.SplitSeq(params, ",") {
+			if key, value, ok := strings.Cut(param, "="); ok {
+				data[key] = historyCQDataEscape.Replace(value)
+			}
+		}
+		segments = append(segments, content.MessageSegment{Type: kind, Data: data})
+		start = match[1]
+	}
+	appendText(message[start:])
+	return segments
 }
 
 // EventRouting captures the trusted ingress routing state evaluated on the pristine transport event.
@@ -234,31 +269,18 @@ type EventRouting struct {
 
 // SanitizeOneBotMessage rewrites unsafe text with sanitizedContent while preserving non-text routing segments.
 func SanitizeOneBotMessage(raw json.RawMessage, sanitizedContent string) json.RawMessage {
-	if len(raw) == 0 || string(raw) == "null" {
-		b, _ := json.Marshal(sanitizedContent)
-		return b
+	var segments []content.MessageSegment
+	if json.Unmarshal(raw, &segments) == nil {
+		segments = content.NormalizeMessageSegments(segments)
 	}
-	segments := ParseMessageSegments(raw)
-	if len(segments) == 0 {
-		b, _ := json.Marshal(sanitizedContent)
-		return b
-	}
-	var rawSegments []content.MessageSegment
-	isArray := json.Unmarshal(raw, &rawSegments) == nil
-	if !isArray {
-		b, _ := json.Marshal(sanitizedContent)
-		return b
-	}
-
+	// Keep replacement text literal even if it contains CQ-looking syntax.
+	replacement := content.MessageSegment{Type: "text", Data: map[string]any{"text": sanitizedContent}}
 	var newSegments []content.MessageSegment
 	hasText := false
 	for _, seg := range segments {
 		if seg.Type == "text" {
 			if !hasText {
-				newSegments = append(newSegments, content.MessageSegment{
-					Type: "text",
-					Data: map[string]any{"text": sanitizedContent},
-				})
+				newSegments = append(newSegments, replacement)
 				hasText = true
 			}
 		} else {
@@ -266,14 +288,11 @@ func SanitizeOneBotMessage(raw json.RawMessage, sanitizedContent string) json.Ra
 		}
 	}
 	if !hasText {
-		newSegments = append(newSegments, content.MessageSegment{
-			Type: "text",
-			Data: map[string]any{"text": sanitizedContent},
-		})
+		newSegments = append(newSegments, replacement)
 	}
 	b, err := json.Marshal(newSegments)
 	if err != nil {
-		fallback, _ := json.Marshal(sanitizedContent)
+		fallback, _ := json.Marshal([]content.MessageSegment{replacement})
 		return fallback
 	}
 	return b

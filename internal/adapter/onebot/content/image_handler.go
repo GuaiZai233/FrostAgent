@@ -110,6 +110,31 @@ func processImage(ctx context.Context, segments []MessageSegment, provider core.
 	return combinedText, false
 }
 
+// ImageContentParts loads images for a native dialogue request using the same
+// trusted sources as the dedicated vision preprocessor.
+func ImageContentParts(ctx context.Context, segments []MessageSegment) (parts []core.ContentPart, failed bool) {
+	for _, seg := range segments {
+		if seg.Type != "image" && seg.Type != "mface" {
+			continue
+		}
+		encoded, err := imageSourceToBase64(SegmentImageSource(seg), ctx)
+		if err != nil || encoded == "" {
+			failed = true
+			continue
+		}
+		data, _ := base64.StdEncoding.DecodeString(encoded)
+		mimeType := http.DetectContentType(data)
+		if !strings.HasPrefix(mimeType, "image/") {
+			mimeType = "image/jpeg"
+		}
+		parts = append(parts, core.ContentPart{
+			Type:     string(core.ContentPartTypeImage),
+			ImageURL: &core.ImageURL{URL: "data:" + mimeType + ";base64," + encoded},
+		})
+	}
+	return parts, failed
+}
+
 // IsMarketFaceSegment reports whether a OneBot segment represents a QQ
 // marketplace sticker. NapCat currently receives these as image segments with
 // emoji metadata, while some implementations expose the native mface type.

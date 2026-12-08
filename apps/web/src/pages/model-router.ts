@@ -363,10 +363,10 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
 
   function workloadHint(workload: ModelWorkload): string {
     if (workload === ModelWorkload.VISION) {
-      return '<p class="text-xs text-muted mt-2">图片识别须选择跟随主对话模型或指定模型。选定的模型会单独转述图片，再将转述文本交给主对话。禁用时仅提供图片占位符和不可用提示，图片识别工具也会停用。</p>';
+      return '<p class="text-xs text-muted mt-2">跟随主对话模型时，图片作为原生内容随主对话请求发送，要求主模型支持识图。指定模型时，主对话接收该模型的转述文本。禁用或未配置时仅提供占位符和不可用提示，图片识别工具也会停用。</p>';
     }
     if (workload === ModelWorkload.MEDIA) {
-      return '<p class="text-xs text-muted mt-2">音视频转述须选择跟随主对话模型或指定模型。选定的模型会单独转述音视频，再将转述文本交给主对话。禁用时仅提供音视频占位符和不可用提示。</p>';
+      return '<p class="text-xs text-muted mt-2">跟随主对话模型时，音视频作为原生内容随主对话请求发送，要求主模型和接口格式支持对应类型。指定模型时，主对话接收该模型的转述文本。禁用或未配置时仅提供占位符和不可用提示。</p>';
     }
     return '';
   }

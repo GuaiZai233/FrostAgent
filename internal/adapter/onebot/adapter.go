@@ -551,10 +551,11 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 				continue
 			}
 			var decision security.WatchdogDecision
+			reviewText := extractUserText(ParseMessageSegments(event.Message))
 			if wsConn.mock {
-				decision = a.engine.Security.GateIngressDryRun(principal, redactInlineMediaForLog(event.Message), security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
+				decision = a.engine.Security.GateIngressDryRun(principal, reviewText, security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
 			} else {
-				decision = a.engine.Security.GateIngressWithContext(a.engine.Context(), principal, redactInlineMediaForLog(event.Message), security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
+				decision = a.engine.Security.GateIngressWithContext(a.engine.Context(), principal, reviewText, security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
 			}
 			if security.Blocks(decision.Action) {
 				directReply := shouldSendSecurityDirectReply(event, a.engine, routing)

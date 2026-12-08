@@ -6,108 +6,90 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/parity"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
-	"github.com/gorilla/websocket"
+	"sync/atomic"
 )
 
-func TestQuotedMediaRequiresTranscriptionRoute(t *testing.T) {
+func TestQuotedMediaUsesConfiguredRoute(t *testing.T) {
 	wav := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt synthetic-quoted-voice"))
+	const url = "https://synthetic.invalid/quoted.wav"
+	const description = "synthetic quoted transcription"
 	for _, tc := range []struct {
 		name         string
-		recordRef    string // empty: inline wav
+		unreadable   bool
 		mode         modelrouter.BindingMode
 		wantGuidance string
-		wantCall     bool
 	}{
-		{name: "unconfigured quote", wantGuidance: parity.NoMediaGuidance},
-		{name: "disabled quote is not fetched", recordRef: "synthetic-voice.amr", mode: modelrouter.BindingDisabled, wantGuidance: parity.NoMediaGuidance},
-		{name: "configured quote is transcribed", mode: modelrouter.BindingFollowDialogue, wantCall: true},
-		{name: "unreadable configured quote", recordRef: "synthetic-voice.amr", mode: modelrouter.BindingFollowDialogue, wantGuidance: parity.MediaUnavailableGuidance},
+		{name: "unconfigured", wantGuidance: parity.NoMediaGuidance},
+		{name: "disabled", mode: modelrouter.BindingDisabled, wantGuidance: parity.NoMediaGuidance},
+		{name: "native", mode: modelrouter.BindingFollowDialogue},
+		{name: "dedicated", mode: modelrouter.BindingModel},
+		{name: "unreadable native", unreadable: true, mode: modelrouter.BindingFollowDialogue, wantGuidance: parity.MediaUnavailableGuidance},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dialogue := &mockLLMProvider{}
 			engine := newTestEngine(dialogue)
 			engine.Security = security.NewController(t.TempDir())
 			engine.Security.SetMode(security.ControlModeAggressive)
-			engine.Security.SetClassifier(&stubSecurityClassifier{})
-			media := &mockLLMProvider{responses: []*core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "synthetic quoted transcription"}}}}
+			var reviews atomic.Int32
+			engine.Security.SetClassifier(&mockClassifier{fn: func(ctx context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+				if input.Origin == security.SourceMediaResult && strings.Contains(input.Content, description) {
+					reviews.Add(1)
+				}
+				return (&stubSecurityClassifier{}).Classify(ctx, input)
+			}})
+			media := &mockLLMProvider{responses: []*core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, Content: description}}}}
 			engine.MediaProvider = media
 			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadMedia, tc.mode, false)
 			recordFile := "base64://" + wav
-			if tc.recordRef != "" {
-				recordFile = tc.recordRef
+			if tc.unreadable {
+				recordFile = "base64://bad!!"
 			}
-			srv, url := startReplyWSTestServer(t, engine)
-			defer srv.Close()
-			conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+			// The quoted message uses CQ string transport with both source fields.
+			message, err := json.Marshal(`listen [CQ:record,file=` + recordFile + `,url=` + url + `]`)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
-			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			// Short numeric IDs are synthetic transport fixtures.
-			event := model.OneBotEvent{SelfID: 200, PostType: "message", MessageType: "private", UserID: 101, MessageID: 45,
-				Message: json.RawMessage(`[{"type":"reply","data":{"id":"44"}},{"type":"text","data":{"text":"你觉得呢？"}}]`)}
+			conn := openMultimodalWS(t, engine)
+			event := model.OneBotEvent{SelfID: 11, PostType: "message", MessageType: "private", UserID: 12, MessageID: 2,
+				Message: json.RawMessage(`[{"type":"reply","data":{"id":"1"}},{"type":"text","data":{"text":"what do you think?"}}]`)}
 			if err := conn.WriteJSON(event); err != nil {
 				t.Fatal(err)
 			}
-			for {
-				var action model.OneBotAction
-				if err := conn.ReadJSON(&action); err != nil {
-					t.Fatal(err)
-				}
-				if action.Action == "send_private_msg" {
-					_ = conn.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo, "data": map[string]any{"message_id": 46}})
-					break
-				}
-				if action.Action == "get_record" {
-					if tc.mode != modelrouter.BindingFollowDialogue {
-						t.Fatal("disabled route attempted to fetch quoted media")
-					}
-					_ = conn.WriteJSON(map[string]any{"status": "failed", "retcode": 1200, "echo": action.Echo})
-					continue
-				}
-				if action.Action != "get_msg" {
-					t.Fatalf("unexpected action: %s", action.Action)
-				}
-				_ = conn.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo, "data": map[string]any{
-					"message_id": 44, "message_type": "private", "user_id": event.UserID,
-					"message": []map[string]any{
-						{"type": "text", "data": map[string]any{"text": "听听这个"}},
-						{"type": "record", "data": map[string]any{"file": recordFile}},
-					},
-				}})
-			}
-			dialogue.mu.Lock()
-			defer dialogue.mu.Unlock()
-			if len(dialogue.requests) != 1 {
-				t.Fatalf("dialogue calls=%d", len(dialogue.requests))
-			}
-			messages := dialogue.requests[0].Messages
-			prompt, ok := messages[len(messages)-1].Content.(string)
-			if !ok || strings.Contains(prompt, wav) {
-				t.Fatalf("dialogue request inlined quoted audio: %+v", messages[len(messages)-1].Content)
-			}
-			if !strings.Contains(prompt, "[语音]") {
+			answerQuoteLookup(t, conn, event, 1, message)
+			ackMultimodalReply(t, conn, "send_private_msg")
+
+			req := singleMultimodalRequest(t, dialogue)
+			prompt, nativeParts := dialoguePromptWithoutPayload(t, req, wav, url, "[CQ:record", "base64://bad!!")
+			if !strings.Contains(prompt, "[语音]") || !strings.Contains(prompt, "<reply_context>") {
 				t.Fatalf("missing quoted media placeholder: %s", prompt)
 			}
 			if tc.wantGuidance != "" && !strings.Contains(prompt, tc.wantGuidance) {
 				t.Fatalf("missing guidance %q: %s", tc.wantGuidance, prompt)
 			}
-			media.mu.Lock()
-			defer media.mu.Unlock()
-			if tc.wantCall {
-				if len(media.requests) != 1 || !strings.Contains(prompt, "synthetic quoted transcription") {
-					t.Fatalf("expected a separate media request and transcription: calls=%d prompt=%s", len(media.requests), prompt)
+			if tc.mode == modelrouter.BindingFollowDialogue && !tc.unreadable {
+				assertMediaPart(t, nativeParts, "wav", wav)
+			} else if len(nativeParts) > 0 {
+				t.Fatalf("unexpected native media parts: %+v", nativeParts)
+			}
+			if tc.mode == modelrouter.BindingModel {
+				preprocessed := singleMultimodalRequest(t, media)
+				_, parts := dialoguePromptWithoutPayload(t, preprocessed, wav, url)
+				assertMediaPart(t, parts, "wav", wav)
+				if reviews.Load() != 1 || !strings.Contains(prompt, description) {
+					t.Fatalf("expected a reviewed transcription: reviews=%d prompt=%s", reviews.Load(), prompt)
 				}
-			} else if len(media.requests) != 0 {
-				t.Fatalf("media calls=%d want=0", len(media.requests))
+			} else {
+				media.mu.Lock()
+				defer media.mu.Unlock()
+				if reviews.Load() != 0 || len(media.requests) != 0 || strings.Contains(prompt, description) {
+					t.Fatalf("unexpected transcription: calls=%d reviews=%d prompt=%s", len(media.requests), reviews.Load(), prompt)
+				}
 			}
 		})
 	}

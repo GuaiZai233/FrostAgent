@@ -593,26 +593,37 @@ func resolveConfiguration(cfg Configuration, workload Workload, scope Scope) (Ta
 	}, nil
 }
 
+// BindingMode returns the effective selection before a follow-dialogue binding
+// is resolved to its dialogue target.
+func (s *Snapshot) BindingMode(workload Workload, scope Scope) (BindingMode, error) {
+	if err := s.LoadError(); err != nil {
+		return "", err
+	}
+	binding, _ := selectedBinding(s.config, workload, scope)
+	return binding.Mode, nil
+}
+
 func effectiveBinding(cfg Configuration, workload Workload, scope Scope) (Binding, bool) {
+	binding, inherited := selectedBinding(cfg, workload, scope)
+	if workload != WorkloadDialogue && binding.Mode == BindingFollowDialogue {
+		dialogue, _ := selectedBinding(cfg, WorkloadDialogue, scope)
+		return dialogue, true
+	}
+	return binding, inherited
+}
+
+func selectedBinding(cfg Configuration, workload Workload, scope Scope) (Binding, bool) {
 	scope = scope.Normalized()
 	binding, inherited := globalBinding(cfg, workload, scope.GroupID != "")
 	if scope.GroupID != "" {
 		for _, override := range cfg.GroupOverrides {
 			if platformsMatch(override.Platform, scope.Platform) && strings.TrimSpace(override.GroupID) == scope.GroupID {
 				if binding, ok := override.Bindings[workload]; ok && binding.Mode != "" && binding.Mode != BindingInherit {
-					if workload != WorkloadDialogue && binding.Mode == BindingFollowDialogue {
-						dialogue, _ := effectiveBinding(cfg, WorkloadDialogue, scope)
-						return dialogue, true
-					}
 					return binding, false
 				}
 				break
 			}
 		}
-	}
-	if workload != WorkloadDialogue && binding.Mode == BindingFollowDialogue {
-		dialogue, _ := effectiveBinding(cfg, WorkloadDialogue, scope)
-		return dialogue, true
 	}
 	return binding, inherited
 }
