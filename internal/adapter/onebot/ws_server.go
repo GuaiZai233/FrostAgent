@@ -770,7 +770,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					label = "图片"
 					part, err = content.ImageContentPart(routeCtx, seg)
 					if err != nil {
-						engine.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取图片失败: %v", err))
+						engine.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取%s的第 %d 个附件（图片）失败: %v", subject, attachmentIndex, err))
 					}
 				case kind != content.MediaNone && mediaMode == modelrouter.BindingFollowDialogue:
 					label = mediaKindLabel(kind)

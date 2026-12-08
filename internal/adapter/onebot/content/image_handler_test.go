@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 func TestMarketFaceSegmentSource(t *testing.T) {
@@ -171,6 +174,34 @@ func TestProcessImageWithFallbackHandlesRemoteFailureAndDeduplicates(t *testing.
 				t.Fatalf("vision images=%d texts=%d, want images=%d texts=1", images, texts, tc.wantImages)
 			}
 		})
+	}
+}
+
+func TestImageDownloadTimeoutDoesNotExposeSignedURL(t *testing.T) {
+	const source = "https://gchat.qpic.cn/image?signature=synthetic-image-token"
+	originalClient := imageHTTPClient
+	t.Cleanup(func() { imageHTTPClient = originalClient })
+	imageHTTPClient = &http.Client{Transport: imageRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.String() != source {
+			t.Errorf("download did not use the fixture URL: %s", request.URL)
+		}
+		return nil, context.DeadlineExceeded
+	})}
+	logger := logs.New("synthetic", "Test", 16)
+	scope := runtimescope.New(nil, nil, logger)
+	image := MessageSegment{Type: "image", Data: map[string]any{"url": source}}
+	// Both native and dedicated loading use ImageContentPart.
+	if _, err := ImageContentPart(scope.Context(), image); err == nil || err.Error() != "图片下载超时" {
+		t.Fatalf("native image load error must contain only the timeout category: %v", err)
+	}
+	provider := &imageFallbackProvider{}
+	_, described := ProcessImageDescribed(scope.Context(), []MessageSegment{image}, provider, core.RouteContext{})
+	if described || len(provider.requests) != 0 {
+		t.Fatal("the failed image reached the vision provider")
+	}
+	entries := logger.Snapshot()
+	if len(entries) != 1 || entries[0].Level != logs.WARN || entries[0].Content != "读取第 1 个附件（图片）失败: 图片下载超时" {
+		t.Fatalf("expected a warning with only the image position and timeout category: %+v", entries)
 	}
 }
 

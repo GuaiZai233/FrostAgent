@@ -5,16 +5,19 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
-	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 const marketFaceURLPrefix = "https://gxh.vip.qq.com/club/item/parcel/item/"
@@ -58,13 +61,18 @@ func processImage(ctx context.Context, segments []MessageSegment, provider core.
 	caption := SegmentsText(segments)
 	parts := []core.ContentPart{{Type: string(core.ContentPartTypeText), Text: caption}}
 	seenImages := make(map[[32]byte]struct{})
+	attachmentIndex := 0
 	for _, seg := range segments {
 		if !IsImageSegment(seg) {
+			if seg.Type == "file" || SegmentMediaKind(seg) != MediaNone {
+				attachmentIndex++
+			}
 			continue
 		}
+		attachmentIndex++
 		part, err := ImageContentPart(ctx, seg)
 		if err != nil {
-			runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取图片失败: %v", err))
+			runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取第 %d 个附件（图片）失败: %v", attachmentIndex, err))
 			continue
 		}
 		if deduplicate {
@@ -220,15 +228,15 @@ func imageSourceToBase64(source string, contexts ...context.Context) (string, er
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
-		return "", err
+		return "", errors.New("图片下载请求无效")
 	}
 	resp, err := imageHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", imageDownloadError(err, "图片下载请求失败")
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, fmt.Sprintf("关闭图片响应体失败: %v", err))
+			runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, "关闭图片响应体失败")
 		}
 	}()
 
@@ -238,10 +246,23 @@ func imageSourceToBase64(source string, contexts ...context.Context) (string, er
 
 	imgBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", err
+		return "", imageDownloadError(err, "读取图片响应体失败")
 	}
 
 	return base64.StdEncoding.EncodeToString(imgBytes), nil
+}
+
+// HTTP errors can include a signed source URL. Return only a fixed category.
+func imageDownloadError(err error, fallback string) error {
+	var timeout net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return errors.New("图片下载已取消")
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return errors.New("图片下载超时")
+	default:
+		return errors.New(fallback)
+	}
 }
 
 // ProcessImageDescribed processes inbound images and reports whether the returned

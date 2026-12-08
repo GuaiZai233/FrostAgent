@@ -70,6 +70,13 @@ type SessionCheckpoint struct {
 	SummaryImageKeys  [][][]string `json:",omitempty"`
 	PreviousImageKeys [][][]string `json:",omitempty"`
 	PrivateImageKeys  [][][]string `json:",omitempty"`
+	// Current OneBot prompts already separate attachment sources from text.
+	// The flag lets literal CQ examples survive subsequent reloads.
+	OneBotTransportSanitized bool `json:",omitempty"`
+}
+
+func isOneBotCheckpoint(sessionID string) bool {
+	return strings.HasPrefix(sessionID, "private:") || strings.HasPrefix(sessionID, "group:")
 }
 
 func (s *SessionContext) checkpointLocked() SessionCheckpoint {
@@ -88,6 +95,7 @@ func (s *SessionContext) checkpointLocked() SessionCheckpoint {
 		SystemPrompt: s.lastSystemPrompt, UserPrompt: s.lastUserPrompt, Model: s.lastModelName,
 		DeliveryFailure: s.deliveryFailure,
 		ActualRequest:   s.lastActualRequest, RequestAt: s.lastRequestAt,
+		OneBotTransportSanitized: isOneBotCheckpoint(memory.CanonicalSessionKey(s.ConversationID)),
 	}
 	for i, message := range s.History {
 		if !message.RecordedAt.IsZero() {
@@ -235,11 +243,14 @@ func (sm *SessionManager) restoreCheckpoint(record sessionstate.Record) (*Sessio
 	if len(snapshot.HistoryRecordedAt) != 0 && len(snapshot.HistoryRecordedAt) != len(snapshot.History) {
 		return nil, fmt.Errorf("invalid session checkpoint history timestamps")
 	}
-	// The canonical group/private keys belong to OneBot. Clean legacy
-	// transport before restored prompts can feed a turn or group compaction.
-	oneBotHistory := strings.HasPrefix(record.SessionID, "private:") || strings.HasPrefix(record.SessionID, "group:")
+	// Clean legacy transport before restored prompts can feed a turn or group compaction.
+	legacyOneBot := !snapshot.OneBotTransportSanitized && isOneBotCheckpoint(record.SessionID)
+	if legacyOneBot {
+		snapshot.GroupSummary = stripLegacyOneBotTransport(snapshot.GroupSummary)
+		snapshot.PreviousSummary = stripLegacyOneBotTransport(snapshot.PreviousSummary)
+	}
 	for i := range snapshot.History {
-		if text, ok := snapshot.History[i].Content.(string); ok && oneBotHistory && snapshot.History[i].Role == "user" {
+		if text, ok := snapshot.History[i].Content.(string); ok && legacyOneBot && snapshot.History[i].Role == "user" {
 			snapshot.History[i].Content = stripLegacyOneBotTransport(text)
 		}
 		if len(snapshot.HistoryRecordedAt) > 0 {
@@ -264,7 +275,7 @@ func (sm *SessionManager) restoreCheckpoint(record sessionstate.Record) (*Sessio
 				if i < len(raw) && j < len(raw[i]) {
 					message.raw = raw[i][j]
 				}
-				if oneBotHistory {
+				if legacyOneBot {
 					scrubLegacyOneBotGroupMessage(message)
 				}
 			}
@@ -308,7 +319,7 @@ func (sm *SessionManager) restoreCheckpoint(record sessionstate.Record) (*Sessio
 	}
 	for _, item := range snapshot.GroupBuffer {
 		item.Message.raw = item.Raw
-		if oneBotHistory {
+		if legacyOneBot {
 			scrubLegacyOneBotGroupMessage(&item.Message)
 		}
 		item.Message.ImageKeys = item.ImageKeys

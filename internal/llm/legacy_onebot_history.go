@@ -2,59 +2,158 @@ package llm
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"regexp"
 	"strings"
 )
 
-// Old OneBot prompts could contain literal CQ transport, JSON-marshaled
-// segments, and raw card bodies wrapped in [json:...] or [xml:...]. Match the
-// transport syntax and decode JSON boundaries so nested content is dropped
-// without removing the caption around it.
-var legacyOneBotTransport = regexp.MustCompile(`\[CQ:(image|mface|record|audio|voice|video|file|forward|node|json|xml|share|contact|music),[A-Za-z0-9_]+=[^\[\]]*\]|\{"type":"(image|mface|record|audio|voice|video|file|forward|node|json|xml|share|contact|music)","data":|\[(json|xml):`)
+const legacyOneBotKinds = `image|mface|record|audio|voice|video|file|forward|node|json|xml|share|contact|music`
+
+// Match candidate transport records. Decode JSON boundaries before replacing
+// records so brackets in a nested payload cannot consume the surrounding text.
+var legacyOneBotTransport = regexp.MustCompile(
+	`\[CQ:(` + legacyOneBotKinds + `),([A-Za-z0-9_]+=[^\[\]]*)\]` +
+		`|\{"type":"(` + legacyOneBotKinds + `)","data":` +
+		`|\[(json|xml):` +
+		`|\[文件:[ \t]*(?i:data:|[a-z][a-z0-9+.-]*://)(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\]`,
+)
 
 func stripLegacyOneBotTransport(text string) string {
-	match := legacyOneBotTransport.FindStringSubmatchIndex(text)
-	if match == nil {
-		return text
-	}
 	var clean strings.Builder
-	for match != nil {
+	for {
+		match := legacyOneBotTransport.FindStringSubmatchIndex(text)
+		if match == nil {
+			if clean.Len() == 0 {
+				return text
+			}
+			clean.WriteString(text)
+			return clean.String()
+		}
 		start, end := match[0], match[1]
 		clean.WriteString(text[:start])
-		var kind string
+		var replacement string
 		switch {
 		case match[2] >= 0:
-			kind = text[match[2]:match[3]]
-		case match[4] >= 0:
-			if size := legacyJSONSize(text[start:]); size > 0 {
-				kind = text[match[4]:match[5]]
-				end = start + size
+			kind, params := text[match[2]:match[3]], text[match[4]:match[5]]
+			for param := range strings.SplitSeq(params, ",") {
+				key, value, _ := strings.Cut(param, "=")
+				if value != "" && legacyTransportField(kind, key) {
+					replacement = legacyAttachmentPlaceholder(kind)
+					break
+				}
 			}
 		case match[6] >= 0:
-			if size := legacyJSONSize(text[end:]); size > 0 && end+size < len(text) && text[end+size] == ']' {
-				kind = text[match[6]:match[7]]
+			kind := text[match[6]:match[7]]
+			var segment struct{ Data map[string]any }
+			if size := decodeLegacyJSON(text[start:], &segment); size > 0 {
+				end = start + size
+				for key := range segment.Data {
+					if legacyTransportField(kind, key) {
+						replacement = legacyAttachmentPlaceholder(kind)
+						break
+					}
+				}
+				if replacement != "" && (kind == "share" || kind == "music") {
+					replacement = legacyCardDisplay(kind, segment.Data["title"], segment.Data["content"])
+				}
+			}
+		case match[8] >= 0:
+			kind := text[match[8]:match[9]]
+			var body any
+			if size := decodeLegacyJSON(text[end:], &body); size > 0 && end+size < len(text) && text[end+size] == ']' {
+				replacement = legacyRichCardDisplay(kind, body)
 				end += size + 1
 			}
+		default:
+			replacement = "[文件]"
 		}
-		if kind == "" {
-			clean.WriteString(text[start:end])
-		} else {
-			clean.WriteString(legacyAttachmentPlaceholder(kind))
+		if replacement == "" {
+			replacement = text[start:end]
 		}
+		clean.WriteString(replacement)
 		text = text[end:]
-		match = legacyOneBotTransport.FindStringSubmatchIndex(text)
 	}
-	clean.WriteString(text)
-	return clean.String()
 }
 
-func legacyJSONSize(text string) int {
+func decodeLegacyJSON(text string, value any) int {
 	decoder := json.NewDecoder(strings.NewReader(text))
-	var value json.RawMessage
-	if decoder.Decode(&value) != nil {
+	decoder.UseNumber()
+	if decoder.Decode(value) != nil {
 		return 0
 	}
 	return int(decoder.InputOffset())
+}
+
+func legacyTransportField(kind, key string) bool {
+	switch kind {
+	case "image", "mface", "record", "audio", "voice", "video", "file":
+		return key == "file" || key == "url" || key == "path" || key == "base64" || key == "file_id" || key == "emoji_id" || key == "emojiId"
+	case "forward", "node":
+		return key == "id" || key == "content" || key == "message_id"
+	case "json", "xml":
+		return key == "data"
+	case "share", "music":
+		return key == "url" || key == "image" || key == "audio"
+	case "contact":
+		return key == "id"
+	default:
+		return false
+	}
+}
+
+func legacyRichCardDisplay(kind string, body any) string {
+	encoded, _ := body.(string)
+	if kind == "xml" {
+		var card struct {
+			XMLName   xml.Name `xml:"msg"`
+			Titles    []string `xml:"item>title"`
+			Summaries []string `xml:"item>summary"`
+		}
+		if xml.Unmarshal([]byte(encoded), &card) != nil {
+			return ""
+		}
+		fields := make([]any, 0, len(card.Titles)+len(card.Summaries))
+		for _, value := range append(card.Titles, card.Summaries...) {
+			fields = append(fields, value)
+		}
+		return legacyCardDisplay(kind, fields...)
+	}
+	card, _ := body.(map[string]any)
+	if encoded != "" && json.Unmarshal([]byte(encoded), &card) != nil {
+		return ""
+	}
+	meta, _ := card["meta"].(map[string]any)
+	for _, name := range []string{"news", "detail", "music", "contact"} {
+		if detail, ok := meta[name].(map[string]any); ok {
+			return legacyCardDisplay(kind, detail["title"], detail["desc"])
+		}
+	}
+	if app, ok := card["app"].(string); ok && app != "" && meta != nil {
+		return legacyCardDisplay(kind, card["prompt"], card["title"], card["desc"])
+	}
+	for _, key := range []string{"preview", "image", "audio", "jumpUrl", "musicUrl"} {
+		if source, ok := card[key].(string); ok && legacyCardSource.MatchString(source) {
+			return legacyCardDisplay(kind, card["prompt"], card["title"], card["desc"])
+		}
+	}
+	return ""
+}
+
+var legacyCardSource = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|\bdata:[^\s,]*,`)
+
+func legacyCardDisplay(kind string, values ...any) string {
+	var fields []string
+	for _, value := range values {
+		text, _ := value.(string)
+		text = strings.TrimSpace(text)
+		if text != "" && !legacyCardSource.MatchString(text) && !legacyOneBotTransport.MatchString(text) {
+			fields = append(fields, text)
+		}
+	}
+	if len(fields) == 0 {
+		return legacyAttachmentPlaceholder(kind)
+	}
+	return "[" + kind + ": " + strings.Join(fields, " | ") + "]"
 }
 
 func legacyAttachmentPlaceholder(kind string) string {

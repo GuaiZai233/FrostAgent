@@ -10,6 +10,15 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 )
 
+func isOneBotCard(kind string) bool {
+	switch kind {
+	case "share", "contact", "music", "json", "xml":
+		return true
+	default:
+		return false
+	}
+}
+
 // inboundCardText exposes only the display fields of known card structures.
 // In particular, preview images, music audio, and other attachment sources are
 // transport metadata, even when a card appears inside a reply.
@@ -17,11 +26,11 @@ func inboundCardText(seg content.MessageSegment) string {
 	var fields []string
 	switch seg.Type {
 	case "share":
-		fields = []string{cardField(seg.Data["title"]), cardField(seg.Data["content"]), cardLink(seg.Data["url"])}
+		fields = []string{cardField(seg.Data["title"]), cardField(seg.Data["content"]), cardLink(seg.Data["url"], seg.Data["image"])}
 	case "contact":
 		fields = []string{cardField(seg.Data["type"]), cardField(seg.Data["id"])}
 	case "music":
-		fields = []string{cardField(seg.Data["title"]), cardField(seg.Data["content"]), cardField(seg.Data["type"]), cardField(seg.Data["id"]), cardLink(seg.Data["url"])}
+		fields = []string{cardField(seg.Data["title"]), cardField(seg.Data["content"]), cardField(seg.Data["type"]), cardField(seg.Data["id"]), cardLink(seg.Data["url"], seg.Data["audio"], seg.Data["image"])}
 	case "json":
 		fields = arkCardFields(seg.Data["data"])
 	case "xml":
@@ -63,7 +72,7 @@ func arkCardFields(raw any) []string {
 	meta, _ := card["meta"].(map[string]any)
 	for _, name := range []string{"news", "detail", "music", "contact"} {
 		if detail, ok := meta[name].(map[string]any); ok {
-			return []string{cardField(detail["title"]), cardField(detail["desc"]), cardField(detail["id"]), cardLink(detail["jumpUrl"])}
+			return []string{cardField(detail["title"]), cardField(detail["desc"]), cardField(detail["id"]), cardLink(detail["jumpUrl"], detail["preview"], detail["musicUrl"])}
 		}
 	}
 	return []string{cardField(card["prompt"]), cardField(card["title"]), cardField(card["desc"])}
@@ -82,8 +91,13 @@ func cardField(value any) string {
 	return ""
 }
 
-func cardLink(value any) string {
+func cardLink(value any, attachmentSources ...any) string {
 	text := cardField(value)
+	for _, source := range attachmentSources {
+		if text == cardField(source) {
+			return ""
+		}
+	}
 	link, err := url.Parse(text)
 	if err != nil || link.Host == "" || (link.Scheme != "https" && link.Scheme != "http") {
 		return ""

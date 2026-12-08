@@ -267,7 +267,7 @@ type EventRouting struct {
 	ReplyContext resolvedReplyContext
 }
 
-// SanitizeOneBotMessage rewrites unsafe text with sanitizedContent while preserving non-text routing segments.
+// SanitizeOneBotMessage replaces reviewed text and cards while preserving routing and attachment segments.
 func SanitizeOneBotMessage(raw json.RawMessage, sanitizedContent string) json.RawMessage {
 	segments := ParseMessageSegments(raw)
 	// Keep replacement text literal even if it contains CQ-looking syntax.
@@ -275,13 +275,13 @@ func SanitizeOneBotMessage(raw json.RawMessage, sanitizedContent string) json.Ra
 	var newSegments []content.MessageSegment
 	hasText := false
 	for _, seg := range segments {
-		if seg.Type == "text" {
-			if !hasText {
-				newSegments = append(newSegments, replacement)
-				hasText = true
-			}
-		} else {
+		if !isOneBotCard(seg.Type) && seg.Type != "text" {
 			newSegments = append(newSegments, seg)
+			continue
+		}
+		if !hasText {
+			newSegments = append(newSegments, replacement)
+			hasText = true
 		}
 	}
 	if !hasText {
