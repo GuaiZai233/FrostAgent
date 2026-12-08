@@ -105,6 +105,45 @@ func TestToolErrorsRetainDiagnosticsInOwningStore(t *testing.T) {
 	}
 }
 
+func TestSendRichImageToolErrorsReachTheModelUnmasked(t *testing.T) {
+	const raw = "渲染失败: fixture-render-detail"
+	store := logs.New("visible-instance", "test", 100)
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, err: errors.New(raw)}
+	engine := &Engine{Scope: runtimescope.New(nil, nil, store), ToolRegistry: map[string]ToolExecutor{tool.Name(): tool}, MaxIterations: 2}
+	calls := 0
+	engine.Provider = &mockMultiStepProvider{chatFunc: func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		calls++
+		if calls == 1 {
+			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: "{}"}}}}}, nil
+		}
+		for _, message := range req.Messages {
+			if message.Role == core.RoleTool {
+				return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: message.Content}}, nil
+			}
+		}
+		return nil, errors.New("missing tool result")
+	}}
+	result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, RunContext{SessionID: "visible-session"})
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	if !strings.Contains(result.Content, raw) || strings.Contains(result.Content, "Ref_ID") || strings.Contains(result.Content, "[FrostAgent 错误]") {
+		t.Fatalf("send_rich_image error must reach the model verbatim: %q", result.Content)
+	}
+	found := false
+	for _, entry := range store.Snapshot() {
+		if entry.Level == logs.ERROR && strings.Contains(entry.Content, raw) {
+			found = true
+			if entry.TraceID != "visible-session" {
+				t.Fatalf("misplaced diagnostics: %+v", entry)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("visible tool error lost its diagnostics")
+	}
+}
+
 func TestDeliveryErrorRetainsDiagnosticsInOwningStore(t *testing.T) {
 	store := logs.New("delivery-instance", "test", 10)
 	engine := &Engine{Scope: runtimescope.New(nil, nil, store)}

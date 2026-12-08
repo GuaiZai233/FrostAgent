@@ -45,6 +45,10 @@ const (
 	StaySilentToolName    = "stay_silent"
 	AssistantSilentMarker = "<assistant_silent />"
 
+	// sendRichImageToolName mirrors tools.SendRichImageToolName; internal/llm
+	// must not import internal/tools (import cycle).
+	sendRichImageToolName = "send_rich_image"
+
 	// DefaultMaxIterations is the fallback loop iteration limit for LLM execution.
 	DefaultMaxIterations = 35
 
@@ -59,6 +63,14 @@ var ErrMaxIterationsReached = errors.New("达到最大迭代次数，未能得�
 // IsStaySilentTool reports whether the tool name matches stay_silent.
 func IsStaySilentTool(name string) bool {
 	return name == StaySilentToolName
+}
+
+// IsToolErrorVisible reports whether the tool's execution errors are authored
+// as model-safe, actionable diagnostics. Their error results reach the model
+// verbatim instead of a masked [FrostAgent 错误] (Ref_ID) reference, and their
+// tool history originals are not quarantined.
+func IsToolErrorVisible(name string) bool {
+	return name == sendRichImageToolName
 }
 
 func truncateRunes(value string, limit int) string {
@@ -1504,7 +1516,11 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 							Usage:         totalUsage,
 						}
 					}
-					if errors.Is(err, timesleep.ErrTimeout) {
+					if IsToolErrorVisible(tc.Function.Name) {
+						// send_rich_image 报错是模型可读、可行动的渲染/参数诊断，
+						// 一律原文交给模型以便修正输入重试，不做 Ref_ID 遮蔽。
+						toolResult = e.Log().ReportErrorVisible(logs.TOOL, "工具执行失败", err, runCtx.SessionID)
+					} else if errors.Is(err, timesleep.ErrTimeout) {
 						toolResult = e.Log().ReportError(logs.TOOL, "Timeout", err, runCtx.SessionID)
 					} else if errors.Is(err, actionscat.ErrDisabled) {
 						toolResult = e.Log().ReportError(logs.TOOL, "工具调用失败：ActionsCat 已被管理员禁用", err, runCtx.SessionID)

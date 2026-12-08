@@ -152,6 +152,24 @@ func TestToolHistoryDoesNotExposePrivateErrorDiagnostics(t *testing.T) {
 	}
 }
 
+func TestToolHistoryKeepsVisibleToolErrorDiagnostics(t *testing.T) {
+	e, ctx, _ := historyEngine(t)
+	const raw = "渲染失败: fixture-visible-diagnostic"
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, err: errors.New(raw)}
+	output, execErr := e.executeRecordedTool(ctx, tool, ToolCall{Function: ToolCallFunction{Name: tool.Name(), Arguments: `{"format":"markdown","content":"x"}`}})
+	if execErr == nil || execErr.Error() != raw {
+		t.Fatalf("unexpected execution error: %v", execErr)
+	}
+	if _, err := e.finishToolHistory(ctx, output, "工具执行失败："+raw, false); err != nil {
+		t.Fatal(err)
+	}
+	scope, _ := ToolHistoryScope(mustRun(ctx))
+	r, err := e.ToolHistory.Read(ctx, scope, output.HistoryRefID)
+	if err != nil || r.Restricted || r.ForModel().Error != raw || !strings.Contains(r.ForModel().ModelResultRaw, raw) {
+		t.Fatalf("model-visible error diagnostics were quarantined: %+v %v", r, err)
+	}
+}
+
 func TestToolHistoryArchivesActualDeliveryAndSecurityOutcome(t *testing.T) {
 	for _, name := range []string{"delivered", "delivery failure", "security rejection", "classifier failure"} {
 		t.Run(name, func(t *testing.T) {

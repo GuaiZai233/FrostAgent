@@ -1237,7 +1237,13 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	}
 	var content string
 	if err != nil {
-		content = e.Log().ReportError(logs.TOOL, "工具执行失败", fmt.Errorf("tool=%s: %w", name, err), runCtx.SessionID)
+		if IsToolErrorVisible(name) {
+			// Model-safe tool diagnostics reach the model verbatim so it can
+			// fix its input and retry (see IsToolErrorVisible).
+			content = e.Log().ReportErrorVisible(logs.TOOL, "工具执行失败", err, runCtx.SessionID)
+		} else {
+			content = e.Log().ReportError(logs.TOOL, "工具执行失败", fmt.Errorf("tool=%s: %w", name, err), runCtx.SessionID)
+		}
 		step.Error = content
 	} else {
 		content = execution.Content
@@ -1249,7 +1255,7 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	if len(content) > MaxToolOutputBytes {
 		content = truncateUTF8(content, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
 	}
-	restricted := err != nil
+	restricted := err != nil && !IsToolErrorVisible(name)
 	if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, content, name); blocked || decision.Action == security.WatchdogFilter {
 		step.OK = false
 		step.Error = "result isolated by security review"
