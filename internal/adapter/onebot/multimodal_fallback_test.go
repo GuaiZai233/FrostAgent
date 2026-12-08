@@ -92,7 +92,7 @@ func TestOneBotMultimodalFallbackRequest(t *testing.T) {
 			if tc.wantGuidance == "" && strings.Contains(prompt, "interaction_guidance") {
 				t.Fatalf("unexpected route guidance: %s", prompt)
 			}
-			wantInspection := !tc.unavailable && (tc.mode == modelrouter.BindingFollowDialogue || tc.mode == modelrouter.BindingModel)
+			wantInspection := !tc.unavailable && !tc.withoutCapability && (tc.mode == modelrouter.BindingFollowDialogue || tc.mode == modelrouter.BindingModel)
 			if offered := slices.ContainsFunc(req.Tools, func(tool core.Tool) bool { return tool.Name == tools.InspectMessageImageToolName }); offered != wantInspection {
 				t.Fatalf("inspection offered=%v want=%v", offered, wantInspection)
 			}

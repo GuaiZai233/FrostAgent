@@ -189,8 +189,16 @@ func inspectImageProvider(engine *llm.Engine, runContext *llm.RunContext) (core.
 	}
 	snapshot := runContext.RouteSnapshot
 	if snapshot != nil {
-		if _, err := snapshot.Resolve(modelrouter.WorkloadVision, runContext.RouteScope); err != nil {
+		mode, err := snapshot.BindingMode(modelrouter.WorkloadVision, runContext.RouteScope)
+		if err != nil {
 			return nil, err
+		}
+		target, err := snapshot.Resolve(modelrouter.WorkloadVision, runContext.RouteScope)
+		if err != nil {
+			return nil, err
+		}
+		if mode == modelrouter.BindingFollowDialogue && !target.HasCapability("vision") {
+			return nil, fmt.Errorf("dialogue model %q lacks vision capability", target.ModelID)
 		}
 	}
 	if engine.VisionProvider != nil {

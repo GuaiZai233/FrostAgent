@@ -269,10 +269,7 @@ type EventRouting struct {
 
 // SanitizeOneBotMessage rewrites unsafe text with sanitizedContent while preserving non-text routing segments.
 func SanitizeOneBotMessage(raw json.RawMessage, sanitizedContent string) json.RawMessage {
-	var segments []content.MessageSegment
-	if json.Unmarshal(raw, &segments) == nil {
-		segments = content.NormalizeMessageSegments(segments)
-	}
+	segments := ParseMessageSegments(raw)
 	// Keep replacement text literal even if it contains CQ-looking syntax.
 	replacement := content.MessageSegment{Type: "text", Data: map[string]any{"text": sanitizedContent}}
 	var newSegments []content.MessageSegment

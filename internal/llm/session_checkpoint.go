@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -234,7 +235,13 @@ func (sm *SessionManager) restoreCheckpoint(record sessionstate.Record) (*Sessio
 	if len(snapshot.HistoryRecordedAt) != 0 && len(snapshot.HistoryRecordedAt) != len(snapshot.History) {
 		return nil, fmt.Errorf("invalid session checkpoint history timestamps")
 	}
+	// The canonical group/private keys belong to OneBot. Clean legacy
+	// transport before restored prompts can feed a turn or group compaction.
+	oneBotHistory := strings.HasPrefix(record.SessionID, "private:") || strings.HasPrefix(record.SessionID, "group:")
 	for i := range snapshot.History {
+		if text, ok := snapshot.History[i].Content.(string); ok && oneBotHistory && snapshot.History[i].Role == "user" {
+			snapshot.History[i].Content = stripLegacyOneBotTransport(text)
+		}
 		if len(snapshot.HistoryRecordedAt) > 0 {
 			snapshot.History[i].RecordedAt = snapshot.HistoryRecordedAt[i]
 		}
@@ -253,8 +260,12 @@ func (sm *SessionManager) restoreCheckpoint(record sessionstate.Record) (*Sessio
 	restoreRaw := func(groups []SummaryGroup, raw [][]string) {
 		for i := range groups {
 			for j := range groups[i].StructuredMsgs {
+				message := &groups[i].StructuredMsgs[j]
 				if i < len(raw) && j < len(raw[i]) {
-					groups[i].StructuredMsgs[j].raw = raw[i][j]
+					message.raw = raw[i][j]
+				}
+				if oneBotHistory {
+					scrubLegacyOneBotGroupMessage(message)
 				}
 			}
 		}
@@ -297,6 +308,9 @@ func (sm *SessionManager) restoreCheckpoint(record sessionstate.Record) (*Sessio
 	}
 	for _, item := range snapshot.GroupBuffer {
 		item.Message.raw = item.Raw
+		if oneBotHistory {
+			scrubLegacyOneBotGroupMessage(&item.Message)
+		}
 		item.Message.ImageKeys = item.ImageKeys
 		session.groupCompactBuffer = append(session.groupCompactBuffer, groupCompactItem{sequence: item.Sequence, message: item.Message})
 	}

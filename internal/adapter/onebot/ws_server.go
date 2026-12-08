@@ -558,8 +558,13 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 
 	// Backend silence keeps the original marker for history and memory buffering.
+	var attachmentGuidance []string
 	if currentHasImage && visionEnabled {
 		imageDesc, imageDescribed := content.ProcessImageDescribed(routeCtx, segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
+		if !imageDescribed {
+			imageDesc = ""
+			attachmentGuidance = append(attachmentGuidance, "当前消息的图片没有可用的转述。")
+		}
 		if imageDesc != "" {
 			if engine != nil && engine.Security != nil {
 				principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
@@ -584,7 +589,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			memoryImageDescription = imageDesc
 			// The archive row was written before vision ran; annotate that row
 			// with the vetted transcription. A degraded caption is not one.
-			if imageDescribed && tempChat == nil {
+			if tempChat == nil {
 				conn.attachHistoryImageDescription(event.HistoryID, event, imageDesc)
 			}
 			if turn != nil {
@@ -599,6 +604,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				continue
 			}
 			imageDesc, imageDescribed := content.ProcessImageDescribed(routeCtx, quote.Segments, engine.VisionProvider, core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID})
+			if !imageDescribed {
+				attachmentGuidance = append(attachmentGuidance, fmt.Sprintf("引用消息 %s 的图片没有可用的转述。", quote.MessageID))
+				continue
+			}
 			if imageDesc != "" {
 				if engine != nil && engine.Security != nil {
 					principal, pErr := security.NewPrincipal(securityPlatform, strconv.FormatInt(event.UserID, 10))
@@ -623,7 +632,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				quote.addImageDescription(imageDesc, engine.Scope)
 				// Credit the originally archived image, only inside this session and only
 				// when this very event was admitted by the collection policy at inbound time.
-				if imageDescribed && tempChat == nil && quote.SessionID == conn.historyKey(event) {
+				if tempChat == nil && quote.SessionID == conn.historyKey(event) {
 					conn.attachQuotedHistoryImageDescription(event, quote.MessageID, imageDesc)
 				}
 			}
@@ -657,7 +666,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		return description
 	}
 	transcribeMedia := func(mediaSegments []content.MessageSegment, subject string) (string, int) {
-		parts, failed, _ := conn.loadInboundMedia(routeCtx, event, mediaSegments, mediaBudget, inboundMediaKinds{audio: true, video: true})
+		parts, failed := conn.loadInboundMedia(routeCtx, event, mediaSegments, mediaBudget)
 		if len(parts) == 0 {
 			return "", failed
 		}
@@ -743,35 +752,47 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	// Only attach native parts from quotes that passed the quote text review unchanged.
 	var nativeParts []core.ContentPart
 	if visionMode == modelrouter.BindingFollowDialogue || mediaMode == modelrouter.BindingFollowDialogue {
-		var mediaKinds inboundMediaKinds
-		if mediaMode == modelrouter.BindingFollowDialogue && api.Format(mediaTarget.APIFormat).SupportsInlineMedia() {
-			mediaKinds = inboundMediaKinds{audio: mediaTarget.HasCapability("audio"), video: mediaTarget.HasCapability("video")}
+		supportsInlineMedia := api.Format(mediaTarget.APIFormat).SupportsInlineMedia()
+		loadNativeAttachments := func(attachments []content.MessageSegment, subject string) {
+			attachmentIndex := 0
+			for _, seg := range attachments {
+				kind := content.SegmentMediaKind(seg)
+				isImage := content.IsImageSegment(seg)
+				if !isImage && kind == content.MediaNone && seg.Type != "file" {
+					continue
+				}
+				attachmentIndex++
+				var part core.ContentPart
+				var err error
+				var label string
+				switch {
+				case isImage && visionMode == modelrouter.BindingFollowDialogue:
+					label = "图片"
+					part, err = content.ImageContentPart(routeCtx, seg)
+					if err != nil {
+						engine.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取图片失败: %v", err))
+					}
+				case kind != content.MediaNone && mediaMode == modelrouter.BindingFollowDialogue:
+					label = mediaKindLabel(kind)
+					if !supportsInlineMedia || !mediaTarget.HasCapability(string(kind)) {
+						reportAttachmentRouteFailure(engine, modelrouter.WorkloadMedia, fmt.Errorf("dialogue model %q or API format %q does not support %s", mediaTarget.ModelID, mediaTarget.APIFormat, kind))
+						attachmentGuidance = append(attachmentGuidance, fmt.Sprintf("主对话模型或接口不支持%s的第 %d 个附件（%s）。", subject, attachmentIndex, label))
+						continue
+					}
+					part, err = conn.loadInboundMediaPart(routeCtx, event, seg, mediaBudget, kind)
+				default:
+					continue
+				}
+				if err != nil {
+					attachmentGuidance = append(attachmentGuidance, fmt.Sprintf("%s的第 %d 个附件（%s）未能读取。", subject, attachmentIndex, label))
+					continue
+				}
+				nativeParts = append(nativeParts, part)
+			}
 		}
-		attachmentSets := [][]content.MessageSegment{segments}
+		loadNativeAttachments(segments, "当前消息")
 		for _, quote := range fileQuotes {
-			attachmentSets = append(attachmentSets, quote.Segments)
-		}
-		var unsupportedMedia bool
-		for _, attachments := range attachmentSets {
-			if visionMode == modelrouter.BindingFollowDialogue {
-				parts, failed := content.ImageContentParts(routeCtx, attachments)
-				nativeParts = append(nativeParts, parts...)
-				if failed {
-					visionGuidance = parity.VisionRouteUnavailableGuidance
-				}
-			}
-			if mediaMode == modelrouter.BindingFollowDialogue {
-				parts, failed, unsupported := conn.loadInboundMedia(routeCtx, event, attachments, mediaBudget, mediaKinds)
-				nativeParts = append(nativeParts, parts...)
-				unsupportedMedia = unsupportedMedia || unsupported
-				if failed > 0 {
-					mediaGuidance = parity.MediaUnavailableGuidance
-				}
-			}
-		}
-		if unsupportedMedia {
-			reportAttachmentRouteFailure(engine, modelrouter.WorkloadMedia, fmt.Errorf("dialogue model %q or API format %q does not support the attached audio or video", mediaTarget.ModelID, mediaTarget.APIFormat))
-			mediaGuidance = parity.MediaRouteUnavailableGuidance
+			loadNativeAttachments(quote.Segments, "引用消息（"+quote.MessageID+"）")
 		}
 	}
 
@@ -1004,6 +1025,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	groupContextEnd := len(requestPrompt)
 	if responseContext != "" {
 		requestPrompt += fmt.Sprintf("\n\n<response_context>\n%s\n</response_context>", responseContext)
+	}
+	if len(attachmentGuidance) > 0 {
+		contextMap["attachment_guidance"] = attachmentGuidance
+		contextBytes, _ = json.Marshal(contextMap)
 	}
 	requestPrompt += fmt.Sprintf("\n\n<system_context>\n%s\n</system_context>", string(contextBytes))
 	if vettedReply != "" {
@@ -2185,11 +2210,10 @@ func extractUserText(segments []content.MessageSegment) string {
 		case "video":
 			texts = append(texts, "[视频] ")
 		case "file":
-			name := fileDataString(seg.Data, "name", "file")
-			if name == "" || strings.Contains(name, "://") || strings.HasPrefix(name, "data:") || name == fileDataString(seg.Data, "base64", "url") {
-				texts = append(texts, "[文件] ")
+			if name := inboundFileDisplayName(seg.Data); name != "" {
+				texts = append(texts, fmt.Sprintf("[文件:%s] ", name))
 			} else {
-				texts = append(texts, fmt.Sprintf("[文件:%s] ", safeInboundFileName(name)))
+				texts = append(texts, "[文件] ")
 			}
 		case "forward", "node":
 			// Use the containing message ID to open a forward. Its transport
@@ -2199,16 +2223,8 @@ func extractUserText(segments []content.MessageSegment) string {
 			texts = append(texts, fmt.Sprintf("[回复:%v] ", seg.Data["id"]))
 		case "location":
 			texts = append(texts, fmt.Sprintf("[位置:%v,%v %v] ", seg.Data["lat"], seg.Data["lon"], seg.Data["title"]))
-		case "json", "xml":
-			// 先尝试获取 data 字段
-			data := seg.Data["data"]
-			// 如果 data 是 map 或 slice，重新 marshal 成标准 JSON
-			if b, err := json.Marshal(data); err == nil {
-				texts = append(texts, fmt.Sprintf("[%s:%s]", seg.Type, string(b)))
-			} else if s, ok := data.(string); ok {
-				// 如果本来就是字符串，直接用
-				texts = append(texts, fmt.Sprintf("[%s:%s]", seg.Type, s))
-			}
+		case "json", "xml", "share", "contact", "music":
+			texts = append(texts, inboundCardText(seg))
 		default:
 			texts = append(texts, "[未知消息段] ")
 		}

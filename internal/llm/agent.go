@@ -910,6 +910,9 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		result.MemoryWritten = runCtx.Turn.memoryState(result.MemoryWritten || memoryWritten)
 		if runCtx.Turn != nil {
 			result.Transcript = completeInterruptedTranscript(messages, startedTools)
+			for i := range result.Transcript {
+				result.Transcript[i].dialogueAttachmentOrigin = false
+			}
 			runCtx.Turn.saveTranscript(result.Transcript)
 		}
 		if billingActive {
@@ -952,6 +955,16 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 	if err := e.activateRequestedSkill(ctx, messages); err != nil {
 		return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "技能激活失败", err, runCtx.SessionID), Error: err}
+	}
+
+	if len(runCtx.DialogueAttachments) > 0 {
+		for i := len(messages) - 1; i >= 0; i-- {
+			if messages[i].Role == "user" {
+				messages = slices.Clone(messages)
+				messages[i].dialogueAttachmentOrigin = true
+				break
+			}
+		}
 	}
 
 	// 主循环
@@ -1101,9 +1114,9 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		// tool cannot leave an impossible instruction in later model requests.
 		coreMsgs := convertToCoreMessages(requestMessages)
 		if len(runCtx.DialogueAttachments) > 0 {
-			for j := len(coreMsgs) - 1; j >= 0; j-- {
-				if coreMsgs[j].Role == core.RoleUser {
-					if prompt, ok := coreMsgs[j].Content.(string); ok {
+			for j, message := range requestMessages {
+				if message.dialogueAttachmentOrigin {
+					if prompt, ok := message.Content.(string); ok {
 						coreMsgs[j].Content = append([]core.ContentPart{{Type: string(core.ContentPartTypeText), Text: prompt}}, runCtx.DialogueAttachments...)
 					}
 					break

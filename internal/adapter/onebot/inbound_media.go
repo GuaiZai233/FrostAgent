@@ -38,43 +38,40 @@ func newInboundMediaBudget() *inboundMediaBudget {
 	return &inboundMediaBudget{remaining: maxInboundMediaBytes}
 }
 
-type inboundMediaKinds struct {
-	audio, video bool
-}
-
-// loadInboundMedia reads the media kinds accepted by the consumer. Unsupported
-// kinds are reported separately from load failures and never fetched.
-func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotEvent, segments []content.MessageSegment, budget *inboundMediaBudget, kinds inboundMediaKinds) (parts []core.ContentPart, failed int, unsupported bool) {
+func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotEvent, segments []content.MessageSegment, budget *inboundMediaBudget) (parts []core.ContentPart, failed int) {
 	for _, seg := range segments {
 		kind := content.SegmentMediaKind(seg)
 		if kind == content.MediaNone {
 			continue
 		}
-		if (kind == content.MediaAudio && !kinds.audio) || (kind == content.MediaVideo && !kinds.video) {
-			unsupported = true
-			continue
-		}
-		if budget.items >= maxInboundMediaItems {
+		part, err := c.loadInboundMediaPart(ctx, event, seg, budget, kind)
+		if err != nil {
 			failed++
 			continue
 		}
-		budget.items++
-		data, err := c.fetchInboundMedia(ctx, event, seg, kind, budget.remaining)
+		parts = append(parts, part)
+	}
+	return parts, failed
+}
+
+func (c *wsConnection) loadInboundMediaPart(ctx context.Context, event model.OneBotEvent, seg content.MessageSegment, budget *inboundMediaBudget, kind content.MediaKind) (core.ContentPart, error) {
+	if budget.items >= maxInboundMediaItems {
+		return core.ContentPart{}, errInboundMediaBudget
+	}
+	budget.items++
+	data, err := c.fetchInboundMedia(ctx, event, seg, kind, budget.remaining)
+	if err == nil {
+		var part core.ContentPart
+		part, err = content.MediaContentPart(kind, data)
 		if err == nil {
-			var part core.ContentPart
-			part, err = content.MediaContentPart(kind, data)
-			if err == nil {
-				budget.remaining -= int64(len(data))
-				parts = append(parts, part)
-				continue
-			}
-		}
-		failed++
-		if c != nil && c.Scope != nil {
-			c.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取%s消息段失败: %v", mediaKindLabel(kind), err))
+			budget.remaining -= int64(len(data))
+			return part, nil
 		}
 	}
-	return parts, failed, unsupported
+	if c != nil && c.Scope != nil {
+		c.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取%s消息段失败: %v", mediaKindLabel(kind), err))
+	}
+	return core.ContentPart{}, err
 }
 
 func mediaKindLabel(kind content.MediaKind) string {

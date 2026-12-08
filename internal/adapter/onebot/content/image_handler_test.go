@@ -107,7 +107,12 @@ func (p *imageFallbackProvider) Chat(_ context.Context, request core.ChatRequest
 func TestProcessImageWithFallbackHandlesRemoteFailureAndDeduplicates(t *testing.T) {
 	originalClient := imageHTTPClient
 	t.Cleanup(func() { imageHTTPClient = originalClient })
-	forwardedBytes := []byte("forwarded-image")
+	forwardedBytes, err := base64.StdEncoding.DecodeString("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherImage := append([]byte(nil), forwardedBytes...)
+	otherImage[13] ^= 0xff // Change a color in the GIF palette.
 	for _, tc := range []struct {
 		name        string
 		status      int
@@ -115,8 +120,9 @@ func TestProcessImageWithFallbackHandlesRemoteFailureAndDeduplicates(t *testing.
 		wantImages  int
 	}{
 		{"expired_remote_403", http.StatusForbidden, nil, 1},
+		{"html_error_with_status_200", http.StatusOK, []byte("<!DOCTYPE html><title>expired</title>"), 1},
 		{"same_remote_image", http.StatusOK, forwardedBytes, 1},
-		{"lookup_only_image", http.StatusOK, []byte("another-image"), 2},
+		{"lookup_only_image", http.StatusOK, otherImage, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			downloads := 0

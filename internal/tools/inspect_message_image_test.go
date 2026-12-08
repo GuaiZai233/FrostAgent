@@ -343,16 +343,19 @@ func TestInspectMessageImageToolDoesNotFallBackToDialogue(t *testing.T) {
 
 func TestInspectMessageImageToolUsesScopedRouteSnapshot(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		vision      modelrouter.Binding
-		groupVision modelrouter.Binding
-		dialogueOff bool
-		wantModel   string
+		name           string
+		vision         modelrouter.Binding
+		groupVision    modelrouter.Binding
+		dialogueOff    bool
+		textOnly       bool
+		wantModel      string
+		wantToolResult string
 	}{
 		{name: "unconfigured"},
 		{name: "disabled", vision: modelrouter.Binding{Mode: modelrouter.BindingDisabled}},
 		{name: "dedicated", vision: modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "vision"}, wantModel: "vision"},
 		{name: "follow dialogue", vision: modelrouter.Binding{Mode: modelrouter.BindingFollowDialogue}, wantModel: "group-dialogue"},
+		{name: "stale invocation with text-only pinned dialogue", vision: modelrouter.Binding{Mode: modelrouter.BindingFollowDialogue}, textOnly: true, wantToolResult: "图片识别模型不可用"},
 		{name: "group disables dedicated", vision: modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "vision"}, groupVision: modelrouter.Binding{Mode: modelrouter.BindingDisabled}},
 		{name: "dialogue disabled", dialogueOff: true},
 	} {
@@ -381,8 +384,12 @@ func TestInspectMessageImageToolUsesScopedRouteSnapshot(t *testing.T) {
 			cfg := manager.Draft()
 			cfg.Endpoints = []modelrouter.Endpoint{{ID: "endpoint", DisplayName: "Endpoint", BaseURL: server.URL, Enabled: true}}
 			for _, id := range []string{"global-dialogue", "group-dialogue", "vision"} {
+				capabilities := []string{"text", "vision"}
+				if tc.textOnly && id == "group-dialogue" {
+					capabilities = []string{"text"}
+				}
 				cfg.Models = append(cfg.Models, modelrouter.Model{
-					ID: id, DisplayName: id, EndpointID: "endpoint", UpstreamModel: id, Enabled: true,
+					ID: id, DisplayName: id, EndpointID: "endpoint", UpstreamModel: id, Enabled: true, Capabilities: capabilities,
 				})
 			}
 			cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "global-dialogue"}
@@ -420,12 +427,11 @@ func TestInspectMessageImageToolUsesScopedRouteSnapshot(t *testing.T) {
 				Provider:       manager.Provider(modelrouter.WorkloadDialogue, false, time.Second),
 				VisionProvider: manager.Provider(modelrouter.WorkloadVision, false, time.Second),
 			}
+			loads := 0
 			runContext := llm.RunContext{
 				RouteScope: modelrouter.Scope{Platform: "onebot", GroupID: "7"}, RouteSnapshot: snapshot,
 				LoadObservedImage: func(context.Context, string, int) ([]byte, error) {
-					if tc.wantModel == "" {
-						t.Error("disabled route attempted to load an image")
-					}
+					loads++
 					return testPNGImage, nil
 				},
 			}
@@ -439,11 +445,15 @@ func TestInspectMessageImageToolUsesScopedRouteSnapshot(t *testing.T) {
 			modelsMu.Lock()
 			defer modelsMu.Unlock()
 			if tc.wantModel == "" {
-				if len(models) != 0 || !strings.Contains(content, "视觉能力已禁用") {
-					t.Fatalf("expected disabled vision: models=%v content=%q", models, content)
+				wantResult := tc.wantToolResult
+				if wantResult == "" {
+					wantResult = "视觉能力已禁用"
 				}
-			} else if len(models) != 1 || models[0] != tc.wantModel || !strings.Contains(content, "described by "+tc.wantModel) {
-				t.Fatalf("models=%v content=%q, want %s", models, content, tc.wantModel)
+				if loads != 0 || len(models) != 0 || !strings.Contains(content, wantResult) {
+					t.Fatalf("unavailable vision loaded or sent an image: loads=%d models=%v content=%q", loads, models, content)
+				}
+			} else if loads != 1 || len(models) != 1 || models[0] != tc.wantModel || !strings.Contains(content, "described by "+tc.wantModel) {
+				t.Fatalf("loads=%d models=%v content=%q, want %s", loads, models, content, tc.wantModel)
 			}
 		})
 	}

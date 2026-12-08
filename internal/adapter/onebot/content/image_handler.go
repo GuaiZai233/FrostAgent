@@ -32,9 +32,13 @@ var (
 	}
 )
 
+func IsImageSegment(seg MessageSegment) bool {
+	return seg.Type == "image" || seg.Type == "mface"
+}
+
 func IsContainImage(segments []MessageSegment) bool {
 	for _, seg := range segments {
-		if seg.Type == "image" || seg.Type == "mface" {
+		if IsImageSegment(seg) {
 			return true
 		}
 	}
@@ -51,88 +55,59 @@ func ProcessImageWithFallback(ctx context.Context, segments, forwarded []Message
 }
 
 func processImage(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext, deduplicate bool) (string, bool) {
-	var userTexts []string
-	var imageBase64List []string
+	caption := SegmentsText(segments)
+	parts := []core.ContentPart{{Type: string(core.ContentPartTypeText), Text: caption}}
 	seenImages := make(map[[32]byte]struct{})
-
-	// dispatch text and image
 	for _, seg := range segments {
-		if seg.Type == "text" {
-			if text, ok := seg.Data["text"].(string); ok {
-				userTexts = append(userTexts, text)
-			}
-		} else if seg.Type == "image" || seg.Type == "mface" {
-			source := SegmentImageSource(seg)
-			if strings.TrimSpace(source) == "" {
-				runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, fmt.Sprintf("图片消息缺少可读取的数据: %+v", seg.Data))
+		if !IsImageSegment(seg) {
+			continue
+		}
+		part, err := ImageContentPart(ctx, seg)
+		if err != nil {
+			runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取图片失败: %v", err))
+			continue
+		}
+		if deduplicate {
+			digest := sha256.Sum256([]byte(part.ImageURL.URL))
+			if _, exists := seenImages[digest]; exists {
 				continue
 			}
-			if b64, err := imageSourceToBase64(source, ctx); err == nil {
-				if deduplicate {
-					imageBytes, err := base64.StdEncoding.DecodeString(b64)
-					if err != nil {
-						continue
-					}
-					digest := sha256.Sum256(imageBytes)
-					if _, exists := seenImages[digest]; exists {
-						continue
-					}
-					seenImages[digest] = struct{}{}
-				}
-				imageBase64List = append(imageBase64List, b64)
-			} else {
-				runtimescope.FromContext(ctx).Log().Error(logs.WEBSOCKET, fmt.Sprintf("下载图片失败: %v", err))
-			}
+			seenImages[digest] = struct{}{}
 		}
+		parts = append(parts, part)
 	}
-
-	combinedText := strings.Join(userTexts, "")
-	// eg: call Qwen-VL
-	if len(imageBase64List) > 0 {
-		contentBlocks := []ContentBlock{
-			{Type: "text", Text: combinedText},
-		}
-
-		for _, b64 := range imageBase64List {
-			contentBlocks = append(contentBlocks, ContentBlock{
-				Type:     "image_url",
-				ImageURL: map[string]string{"url": "data:image/jpeg;base64," + b64},
-			})
-		}
-		jsonBytes, err := json.Marshal(contentBlocks)
-		if err != nil {
-			runtimescope.FromContext(ctx).Log().Error(logs.WEBSOCKET, fmt.Sprintf("序列化消息失败: %v", err))
-			return "无法读取图片", false
-		}
-		description := llm.CallVisionModel(ctx, provider, route, string(jsonBytes))
-		return description, description != "" && description != llm.VisionEmptyPlaceholder
+	if len(parts) == 1 {
+		return caption, false
 	}
-	return combinedText, false
+	jsonBytes, err := json.Marshal(parts)
+	if err != nil {
+		runtimescope.FromContext(ctx).Log().Error(logs.WEBSOCKET, fmt.Sprintf("序列化消息失败: %v", err))
+		return "无法读取图片", false
+	}
+	description := llm.CallVisionModel(ctx, provider, route, string(jsonBytes))
+	return description, description != "" && description != llm.VisionEmptyPlaceholder
 }
 
-// ImageContentParts loads images for a native dialogue request using the same
-// trusted sources as the dedicated vision preprocessor.
-func ImageContentParts(ctx context.Context, segments []MessageSegment) (parts []core.ContentPart, failed bool) {
-	for _, seg := range segments {
-		if seg.Type != "image" && seg.Type != "mface" {
-			continue
-		}
-		encoded, err := imageSourceToBase64(SegmentImageSource(seg), ctx)
-		if err != nil || encoded == "" {
-			failed = true
-			continue
-		}
-		data, _ := base64.StdEncoding.DecodeString(encoded)
-		mimeType := http.DetectContentType(data)
-		if !strings.HasPrefix(mimeType, "image/") {
-			mimeType = "image/jpeg"
-		}
-		parts = append(parts, core.ContentPart{
-			Type:     string(core.ContentPartTypeImage),
-			ImageURL: &core.ImageURL{URL: "data:" + mimeType + ";base64," + encoded},
-		})
+// ImageContentPart loads one image using the trusted OneBot sources and
+// verifies its MIME type from the decoded bytes.
+func ImageContentPart(ctx context.Context, seg MessageSegment) (core.ContentPart, error) {
+	encoded, err := imageSourceToBase64(SegmentImageSource(seg), ctx)
+	if err != nil {
+		return core.ContentPart{}, err
 	}
-	return parts, failed
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return core.ContentPart{}, err
+	}
+	mimeType := http.DetectContentType(data)
+	if !strings.HasPrefix(mimeType, "image/") {
+		return core.ContentPart{}, fmt.Errorf("图片内容不是图像格式 (%s)", mimeType)
+	}
+	// Canonicalize the Base64 so equivalent transport encodings deduplicate.
+	return core.ContentPart{
+		Type:     string(core.ContentPartTypeImage),
+		ImageURL: &core.ImageURL{URL: "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)},
+	}, nil
 }
 
 // IsMarketFaceSegment reports whether a OneBot segment represents a QQ
