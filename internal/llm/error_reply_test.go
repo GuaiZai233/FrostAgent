@@ -149,10 +149,98 @@ func TestDeliveryErrorRetainsDiagnosticsInOwningStore(t *testing.T) {
 	engine := &Engine{Scope: runtimescope.New(nil, nil, store)}
 	raw := errors.New("Post https://endpoint.invalid/private: synthetic-secret")
 	ctx := WithRunContext(engine.Context(), RunContext{SessionID: "delivery-session", SendHook: func(string) error { return raw }})
-	reply, delivered := engine.deliverToolResult(ctx, core.ToolExecutionResult{MessagePayload: "payload"}, "prepared")
+	reply, delivered := engine.deliverToolResult(ctx, "send_message", core.ToolExecutionResult{MessagePayload: "payload"}, "prepared")
 	entry := assertReferencedError(t, store, reply, "消息发送失败")
 	if delivered || !strings.Contains(entry.Content, raw.Error()) || strings.Contains(reply, "endpoint.invalid") {
 		t.Fatalf("unsafe delivery failure: %s", reply)
+	}
+}
+
+// TestRichImageDeliveryErrorsReachTheModelUnmasked pins that a failing
+// PlatformActionHook after a successful render follows the tool's error
+// visibility policy: send_rich_image delivery errors reach the model verbatim
+// (Maintainer decision B), while the existing result-security boundary still
+// isolates blocked results before delivery can happen.
+func TestRichImageDeliveryErrorsReachTheModelUnmasked(t *testing.T) {
+	const raw = `open C:\synthetic-account\Temp\frostagent-rich-image\rich-1.png: The system cannot find the path specified`
+	for _, tc := range []struct {
+		name    string
+		blocked bool
+	}{
+		{name: "delivery failure"},
+		{name: "security rejection", blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, ctx, _ := historyEngine(t)
+			store := logs.New("delivery-visible", "test", 100)
+			e.Scope = runtimescope.New(nil, nil, store)
+			tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, output: core.ToolExecutionResult{
+				Content: "fixture-rendered-request", PlatformActionPayload: `{"action":"send","arguments":{}}`,
+			}}
+			e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
+			calls := 0
+			e.Provider = &mockMultiStepProvider{chatFunc: func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+				calls++
+				if calls == 1 {
+					return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: "{}"}}}}}, nil
+				}
+				for _, message := range req.Messages {
+					if message.Role == core.RoleTool {
+						return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: message.Content}}, nil
+					}
+				}
+				return nil, errors.New("missing tool result")
+			}}
+			if tc.blocked {
+				e.Security = security.NewController(t.TempDir())
+				e.Security.SetMode(security.ControlModeAggressive)
+				e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+					if input.Stage == security.StageToolResult {
+						return security.ClassificationResult{Category: security.RiskCategoryMaliciousExecution, RiskLevel: security.RiskLevelCritical}, nil
+					}
+					return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
+				}})
+			}
+			run := mustRun(ctx)
+			deliveries := 0
+			run.PlatformActionHook = func(context.Context, string) (core.PlatformActionResult, error) {
+				deliveries++
+				return core.PlatformActionResult{}, errors.New(raw)
+			}
+			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run)
+			if result.Error != nil {
+				t.Fatal(result.Error)
+			}
+			records, err := e.ToolHistory.Export(ctx)
+			if err != nil || len(records) != 1 {
+				t.Fatalf("archive missing: %v %v", records, err)
+			}
+			r := records[0]
+			if tc.blocked {
+				if deliveries != 0 || !strings.Contains(result.Content, "安全审查拦截") || strings.Contains(result.Content, "synthetic-account") {
+					t.Fatalf("security isolation boundary regressed: deliveries=%d content=%q", deliveries, result.Content)
+				}
+				if !r.Restricted || r.ForModel().ResultRaw != "" || strings.Contains(r.ForModel().ModelResultRaw, "fixture-rendered-request") {
+					t.Fatalf("blocked result escaped history quarantine: %+v", r)
+				}
+				return
+			}
+			if deliveries != 1 || !strings.Contains(result.Content, raw) || strings.Contains(result.Content, "Ref_ID") || strings.Contains(result.Content, "[FrostAgent 错误]") {
+				t.Fatalf("delivery error must reach the model verbatim: deliveries=%d content=%q", deliveries, result.Content)
+			}
+			if r.Restricted || !strings.Contains(r.ModelResultRaw, raw) || !strings.Contains(r.ForModel().ModelResultRaw, raw) {
+				t.Fatalf("delivery error lost from history: %+v", r)
+			}
+			found := false
+			for _, entry := range store.Snapshot() {
+				if entry.Level == logs.ERROR && strings.Contains(entry.Content, raw) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("delivery diagnostics missing from the owning log store")
+			}
+		})
 	}
 }
 

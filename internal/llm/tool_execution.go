@@ -63,9 +63,20 @@ func looksLikeMessagePayload(content string) bool {
 	return json.Unmarshal([]byte(content), &probe) == nil && len(probe.Messages) > 0
 }
 
+// reportDeliveryError reports a delivery failure under the tool's error
+// visibility policy (see IsToolErrorVisible): visible tools get the complete
+// diagnostic so the model can act on it, other tools keep the masked
+// reference.
+func (e *Engine) reportDeliveryError(category logs.Category, summary, toolName string, err error, traceID ...string) string {
+	if IsToolErrorVisible(toolName) {
+		return e.Log().ReportErrorVisible(category, summary, err, traceID...)
+	}
+	return e.Log().ReportError(category, summary, err, traceID...)
+}
+
 // deliverToolResult owns pending message delivery and session validity checks.
 // Call only after tool-result security inspection permits delivery.
-func (e *Engine) deliverToolResult(ctx context.Context, result core.ToolExecutionResult, content string) (string, bool) {
+func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string) (string, bool) {
 	run, ok := RunContextFromContext(ctx)
 	if ok && result.PlatformActionPayload != "" {
 		if run.Proactive || run.Mock || run.PlatformActionHook == nil || len(result.PlatformActionPayload) > MaxToolOutputBytes {
@@ -91,7 +102,7 @@ func (e *Engine) deliverToolResult(ctx context.Context, result core.ToolExecutio
 			return err
 		})
 		if err != nil {
-			return e.Log().ReportError(logs.WEBSOCKET, "QQ 操作失败", err, run.SessionID), false
+			return e.reportDeliveryError(logs.WEBSOCKET, "QQ 操作失败", toolName, err, run.SessionID), false
 		}
 		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent
 	}
@@ -122,7 +133,7 @@ func (e *Engine) deliverToolResult(ctx context.Context, result core.ToolExecutio
 		}
 		return err
 	}); err != nil {
-		return e.Log().ReportError(logs.WEBSOCKET, "消息发送失败", err, run.SessionID), false
+		return e.reportDeliveryError(logs.WEBSOCKET, "消息发送失败", toolName, err, run.SessionID), false
 	}
 	return "消息已发送", true
 }

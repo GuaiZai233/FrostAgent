@@ -1479,6 +1479,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			var toolResult string
 			var execution core.ToolExecutionResult
 			toolSucceeded := false
+			toolErrored := false
 			// 从 map 或 MCP Manager 中找到工具执行
 			if tool, exists := e.findToolExecutor(tc.Function.Name); exists && !(hasRunCtx && tempChatToolBlocked(tc.Function.Name, runCtx.TempChat)) {
 				var err error
@@ -1497,6 +1498,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					refreshPromptPending = true
 				}
 				if err != nil {
+					toolErrored = true
 					if errors.Is(err, security.ErrBanUserSuccess) {
 						if _, archiveErr := e.finishToolHistory(ctx, execution, err.Error(), false); archiveErr != nil {
 							return AgentRunResult{Error: archiveErr}
@@ -1556,6 +1558,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 
 			// 单条工具结果过大保护
+			fullToolResult := toolResult
 			if len(toolResult) > MaxToolOutputBytes {
 				largeOutputLog := fmt.Sprintf("工具 [%s] 输出过大 (%d 字节)，已截断至 %d 字节", tc.Function.Name, len(toolResult), MaxToolOutputBytes)
 				e.Log().WarnWithConsoleSummary(logs.TOOL, largeOutputLog, "工具输出过大，已截断")
@@ -1567,11 +1570,23 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 
 			historyRestricted := false
-			securityContent := toolResult
-			if execution.MessagePayload != "" && execution.MessagePayload != toolResult && len(execution.MessagePayload) <= MaxToolOutputBytes {
+			// 报错原文会随历史记录（ForModel / read_tool_history）整段回到模型
+			// 面前，安全审查必须覆盖完整报错文本；截断只决定模型当场看到的窗口。
+			// 超出审查输入上限的尾部无法检查，历史保持受限，完整原文仅留在
+			// 运营侧档案（record.Error / 日志）里。
+			inspectBase := toolResult
+			if toolErrored && fullToolResult != toolResult {
+				if len(fullToolResult) <= security.MaxInspectionSize {
+					inspectBase = fullToolResult
+				} else {
+					historyRestricted = true
+				}
+			}
+			securityContent := inspectBase
+			if execution.MessagePayload != "" && execution.MessagePayload != inspectBase && len(execution.MessagePayload) <= MaxToolOutputBytes {
 				securityContent += "\n" + execution.MessagePayload
 			}
-			if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != toolResult && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
+			if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != inspectBase && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
 				securityContent += "\n" + execution.PlatformActionPayload
 			}
 			if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
@@ -1612,7 +1627,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					}
 				}
 				var delivered bool
-				toolResult, delivered = e.deliverToolResult(ctx, execution, toolResult)
+				toolResult, delivered = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
 				if delivered && hasRunCtx && runCtx.Proactive && tc.Function.Name == "send_message" {
 					specificReplyDelivered = true
 					specificReplyEchoes.Record(execution.MessagePayload)

@@ -176,7 +176,7 @@ func TestQQExternalDeliveryDoesNotMarkSourceReply(t *testing.T) {
 			return core.PlatformActionResult{Content: "confirmed", MessagesSent: 1, ExternalMessagesSent: external}, nil
 		}})
 		engine := &Engine{}
-		content, sourceReply := engine.deliverToolResult(ctx, core.ToolExecutionResult{PlatformActionPayload: `{}`}, "prepared")
+		content, sourceReply := engine.deliverToolResult(ctx, "send_rich_image", core.ToolExecutionResult{PlatformActionPayload: `{}`}, "prepared")
 		if content != "confirmed" || sourceReply != (external == 0) {
 			t.Fatalf("external=%d content=%s sourceReply=%t", external, content, sourceReply)
 		}
