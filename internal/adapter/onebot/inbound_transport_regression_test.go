@@ -53,7 +53,7 @@ func TestInboundFileSourceNeverBecomesCatalogName(t *testing.T) {
 }
 
 func TestInboundCardsExposeReadableFieldsWithoutPreviewSources(t *testing.T) {
-	const sharePreview = "https://synthetic.invalid/structured-preview.png"
+	const sharePreview = "https://synthetic.invalid/structured-preview.png?signature=synthetic-share"
 	const arkPreview = "https://synthetic.invalid/ark-preview.png"
 	const songSource = "https://synthetic.invalid/track.mp3?signature=synthetic-track"
 	const sharedArkURL = "https://synthetic.invalid/same-preview.png?signature=synthetic-preview"
@@ -64,25 +64,33 @@ func TestInboundCardsExposeReadableFieldsWithoutPreviewSources(t *testing.T) {
 	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false)
 	conn := openMultimodalWS(t, engine)
 	event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 2,
-		Message: json.RawMessage(`[{"type":"reply","data":{"id":"1"}},{"type":"share","data":{"url":"` + shareDestination + `","title":"Structured headline","content":"Structured caption","image":"` + sharePreview + `"}},{"type":"contact","data":{"type":"qq","id":"synthetic-contact"}},{"type":"music","data":{"type":"custom","title":"Song title","url":"` + songSource + `","audio":"` + songSource + `"}}]`)}
+		Message: json.RawMessage(`[{"type":"reply","data":{"id":"1"}},` +
+			`{"type":"share","data":{"url":"` + shareDestination + `","title":"Structured headline","content":"Structured caption","image":"` + sharePreview + `"}},` +
+			`{"type":"share","data":{"url":"` + shareDestination + `","title":"` + sharePreview + `","content":"Caption without preview","image":"` + sharePreview + `"}},` +
+			`{"type":"contact","data":{"type":"qq","id":"synthetic-contact"}},` +
+			`{"type":"music","data":{"type":"custom","title":"Song title","url":"` + songSource + `#play","audio":"` + songSource + `"}}]`)}
 	if err := conn.WriteJSON(event); err != nil {
 		t.Fatal(err)
 	}
 	quote, err := json.Marshal([]map[string]any{{"type": "json", "data": map[string]any{
 		"data": `{"app":"com.tencent.miniapp","meta":{"news":{"title":"Quoted headline","desc":"Quoted caption","jumpUrl":"` + arkDestination + `","preview":"` + arkPreview + `"}}}`,
 	}}, {"type": "json", "data": map[string]any{
-		"data": `{"app":"com.tencent.miniapp","meta":{"news":{"title":"Same source headline","jumpUrl":"` + sharedArkURL + `","preview":"` + sharedArkURL + `"}}}`,
+		"data": `{"app":"com.tencent.miniapp","meta":{"news":{"title":"Same source headline","desc":"` + sharedArkURL + `#preview","jumpUrl":"` + sharedArkURL + `","preview":"` + sharedArkURL + `"}}}`,
 	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	answerQuoteLookup(t, conn, event, 1, quote)
 	ackMultimodalReply(t, conn, "send_private_msg")
-	prompt, parts := dialoguePromptWithoutPayload(t, singleMultimodalRequest(t, dialogue), sharePreview, arkPreview, songSource, sharedArkURL, "synthetic-track", "synthetic-preview")
+	prompt, parts := dialoguePromptWithoutPayload(t, singleMultimodalRequest(t, dialogue), sharePreview, arkPreview, songSource, sharedArkURL, "synthetic-share", "synthetic-track", "synthetic-preview")
 	if len(parts) != 0 {
 		t.Fatalf("card image reached the provider with vision disabled: %+v", parts)
 	}
-	for _, want := range []string{"Structured headline", "Structured caption", "synthetic-contact", "Song title", "<reply_context>", "Quoted headline", "Quoted caption", "Same source headline", shareDestination, arkDestination} {
+	for _, want := range []string{
+		"Structured headline", "Structured caption", "synthetic-contact", "Song title", "<reply_context>",
+		"Quoted headline", "Quoted caption", "Same source headline", arkDestination,
+		"[share: Caption without preview | " + shareDestination + "]",
+	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("missing readable card field %q: %s", want, prompt)
 		}
@@ -93,8 +101,21 @@ func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 	const oldURL = "https://synthetic.invalid/legacy-preview.png"
 	const oldCaption = "legacy caption remains readable"
 	const oldFileURL = "https://synthetic.invalid/old-attachment.wav?signature=synthetic-file"
-	const oldBody = oldCaption + ` [CQ:image,file=base64://` + testImageData + `,url=` + oldURL + `] {"type":"forward","data":{"content":[{"type":"node","data":{"caption":"literal } bracket ]","url":"` + oldURL + `","file":"base64://` + testImageData + `"}}]}} [json:{"meta":{"news":{"title":"Legacy headline","preview":"` + oldURL + `"}}}] [json:42] [文件:notes.wav] [文件:data:audio/wav;base64,UklGRg==] [文件:` + oldFileURL + `] after transport`
-	const oldSummary = `current summary [CQ:image,file=base64://` + testImageData + `,url=` + oldURL + `]`
+	const unknownArkURL = "https://synthetic.invalid/nested.png?signature=synthetic-ark"
+	const standaloneNodeURL = "https://synthetic.invalid/standalone.wav?signature=synthetic-node"
+	const standaloneNodeFile = "base64://UklGRgQAAABXQVZF"
+	const unknownXMLURL = "https://synthetic.invalid/xml.png?signature=synthetic-xml"
+	const wrappedFile = "[文件:data:audio/wav;base64,UklGRhwA\r\nAABXQVZF\r\nZm10IA==]"
+	const oldBody = oldCaption +
+		` [CQ:image,file=base64://` + testImageData + `,url=` + oldURL + `]` +
+		` {"type":"forward","data":{"content":[{"type":"node","data":{"caption":"literal } bracket ]","url":"` + oldURL + `","file":"base64://` + testImageData + `"}}]}}` +
+		` {"type":"node","data":{"caption":"standalone node payload","url":"` + standaloneNodeURL + `","file":"` + standaloneNodeFile + `"}} after node` +
+		` [json:{"meta":{"news":{"title":"Legacy headline","preview":"` + oldURL + `"}}}] [json:42]` +
+		` [json:{"meta":{"detail_1":{"preview":"` + unknownArkURL + `"}}}] after Ark` +
+		` [xml:"<msg><item><title>Legacy XML title</title><summary>Legacy XML summary</summary></item></msg>"]` +
+		` [xml:"<unknown preview=\"` + unknownXMLURL + `\"/>"] after XML` +
+		` [文件:notes.wav] [文件:data:audio/wav;base64,UklGRg==] [文件:` + oldFileURL + `] ` + wrappedFile + ` after transport`
+	const oldSummary = `current summary [CQ:image,file=base64://` + testImageData + `,url=` + oldURL + `] ` + wrappedFile + ` summary caption`
 	const oldPreviousSummary = `previous summary [CQ:record,url=` + oldFileURL + `]`
 	const compactedMessageID = "5"
 	for _, messageType := range []string{"private", "group"} {
@@ -165,7 +186,11 @@ func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 			session := engine.SessionManager.GetOrCreate(sessionID)
 			waitTurnEnd(t, session, event.UserID)
 			request := singleMultimodalRequest(t, dialogue)
-			blocked := []string{oldURL, oldFileURL, testImageData, "UklGRg==", "[CQ:image", "[CQ:record", "literal } bracket ]", "synthetic-file"}
+			blocked := []string{
+				oldURL, oldFileURL, testImageData, "UklGRg==", "[CQ:image", "[CQ:record", "literal } bracket ]", "synthetic-file",
+				unknownArkURL, standaloneNodeURL, standaloneNodeFile, "standalone node payload", unknownXMLURL,
+				"wav;base64,", "UklGRhwA", "AABXQVZF", "Zm10IA==",
+			}
 			prompt, parts := dialoguePromptWithoutPayload(t, request, blocked...)
 			if len(parts) != 0 || !strings.Contains(prompt, "clean follow-up") {
 				t.Fatalf("unexpected follow-up prompt: %s, %+v", prompt, parts)
@@ -174,13 +199,16 @@ func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{oldCaption, "[图片]", "[forward]", "[json: Legacy headline]", "[json:42]", "[文件:notes.wav]", "[文件] [文件] after transport"} {
+			for _, want := range []string{
+				oldCaption, "[图片]", "[forward] [forward] after node", "[json: Legacy headline]", "[json:42]", "[json] after Ark",
+				"[xml: Legacy XML title | Legacy XML summary]", "[xml] after XML", "[文件:notes.wav] [文件] [文件] [文件] after transport",
+			} {
 				if !strings.Contains(string(messageJSON), want) {
 					t.Fatalf("restored dialogue lost %q: %s", want, messageJSON)
 				}
 			}
 			if messageType == "group" {
-				if !strings.Contains(prompt, "<recent_group_messages>") || !strings.Contains(prompt, "<group_running_summary>\ncurrent summary [图片]\n") {
+				if !strings.Contains(prompt, "<recent_group_messages>") || !strings.Contains(prompt, "<group_running_summary>\ncurrent summary [图片] [文件] summary caption\n") {
 					t.Fatalf("group buffer or sanitized summary was not replayed: %s", prompt)
 				}
 				if !session.DropGroupCompactMessage(compactedMessageID, "") {

@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
@@ -26,11 +27,16 @@ func inboundCardText(seg content.MessageSegment) string {
 	var fields []string
 	switch seg.Type {
 	case "share":
-		fields = []string{cardField(seg.Data["title"]), cardField(seg.Data["content"]), cardLink(seg.Data["url"], seg.Data["image"])}
+		fields = withoutCardSources([]string{
+			cardField(seg.Data["title"]), cardField(seg.Data["content"]), cardLink(seg.Data["url"]),
+		}, seg.Data["image"])
 	case "contact":
 		fields = []string{cardField(seg.Data["type"]), cardField(seg.Data["id"])}
 	case "music":
-		fields = []string{cardField(seg.Data["title"]), cardField(seg.Data["content"]), cardField(seg.Data["type"]), cardField(seg.Data["id"]), cardLink(seg.Data["url"], seg.Data["audio"], seg.Data["image"])}
+		fields = withoutCardSources([]string{
+			cardField(seg.Data["title"]), cardField(seg.Data["content"]),
+			cardField(seg.Data["type"]), cardField(seg.Data["id"]), cardLink(seg.Data["url"]),
+		}, seg.Data["audio"], seg.Data["image"])
 	case "json":
 		fields = arkCardFields(seg.Data["data"])
 	case "xml":
@@ -69,13 +75,17 @@ func arkCardFields(raw any) []string {
 			return nil
 		}
 	}
+	sources := []any{card["preview"], card["musicUrl"], card["image"], card["audio"]}
 	meta, _ := card["meta"].(map[string]any)
 	for _, name := range []string{"news", "detail", "music", "contact"} {
 		if detail, ok := meta[name].(map[string]any); ok {
-			return []string{cardField(detail["title"]), cardField(detail["desc"]), cardField(detail["id"]), cardLink(detail["jumpUrl"], detail["preview"], detail["musicUrl"])}
+			sources = append(sources, detail["preview"], detail["musicUrl"], detail["image"], detail["audio"])
+			return withoutCardSources([]string{
+				cardField(detail["title"]), cardField(detail["desc"]), cardField(detail["id"]), cardLink(detail["jumpUrl"]),
+			}, sources...)
 		}
 	}
-	return []string{cardField(card["prompt"]), cardField(card["title"]), cardField(card["desc"])}
+	return withoutCardSources([]string{cardField(card["prompt"]), cardField(card["title"]), cardField(card["desc"])}, sources...)
 }
 
 func cardField(value any) string {
@@ -91,16 +101,40 @@ func cardField(value any) string {
 	return ""
 }
 
-func cardLink(value any, attachmentSources ...any) string {
+func cardLink(value any) string {
 	text := cardField(value)
-	for _, source := range attachmentSources {
-		if text == cardField(source) {
-			return ""
-		}
-	}
-	link, err := url.Parse(text)
-	if err != nil || link.Host == "" || (link.Scheme != "https" && link.Scheme != "http") {
+	if parseCardLink(text) == nil {
 		return ""
 	}
 	return text
+}
+
+func withoutCardSources(fields []string, sources ...any) []string {
+	for _, value := range sources {
+		source := cardSourceKey(cardField(value))
+		if source == "" {
+			continue
+		}
+		fields = slices.DeleteFunc(fields, func(field string) bool {
+			return cardSourceKey(field) == source
+		})
+	}
+	return fields
+}
+
+func cardSourceKey(text string) string {
+	link := parseCardLink(text)
+	if link == nil {
+		return text
+	}
+	// Fragments are client-side. Keep the path and query, including any signature.
+	return link.Scheme + "://" + strings.ToLower(link.Host) + link.RequestURI()
+}
+
+func parseCardLink(text string) *url.URL {
+	link, err := url.Parse(text)
+	if err != nil || link.Host == "" || (link.Scheme != "https" && link.Scheme != "http") {
+		return nil
+	}
+	return link
 }

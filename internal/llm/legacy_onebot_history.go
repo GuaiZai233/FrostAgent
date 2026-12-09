@@ -15,6 +15,7 @@ var legacyOneBotTransport = regexp.MustCompile(
 	`\[CQ:(` + legacyOneBotKinds + `),([A-Za-z0-9_]+=[^\[\]]*)\]` +
 		`|\{"type":"(` + legacyOneBotKinds + `)","data":` +
 		`|\[(json|xml):` +
+		`|\[文件:[ \t]*(?i:data:[^\[\]\r\n,]*;base64,|base64://)[A-Za-z0-9+/=\r\n]+\]` +
 		`|\[文件:[ \t]*(?i:data:|[a-z][a-z0-9+.-]*://)(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\]`,
 )
 
@@ -89,7 +90,11 @@ func legacyTransportField(kind, key string) bool {
 	case "image", "mface", "record", "audio", "voice", "video", "file":
 		return key == "file" || key == "url" || key == "path" || key == "base64" || key == "file_id" || key == "emoji_id" || key == "emojiId"
 	case "forward", "node":
-		return key == "id" || key == "content" || key == "message_id"
+		switch key {
+		case "id", "content", "message_id", "file", "url", "path", "base64", "file_id":
+			return true
+		}
+		return false
 	case "json", "xml":
 		return key == "data"
 	case "share", "music":
@@ -102,6 +107,11 @@ func legacyTransportField(kind, key string) bool {
 }
 
 func legacyRichCardDisplay(kind string, body any) string {
+	// These scalars cannot contain transport data. Keep the original spelling.
+	switch body.(type) {
+	case nil, bool, json.Number:
+		return ""
+	}
 	encoded, _ := body.(string)
 	if kind == "xml" {
 		var card struct {
@@ -110,9 +120,9 @@ func legacyRichCardDisplay(kind string, body any) string {
 			Summaries []string `xml:"item>summary"`
 		}
 		if xml.Unmarshal([]byte(encoded), &card) != nil {
-			return ""
+			return legacyAttachmentPlaceholder(kind)
 		}
-		fields := make([]any, 0, len(card.Titles)+len(card.Summaries))
+		var fields []any
 		for _, value := range append(card.Titles, card.Summaries...) {
 			fields = append(fields, value)
 		}
@@ -120,7 +130,7 @@ func legacyRichCardDisplay(kind string, body any) string {
 	}
 	card, _ := body.(map[string]any)
 	if encoded != "" && json.Unmarshal([]byte(encoded), &card) != nil {
-		return ""
+		return legacyAttachmentPlaceholder(kind)
 	}
 	meta, _ := card["meta"].(map[string]any)
 	for _, name := range []string{"news", "detail", "music", "contact"} {
@@ -136,7 +146,7 @@ func legacyRichCardDisplay(kind string, body any) string {
 			return legacyCardDisplay(kind, card["prompt"], card["title"], card["desc"])
 		}
 	}
-	return ""
+	return legacyAttachmentPlaceholder(kind)
 }
 
 var legacyCardSource = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|\bdata:[^\s,]*,`)

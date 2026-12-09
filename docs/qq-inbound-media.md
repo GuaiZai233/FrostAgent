@@ -21,6 +21,10 @@
 已显式配置全局 media 路由的实例，降级到不认识 `media` workload 的旧版本前，
 需先将全局 media 设为 Disabled（不保留模型 ID）并发布，否则旧版本会拒绝加载该配置。
 
+### 已知限制
+
+升级会清理旧版 OneBot 会话 checkpoint 中的附件来源。checkpoint 仍为版本 1，新保存的 OneBot checkpoint 会写入可选的 `OneBotTransportSanitized` 标记，以便重新加载时保留用户输入的字面示例（如 `[CQ:image,file=example.png]`）。回退到 `0f6a19c8` 后，加载会话时可能立即把这类示例替换为占位符。若回退到本 PR 之前的 `509435c2` 并保存会话，该版本重写 checkpoint 时会丢弃它无法识别的标记，再次升级并加载会话时可能把示例替换为占位符。被替换的示例可能永久丢失。
+
 ## 不持久化
 
 音视频字节只在本轮请求的内存里存在，用完即丢弃：不写入数据库、不导入沙箱、
