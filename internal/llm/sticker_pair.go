@@ -58,7 +58,7 @@ func (e *Engine) deliverStickerPair(ctx context.Context, run *RunContext, textCa
 		reply := e.Log().ReportError(logs.TOOL, "配对消息发送失败：消息无效", err, run.SessionID)
 		return finish(reply, reply)
 	}
-	result, _ := e.deliverToolResult(ctx, textCall.Function.Name, core.ToolExecutionResult{MessagePayload: payload}, payload)
+	result, _, _ := e.deliverToolResult(ctx, textCall.Function.Name, core.ToolExecutionResult{MessagePayload: payload}, payload)
 	return finish(result, result)
 }
 

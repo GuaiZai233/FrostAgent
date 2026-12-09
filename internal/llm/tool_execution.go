@@ -66,29 +66,35 @@ func looksLikeMessagePayload(content string) bool {
 // reportDeliveryError reports a delivery failure under the tool's error
 // visibility policy (see IsToolErrorVisible): visible tools get the complete
 // diagnostic so the model can act on it, other tools keep the masked
-// reference.
-func (e *Engine) reportDeliveryError(category logs.Category, summary, toolName string, err error, traceID ...string) string {
+// reference. The second return value reports whether the returned text is a
+// fresh diagnostic produced after result inspection, which the caller must
+// bound and security-check before releasing it.
+func (e *Engine) reportDeliveryError(category logs.Category, summary, toolName string, err error, traceID ...string) (string, bool) {
 	if IsToolErrorVisible(toolName) {
-		return e.Log().ReportErrorVisible(category, summary, err, traceID...)
+		return e.Log().ReportErrorVisible(category, summary, err, traceID...), true
 	}
-	return e.Log().ReportError(category, summary, err, traceID...)
+	return e.Log().ReportError(category, summary, err, traceID...), false
 }
 
 // deliverToolResult owns pending message delivery and session validity checks.
-// Call only after tool-result security inspection permits delivery.
-func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string) (string, bool) {
+// Call only after tool-result security inspection permits delivery. The third
+// return value reports whether the returned text is a fresh delivery
+// diagnostic (visible tools only): it was produced after that inspection, so
+// the caller must bound it and run the tool-result security check on it before
+// the model or the history record can see it.
+func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string) (string, bool, bool) {
 	run, ok := RunContextFromContext(ctx)
 	if ok && result.PlatformActionPayload != "" {
 		if run.Proactive || run.Mock || run.PlatformActionHook == nil || len(result.PlatformActionPayload) > MaxToolOutputBytes {
-			return "QQ 扩展操作不可用，未发送", false
+			return "QQ 扩展操作不可用，未发送", false, false
 		}
 		if runCanceled(ctx) {
-			return "QQ 操作取消：会话已取消", false
+			return "QQ 操作取消：会话已取消", false, false
 		}
 		if run.SessionID != "" && run.Epoch > 0 && e.SessionManager != nil {
 			if current, exists := e.SessionManager.Get(run.SessionID); exists {
 				if s, isSession := current.(*SessionContext); isSession && s.Epoch() != run.Epoch {
-					return "QQ 操作取消：会话已重置", false
+					return "QQ 操作取消：会话已重置", false, false
 				}
 			}
 		}
@@ -102,27 +108,28 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 			return err
 		})
 		if err != nil {
-			return e.reportDeliveryError(logs.WEBSOCKET, "QQ 操作失败", toolName, err, run.SessionID), false
+			reply, diagnostic := e.reportDeliveryError(logs.WEBSOCKET, "QQ 操作失败", toolName, err, run.SessionID)
+			return reply, false, diagnostic
 		}
-		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent
+		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent, false
 	}
 	if !ok || run.SendHook == nil || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
-		return content, false
+		return content, false, false
 	}
 	if runCanceled(ctx) {
-		return "消息发送取消：会话已取消", false
+		return "消息发送取消：会话已取消", false, false
 	}
 	if run.Proactive {
 		var filtered bool
 		result.MessagePayload, filtered = filterStickerMessages(result.MessagePayload)
 		if filtered && result.MessagePayload == "" {
-			return "主动回复禁止发送表情包。", false
+			return "主动回复禁止发送表情包。", false, false
 		}
 	}
 	if run.SessionID != "" && run.Epoch > 0 && e.SessionManager != nil {
 		if current, ok := e.SessionManager.Get(run.SessionID); ok {
 			if session, ok := current.(*SessionContext); ok && session.Epoch() != run.Epoch {
-				return "消息发送取消：会话已重置", false
+				return "消息发送取消：会话已重置", false, false
 			}
 		}
 	}
@@ -133,9 +140,10 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		}
 		return err
 	}); err != nil {
-		return e.reportDeliveryError(logs.WEBSOCKET, "消息发送失败", toolName, err, run.SessionID), false
+		reply, diagnostic := e.reportDeliveryError(logs.WEBSOCKET, "消息发送失败", toolName, err, run.SessionID)
+		return reply, false, diagnostic
 	}
-	return "消息已发送", true
+	return "消息已发送", true, false
 }
 
 func platformActionMessagePayload(raw string) string {

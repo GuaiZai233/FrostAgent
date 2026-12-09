@@ -1591,16 +1591,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 			if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
 				historyRestricted = true
-				if decision.IsFailure {
-					toolResult = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，外部工具结果已隔离", decision, runCtx.SessionID)
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果因安全审查服务异常被隔离: tool=%s eval_id=%s", tc.Function.Name, decision.EvaluationID))
-				} else if decision.Action == security.WatchdogFilter && decision.SanitizedContent != "" {
-					toolResult = decision.SanitizedContent
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果被安全控制过滤脱敏: tool=%s category=%s eval_id=%s", tc.Function.Name, decision.Classification.Category, decision.EvaluationID))
-				} else {
-					toolResult = security.ReportRejection(e.Log(), "安全审查拦截：外部工具结果已隔离", decision, runCtx.SessionID)
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果被安全控制拦截: tool=%s reason=%s eval_id=%s", tc.Function.Name, decision.Reason, decision.EvaluationID))
-				}
+				toolResult = e.isolatedToolResult(tc.Function.Name, runCtx.SessionID, decision)
 				toolSucceeded = false
 			} else if decision.Action == security.WatchdogWarn && hasRunCtx {
 				mergeSecurityNotice(&runCtx, decision.WarningNotice)
@@ -1626,11 +1617,23 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 						continue
 					}
 				}
-				var delivered bool
-				toolResult, delivered = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
+				var delivered, deliveryDiagnostic bool
+				toolResult, delivered, deliveryDiagnostic = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
 				if delivered && hasRunCtx && runCtx.Proactive && tc.Function.Name == "send_message" {
 					specificReplyDelivered = true
 					specificReplyEchoes.Record(execution.MessagePayload)
+				}
+				if deliveryDiagnostic {
+					// 投递失败诊断是结果审查之后才产生的新文本：先收敛到模型可见窗口，
+					// 再过一遍结果安全审查，通过后才允许进入模型上下文与历史记录。
+					// 完整原文只留在运营侧日志里。
+					toolResult = truncateUTF8(toolResult, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
+					if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, toolResult, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
+						historyRestricted = true
+						toolResult = e.isolatedToolResult(tc.Function.Name, runCtx.SessionID, decision)
+					} else if decision.Action == security.WatchdogWarn && hasRunCtx {
+						mergeSecurityNotice(&runCtx, decision.WarningNotice)
+					}
 				}
 			}
 
