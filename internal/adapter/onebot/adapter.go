@@ -13,7 +13,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/silentignore"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsauth"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
-	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -306,7 +305,7 @@ func (a *Adapter) incomingSenderIsAdmin(event model.OneBotEvent, mock bool) bool
 		event.PostType != "message" || (event.MessageType != "group" && event.MessageType != "private") {
 		return false
 	}
-	return admincmd.IsAdmin(strconv.FormatInt(event.UserID, 10), a.engine.Scope)
+	return isConfiguredQQAdmin(event.UserID, a.engine.Scope)
 }
 
 // Handler 返回用于注册到 HTTP mux 的 WebSocket Handler

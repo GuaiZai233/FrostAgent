@@ -186,11 +186,14 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 		}
 		var targetSession *llm.SessionContext
 		var targetEpoch uint64
+		var confirmTarget func() bool
 		if external {
 			if engine == nil || engine.SessionManager == nil {
 				return core.PlatformActionResult{}, fmt.Errorf("目标群会话不可用")
 			}
-			targetSession = engine.SessionManager.GetOrCreate(sessionID)
+			var releaseTarget func()
+			targetSession, confirmTarget, releaseTarget = engine.SessionManager.ReserveOutboundSession(sessionID)
+			defer releaseTarget()
 			if err := targetSession.RecoveryError(); err != nil {
 				return core.PlatformActionResult{}, fmt.Errorf("目标群会话暂时无法恢复: %w", err)
 			}
@@ -289,10 +292,7 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 			confirmed: func(response oneBotAPIResponse, messages []tools.Msg) {
 				c.rememberActionMessageSession(response, sessionID)
 				if external {
-					// The target's next normal turn must not see a temporary reply.
-					if origin == nil {
-						recordQQTargetDelivery(engine, targetSession, targetEpoch, destination.MessageType == "group", messages)
-					}
+					commitQQTargetDelivery(engine, targetSession, targetEpoch, confirmTarget, origin == nil, destination.MessageType == "group", messages)
 				} else if delivered != nil {
 					var visible *llm.RenderedReply
 					if rendered, ok := outboundVisible(lastSent); ok {
@@ -346,7 +346,13 @@ func rejectCrossSessionQuotes(messages []tools.Msg) error {
 // current membership, so hot removal revokes the exemption without promoting
 // an older non-admin message when its sender is added to the list.
 func (c *wsConnection) qqCrossSessionAdmin(event model.OneBotEvent) bool {
-	return event.IsAdmin && c.Scope != nil && admincmd.IsAdmin(strconv.FormatInt(event.UserID, 10), c.Scope)
+	return event.IsAdmin && isConfiguredQQAdmin(event.UserID, c.Scope)
+}
+
+func isConfiguredQQAdmin(userID int64, scope *runtimescope.Scope) bool {
+	// Use live instance settings even when a startup-injected value exists.
+	return userID > 0 && scope != nil && scope.Config != nil &&
+		admincmd.MatchesAdminQQIDs(strconv.FormatInt(userID, 10), scope.Config.Get(admincmd.AdminQQIDsEnv))
 }
 
 // crossSessionTargetAllowed re-checks the instance whitelist at each write:
@@ -365,15 +371,16 @@ func crossSessionTargetAllowed(scope *runtimescope.Scope, a tools.QQArguments) e
 	return nil
 }
 
-// recordQQTargetDelivery records an external delivery in the target session.
-// group selects the group compact buffer projection: private targets only get
-// history, mirroring how in-conversation private replies are recorded.
-func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epoch uint64, group bool, messages []tools.Msg) {
+// commitQQTargetDelivery publishes a confirmed destination at the same reset
+// boundary as its history. Temporary replies are kept out of normal history.
+func commitQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epoch uint64, confirm func() bool, recordHistory, group bool, messages []tools.Msg) {
 	text := qqDeliveredText(messages)
-	if text == "" {
-		return
-	}
+	recorded := false
 	session.WithEpochCommit(epoch, func() {
+		if !confirm() || !recordHistory || text == "" {
+			return
+		}
+		recorded = true
 		id := session.AddMessageAtEpoch(core.ChatMessage{Role: core.RoleAssistant, Content: text}, epoch)
 		session.SetHistoryImageKeys(id, qqDeliveredImageKeys(messages))
 		if !group {
@@ -389,7 +396,9 @@ func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epo
 		}
 		session.AppendGroupCompactMessage(llm.GroupCompactMessage{Role: "assistant", Sender: name, Content: text, Time: llm.FormatMessageTime(time.Now()), ImageKeys: qqDeliveredImageKeys(messages)}, maxBuffer)
 	})
-	engine.TrimSession(session)
+	if recorded {
+		engine.TrimSession(session)
+	}
 }
 
 func (c *wsConnection) resolveMarketFace(ctx context.Context, event model.OneBotEvent, m tools.Msg) (tools.Msg, error) {

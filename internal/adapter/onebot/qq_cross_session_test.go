@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/envinject"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
@@ -280,6 +282,81 @@ func TestQQCrossSessionRevocationStopsSplitSends(t *testing.T) {
 			case action := <-actions:
 				t.Fatalf("unexpected send: %s", action)
 			default:
+			}
+		})
+	}
+}
+
+func TestQQUnknownTargetBecomesVisibleAfterConfirmedDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name, request, status string
+		reset, inbound        bool
+		wantHistory           int
+	}{
+		{name: "rejected source", request: `{"action":"forward_message","arguments":{"target_group_id":"42","message_id":"101"}}`},
+		{name: "failed ACK", status: "rejected"},
+		{name: "confirmed ACK", status: "confirmed", wantHistory: 1},
+		{name: "reset before ACK", status: "confirmed", reset: true},
+		{name: "inbound before ACK", status: "confirmed", inbound: true, wantHistory: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const target = "group:42"
+			scope := newTestScopeWithEnv(t, map[string]string{admincmd.AdminQQIDsEnv: strconv.FormatInt(testUserID, 10)})
+			defer scope.Cancel()
+			engine := newTestEngine(nil)
+			engine.Scope = scope
+			manager := engine.SessionManager
+			assertHidden := func() {
+				t.Helper()
+				if _, ok := manager.Get(target); ok || manager.CountVisible() != 0 || len(manager.ListSessions(0, 0)) != 0 {
+					t.Error("target was exposed before a confirmed delivery or inbound turn")
+				}
+			}
+			actions := make(chan model.OneBotAction, 8)
+			c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
+				actions <- action
+				assertHidden()
+				if tc.reset {
+					if err := manager.ResetSession("onebot:" + target); err != nil {
+						t.Error(err)
+					}
+				}
+				if tc.inbound {
+					manager.GetOrCreate("onebot:" + target).AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "concurrent inbound"})
+				}
+				if tc.status == "rejected" {
+					return oneBotAPIResponse{Status: "failed", RetCode: 403}
+				}
+				return qqOK(201)
+			})
+			c.Scope = scope
+			event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, MessageType: "private", MessageID: 101, IsAdmin: true}
+			request := tc.request
+			if request == "" {
+				request = `{"action":"send","arguments":{"target_group_id":"42","messages":[{"type":"plain","text":"fixture"}]}}`
+			}
+			result, err := c.qqActionHook(event, nil, func([]tools.Msg) { t.Error("external delivery reached the source") }, engine)(context.Background(), request)
+			if tc.status == "" {
+				if err == nil || !strings.Contains(err.Error(), "可信上下文") || len(actions) != 0 {
+					t.Fatalf("untrusted source was not rejected before the write: result=%+v err=%v", result, err)
+				}
+			} else if err != nil || qqItems(t, result.Content)[0].Status != tc.status || len(actions) != 1 {
+				t.Fatalf("unexpected result: %+v err=%v writes=%d", result, err, len(actions))
+			}
+			if tc.wantHistory == 0 {
+				assertHidden()
+				return
+			}
+			sessions := manager.ListSessions(0, 0)
+			if len(sessions) != 1 || sessions[0].ID() != target || manager.CountVisible() != 1 {
+				t.Fatalf("target not visible after confirmed delivery: %v", sessions)
+			}
+			history := sessions[0].Snapshot()
+			if len(history) != tc.wantHistory || history[len(history)-1].Role != "assistant" || history[len(history)-1].Content != "fixture" {
+				t.Fatalf("target history = %+v", history)
+			}
+			if tc.inbound && history[0].Content != "concurrent inbound" {
+				t.Fatalf("inbound history was lost: %+v", history)
 			}
 		})
 	}
@@ -562,6 +639,89 @@ func TestQQCrossSessionSQLWhitelistIgnoresInjectedEnvironment(t *testing.T) {
 	defer otherScope.Cancel()
 	if qqextend.ConfiguredTargets(otherScope) != "" {
 		t.Fatal("target whitelist leaked into another instance")
+	}
+}
+
+func TestQQCrossSessionSQLAdminRevocationIgnoresInjectedEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name, targetArgument, wireAction string
+		remove                           bool
+	}{
+		{name: "clear admins", targetArgument: "target_group_id", wireAction: "send_group_msg"},
+		{name: "delete setting", targetArgument: "target_user_id", wireAction: "send_private_msg", remove: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := envinject.Suspend()
+			t.Cleanup(func() {
+				envinject.Suspend()
+				if err := envinject.Restore(previous); err != nil {
+					t.Error(err)
+				}
+			})
+			adminID := strconv.FormatInt(testUserID, 10)
+			db, err := storage.Open(context.Background(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := envinject.Put(context.Background(), db, admincmd.AdminQQIDsEnv, adminID); err != nil {
+				t.Fatal(err)
+			}
+			if err := envinject.ApplyAtStartup(context.Background(), db); err != nil {
+				t.Fatal(err)
+			}
+			config, err := instanceconfig.OpenDatabase(db, "synthetic-qq-instance", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope := runtimescope.New(config, nil, nil)
+			defer scope.Cancel()
+			engine := newTestEngine(nil)
+			engine.Scope = scope
+			adapter := &Adapter{engine: engine}
+			event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, PostType: "message", MessageType: "private", MessageID: 101}
+			if scope.Getenv(admincmd.AdminQQIDsEnv) != adminID {
+				t.Fatal("fixture did not exercise the injected fallback")
+			}
+			if adapter.incomingSenderIsAdmin(event, false) {
+				t.Error("intake marked an administrator from startup injection alone")
+			}
+			if err := config.Update(admincmd.AdminQQIDsEnv, "0, ; "+adminID+"\t", false); err != nil {
+				t.Fatal(err)
+			}
+			event.IsAdmin = adapter.incomingSenderIsAdmin(event, false)
+			if !event.IsAdmin {
+				t.Fatal("intake did not recognize the SQL-configured administrator")
+			}
+			actions := make(chan string, 8)
+			c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
+				actions <- action.Action
+				if err := config.Update(admincmd.AdminQQIDsEnv, "", tc.remove); err != nil {
+					t.Error(err)
+				}
+				return qqOK(201)
+			})
+			c.Scope = scope
+			request := fmt.Sprintf(`{"action":"send","arguments":{%q:"42","messages":[{"type":"plain","text":"first"},{"type":"file","url":"https://example.invalid/file"},{"type":"plain","text":"last"}]}}`, tc.targetArgument)
+			hook := c.qqActionHook(event, nil, nil, engine)
+			result, err := hook(context.Background(), request)
+			if err != nil || result.ExternalMessagesSent != 1 {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			items := qqItems(t, result.Content)
+			if items[0].Status != "confirmed" || items[1].Status != "rejected" || items[2].Status != "not_sent" {
+				t.Fatal(result.Content)
+			}
+			if len(actions) != 1 || <-actions != tc.wireAction {
+				t.Fatalf("only the first send should reach the gateway: %s", result.Content)
+			}
+			if scope.Getenv(admincmd.AdminQQIDsEnv) != adminID || adapter.incomingSenderIsAdmin(event, false) {
+				t.Fatal("intake did not ignore the stale injected value after revocation")
+			}
+			if _, err := hook(context.Background(), request); err == nil || !strings.Contains(err.Error(), "白名单") || len(actions) != 0 {
+				t.Fatalf("a previously marked event retained its exemption: err=%v writes=%d", err, len(actions))
+			}
+		})
 	}
 }
 
