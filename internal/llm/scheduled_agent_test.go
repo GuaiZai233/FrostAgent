@@ -82,6 +82,32 @@ func TestScheduledAgentCarriesConnectorWarningToNextRequest(t *testing.T) {
 	}
 }
 
+func TestScheduledAgentWatchdogIsolatesRestoredTask(t *testing.T) {
+	var principal security.Principal
+	provider := injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse("fixture"), nil
+	})
+	source := &Engine{InstanceID: "fixture-source", Provider: provider}
+	aggressiveSecurity(source, t, func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+		principal = input.Principal
+		return passResult()
+	})
+	restored := &Engine{InstanceID: "fixture-restored", Provider: provider, Security: source.Security}
+	input := ScheduledAgentInput{TaskID: "shared-restored-task", Instruction: "fixture input"}
+	if _, err := restored.RunScheduledAgent(t.Context(), input); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Security.Access.Lock(principal, "fixture lock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restored.RunScheduledAgent(t.Context(), input); err == nil {
+		t.Fatal("locked restored task reached model")
+	}
+	if result, err := source.RunScheduledAgent(t.Context(), input); err != nil || result.Output != "fixture" {
+		t.Fatalf("restored task lock affected the source: %+v %v", result, err)
+	}
+}
+
 func TestScheduledAgentRejectsUnsafeBatchesAndQueryFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

@@ -60,7 +60,9 @@ func (e *Engine) RunScheduledAgent(ctx context.Context, input ScheduledAgentInpu
 		ctx = e.ModelRouter.WithSnapshot(ctx, snapshot)
 	}
 
-	run := RunContext{ActorPlatform: "system", ActorUserID: input.TaskID, InstanceID: e.InstanceID, RouteScope: input.Scope, Mock: input.Preview}
+	// A ZIP restore preserves task IDs, but the watchdog's access store is
+	// shared by all instances. Restored copies need independent principals.
+	run := RunContext{ActorPlatform: "system", ActorUserID: e.InstanceID + "/" + input.TaskID, InstanceID: e.InstanceID, RouteScope: input.Scope, Mock: input.Preview}
 	var warning string
 	check := func(stage security.WatchdogStage, source security.WatchdogSource, value, tool string) error {
 		blocked, decision := e.securityEvaluateContext(ctx, run, stage, source, value, tool)

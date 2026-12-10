@@ -42,6 +42,9 @@ func newScheduledTasks(db *storage.DB, instanceID string, engine *llm.Engine, mc
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
+					if errors.Is(err, scheduledtasks.ErrConflict) {
+						return err
+					}
 					return errors.New("无法确认当前定时任务的查询授权")
 				}
 				return nil
@@ -65,14 +68,11 @@ func newScheduledTasks(db *storage.DB, instanceID string, engine *llm.Engine, mc
 							if err := availableRevision(ctx); err != nil {
 								return "", err
 							}
-							value, err := mcpManager.CallScheduledTool(ctx, id, args)
-							if err != nil {
-								return "", err
-							}
+							value, callErr := mcpManager.CallScheduledTool(ctx, id, args)
 							if err := availableRevision(ctx); err != nil {
 								return "", err
 							}
-							return value, nil
+							return value, callErr
 						},
 					})
 				}
@@ -116,13 +116,20 @@ func isScheduledExecution(method, path string) bool {
 		(len(parts) == 4 && parts[1] == "runs" && parts[3] == "resend")
 }
 
+func authorizeScheduledTasks(w http.ResponseWriter, r *http.Request, getenv func(string) string) bool {
+	w.Header().Set("Cache-Control", "no-store")
+	if err := managementauth.Authorize(r.Context(), r.Header, getenv); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		return false
+	}
+	return true
+}
+
 func scheduledTasksHandler(service *scheduledtasks.Service, scope *runtimescope.Scope, getenv func(string) string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if err := managementauth.Authorize(r.Context(), r.Header, getenv); err != nil {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		if !authorizeScheduledTasks(w, r, getenv) {
 			return
 		}
 		if !isScheduledExecution(r.Method, r.URL.Path) {

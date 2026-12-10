@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -77,7 +78,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			v, err := s.Update(r.Context(), id, draft)
 			s.respond(w, http.StatusOK, v, err)
 		case http.MethodDelete:
-			s.respond(w, http.StatusNoContent, nil, s.Delete(r.Context(), id))
+			revision, err := strconv.ParseInt(r.URL.Query().Get("revision"), 10, 64)
+			if err != nil || revision <= 0 {
+				s.respond(w, 0, nil, invalid("revision must be a positive integer"))
+				return
+			}
+			s.respond(w, http.StatusNoContent, nil, s.Delete(r.Context(), id, revision))
 		default:
 			methodNotAllowed(w, "PUT, DELETE")
 		}
@@ -202,7 +208,8 @@ func (s *Service) respond(w http.ResponseWriter, status int, v any, err error) {
 	case errors.Is(err, ErrNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrConflict):
-		status = http.StatusConflict
+		writeResponse(w, http.StatusConflict, map[string]string{"error": message, "code": "task_conflict"})
+		return
 	case errors.Is(err, ErrBusy):
 		status = http.StatusTooManyRequests
 	case errors.Is(err, ErrUnavailable):

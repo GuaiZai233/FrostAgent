@@ -124,6 +124,7 @@ try {
       scheduled_at: historyCursor,
     },
   ];
+  let busyUpdate = false;
   let preview = 0;
   let latePreview: ((value: Response) => void) | undefined;
   let lateTimes: ((value: Response) => void) | undefined;
@@ -179,17 +180,22 @@ try {
       return Response.json(task);
     }
     if (path === agentPath && method === 'PUT') {
+      if (busyUpdate)
+        return Response.json(
+          { error: 'synthetic instance busy', code: 'aborted' },
+          { status: 409 },
+        );
       const current = tasks.find((item) => item.id === agentID)!;
       if (body.revision !== current.revision)
         return Response.json(
-          { error: 'synthetic stale revision conflict' },
+          { error: 'synthetic stale revision conflict', code: 'task_conflict' },
           { status: 409 },
         );
       const task = { ...body, id: agentID, revision: current.revision + 1 };
       tasks = [task, ...tasks.filter((item) => item.id !== agentID)];
       return Response.json(task);
     }
-    if (path === '/new-task' && method === 'DELETE') {
+    if (path === '/new-task?revision=1' && method === 'DELETE') {
       tasks = tasks.filter((item) => item.id !== 'new-task');
       return new Response(null, { status: 204 });
     }
@@ -339,6 +345,16 @@ try {
   page('[data-action="edit"]').click();
   await settle();
   set('#task-name', 'Stale local draft');
+  busyUpdate = true;
+  field<HTMLButtonElement>('#task-save').click();
+  await settle();
+  assert.match(
+    field('#task-form-error').textContent!,
+    /synthetic instance busy/,
+  );
+  assert.equal(field('#task-name').value, 'Stale local draft');
+  assert.equal(field<HTMLButtonElement>('#task-save').disabled, false);
+  busyUpdate = false;
   tasks[0] = { ...tasks[0], revision: 6, name: 'Updated elsewhere' };
   const updatesBeforeConflict = calls.filter(
     (call) => call.method === 'PUT',
@@ -503,7 +519,10 @@ try {
   field<HTMLButtonElement>('#confirm-ok-btn').click();
   await settle();
   assert.ok(
-    calls.some((call) => call.method === 'DELETE' && call.path === '/new-task'),
+    calls.some(
+      (call) =>
+        call.method === 'DELETE' && call.path === '/new-task?revision=1',
+    ),
   );
   assert.doesNotMatch(root.textContent!, /Morning note/);
 

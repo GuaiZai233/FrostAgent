@@ -82,6 +82,37 @@ func TestScheduledTasksScopedAPIAndPausedZIPRestore(t *testing.T) {
 		runs[0].Status != scheduledtasks.StatusUnknown || runs[0].Output != "fixture" {
 		t.Fatalf("restored delivery must remain unknown with saved output: %d %s %v", w.Code, w.Body, err)
 	}
+
+	if err := m.PrepareDeletion(source.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(http.MethodGet, source.ID, "", "", true); w.Code != http.StatusOK {
+		t.Fatalf("list scheduled tasks before final backup: %d %s", w.Code, w.Body)
+	}
+	paused := task
+	paused.Enabled = false
+	draft, err := json.Marshal(paused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mutation := range []struct{ method, path, body string }{
+		{http.MethodPost, "", payload},
+		{http.MethodPut, "/" + task.ID, string(draft)},
+		{http.MethodDelete, "/" + task.ID + "?revision=1", ""},
+	} {
+		if w := request(mutation.method, source.ID, mutation.path, mutation.body, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), ErrDeleting.Error()) {
+			t.Fatalf("pending deletion accepted %s: %d %s", mutation.method, w.Code, w.Body)
+		}
+		if w := request(mutation.method, source.ID, mutation.path, mutation.body, false); w.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated deletion status exposed by %s: %d %s", mutation.method, w.Code, w.Body)
+		}
+	}
+	if err := m.CancelDeletion(source.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(http.MethodPut, source.ID, "/"+task.ID, string(draft), true); w.Code != http.StatusOK {
+		t.Fatalf("ordinary stopped instance must still allow edits: %d %s", w.Code, w.Body)
+	}
 }
 
 func TestScheduledPreviewAllowsPauseAndStopsWithRuntime(t *testing.T) {

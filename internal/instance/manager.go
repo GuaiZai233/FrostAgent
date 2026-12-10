@@ -21,6 +21,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox/codeinterpreter"
+	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	logsvc "github.com/GuaiZai233/FrostAgent/internal/service/logs"
 	routersvc "github.com/GuaiZai233/FrostAgent/internal/service/modelrouter"
@@ -784,6 +785,15 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 		if m.shutdown.Err() != nil {
 			writeError(w, ErrClosing)
 			return
+		}
+		isSchedule := path == scheduledtasks.Path || strings.HasPrefix(path, scheduledtasks.Path+"/")
+		if isSchedule && r.Method != http.MethodGet && !scheduledExecution {
+			if err := m.rejectDeleting(id); err != nil {
+				if authorizeScheduledTasks(w, r, m.mcpGetenv) {
+					writeError(w, err)
+				}
+				return
+			}
 		}
 	}
 	i.mu.RLock()

@@ -31,7 +31,6 @@ func (s *Service) Run(ctx context.Context) {
 		return
 	}
 	defer s.running.Store(false)
-	cutoff := instant(s.now())
 	for {
 		if ctx.Err() != nil {
 			return
@@ -52,6 +51,9 @@ func (s *Service) Run(ctx context.Context) {
 		}
 		break
 	}
+	// Activation starts after startup recovery. Later reconciliation leaves
+	// this cutoff intact so reminders due during active service can still run.
+	cutoff := instant(s.now())
 	s.workerMu.Lock()
 	s.workerCtx = ctx
 	s.workerMu.Unlock()
@@ -146,22 +148,22 @@ func (s *Service) claim(ctx context.Context, task Task, now, cutoff time.Time) (
 		return nil, err
 	}
 	scheduled := *task.NextRunAt
-	next := sc.next(scheduled)
+	var next *time.Time
 	status := StatusRunning
 	var started, finished *time.Time
 	started = &now
 	if scheduled.Before(cutoff) {
-		// Don't replay a recurring backlog. The occurrence exactly at the
-		// activation cutoff still belongs to the active worker.
-		next = sc.next(cutoff.Add(-time.Nanosecond))
 		if sc.onceAt != nil {
 			status, started, finished = StatusMissed, nil, &now
-			// A one-shot strictly before cutoff cannot be rescheduled, even
-			// when nanosecond rounding leaves cutoff near the stored value.
-			next = nil
 		} else {
+			// The occurrence exactly at activation belongs to the active worker.
+			next = sc.next(cutoff.Add(-time.Nanosecond))
 			status = ""
 		}
+	} else {
+		// Run the selected occurrence even when polling is late, then skip
+		// any further occurrences already due so other tasks can make progress.
+		next = sc.next(now)
 	}
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {

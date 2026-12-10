@@ -255,18 +255,24 @@ func (s *Service) Update(ctx context.Context, id string, task Task) (Task, error
 	return stored, nil
 }
 
-func (s *Service) Delete(ctx context.Context, id string) error {
+func (s *Service) Delete(ctx context.Context, id string, revision int64) error {
+	if revision <= 0 {
+		return invalid("revision is required")
+	}
 	now := s.now().UnixMicro()
 	// Keep history durable until the parent instance is deleted. A tombstone
 	// also makes every prepared send from the deleted revision ineligible.
 	ok, err := affected(s.db.SQL.ExecContext(ctx, s.db.Bind(`UPDATE scheduled_tasks SET
 		deleted_at = ?, enabled = 0, next_run_at = NULL, revision = revision + 1, updated_at = ?
-		WHERE instance_id = ? AND id = ? AND deleted_at IS NULL`), now, now, s.instanceID, id))
+		WHERE instance_id = ? AND id = ? AND revision = ? AND deleted_at IS NULL`), now, now, s.instanceID, id, revision))
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return ErrNotFound
+		if _, err := s.Get(ctx, id); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: the task changed; reload before deleting", ErrConflict)
 	}
 	s.notify()
 	return nil

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -85,10 +86,18 @@ func TestHTTPContractAndPauseRevokedTools(t *testing.T) {
 	missingRevision.Revision = 0
 	httpRequest(t, s, http.MethodPut, item, missingRevision, http.StatusBadRequest)
 	httpRequest(t, s, http.MethodPut, item, task, http.StatusOK)
-	if fresh, err := s.Get(ctx, task.ID); err != nil || !fresh.Enabled || fresh.NextRunAt == nil {
+	fresh, err := s.Get(ctx, task.ID)
+	if err != nil || !fresh.Enabled || fresh.NextRunAt == nil {
 		t.Fatalf("resume after removing unavailable tool: %+v, %v", fresh, err)
 	}
-	httpRequest(t, s, http.MethodDelete, item, nil, http.StatusNoContent)
+	deletePath := func(revision int64) string { return item + "?revision=" + strconv.FormatInt(revision, 10) }
+	httpRequest(t, s, http.MethodDelete, item, nil, http.StatusBadRequest)
+	conflict := httpRequest(t, s, http.MethodDelete, deletePath(task.Revision), nil, http.StatusConflict)
+	var problem struct{ Code string }
+	if err := json.Unmarshal(conflict.Body.Bytes(), &problem); err != nil || problem.Code != "task_conflict" {
+		t.Fatalf("stale delete did not return a task conflict: %s (%v)", conflict.Body, err)
+	}
+	httpRequest(t, s, http.MethodDelete, deletePath(fresh.Revision), nil, http.StatusNoContent)
 	httpRequest(t, s, http.MethodGet, item+"/runs", nil, http.StatusNotFound)
 }
 

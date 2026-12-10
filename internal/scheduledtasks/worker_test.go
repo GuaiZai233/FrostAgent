@@ -136,7 +136,7 @@ func TestAtomicClaimAndExplicitResend(t *testing.T) {
 			if _, err := other.Get(ctx, task.ID); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("cross-instance Get: %v", err)
 			}
-			if err := other.Delete(ctx, task.ID); !errors.Is(err, ErrNotFound) {
+			if err := other.Delete(ctx, task.ID, task.Revision); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("cross-instance Delete: %v", err)
 			}
 
@@ -240,7 +240,7 @@ func TestRevisionAndDestinationPreventSend(t *testing.T) {
 	if _, err := s.Resend(ctx, task.ID, job.run.ID); !errors.Is(err, ErrConflict) || sent != 0 {
 		t.Fatalf("allowed resend to a changed destination: %v (sent=%d)", err, sent)
 	}
-	if err := s.Delete(ctx, task.ID); err != nil {
+	if err := s.Delete(ctx, task.ID, task.Revision); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Get(ctx, task.ID); !errors.Is(err, ErrNotFound) {
@@ -260,6 +260,7 @@ func TestRecoverInterruptedRunsAndSkipDowntime(t *testing.T) {
 	draft.Cron, draft.RunAt = "", instantPtr(fixtureTime.Add(time.Minute))
 	preSend := createTask(t, s, draft)
 	inSend := createTask(t, s, draft)
+	draft.RunAt = instantPtr(fixtureTime.Add(2 * time.Minute))
 	missed := createTask(t, s, draft)
 	recurring := createTask(t, s, taskFixture())
 	preSendJob := claimTask(t, s, preSend.ID)
@@ -290,7 +291,14 @@ func TestRecoverInterruptedRunsAndSkipDowntime(t *testing.T) {
 		delivered <- task.ID
 		return nil
 	}, nil, func(err error) { t.Error(err) })
-	s.now = func() time.Time { return time.UnixMicro(now.Load()).UTC() }
+	var firstClockRead atomic.Bool
+	s.now = func() time.Time {
+		// Simulate time passing between the start and end of recovery.
+		if firstClockRead.CompareAndSwap(false, true) {
+			return fixtureTime.Add(time.Minute + time.Second)
+		}
+		return time.UnixMicro(now.Load()).UTC()
+	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); s.Run(workerCtx) }()
@@ -492,14 +500,21 @@ func TestActiveWorkerReconcilesFailedTerminalWrite(t *testing.T) {
 	now.Store(fixtureTime.UnixMicro())
 	var sent atomic.Int32
 	logged := make(chan error, 4)
+	reminderAt := fixtureTime.Add(time.Minute + time.Second)
 	s := New(db, fixtureInstance, nil, func(context.Context, Task, string) error {
 		sent.Add(1)
+		// The reminder comes due while the first delivery is in flight.
+		now.Store(reminderAt.Add(time.Second).UnixMicro())
 		return nil
 	}, nil, func(err error) { logged <- err })
 	s.now = func() time.Time { return time.UnixMicro(now.Load()).UTC() }
 	task := createTask(t, s, taskFixture())
+	draft := taskFixture()
+	draft.Cron, draft.RunAt, draft.Content = "", &reminderAt, "fixed reminder"
+	reminder := createTask(t, s, draft)
 	if _, err := db.SQL.ExecContext(ctx, `CREATE TRIGGER fixture_fail_terminal BEFORE UPDATE OF status ON scheduled_task_runs
-  WHEN NEW.status = 'delivered' BEGIN SELECT RAISE(FAIL, 'fixture terminal write failure'); END`); err != nil {
+	  WHEN NEW.status = 'delivered' AND NEW.output <> 'fixed reminder'
+	  BEGIN SELECT RAISE(FAIL, 'fixture terminal write failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
@@ -514,10 +529,10 @@ func TestActiveWorkerReconcilesFailedTerminalWrite(t *testing.T) {
 	now.Store(task.NextRunAt.UnixMicro())
 	s.notify()
 	waitFor(t, func() bool {
-		runs, err := s.Runs(ctx, task.ID)
-		return err == nil && len(runs) == 1 && runs[0].Status == StatusUnknown
+		runs, err := s.Runs(ctx, reminder.ID)
+		return err == nil && len(runs) == 1 && runs[0].Status == StatusDelivered
 	})
-	if run := onlyRun(t, s, task.ID, StatusUnknown); run.Output != task.Content || sent.Load() != 1 {
+	if run := onlyRun(t, s, task.ID, StatusUnknown); run.Output != task.Content || sent.Load() != 2 {
 		t.Fatalf("reconciled run = %+v, delivery calls = %d", run, sent.Load())
 	}
 	select {
@@ -548,6 +563,46 @@ func TestListFailureStreakIgnoresInFlightRuns(t *testing.T) {
 		listed[0].LastScheduledAt == nil || !listed[0].LastScheduledAt.Equal(fixtureTime.Add(5*time.Minute)) {
 		t.Fatalf("task history summary = %+v, %v", listed, err)
 	}
+}
+
+func TestSlowRecurringAgentDoesNotDrainBacklogBeforeFixedReminder(t *testing.T) {
+	db, _, _ := testDB(t, storage.SQLite)
+	ctx := t.Context()
+	now := fixtureTime
+	s := New(db, fixtureInstance, func(context.Context, Task, time.Time) (Result, error) {
+		now = now.Add(90 * time.Second)
+		return Result{Silent: true}, nil
+	}, func(context.Context, Task, string) error {
+		return nil
+	}, nil, func(err error) { t.Error(err) })
+	s.now = func() time.Time { return now }
+	draft := taskFixture()
+	draft.Kind = KindAgent
+	agent := createTask(t, s, draft)
+	draft.Kind, draft.Cron = KindMessage, ""
+	draft.RunAt = instantPtr(fixtureTime.Add(4*time.Minute + 10*time.Second))
+	reminder := createTask(t, s, draft)
+
+	// Start with ordinary polling jitter, then let each Agent execution
+	// advance the clock by more than one Cron period.
+	now = agent.NextRunAt.Add(15 * time.Second)
+	for minute := 1; minute <= 3; minute++ {
+		wantAt := fixtureTime.Add(time.Duration(minute) * time.Minute)
+		job, _, err := s.dispatch(ctx, fixtureTime, true)
+		if err != nil || job == nil || job.task.ID != agent.ID || !job.run.ScheduledAt.Equal(wantAt) {
+			t.Fatalf("dispatch Agent scheduled for %s: %+v, %v", wantAt, job, err)
+		}
+		s.execute(ctx, *job)
+	}
+
+	// The minute-four occurrence was already due when minute three was
+	// claimed. The reminder gets its turn before the next Agent execution.
+	job, _, err := s.dispatch(ctx, fixtureTime, true)
+	if err != nil || job == nil || job.task.ID != reminder.ID || !job.run.ScheduledAt.Equal(*reminder.RunAt) {
+		t.Fatalf("dispatch fixed reminder: %+v, %v", job, err)
+	}
+	s.execute(ctx, *job)
+	onlyRun(t, s, reminder.ID, StatusDelivered)
 }
 
 func TestSlowAgentTimeoutDoesNotBlockNextFixedReminder(t *testing.T) {

@@ -238,7 +238,7 @@ export function mountScheduledTasksPage(
               signal,
             });
             if (!confirmed || signal.aborted) return;
-            await api.delete(task.id, signal);
+            await api.delete(task.id, task.revision, signal);
             if (signal.aborted) return;
             toast.success('任务已删除');
             await load();

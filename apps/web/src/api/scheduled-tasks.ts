@@ -95,9 +95,13 @@ export function createScheduledTasksAPI() {
       },
     );
     if (!response.ok) {
-      if (response.status === 409 && method === 'PUT')
-        throw new StaleScheduledTaskError();
       const problem = await response.json().catch(() => null);
+      if (
+        response.status === 409 &&
+        problem?.code === 'task_conflict' &&
+        (method === 'PUT' || method === 'DELETE')
+      )
+        throw new StaleScheduledTaskError();
       const message = typeof problem?.error === 'string' ? problem.error : '';
       throw new Error(message || `HTTP ${response.status}`);
     }
@@ -111,8 +115,12 @@ export function createScheduledTasksAPI() {
       request<ScheduledTask>('', 'POST', signal, draft),
     update: (id: string, draft: ScheduledTaskUpdate, signal?: AbortSignal) =>
       request<ScheduledTask>(item(id), 'PUT', signal, draft),
-    delete: (id: string, signal?: AbortSignal) =>
-      request<void>(item(id), 'DELETE', signal),
+    delete: (id: string, revision: number, signal?: AbortSignal) =>
+      request<void>(
+        `${item(id)}?${new URLSearchParams({ revision: String(revision) })}`,
+        'DELETE',
+        signal,
+      ),
     runs: (id: string, signal?: AbortSignal, before?: string) =>
       request<ScheduledTaskRun[]>(
         `${item(id)}/runs${before ? `?${new URLSearchParams({ before })}` : ''}`,
