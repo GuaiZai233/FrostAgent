@@ -2,11 +2,13 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -297,6 +299,22 @@ func inspectedDeliveryText(inspected *[]string) (string, bool) {
 	return (*inspected)[len(*inspected)-1], true
 }
 
+// structuredDeliveryReceipt encodes a rejected delivery the way the OneBot
+// adapter does: the acknowledgement error travels inside results[].error and the
+// hook returns a nil Go error.
+func structuredDeliveryReceipt(t *testing.T, errText string) string {
+	t.Helper()
+	receipt, err := json.Marshal(map[string]any{
+		"ok":            false,
+		"results":       []map[string]any{{"index": 0, "status": "rejected", "error": errText}},
+		"retry_unknown": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(receipt)
+}
+
 // TestDeliveryTextIsInspectedBeforeRelease pins that text produced by
 // PlatformActionHook after the prepared request already passed inspection still
 // goes through the result security check — whether the hook reports the failure
@@ -307,7 +325,7 @@ func inspectedDeliveryText(inspected *[]string) (string, bool) {
 func TestDeliveryTextIsInspectedBeforeRelease(t *testing.T) {
 	const marker = "synthetic-delivery-diagnostic"
 	const raw = marker + `: open C:\synthetic-account\Temp\frostagent-rich-image\rich-1.png: The system cannot find the path specified`
-	structured := `{"ok":false,"results":[{"index":0,"status":"rejected","error":"` + raw + `"}],"retry_unknown":false}`
+	structured := structuredDeliveryReceipt(t, raw)
 	for _, tc := range []struct {
 		name   string
 		hook   func() (core.PlatformActionResult, error)
@@ -373,7 +391,7 @@ func TestLongDeliveryTextStaysBounded(t *testing.T) {
 	const tail = "LONG-DELIVERY-TAIL-MARKER"
 	const suffix = "\n...(工具输出过长，已截断)"
 	raw := strings.Repeat("x", 200*1024) + tail
-	structured := `{"ok":false,"results":[{"index":0,"status":"rejected","error":"` + raw + `"}],"retry_unknown":false}`
+	structured := structuredDeliveryReceipt(t, raw)
 	for _, tc := range []struct {
 		name string
 		hook func() (core.PlatformActionResult, error)
@@ -413,6 +431,83 @@ func TestLongDeliveryTextStaysBounded(t *testing.T) {
 				t.Fatalf("long delivery text tail leaked into history: %+v", r)
 			}
 		})
+	}
+}
+
+// TestCancelledTurnStopsReceiptInspection pins that the post-receipt security
+// check follows the turn's cancellation: a turn cancelled while the classifier
+// inspects delivery text must exit promptly instead of waiting out the
+// classifier timeout and holding the next turn in the sequence.
+func TestCancelledTurnStopsReceiptInspection(t *testing.T) {
+	const marker = "synthetic-receipt-text"
+	e, ctx, _ := historyEngine(t)
+	store := logs.New("delivery-cancel", "test", 100)
+	e.Scope = runtimescope.New(nil, nil, store)
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, output: core.ToolExecutionResult{
+		Content: "fixture-rendered-request", PlatformActionPayload: `{"action":"send","arguments":{}}`,
+	}}
+	e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
+	calls := 0
+	e.Provider = &mockMultiStepProvider{chatFunc: func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		calls++
+		if calls == 1 {
+			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: "{}"}}}}}, nil
+		}
+		for _, message := range req.Messages {
+			if message.Role == core.RoleTool {
+				return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: message.Content}}, nil
+			}
+		}
+		return nil, errors.New("missing tool result")
+	}}
+	started := make(chan struct{}, 1)
+	observed := make(chan struct{}, 1)
+	e.Security = security.NewController(t.TempDir())
+	e.Security.SetMode(security.ControlModeAggressive)
+	e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(classifyCtx context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+		if input.Stage != security.StageToolResult || !strings.Contains(input.Content, marker) {
+			return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-classifyCtx.Done():
+			select {
+			case observed <- struct{}{}:
+			default:
+			}
+			return security.ClassificationResult{}, classifyCtx.Err()
+		case <-time.After(30 * time.Second):
+			return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
+		}
+	}})
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := mustRun(ctx)
+	run.Context = runCtx
+	run.PlatformActionHook = func(context.Context, string) (core.PlatformActionResult, error) {
+		return core.PlatformActionResult{Content: structuredDeliveryReceipt(t, marker)}, nil
+	}
+	done := make(chan AgentRunResult, 1)
+	go func() { done <- e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run) }()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("receipt inspection never started")
+	}
+	cancel()
+	select {
+	case result := <-done:
+		if !errors.Is(result.Error, context.Canceled) {
+			t.Fatalf("cancelled turn must report cancellation: %+v", result)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled turn waited for the classifier instead of exiting")
+	}
+	if len(observed) != 1 {
+		t.Fatal("classifier never observed the turn cancellation")
 	}
 }
 

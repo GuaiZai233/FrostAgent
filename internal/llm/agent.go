@@ -1628,7 +1628,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					// 产生于结果审查之后：先收敛到模型可见窗口，再过一遍结果安全审查，
 					// 通过后才允许进入模型上下文与历史记录；被拦下时记录保持受限。
 					toolResult = truncateUTF8(toolResult, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
-					if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, toolResult, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
+					if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, toolResult, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
 						historyRestricted = true
 						toolResult = e.isolatedToolResult(tc.Function.Name, runCtx.SessionID, decision)
 					} else if decision.Action == security.WatchdogWarn && hasRunCtx {
