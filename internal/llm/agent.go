@@ -1617,16 +1617,16 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 						continue
 					}
 				}
-				var delivered, deliveryDiagnostic bool
-				toolResult, delivered, deliveryDiagnostic = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
+				var delivered, deliveryText bool
+				toolResult, delivered, deliveryText = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
 				if delivered && hasRunCtx && runCtx.Proactive && tc.Function.Name == "send_message" {
 					specificReplyDelivered = true
 					specificReplyEchoes.Record(execution.MessagePayload)
 				}
-				if deliveryDiagnostic {
-					// 投递失败诊断是结果审查之后才产生的新文本：先收敛到模型可见窗口，
-					// 再过一遍结果安全审查，通过后才允许进入模型上下文与历史记录。
-					// 完整原文只留在运营侧日志里。
+				if deliveryText {
+					// 投递返回的文本（错误诊断，或适配器以 nil error 返回的结构化结果）
+					// 产生于结果审查之后：先收敛到模型可见窗口，再过一遍结果安全审查，
+					// 通过后才允许进入模型上下文与历史记录；被拦下时记录保持受限。
 					toolResult = truncateUTF8(toolResult, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
 					if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, toolResult, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
 						historyRestricted = true

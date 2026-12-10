@@ -78,10 +78,12 @@ func (e *Engine) reportDeliveryError(category logs.Category, summary, toolName s
 
 // deliverToolResult owns pending message delivery and session validity checks.
 // Call only after tool-result security inspection permits delivery. The third
-// return value reports whether the returned text is a fresh delivery
-// diagnostic (visible tools only): it was produced after that inspection, so
-// the caller must bound it and run the tool-result security check on it before
-// the model or the history record can see it.
+// return value reports whether the returned text was produced after that
+// inspection: for visible tools both the hook's error diagnostic and the hook's
+// own result content qualify, because adapters may report a rejected send as
+// structured content with a nil error. The caller must bound such text and run
+// the tool-result security check on it before the model or the history record
+// can see it.
 func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string) (string, bool, bool) {
 	run, ok := RunContextFromContext(ctx)
 	if ok && result.PlatformActionPayload != "" {
@@ -111,7 +113,7 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 			reply, diagnostic := e.reportDeliveryError(logs.WEBSOCKET, "QQ 操作失败", toolName, err, run.SessionID)
 			return reply, false, diagnostic
 		}
-		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent, false
+		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent, IsToolErrorVisible(toolName)
 	}
 	if !ok || run.SendHook == nil || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
 		return content, false, false

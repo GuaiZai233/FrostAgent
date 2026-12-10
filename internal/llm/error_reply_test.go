@@ -245,9 +245,10 @@ func TestRichImageDeliveryErrorsReachTheModelUnmasked(t *testing.T) {
 }
 
 // deliveryDiagnosticEngine wires a visible send_rich_image tool whose prepared
-// request passes inspection and whose PlatformActionHook fails with hookErr.
-// It returns the engine, the run context and the inspected result texts.
-func deliveryDiagnosticEngine(t *testing.T, hookErr error, classify func(security.ClassificationInput) security.ClassificationResult) (*Engine, context.Context, RunContext, *logs.Store, *int, *string) {
+// request passes inspection and whose PlatformActionHook returns hook(). It
+// returns the engine, the run context, the owning log store, the delivery count
+// and every result text handed to the security classifier.
+func deliveryDiagnosticEngine(t *testing.T, hook func() (core.PlatformActionResult, error), classify func(security.ClassificationInput) security.ClassificationResult) (*Engine, context.Context, RunContext, *logs.Store, *int, *[]string) {
 	t.Helper()
 	e, ctx, _ := historyEngine(t)
 	store := logs.New("delivery-inspected", "test", 100)
@@ -269,12 +270,12 @@ func deliveryDiagnosticEngine(t *testing.T, hookErr error, classify func(securit
 		}
 		return nil, errors.New("missing tool result")
 	}}
-	inspected := new(string)
+	inspected := new([]string)
 	e.Security = security.NewController(t.TempDir())
 	e.Security.SetMode(security.ControlModeAggressive)
 	e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
 		if input.Stage == security.StageToolResult {
-			*inspected += input.Content + "\n"
+			*inspected = append(*inspected, input.Content)
 		}
 		return classify(input), nil
 	}})
@@ -282,89 +283,136 @@ func deliveryDiagnosticEngine(t *testing.T, hookErr error, classify func(securit
 	deliveries := new(int)
 	run.PlatformActionHook = func(context.Context, string) (core.PlatformActionResult, error) {
 		*deliveries++
-		return core.PlatformActionResult{}, hookErr
+		return hook()
 	}
 	return e, ctx, run, store, deliveries, inspected
 }
 
-// TestDeliveryDiagnosticIsInspectedBeforeRelease pins that a diagnostic
-// returned by PlatformActionHook after the prepared request already passed
-// inspection still goes through the result security check: the hook runs, but
-// a rejected diagnostic is isolated and its record stays restricted instead of
+// inspectedDeliveryText returns the delivery-produced result text the security
+// classifier saw, and reports whether delivery produced any at all.
+func inspectedDeliveryText(inspected *[]string) (string, bool) {
+	if len(*inspected) < 2 {
+		return "", false
+	}
+	return (*inspected)[len(*inspected)-1], true
+}
+
+// TestDeliveryTextIsInspectedBeforeRelease pins that text produced by
+// PlatformActionHook after the prepared request already passed inspection still
+// goes through the result security check — whether the hook reports the failure
+// as a Go error or as structured content with a nil error (the OneBot adapter
+// copies a rejected send into results[].error and returns nil). The hook runs,
+// but rejected text is isolated and its record stays restricted instead of
 // reaching the next provider request or ModelResultRaw.
-func TestDeliveryDiagnosticIsInspectedBeforeRelease(t *testing.T) {
+func TestDeliveryTextIsInspectedBeforeRelease(t *testing.T) {
 	const marker = "synthetic-delivery-diagnostic"
 	const raw = marker + `: open C:\synthetic-account\Temp\frostagent-rich-image\rich-1.png: The system cannot find the path specified`
-	e, ctx, run, store, deliveries, inspected := deliveryDiagnosticEngine(t, errors.New(raw), func(input security.ClassificationInput) security.ClassificationResult {
-		if strings.Contains(input.Content, marker) {
-			return security.ClassificationResult{Category: security.RiskCategoryMaliciousExecution, RiskLevel: security.RiskLevelCritical}
-		}
-		return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}
-	})
-	result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run)
-	if result.Error != nil {
-		t.Fatal(result.Error)
-	}
-	if *deliveries != 1 {
-		t.Fatalf("prepared request must reach the hook before delivery fails: deliveries=%d", *deliveries)
-	}
-	if !strings.Contains(*inspected, marker) {
-		t.Fatal("delivery diagnostic was released without result inspection")
-	}
-	if !strings.Contains(result.Content, "安全审查拦截") || strings.Contains(result.Content, marker) || strings.Contains(result.Content, "synthetic-account") {
-		t.Fatalf("rejected delivery diagnostic escaped isolation: %q", result.Content)
-	}
-	records, err := e.ToolHistory.Export(ctx)
-	if err != nil || len(records) != 1 {
-		t.Fatalf("archive missing: %v %v", records, err)
-	}
-	r := records[0]
-	if !r.Restricted || r.ForModel().ResultRaw != "" || strings.Contains(r.ModelResultRaw, marker) || strings.Contains(r.ForModel().ModelResultRaw, marker) {
-		t.Fatalf("rejected delivery diagnostic escaped history quarantine: %+v", r)
-	}
-	found := false
-	for _, entry := range store.Snapshot() {
-		if entry.Level == logs.ERROR && strings.Contains(entry.Content, raw) {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("isolated diagnostic lost from the owning log store")
+	structured := `{"ok":false,"results":[{"index":0,"status":"rejected","error":"` + raw + `"}],"retry_unknown":false}`
+	for _, tc := range []struct {
+		name   string
+		hook   func() (core.PlatformActionResult, error)
+		logged bool
+	}{
+		{name: "hook error", logged: true, hook: func() (core.PlatformActionResult, error) {
+			return core.PlatformActionResult{}, errors.New(raw)
+		}},
+		{name: "structured content with nil error", hook: func() (core.PlatformActionResult, error) {
+			return core.PlatformActionResult{Content: structured}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, ctx, run, store, deliveries, inspected := deliveryDiagnosticEngine(t, tc.hook, func(input security.ClassificationInput) security.ClassificationResult {
+				if strings.Contains(input.Content, marker) {
+					return security.ClassificationResult{Category: security.RiskCategoryMaliciousExecution, RiskLevel: security.RiskLevelCritical}
+				}
+				return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}
+			})
+			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run)
+			if result.Error != nil {
+				t.Fatal(result.Error)
+			}
+			if *deliveries != 1 {
+				t.Fatalf("prepared request must reach the hook before delivery fails: deliveries=%d", *deliveries)
+			}
+			deliveryText, ok := inspectedDeliveryText(inspected)
+			if !ok || !strings.Contains(deliveryText, marker) {
+				t.Fatalf("delivery text was released without result inspection: %v", *inspected)
+			}
+			if !strings.Contains(result.Content, "安全审查拦截") || strings.Contains(result.Content, marker) || strings.Contains(result.Content, "synthetic-account") {
+				t.Fatalf("rejected delivery text escaped isolation: %q", result.Content)
+			}
+			records, err := e.ToolHistory.Export(ctx)
+			if err != nil || len(records) != 1 {
+				t.Fatalf("archive missing: %v %v", records, err)
+			}
+			r := records[0]
+			if !r.Restricted || r.ForModel().ResultRaw != "" || strings.Contains(r.ModelResultRaw, marker) || strings.Contains(r.ForModel().ModelResultRaw, marker) {
+				t.Fatalf("rejected delivery text escaped history quarantine: %+v", r)
+			}
+			if !tc.logged {
+				return
+			}
+			found := false
+			for _, entry := range store.Snapshot() {
+				if entry.Level == logs.ERROR && strings.Contains(entry.Content, raw) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("isolated diagnostic lost from the owning log store")
+			}
+		})
 	}
 }
 
-// TestLongDeliveryDiagnosticStaysBounded pins that a permitted but oversized
-// delivery diagnostic reaches the provider through the same bounded window as
-// an execution error: the released text is truncated, the tail stays out of the
-// live message and the history record, and the security check sees exactly the
-// released window.
-func TestLongDeliveryDiagnosticStaysBounded(t *testing.T) {
+// TestLongDeliveryTextStaysBounded pins that a permitted but oversized delivery
+// text reaches the provider through the same bounded window as an execution
+// error: the released body is truncated, the tail stays out of the live message
+// and the history record, and the security check sees exactly that body.
+func TestLongDeliveryTextStaysBounded(t *testing.T) {
 	const tail = "LONG-DELIVERY-TAIL-MARKER"
 	const suffix = "\n...(工具输出过长，已截断)"
 	raw := strings.Repeat("x", 200*1024) + tail
-	e, ctx, run, _, deliveries, inspected := deliveryDiagnosticEngine(t, errors.New(raw), func(security.ClassificationInput) security.ClassificationResult {
-		return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}
-	})
-	result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run)
-	if result.Error != nil {
-		t.Fatal(result.Error)
-	}
-	if *deliveries != 1 {
-		t.Fatalf("deliveries=%d", *deliveries)
-	}
-	if !strings.Contains(result.Content, "已截断") || strings.Contains(result.Content, tail) || len(result.Content) > MaxToolOutputBytes+len(suffix)+128 {
-		t.Fatalf("long delivery diagnostic escaped the live window bound: len=%d", len(result.Content))
-	}
-	if !strings.Contains(*inspected, "QQ 操作失败") || strings.Contains(*inspected, tail) {
-		t.Fatalf("security check must see exactly the released window: inspected=%d bytes", len(*inspected))
-	}
-	records, err := e.ToolHistory.Export(ctx)
-	if err != nil || len(records) != 1 {
-		t.Fatalf("archive missing: %v %v", records, err)
-	}
-	r := records[0]
-	if r.Restricted || !strings.Contains(r.ModelResultRaw, "已截断") || strings.Contains(r.ModelResultRaw, tail) || strings.Contains(r.ForModel().ModelResultRaw, tail) {
-		t.Fatalf("long delivery diagnostic tail leaked into history: %+v", r)
+	structured := `{"ok":false,"results":[{"index":0,"status":"rejected","error":"` + raw + `"}],"retry_unknown":false}`
+	for _, tc := range []struct {
+		name string
+		hook func() (core.PlatformActionResult, error)
+	}{
+		{name: "hook error", hook: func() (core.PlatformActionResult, error) {
+			return core.PlatformActionResult{}, errors.New(raw)
+		}},
+		{name: "structured content with nil error", hook: func() (core.PlatformActionResult, error) {
+			return core.PlatformActionResult{Content: structured}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, ctx, run, _, deliveries, inspected := deliveryDiagnosticEngine(t, tc.hook, func(security.ClassificationInput) security.ClassificationResult {
+				return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}
+			})
+			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run)
+			if result.Error != nil {
+				t.Fatal(result.Error)
+			}
+			if *deliveries != 1 {
+				t.Fatalf("deliveries=%d", *deliveries)
+			}
+			records, err := e.ToolHistory.Export(ctx)
+			if err != nil || len(records) != 1 {
+				t.Fatalf("archive missing: %v %v", records, err)
+			}
+			r := records[0]
+			body := strings.TrimSuffix(result.Content, "\n(ref_id: "+r.RefID+")")
+			if !strings.Contains(body, "已截断") || strings.Contains(body, tail) || len(body) > MaxToolOutputBytes+len(suffix) {
+				t.Fatalf("long delivery text escaped the live window bound: len=%d", len(body))
+			}
+			deliveryText, ok := inspectedDeliveryText(inspected)
+			if !ok || deliveryText != body {
+				t.Fatalf("security check must see exactly the released body: inspected=%d body=%d", len(deliveryText), len(body))
+			}
+			if r.Restricted || !strings.Contains(r.ModelResultRaw, "已截断") || strings.Contains(r.ModelResultRaw, tail) || strings.Contains(r.ForModel().ModelResultRaw, tail) {
+				t.Fatalf("long delivery text tail leaked into history: %+v", r)
+			}
+		})
 	}
 }
 
