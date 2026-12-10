@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { dedicatedSettingKeys, settingFields } from './backend-setting-fields.ts';
+import { backendSettingGroups, dedicatedSettingKeys, settingFields } from './backend-setting-fields.ts';
 
 type LifecycleEntry = {
   key: string;
@@ -35,8 +35,13 @@ test('frontend lifecycle metadata matches the reviewed backend inventory', () =>
     assert.ok(row.seed === null || typeof row.seed === 'string', `${key}: invalid seed`);
     entries.set(key, expected);
     const field = settingFields[key];
-    const actual = dedicatedSettingKeys.has(key) ? 'dedicated' : field ? (field.hot ? 'hot' : 'reload') : 'hidden';
+    const visible = field && backendSettingGroups.includes(field.group);
+    const actual = dedicatedSettingKeys.has(key) ? 'dedicated' : visible ? (field.hot ? 'hot' : 'reload') : 'hidden';
     assert.equal(actual, expected, `${key}: frontend lifecycle=${actual}, inventory=${expected}`);
+    if (field) {
+      assert.equal(field.hot === true, row.sqlHot, `${key}: frontend instance lifecycle differs from SQL`);
+      assert.equal(Boolean(field.controlPlaneHint), row.controlRestart, `${key}: frontend Control Plane hint disagrees with inventory`);
+    }
   }
   for (const key of [...Object.keys(settingFields), ...dedicatedSettingKeys]) {
     assert.ok(entries.has(key), `${key}: frontend field has no lifecycle inventory entry`);

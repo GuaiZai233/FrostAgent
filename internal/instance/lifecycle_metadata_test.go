@@ -19,11 +19,17 @@ func TestSettingsLifecycleSQLClassification(t *testing.T) {
 			if hot[key] != entry.SQLHot {
 				t.Errorf("%s: SQL hot table=%v, inventory=%v (%s)", key, hot[key], entry.SQLHot, entry.Scope)
 			}
-			if entry.Scope != "global" && entry.SQLHot && (entry.InstanceRestart || entry.ControlRestart) {
-				t.Errorf("%s: confirmed instance hot setting conflicts with restart tables", key)
+			if entry.Catalog != "absent" && (entry.Catalog == "restart") != !entry.SQLHot {
+				t.Errorf("%s: catalog=%s must describe SQL instance rebuild=%v", key, entry.Catalog, !entry.SQLHot)
+			}
+			if entry.Scope != "global" && entry.InstanceRestart != !entry.SQLHot {
+				t.Errorf("%s: instance restart metadata must describe SQL instance rebuild=%v", key, !entry.SQLHot)
+			}
+			if entry.Scope != "global" && entry.SQLHot && entry.ControlRestart {
+				t.Errorf("%s: hot instance setting conflicts with Control Plane restart metadata", key)
 			}
 			// Exercise insert, replacement and deletion, keeping an unrelated key
-			// unchanged. Missing catalog restart flags never imply hot support.
+			// unchanged. Shared keys can be saved through either SQL scope.
 			for _, change := range []struct {
 				name          string
 				before, after map[string]string
@@ -35,12 +41,15 @@ func TestSettingsLifecycleSQLClassification(t *testing.T) {
 				{"replace with empty", map[string]string{key: "first"}, map[string]string{key: ""}},
 				{"delete empty", map[string]string{key: ""}, map[string]string{}},
 			} {
-				if entry.Scope == "global" {
+				if entry.Scope != "instance" {
 					if got := needsGlobalRuntimeReload(change.before, change.after); got != !entry.SQLHot {
 						t.Errorf("%s/%s: global reload=%v, want %v", key, change.name, got, !entry.SQLHot)
 					}
-				} else if got := onlyHotInstanceChanges(change.before, change.after); got != entry.SQLHot {
-					t.Errorf("%s/%s: onlyHotInstanceChanges=%v, want %v", key, change.name, got, entry.SQLHot)
+				}
+				if entry.Scope != "global" {
+					if got := onlyHotInstanceChanges(change.before, change.after); got != entry.SQLHot {
+						t.Errorf("%s/%s: onlyHotInstanceChanges=%v, want %v", key, change.name, got, entry.SQLHot)
+					}
 				}
 			}
 		})

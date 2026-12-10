@@ -152,7 +152,7 @@ func TestApplyScopeMetadataIsDisjoint(t *testing.T) {
 		"CONTROL_TOKEN", "ALLOW_REMOTE_MCP_MANAGEMENT", "MCP_ENFORCE_LOCAL_TOKEN",
 	} {
 		if !GlobalKeys[key] || !ControlPlaneRestartKeys[key] {
-			t.Fatalf("%s must require a Control Plane restart", key)
+			t.Fatalf("%s must retain its Control Plane lifecycle classification", key)
 		}
 	}
 	for _, key := range []string{"WS_ALLOWED_ORIGINS", "SANDBOX_ENABLED"} {

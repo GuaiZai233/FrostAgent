@@ -376,7 +376,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
       const missingProvider = cfg.providerId && !cfg.providers.some((provider) => provider.id === cfg.providerId);
       await openDialog({
         title: '配置 balance_query',
-        description: 'FrostAgent 使用已保存的请求查询额度，模型不能传入或修改请求参数。',
+        description: 'FrostAgent 使用已保存的请求查询额度，模型不能传入或修改请求参数。更改会在下次额度查询时生效。',
         maxWidth: '42rem',
         canDismiss: () => !saving,
         bodyHtml: `<form id="balance-query-form" class="flex flex-col gap-4">
