@@ -138,15 +138,7 @@ func legacyRichCardDisplay(kind string, body any) string {
 			return legacyCardDisplay(kind, detail["title"], detail["desc"])
 		}
 	}
-	if app, ok := card["app"].(string); ok && app != "" && meta != nil {
-		return legacyCardDisplay(kind, card["prompt"], card["title"], card["desc"])
-	}
-	for _, key := range []string{"preview", "image", "audio", "jumpUrl", "musicUrl"} {
-		if source, ok := card[key].(string); ok && legacyCardSource.MatchString(source) {
-			return legacyCardDisplay(kind, card["prompt"], card["title"], card["desc"])
-		}
-	}
-	return legacyAttachmentPlaceholder(kind)
+	return legacyCardDisplay(kind, card["prompt"], card["title"], card["desc"])
 }
 
 var legacyCardSource = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|\bdata:[^\s,]*,`)

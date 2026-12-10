@@ -102,6 +102,7 @@ func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 	const oldCaption = "legacy caption remains readable"
 	const oldFileURL = "https://synthetic.invalid/old-attachment.wav?signature=synthetic-file"
 	const unknownArkURL = "https://synthetic.invalid/nested.png?signature=synthetic-ark"
+	const topLevelCardURL = "https://synthetic.invalid/top-level.png?signature=synthetic-card"
 	const standaloneNodeURL = "https://synthetic.invalid/standalone.wav?signature=synthetic-node"
 	const standaloneNodeFile = "base64://UklGRgQAAABXQVZF"
 	const unknownXMLURL = "https://synthetic.invalid/xml.png?signature=synthetic-xml"
@@ -110,7 +111,9 @@ func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 		` [CQ:image,file=base64://` + testImageData + `,url=` + oldURL + `]` +
 		` {"type":"forward","data":{"content":[{"type":"node","data":{"caption":"literal } bracket ]","url":"` + oldURL + `","file":"base64://` + testImageData + `"}}]}}` +
 		` {"type":"node","data":{"caption":"standalone node payload","url":"` + standaloneNodeURL + `","file":"` + standaloneNodeFile + `"}} after node` +
-		` [json:{"meta":{"news":{"title":"Legacy headline","preview":"` + oldURL + `"}}}] [json:42]` +
+		` [json:{"meta":{"news":{"title":"Legacy headline","preview":"` + oldURL + `"}}}] [json:42] [json:-1.20e+03] [json:true] [json:null]` +
+		` [json:{"title":"Meeting moved","desc":"Room B"}]` +
+		` [json:{"prompt":"Legacy reminder","title":"` + topLevelCardURL + `"}]` +
 		` [json:{"meta":{"detail_1":{"preview":"` + unknownArkURL + `"}}}] after Ark` +
 		` [xml:"<msg><item><title>Legacy XML title</title><summary>Legacy XML summary</summary></item></msg>"]` +
 		` [xml:"<unknown preview=\"` + unknownXMLURL + `\"/>"] after XML` +
@@ -188,7 +191,7 @@ func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 			request := singleMultimodalRequest(t, dialogue)
 			blocked := []string{
 				oldURL, oldFileURL, testImageData, "UklGRg==", "[CQ:image", "[CQ:record", "literal } bracket ]", "synthetic-file",
-				unknownArkURL, standaloneNodeURL, standaloneNodeFile, "standalone node payload", unknownXMLURL,
+				unknownArkURL, topLevelCardURL, standaloneNodeURL, standaloneNodeFile, "standalone node payload", unknownXMLURL,
 				"wav;base64,", "UklGRhwA", "AABXQVZF", "Zm10IA==",
 			}
 			prompt, parts := dialoguePromptWithoutPayload(t, request, blocked...)
@@ -200,7 +203,8 @@ func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, want := range []string{
-				oldCaption, "[图片]", "[forward] [forward] after node", "[json: Legacy headline]", "[json:42]", "[json] after Ark",
+				oldCaption, "[图片]", "[forward] [forward] after node", "[json: Legacy headline]", "[json:42] [json:-1.20e+03] [json:true] [json:null]",
+				"[json: Meeting moved | Room B]", "[json: Legacy reminder]", "[json] after Ark",
 				"[xml: Legacy XML title | Legacy XML summary]", "[xml] after XML", "[文件:notes.wav] [文件] [文件] [文件] after transport",
 			} {
 				if !strings.Contains(string(messageJSON), want) {
