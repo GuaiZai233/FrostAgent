@@ -15,6 +15,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
 func TestDialogueErrorsExposeOnlyTypeAndLookupUUID(t *testing.T) {
@@ -508,6 +509,101 @@ func TestCancelledTurnStopsReceiptInspection(t *testing.T) {
 	}
 	if len(observed) != 1 {
 		t.Fatal("classifier never observed the turn cancellation")
+	}
+}
+
+// TestCancelledTurnDoesNotWaitForAuditStorage pins that a turn cancelled during
+// receipt inspection returns without waiting for audit storage: the SQL audit
+// writer begins its transaction with a background context on a single-
+// connection database, so a cancelled turn must not block on it, while the
+// record is still written once the connection frees up.
+func TestCancelledTurnDoesNotWaitForAuditStorage(t *testing.T) {
+	const marker = "synthetic-receipt-audit"
+	e, ctx, _ := historyEngine(t)
+	store := logs.New("delivery-audit", "test", 100)
+	e.Scope = runtimescope.New(nil, nil, store)
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, output: core.ToolExecutionResult{
+		Content: "fixture-rendered-request", PlatformActionPayload: `{"action":"send","arguments":{}}`,
+	}}
+	e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
+	calls := 0
+	e.Provider = &mockMultiStepProvider{chatFunc: func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		calls++
+		if calls == 1 {
+			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: "{}"}}}}}, nil
+		}
+		for _, message := range req.Messages {
+			if message.Role == core.RoleTool {
+				return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: message.Content}}, nil
+			}
+		}
+		return nil, errors.New("missing tool result")
+	}}
+	auditDB, err := storage.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { auditDB.Close() })
+	e.Security = security.NewControllerSQL(auditDB)
+	e.Security.SetMode(security.ControlModeAggressive)
+	started := make(chan struct{}, 1)
+	e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(classifyCtx context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+		if input.Stage != security.StageToolResult || !strings.Contains(input.Content, marker) {
+			return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-classifyCtx.Done()
+		return security.ClassificationResult{}, classifyCtx.Err()
+	}})
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := mustRun(ctx)
+	run.Context = runCtx
+	run.PlatformActionHook = func(context.Context, string) (core.PlatformActionResult, error) {
+		return core.PlatformActionResult{Content: structuredDeliveryReceipt(t, marker)}, nil
+	}
+	done := make(chan AgentRunResult, 1)
+	go func() { done <- e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run) }()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("receipt inspection never started")
+	}
+	tx, err := auditDB.SQL.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case result := <-done:
+		if !errors.Is(result.Error, context.Canceled) {
+			t.Fatalf("cancelled turn must report cancellation: %+v", result)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled turn waited for audit storage instead of exiting")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		events, err := e.Security.Audit.List(10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) > 0 {
+			if events[len(events)-1].Stage != security.StageToolResult {
+				t.Fatalf("unexpected audit record: %+v", events[len(events)-1])
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cancelled evaluation lost its audit record")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

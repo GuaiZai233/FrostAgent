@@ -198,6 +198,13 @@ func (s *AuditStore) Append(event AuditEvent) error {
 	return atomicReplaceFile(tmpName, s.path)
 }
 
+// AppendDetached records an event without making the caller wait for storage.
+// Append stays the synchronous path for callers that need the record written
+// before they continue.
+func (s *AuditStore) AppendDetached(event AuditEvent) {
+	go func() { _ = s.Append(event) }()
+}
+
 func (s *AuditStore) List(limit int) ([]AuditEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -404,6 +411,22 @@ const (
 	MaxInspectionSize = 256 * 1024 // 256 KiB
 )
 
+// appendAudit records a decision. A cancelled evaluation must not wait for
+// audit storage: the SQL writer begins its transaction with a background
+// context on a single-connection database, so a cancelled turn would block on
+// it. For SQL-backed stores the record is written without making the caller
+// wait; the file store keeps its synchronous write.
+func (w *Watchdog) appendAudit(ctx context.Context, event AuditEvent) {
+	if w == nil || w.audit == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil && w.audit.db != nil {
+		w.audit.AppendDetached(event)
+		return
+	}
+	_ = w.audit.Append(event)
+}
+
 func (w *Watchdog) Evaluate(p Principal, stage WatchdogStage, source WatchdogSource, content string, meta AuditEvent) WatchdogDecision {
 	return w.EvaluateWithContext(context.Background(), p, stage, source, content, meta)
 }
@@ -440,8 +463,8 @@ func (w *Watchdog) evaluateWithContext(ctx context.Context, p Principal, stage W
 		meta.Reason = "input exceeds maximum inspection limit"
 		meta.Hash = ContentHash(content)
 		meta.Preview = safePreview(content)
-		if !dryRun && w.audit != nil {
-			_ = w.audit.Append(meta)
+		if !dryRun {
+			w.appendAudit(ctx, meta)
 		}
 		return WatchdogDecision{
 			Action:       WatchdogBlock,
@@ -472,8 +495,8 @@ func (w *Watchdog) evaluateWithContext(ctx context.Context, p Principal, stage W
 			meta.Reason = fmt.Sprintf("access control unavailable: %s", SafeErrorSummary(accessErr))
 			meta.Hash = normHash
 			meta.Preview = safePreview(content)
-			if !dryRun && w.audit != nil {
-				_ = w.audit.Append(meta)
+			if !dryRun {
+				w.appendAudit(ctx, meta)
 			}
 			return WatchdogDecision{
 				Action:       WatchdogBlock,
@@ -669,8 +692,8 @@ func (w *Watchdog) evaluateWithContext(ctx context.Context, p Principal, stage W
 	meta.Category = classification.Category
 	meta.RiskLevel = classification.RiskLevel
 
-	if !dryRun && w.audit != nil && action != WatchdogPass {
-		_ = w.audit.Append(meta)
+	if !dryRun && action != WatchdogPass {
+		w.appendAudit(ctx, meta)
 	}
 
 	isFailure = isFailure || classifierErr || storeErr != nil
