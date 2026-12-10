@@ -12,7 +12,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
-	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/gorilla/websocket"
 )
 
@@ -41,9 +40,11 @@ func TestOneBotForwardConnectionRoundTripAndScopeCancellation(t *testing.T) {
 	defer server.Close()
 	provider := &mockLLMProvider{responses: []*core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "synthetic-answer"}}}}
 	engine := newTestEngine(provider)
-	engine.Scope = runtimescope.New(nil, nil, nil)
+	engine.Scope = newTestScopeWithEnv(t, map[string]string{"ADMIN_QQ_IDS": "22"})
 	engine.Version = "synthetic-forward-version"
 	adapter := NewAdapter(engine)
+	dispatched := make(adminMetadataDispatcher, 1)
+	adapter.SetIncomingDispatcher(dispatched)
 	adapter.ConfigureConnection(wsclient.Config{Mode: wsclient.Forward, URL: "ws" + strings.TrimPrefix(server.URL, "http"), Token: "synthetic-onebot-token"})
 	done := make(chan struct{})
 	go func() { defer close(done); adapter.RunClient(context.Background()) }()
@@ -80,6 +81,14 @@ func TestOneBotForwardConnectionRoundTripAndScopeCancellation(t *testing.T) {
 		Message: json.RawMessage(`[{"type":"text","data":{"text":"synthetic-question"}}]`)}
 	if err := peer.WriteJSON(event); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case message := <-dispatched:
+		if got := message.Metadata["is_admin"]; got != true {
+			t.Fatalf("forward message is_admin = %v, want true", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("forward event did not reach the incoming dispatcher")
 	}
 	var action model.OneBotAction
 	for {

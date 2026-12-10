@@ -13,6 +13,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/silentignore"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsauth"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
+	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -295,8 +296,17 @@ func ToIncomingMessage(event model.OneBotEvent) core.IncomingMessage {
 		MessageType: event.MessageType,
 		GroupID:     groupID,
 		CreatedAt:   time.Now(),
+		Metadata:    map[string]any{"is_admin": event.IsAdmin},
 		RawMessage:  event,
 	}
+}
+
+func (a *Adapter) incomingSenderIsAdmin(event model.OneBotEvent, mock bool) bool {
+	if mock || a.engine == nil || a.engine.Scope == nil || event.UserID <= 0 || event.PokeID != "" ||
+		event.PostType != "message" || (event.MessageType != "group" && event.MessageType != "private") {
+		return false
+	}
+	return admincmd.IsAdmin(strconv.FormatInt(event.UserID, 10), a.engine.Scope)
 }
 
 // Handler 返回用于注册到 HTTP mux 的 WebSocket Handler
@@ -426,6 +436,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		if a.silentlyIgnored(wsConn, event) {
 			continue
 		}
+		event.IsAdmin = a.incomingSenderIsAdmin(event, wsConn.mock)
 		wsConn.rememberInboundFileNotice(event)
 		previousError := wsConn.takePreviousError(event)
 		// A temporary conversation never enters the chat archive.
