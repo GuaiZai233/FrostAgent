@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
+	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -157,7 +158,7 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 			id, _ := qqextend.ParseGroupID(groupID) // ValidateQQRequest checked the ID.
 			external = event.MessageType != "group" || event.GroupID != id
 			if external {
-				if !qqextend.TargetAllowed(qqextend.ConfiguredTargets(c.Scope), groupID) {
+				if !c.qqCrossSessionAdmin(event) && !qqextend.TargetAllowed(qqextend.ConfiguredTargets(c.Scope), groupID) {
 					return core.PlatformActionResult{}, fmt.Errorf("目标群不在 qq_extend_messages 跨会话白名单中")
 				}
 				if err := rejectCrossSessionQuotes(request.Arguments.Messages); err != nil {
@@ -172,7 +173,7 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 			id, _ := qqextend.ParseUserID(userID) // ValidateQQRequest checked the ID.
 			external = event.MessageType != "private" || event.UserID != id
 			if external {
-				if !qqextend.TargetAllowed(qqextend.ConfiguredUserTargets(c.Scope), userID) {
+				if !c.qqCrossSessionAdmin(event) && !qqextend.TargetAllowed(qqextend.ConfiguredUserTargets(c.Scope), userID) {
 					return core.PlatformActionResult{}, fmt.Errorf("目标用户不在 qq_extend_messages 跨会话白名单中")
 				}
 				if err := rejectCrossSessionQuotes(request.Arguments.Messages); err != nil {
@@ -247,8 +248,10 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 					if !external {
 						return nil
 					}
-					if err := crossSessionTargetAllowed(c.Scope, request.Arguments); err != nil {
-						return err
+					if !c.qqCrossSessionAdmin(event) {
+						if err := crossSessionTargetAllowed(c.Scope, request.Arguments); err != nil {
+							return err
+						}
 					}
 					if targetSession.Epoch() != targetEpoch {
 						label := "目标群"
@@ -337,6 +340,13 @@ func rejectCrossSessionQuotes(messages []tools.Msg) error {
 		}
 	}
 	return nil
+}
+
+// qqCrossSessionAdmin requires both the original message's trusted role and
+// current membership, so hot removal revokes the exemption without promoting
+// an older non-admin message when its sender is added to the list.
+func (c *wsConnection) qqCrossSessionAdmin(event model.OneBotEvent) bool {
+	return event.IsAdmin && c.Scope != nil && admincmd.IsAdmin(strconv.FormatInt(event.UserID, 10), c.Scope)
 }
 
 // crossSessionTargetAllowed re-checks the instance whitelist at each write:

@@ -20,7 +20,7 @@ import (
 )
 
 // QQRequest is a closed, platform-independent set of QQ operations.
-// Vendor action names are not model inputs; cross-session targets are allowlisted.
+// Vendor action names are not model inputs; the adapter authorizes cross-session targets.
 type QQRequest struct {
 	Action    string      `json:"action"`
 	Arguments QQArguments `json:"arguments"`
@@ -108,7 +108,7 @@ func qqReadOnlyAction(action string) bool {
 func QQTool() Tool {
 	return Tool{
 		name:        qqextend.ToolName,
-		description: "Native QQ rich messaging, interactions, reading forwarded chat records and looking up members of the active group. First call action=discover for capabilities and configured target groups/users, or discover with capability for parameters. Execute read_forward, group_user_count, group_user_list, group_user_search, send, forward_bundle, forward_message, poke, reaction, recall using arguments. read_forward reads a forwarded chat record by its trusted containing message_id. group_user_count/group_user_list/group_user_search inspect the active group's members; group_user_search maps a nickname to the real QQ number needed by poke or mention_user. send/forward actions accept target_group_id or target_user_id for cross-session delivery ONLY to an administrator-configured group or user; omit for the active conversation. Source message IDs must belong to the active conversation. Supports NapCat and SnowLuma. Never retry an unknown delivery. Ordinary replies use send_message.",
+		description: "Native QQ rich messaging, interactions, reading forwarded chat records and looking up members of the active group. First call action=discover for capabilities and configured target groups/users, or discover with capability for parameters. Execute read_forward, group_user_count, group_user_list, group_user_search, send, forward_bundle, forward_message, poke, reaction, recall using arguments. read_forward reads a forwarded chat record by its trusted containing message_id. group_user_count/group_user_list/group_user_search inspect the active group's members; group_user_search maps a nickname to the real QQ number needed by poke or mention_user. send/forward actions accept target_group_id or target_user_id for cross-session delivery to a configured group or user. For a turn triggered by a bot administrator, the adapter can also send to an explicitly requested group or user outside those lists. Omit the target for the active conversation. Source message IDs must belong to the active conversation. Supports NapCat and SnowLuma. Never retry an unknown delivery. Ordinary replies use send_message.",
 		parameter: map[string]any{"type": "object", "properties": map[string]any{
 			"action":     map[string]any{"type": "string", "enum": append([]string{"discover"}, qqCapabilities...)},
 			"capability": map[string]any{"type": "string", "description": "Capability name to inspect when action=discover."},
@@ -142,7 +142,7 @@ func QQTool() Tool {
 						help += " To see an image, call inspect_message_image with message_id set to its exact image_ref and image_index (zero-based within the node, default 0)."
 					}
 					if input.Capability == "send" || strings.HasPrefix(input.Capability, "forward_") {
-						help += " Optional target_group_id: exact group ID from target_groups for cross-session delivery; target_user_id: exact QQ number from target_users for cross-session private delivery; omit both to use the active conversation. Source references remain bound to the active conversation. Cross-session sends cannot contain quote components and never inherit automatic reply/@ prefixes."
+						help += " Optional target_group_id or target_user_id: specify the exact group ID or QQ number. Non-admin turns must choose a target from target_groups or target_users. For a bot administrator's turn, an explicitly requested target outside those lists is also allowed. Omit both to use the active conversation. Source references remain bound to the active conversation. Cross-session sends cannot contain quote components and never inherit automatic reply/@ prefixes."
 					}
 					if input.Capability == "send" {
 						help += " Image direct links use {type:image,url:HTTP(S)_URL}. For sandbox-generated images, PDF documents or other Python/skill outputs use path=/sandbox/... or sandbox:/sandbox/...; the backend reads bytes from the current SOURCE session and transfers them inline, sharing the 30 MiB budget. Sandbox files cannot use transfer=shared. Do not print file bytes/base64 into tool output."
@@ -150,7 +150,7 @@ func QQTool() Tool {
 					data, _ := json.Marshal(map[string]any{"capability": input.Capability, "parameters": help, "target_groups": groups, "target_users": users, "available": run.PlatformActionHook != nil && !run.Proactive && !run.Mock})
 					return textResult(string(data)), nil
 				}
-				data, _ := json.Marshal(map[string]any{"capabilities": qqCapabilities, "components": []string{"face", "dice", "rps", "contact", "music", "share", "location", "mention_all", "mface", "image", "record", "video", "file"}, "available": run.PlatformActionHook != nil && !run.Proactive && !run.Mock, "target_groups": groups, "target_users": users, "scope": "active conversation; send/forward may target a configured group or user; inspect a capability before calling"})
+				data, _ := json.Marshal(map[string]any{"capabilities": qqCapabilities, "components": []string{"face", "dice", "rps", "contact", "music", "share", "location", "mention_all", "mface", "image", "record", "video", "file"}, "available": run.PlatformActionHook != nil && !run.Proactive && !run.Mock, "target_groups": groups, "target_users": users, "scope": "active conversation; send/forward may target a configured group or user, or an explicitly requested unlisted group or user on a bot administrator's turn; inspect a capability before calling"})
 				return textResult(string(data)), nil
 			}
 			if run.Proactive || run.Mock || run.PlatformActionHook == nil {

@@ -38,7 +38,7 @@ export async function openQQExtendConfig(options: {
       <textarea id="qq-extend-groups" class="textarea font-mono" rows="4" placeholder="每行一个群号，也可以用逗号分隔">${escapeHtml(options.groups)}</textarea></div>
       <div class="form-group"><label class="form-label" for="qq-extend-users">允许发送到的 QQ 号白名单（私聊）</label>
       <textarea id="qq-extend-users" class="textarea font-mono" rows="4" placeholder="每行一个 QQ 号，也可以用逗号分隔">${escapeHtml(options.users)}</textarea></div>
-      <p class="text-xs text-muted">允许将当前群聊或私聊的内容发送、转发到这些群或 QQ 号（私聊）。保存后立即生效；留空禁止对应的跨会话发送，当前会话内的功能仍可使用。</p>
+      <p class="text-xs text-muted">普通用户只能向白名单中的群或 QQ 号发送和转发；留空则禁止普通用户发送到对应类型的其他会话。机器人管理员不受此白名单限制。保存后立即生效。</p>
       <p id="qq-extend-error" role="alert" class="text-sm text-destructive"></p>
     </form>`,
     footerHtml: '<button type="button" class="btn btn-outline dialog-close-btn">取消</button><button type="submit" form="qq-extend-form" id="qq-extend-save" class="btn btn-primary">保存</button>',

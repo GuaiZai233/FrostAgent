@@ -139,6 +139,58 @@ func TestQQCrossSessionTargetsAndSourceTrust(t *testing.T) {
 	}
 }
 
+func TestQQCrossSessionAdminCanSendOutsideAllowlist(t *testing.T) {
+	for _, destination := range []struct {
+		kind, argument, parameter, action string
+	}{
+		{"group", "target_group_id", "group_id", "send_group_msg"},
+		{"private", "target_user_id", "user_id", "send_private_msg"},
+	} {
+		t.Run(destination.kind, func(t *testing.T) {
+			actions := make(chan model.OneBotAction, 1)
+			c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
+				actions <- action
+				return qqOK(201)
+			})
+			// The empty target lists must block ordinary messages, even from the
+			// same sender and connection, if their trusted intake flag is false.
+			c.Scope = newTestScopeWithEnv(t, map[string]string{"ADMIN_QQ_IDS": strconv.FormatInt(testUserID, 10)})
+			defer c.Scope.Cancel()
+			engine := newTestEngine(nil)
+			engine.Scope = c.Scope
+			event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, GroupID: testGroupID, MessageType: "group", MessageID: 101, IsAdmin: true}
+			raw := fmt.Sprintf(`{"action":"send","arguments":{%q:"42","messages":[{"type":"plain","text":"fixture"}]}}`, destination.argument)
+			result, err := c.qqActionHook(event, nil, nil, engine)(context.Background(), raw)
+			if err != nil || result.ExternalMessagesSent != 1 || !strings.Contains(result.Content, `"target_session":"`+destination.kind+`:42"`) {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			action := <-actions
+			params := action.Params.(map[string]any)
+			if action.Action != destination.action || fmt.Sprint(params[destination.parameter]) != "42" {
+				t.Fatalf("wrong destination: %+v", action)
+			}
+
+			// The exemption is for the target list, not source references.
+			c.rememberMessageSession(101, c.historyKey(event))
+			quoted := strings.Replace(raw, `"messages":[`, `"messages":[{"type":"quote","message_id":"101"},`, 1)
+			if _, err := c.qqActionHook(event, nil, nil, engine)(context.Background(), quoted); err == nil || !strings.Contains(err.Error(), "不能引用") {
+				t.Fatalf("admin message bypassed quote restriction: %v", err)
+			}
+
+			event.IsAdmin = false
+			forged := strings.Replace(raw, `"action":"send"`, `"action":"send","is_admin":true`, 1)
+			if _, err := c.qqActionHook(event, nil, nil, engine)(context.Background(), forged); err == nil || !strings.Contains(err.Error(), "白名单") {
+				t.Fatalf("ordinary message bypassed allowlist: %v", err)
+			}
+			select {
+			case action := <-actions:
+				t.Fatalf("unexpected send: %+v", action)
+			default:
+			}
+		})
+	}
+}
+
 func TestQQCrossSessionRejectsTargetsAndQuotesBeforeWriting(t *testing.T) {
 	for _, allowed := range []string{"", "43", "42,bad", "42"} {
 		t.Run(allowed, func(t *testing.T) {
@@ -162,20 +214,38 @@ func TestQQCrossSessionRejectsTargetsAndQuotesBeforeWriting(t *testing.T) {
 }
 
 func TestQQCrossSessionRevocationStopsSplitSends(t *testing.T) {
-	for _, revoke := range []string{"whitelist", "target reset"} {
-		t.Run(revoke, func(t *testing.T) {
-			scope := newTestScopeWithEnv(t, map[string]string{qqextend.TargetGroupsKey: "42"})
+	for _, tc := range []struct {
+		name, revoke   string
+		admin, blocked bool
+	}{
+		{"whitelist", "whitelist", false, true},
+		{"target reset", "target reset", false, true},
+		{"admin ignores whitelist revocation", "whitelist", true, false},
+		{"admin still blocked by target reset", "target reset", true, true},
+		{"admin exemption revoked mid-send", "admin", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := map[string]string{qqextend.TargetGroupsKey: "42", "ADMIN_QQ_IDS": strconv.FormatInt(testUserID, 10)}
+			if tc.revoke == "admin" {
+				delete(settings, qqextend.TargetGroupsKey)
+			}
+			scope := newTestScopeWithEnv(t, settings)
 			defer scope.Cancel()
 			engine := newTestEngine(nil)
 			engine.Scope = scope
 			actions := make(chan string, 8)
 			c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
 				actions <- action.Action
-				if revoke == "whitelist" {
+				switch tc.revoke {
+				case "whitelist":
 					if err := scope.Config.Update(qqextend.TargetGroupsKey, "", false); err != nil {
 						t.Error(err)
 					}
-				} else {
+				case "admin":
+					if err := scope.Config.Update("ADMIN_QQ_IDS", "", false); err != nil {
+						t.Error(err)
+					}
+				case "target reset":
 					if err := engine.SessionManager.ResetSession("group:42"); err != nil {
 						t.Error(err)
 					}
@@ -183,7 +253,7 @@ func TestQQCrossSessionRevocationStopsSplitSends(t *testing.T) {
 				return qqOK(201)
 			})
 			c.Scope = scope
-			event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, MessageType: "private", MessageID: 101}
+			event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, MessageType: "private", MessageID: 101, IsAdmin: tc.admin}
 			request := tools.QQRequest{Action: "send", Arguments: tools.QQArguments{TargetGroupID: "42", Messages: []tools.Msg{{Type: "plain", Text: "first"}, {Type: "file", URL: "https://example.invalid/file"}, {Type: "plain", Text: "last"}}}}
 			raw, _ := json.Marshal(request)
 			result, err := c.qqActionHook(event, nil, nil, engine)(context.Background(), string(raw))
@@ -191,15 +261,24 @@ func TestQQCrossSessionRevocationStopsSplitSends(t *testing.T) {
 				t.Fatal(err)
 			}
 			items := qqItems(t, result.Content)
-			if items[0].Status != "confirmed" || items[1].Status != "rejected" || items[2].Status != "not_sent" {
+			if tc.blocked {
+				if items[0].Status != "confirmed" || items[1].Status != "rejected" || items[2].Status != "not_sent" {
+					t.Fatal(result.Content)
+				}
+			} else if result.ExternalMessagesSent != 3 || items[0].Status != "confirmed" || items[1].Status != "confirmed" || items[2].Status != "confirmed" {
 				t.Fatal(result.Content)
 			}
 			if got := <-actions; got != "send_group_msg" {
 				t.Fatal(got)
 			}
+			if !tc.blocked {
+				if upload, last := <-actions, <-actions; upload != "upload_group_file" || last != "send_group_msg" {
+					t.Fatalf("unexpected remaining actions: %s, %s", upload, last)
+				}
+			}
 			select {
 			case action := <-actions:
-				t.Fatalf("sent after revocation: %s", action)
+				t.Fatalf("unexpected send: %s", action)
 			default:
 			}
 		})

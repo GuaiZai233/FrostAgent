@@ -26,7 +26,7 @@ Users can invoke an enabled skill with `/skill-name arguments`. `disable-model-i
 
 `read_skill_resource` reads UTF-8 text resources up to 48 KiB from an activated skill. Binary/large resources can be used in the sandbox.
 
-For native OneBot delivery, save generated images, PDFs and other output files under `/sandbox/` in the current session. `send_message` accepts `{type:"image",path:"/sandbox/chart.png"}` or `{type:"file",path:"/sandbox/report.pdf"}`; `qq_extend_messages` provides the same artifact transport for rich messages and allowlisted target groups. The backend reads bytes directly from the source session, with a shared 30 MiB inline budget per logical send. Return file paths rather than printing base64. Other adapters do not receive this sandbox transport automatically. See [QQ rich sending](../../docs/qq-rich-send.md).
+For native OneBot delivery, save generated images, PDFs and other output files under `/sandbox/` in the current session. `send_message` accepts `{type:"image",path:"/sandbox/chart.png"}` or `{type:"file",path:"/sandbox/report.pdf"}`; `qq_extend_messages` provides the same artifact transport for rich messages and authorized cross-session targets. The backend reads bytes directly from the source session, with a shared 30 MiB inline budget per logical send. Return file paths rather than printing base64. Other adapters do not receive this sandbox transport automatically. See [QQ rich sending](../../docs/qq-rich-send.md).
 
 ## Script execution and compatibility
 
