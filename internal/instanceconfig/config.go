@@ -24,6 +24,9 @@ var GlobalKeys = map[string]bool{
 	"DEFAULT_DIALOGUE_TEMPLATE": true,
 	"SECURITY_CONTROL_MODE":     true,
 }
+
+// InstanceRestartKeys describes instance-scoped Settings RPC writes that
+// rebuild the runtime, including keys whose consumers also support live reads.
 var InstanceRestartKeys = map[string]bool{
 	"ONEBOT_WS_ENABLED": true,
 	"ONEBOT_WS_MODE":    true, "ONEBOT_WS_URL": true, "ONEBOT_WS_TOKEN": true,
@@ -31,14 +34,29 @@ var InstanceRestartKeys = map[string]bool{
 	"MEMORY_REFLECTION_TIMEOUT": true, "GROUP_COMPACT_BUFFER_SIZE": true, "GROUP_COMPACT_MAX_BUFFER_SIZE": true, "GROUP_COMPACT_MIN_INTERVAL": true,
 	"BILLING_ENABLED": true, "BILLING_MAX_OUTPUT_TOKENS": true, "BILLING_SAFETY_MULTIPLIER": true, "BILLING_PROMPT_PRICE_PER_MILLION": true, "BILLING_COMPLETION_PRICE_PER_MILLION": true,
 	"SECURITY_GATEWAY_TIMEOUT": true, "SECURITY_CLASSIFIER_TIMEOUT": true,
-	"AGENT_MAX_ITERATIONS": true,
+	"AGENT_MAX_ITERATIONS": true, "ENABLE_EMBEDDING": true,
+	"ENABLE_PROACTIVE_AWARENESS": true, "PROACTIVE_AWARENESS_INTERVAL": true,
+	"ENABLE_PROACTIVE_AWARENESS_QUIET_HOURS": true, "PROACTIVE_AWARENESS_QUIET_HOURS_START": true, "PROACTIVE_AWARENESS_QUIET_HOURS_END": true,
+	"ENABLE_PROACTIVE_AWARENESS_PRIVATE_WHITELIST": true, "PROACTIVE_AWARENESS_PRIVATE_WHITELIST": true,
+	"ENABLE_PROACTIVE_AWARENESS_GROUP_WHITELIST": true, "PROACTIVE_AWARENESS_GROUP_WHITELIST": true,
+	"ENABLE_MULTI_SEGMENT_REPLY": true, "MULTI_SEGMENT_REPLY_MAX_SEGMENTS": true,
+	"DISABLED_TOOLS": true, "BALANCE_QUERY_CONFIG": true, "TIME_SLEEP_TIMEOUT_SECONDS": true, "RICH_IMAGE_THEME_MODE": true,
 }
+
+// ControlPlaneRestartKeys retains the legacy Control Plane classification.
+// SQL saves apply these settings in-process. The specific effects below are
+// independent of whether saving also rebuilds instance runtimes.
 var ControlPlaneRestartKeys = map[string]bool{
-	"LISTEN_ADDR": true, "WS_LISTEN_ADDR": true, "HTTP_ALLOWED_ORIGINS": true,
+	// Rebind listeners on address change.
+	"LISTEN_ADDR": true, "WS_LISTEN_ADDR": true,
+	// Read current origin policy and credentials on management requests.
+	"HTTP_ALLOWED_ORIGINS": true, "CONTROL_TOKEN": true,
+	// Replace the billing client, update the sandbox snapshot or refresh the controller timeout.
 	"ALCYONE_BASE_URL": true, "ALCYONE_SERVICE_TOKEN": true, "ALCYONE_TIMEOUT": true,
 	"SANDBOX_BASE_URL": true, "SANDBOX_AUTH_TOKEN": true, "SANDBOX_SESSION_NAMESPACE": true,
-	"CONTROL_TOKEN": true, "ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
 	"SECURITY_GATEWAY_TIMEOUT": true, "SECURITY_CLASSIFIER_TIMEOUT": true,
+	// Reserved compatibility keys with no effect on management authentication.
+	"ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
 }
 
 // SharedKeys can be configured at both global (control plane) and instance scopes.

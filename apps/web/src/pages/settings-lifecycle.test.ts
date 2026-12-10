@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { dedicatedSettingKeys, settingFields } from './backend-setting-fields.ts';
+import { backendSettingGroups, dedicatedSettingKeys, settingFields } from './backend-setting-fields.ts';
 
 type LifecycleEntry = {
   key: string;
@@ -20,6 +20,13 @@ test('frontend lifecycle metadata matches the reviewed backend inventory', () =>
   ));
   assert.ok(Array.isArray(rows) && rows.length > 0, 'lifecycle inventory must contain entries');
   const entries = new Map<string, string>();
+  const hiddenRegisteredKeys = new Set([
+    'ACTIONSCAT_DISPATCH_TOKEN',
+    'ACTIONSCAT_ENABLED',
+    'ACTIONSCAT_ENDPOINT',
+    'ACTIONSCAT_MANAGEMENT_TOKEN',
+    'LOG_STORAGE_MIB',
+  ]);
   for (const row of rows) {
     const { key, frontend: expected } = row;
     assert.deepEqual(Object.keys(row).sort(), [
@@ -34,9 +41,16 @@ test('frontend lifecycle metadata matches the reviewed backend inventory', () =>
     }
     assert.ok(row.seed === null || typeof row.seed === 'string', `${key}: invalid seed`);
     entries.set(key, expected);
+    const expectedRegistration = expected === 'hot' || expected === 'reload' || hiddenRegisteredKeys.has(key);
+    assert.equal(Object.hasOwn(settingFields, key), expectedRegistration, `${key}: unexpected settingFields registration`);
     const field = settingFields[key];
-    const actual = dedicatedSettingKeys.has(key) ? 'dedicated' : field ? (field.hot ? 'hot' : 'reload') : 'hidden';
+    const visible = field && backendSettingGroups.includes(field.group);
+    const actual = dedicatedSettingKeys.has(key) ? 'dedicated' : visible ? (field.hot ? 'hot' : 'reload') : 'hidden';
     assert.equal(actual, expected, `${key}: frontend lifecycle=${actual}, inventory=${expected}`);
+    if (field) {
+      assert.equal(field.hot === true, row.sqlHot, `${key}: frontend instance lifecycle differs from SQL`);
+      assert.equal(Boolean(field.controlPlaneHint), row.controlRestart, `${key}: frontend Control Plane hint disagrees with inventory`);
+    }
   }
   for (const key of [...Object.keys(settingFields), ...dedicatedSettingKeys]) {
     assert.ok(entries.has(key), `${key}: frontend field has no lifecycle inventory entry`);

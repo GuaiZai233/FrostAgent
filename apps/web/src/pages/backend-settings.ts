@@ -84,6 +84,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
             <label class="text-xs font-semibold" for="embedding-enabled">启用Embedding</label>
             <label class="toggle-switch"><input type="checkbox" id="embedding-enabled" role="switch" aria-label="启用Embedding" disabled><span aria-hidden="true"></span></label>
           </div>
+          <p class="text-xs text-muted mt-2">更改此设置会在保存时重载当前实例。</p>
           <p id="embedding-sqlite-warning" class="text-xs text-destructive mt-2" hidden>sqlite不支持向量存储，反思后embedding的结果将不会持久化！</p>
         </article>
         <!-- Group Behavior Settings Card -->
@@ -112,6 +113,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
               <span class="text-xs font-medium">分段消息上限（2～20 段；0 或留空为不限制；超出时随机保留上限数量的分段，其余丢弃）</span>
               <input id="multi-segment-max-segments" type="number" class="input input-sm settings-default-input font-mono text-xs w-28" min="0" max="20" step="1" placeholder="0" />
             </label>
+            <p class="text-xs text-muted mt-2">更改多段回复设置会在保存时重载当前实例。</p>
           </div>
           <div class="mb-4 pb-4 border-b border-border" id="poke-card">
             <div class="flex items-center gap-2.5 mb-3">

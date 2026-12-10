@@ -18,7 +18,7 @@ export async function openTimeSleepConfig(options: {
     bodyHtml: `<form id="time-sleep-form" class="flex flex-col gap-4">
       <div class="form-group"><label class="form-label" for="time-sleep-timeout">超时秒数</label>
       <input id="time-sleep-timeout" class="input" type="number" min="0.000000001" step="any" placeholder="60" value="${escapeHtml(options.value)}"></div>
-      <p class="text-xs text-muted">留空使用默认值 60 秒。达到上限时工具报错 Timeout；保存后下次调用生效。</p>
+      <p class="text-xs text-muted">留空使用默认值 60 秒。达到上限时工具报错 Timeout。更改超时会在保存时重载当前实例。</p>
       <p id="time-sleep-error" role="alert" class="text-sm text-destructive"></p>
     </form>`,
     footerHtml: '<button type="button" class="btn btn-outline dialog-close-btn">取消</button><button type="submit" form="time-sleep-form" id="time-sleep-save" class="btn btn-primary">保存</button>',
