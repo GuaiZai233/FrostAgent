@@ -225,7 +225,7 @@ func (e *Executor) executeCompact(ctx context.Context, cmdCtx CommandContext) er
 	if e == nil || e.Engine == nil || e.Engine.SessionManager == nil {
 		return errors.New("会话管理器不可用")
 	}
-	if e.Engine.ModelRouter != nil && e.Engine.ModelRouter.Snapshot().IsDisabled(modelrouter.WorkloadGroupCompact, cmdCtx.RouteScope) {
+	if e.Engine.ModelRouter != nil && e.Engine.ModelRouter.Snapshot().IsUnavailable(modelrouter.WorkloadGroupCompact, cmdCtx.RouteScope) {
 		return cmdCtx.Reply(ctx, "上下文压缩功能已被禁用。", false)
 	}
 	session := e.Engine.SessionManager.GetOrCreate(cmdCtx.SessionID)

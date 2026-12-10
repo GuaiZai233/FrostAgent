@@ -910,6 +910,9 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		result.MemoryWritten = runCtx.Turn.memoryState(result.MemoryWritten || memoryWritten)
 		if runCtx.Turn != nil {
 			result.Transcript = completeInterruptedTranscript(messages, startedTools)
+			for i := range result.Transcript {
+				result.Transcript[i].dialogueAttachmentOrigin = false
+			}
 			runCtx.Turn.saveTranscript(result.Transcript)
 		}
 		if billingActive {
@@ -952,6 +955,16 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 	if err := e.activateRequestedSkill(ctx, messages); err != nil {
 		return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "技能激活失败", err, runCtx.SessionID), Error: err}
+	}
+
+	if len(runCtx.DialogueAttachments) > 0 {
+		for i := len(messages) - 1; i >= 0; i-- {
+			if messages[i].Role == "user" {
+				messages = slices.Clone(messages)
+				messages[i].dialogueAttachmentOrigin = true
+				break
+			}
+		}
 	}
 
 	// 主循环
@@ -1069,7 +1082,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 			sess.SetLastUserPromptAtEpoch(traceEpoch, lastUser)
 		}
-		modelTools := e.EffectiveTools()
+		modelTools := e.effectiveTools(ctx)
 		if hasRunCtx && runCtx.Proactive {
 			var proactiveTools []core.Tool
 			for _, t := range modelTools {
@@ -1092,10 +1105,24 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			modelTools = tempChatTools(modelTools, runCtx.TempChat)
 		}
 		modelTools = e.withoutUnavailableSubagentTool(modelTools, runCtx)
+		toolCtx := context.WithValue(ctx, turnToolCatalogKey{}, modelTools)
+		if hasRunCtx && runCtx.Proactive && !runCtx.Awareness && TurnHasTool(toolCtx, "inspect_message_image") {
+			requestMessages = slices.Insert(requestMessages, 1, ChatMessage{Role: "system", Content: WrapRuntimeGuidance(proactive.ImageInspectionGuidance)})
+		}
 
 		// Build transient constraints from current availability so a disabled
 		// tool cannot leave an impossible instruction in later model requests.
 		coreMsgs := convertToCoreMessages(requestMessages)
+		if len(runCtx.DialogueAttachments) > 0 {
+			for j, message := range requestMessages {
+				if message.dialogueAttachmentOrigin {
+					if prompt, ok := message.Content.(string); ok {
+						coreMsgs[j].Content = append([]core.ContentPart{{Type: string(core.ContentPartTypeText), Text: prompt}}, runCtx.DialogueAttachments...)
+					}
+					break
+				}
+			}
+		}
 		if enforceStickerActivity() {
 			if notice := e.stickerActivityPrompt(); notice != "" {
 				for j := len(coreMsgs) - 1; j >= 0; j-- {
@@ -1471,7 +1498,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			if tool, exists := e.findToolExecutor(tc.Function.Name); exists && !(hasRunCtx && tempChatToolBlocked(tc.Function.Name, runCtx.TempChat)) {
 				var err error
 				startedTools[tc.ID] = true
-				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(ctx, tc.Function.Name, runCtx), tool, tc)
+				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(toolCtx, tc.Function.Name, runCtx), tool, tc)
 				if errors.Is(err, errToolHistoryStorage) {
 					return AgentRunResult{Error: err, MemoryWritten: memoryWritten, Usage: totalUsage}
 				}
@@ -1756,8 +1783,20 @@ func (e *Engine) findToolExecutor(name string) (ToolExecutor, bool) {
 	return nil, false
 }
 
+type turnToolCatalogKey struct{}
+
+// TurnHasTool reports whether this request advertised the named tool.
+func TurnHasTool(ctx context.Context, name string) bool {
+	catalog, _ := ctx.Value(turnToolCatalogKey{}).([]core.Tool)
+	return slices.ContainsFunc(catalog, func(tool core.Tool) bool { return tool.Name == name })
+}
+
 // EffectiveTools returns the current effective tool definitions (builtins + enabled MCP tools).
 func (e *Engine) EffectiveTools() []core.Tool {
+	return e.effectiveTools(context.Background())
+}
+
+func (e *Engine) effectiveTools(ctx context.Context) []core.Tool {
 	if e == nil {
 		return nil
 	}
@@ -1767,7 +1806,11 @@ func (e *Engine) EffectiveTools() []core.Tool {
 			if !e.ToolEnabled(t.Name()) {
 				continue
 			}
-			if availability, ok := t.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
+			if availability, ok := t.(interface{ IsEnabledForContext(context.Context) bool }); ok {
+				if !availability.IsEnabledForContext(ctx) {
+					continue
+				}
+			} else if availability, ok := t.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
 				continue
 			}
 			modelTools = append(modelTools, core.Tool{

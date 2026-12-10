@@ -71,7 +71,7 @@ func msgIDCommandReplyID(event model.OneBotEvent) (string, bool) {
 	}
 	var text strings.Builder
 	replyID := ""
-	for _, segment := range ParseMessageSegments(event.Message) {
+	for _, segment := range parseCommandMessageSegments(event.Message) {
 		switch segment.Type {
 		case "text":
 			value, ok := segment.Data["text"].(string)

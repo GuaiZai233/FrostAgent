@@ -121,7 +121,7 @@ func TestOneBotProactiveInboundStickerSilenceAndImagePreservation(t *testing.T) 
 				if len(history) != 1 || history[0].Role != "user" {
 					t.Fatalf("silence history=%+v", history)
 				}
-				original := extractUserText(ParseMessageSegments(event.Message), event.Message, engine.Scope)
+				original := extractUserText(ParseMessageSegments(event.Message))
 				historyText, _ := history[0].Content.(string)
 				if !strings.HasPrefix(historyText, "User Message: "+original+"\n\n") {
 					t.Fatalf("silent turn lost original message %q: %s", original, historyText)
