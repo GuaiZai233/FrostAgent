@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,7 +15,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+const wantLocalIPCFailure = "local IPC request failed; check that FrostAgent is running, the local management endpoint is enabled, and permissions and timeout are correct"
 
 func TestUnknownWriteAndRejectedWrite(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +46,23 @@ func TestUnknownWriteAndRejectedWrite(t *testing.T) {
 			t.Fatalf("%s: %v", tc.path, err)
 		}
 	}
+
+	t.Run("local write after headers", func(t *testing.T) {
+		ctx := context.Background()
+		c, err := newClient(ctx, Invocation{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.close)
+		c.dialLocal = func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+		}
+		_, err = c.call(ctx, "POST", "/write", map[string]string{"synthetic": "value"}, true)
+		var failure *commandError
+		if !errors.As(err, &failure) || failure.Code != "transport" || failure.Status != "unknown" || failure.Message != wantLocalIPCFailure {
+			t.Fatalf("transport error = %#v, want unknown with %q", failure, wantLocalIPCFailure)
+		}
+	})
 }
 func TestCredentialNeverSentToDifferentOrigin(t *testing.T) {
 	c := &client{base: "https://different.test", origin: "https://expected.test:443", token: "synthetic-secret", http: http.DefaultClient}
@@ -78,6 +99,41 @@ func TestLocalIPCRequestPreservesDialDiagnostic(t *testing.T) {
 	var failure *commandError
 	if !errors.As(err, &failure) || failure.Code != "transport" || failure.Status != "failed" || failure.Message != want {
 		t.Fatalf("transport error = %#v, want failed with %q", failure, want)
+	}
+}
+
+func TestLocalIPCDialTimeoutKeepsTransportFailureRedacted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c, err := newClient(ctx, Invocation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.close)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	c.dialLocal = func(ctx context.Context) (net.Conn, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+		case <-release:
+		}
+		return nil, errors.New("synthetic local dial failure")
+	}
+
+	_, err = c.call(ctx, "POST", "/write", nil, true)
+	select {
+	case <-started:
+	default:
+		t.Fatal("request timed out before it entered the dial")
+	}
+	if ctx.Err() != context.DeadlineExceeded {
+		t.Fatalf("request returned before its deadline: %v", err)
+	}
+	var failure *commandError
+	if !errors.As(err, &failure) || failure.Code != "transport" || failure.Status != "failed" || failure.Message != wantLocalIPCFailure {
+		t.Fatalf("transport error = %#v, want failed with %q", failure, wantLocalIPCFailure)
 	}
 }
 

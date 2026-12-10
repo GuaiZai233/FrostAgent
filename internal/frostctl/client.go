@@ -68,8 +68,9 @@ func (c *client) close() { c.http.CloseIdleConnections() }
 func (c *client) transportFailure(err error, status, path string) *commandError {
 	message := "management request failed; check endpoint, permissions, TLS, token, and timeout"
 	if c.dialLocal != nil {
-		if diagnostic := managementipc.DialDiagnostic(err); diagnostic != "" {
-			message = diagnostic
+		message = managementipc.DialDiagnostic(err)
+		if message == "" {
+			message = "local IPC request failed; check that FrostAgent is running, the local management endpoint is enabled, and permissions and timeout are correct"
 		}
 	}
 	return c.failure("transport", message, status, path, nil)
