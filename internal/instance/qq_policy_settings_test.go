@@ -40,6 +40,16 @@ func TestSQLSingleQQPolicyWriteHandlesCommitLoss(t *testing.T) {
 				t.Fatalf("initial grant failed: %d %s", response.Code, response.Body)
 			}
 			persisted := m.db.SQL
+			// Migration v23 renames global tokens only, leaving instance rows intact.
+			retiredKeys := []string{"MCP_CONTROL_TOKEN", "mcp_control_token"}
+			if !tc.failReadback {
+				for _, key := range retiredKeys {
+					if _, err := persisted.Exec(`INSERT INTO settings (scope, instance_id, key, value)
+						VALUES ('instance', ?, ?, 'synthetic-retired-value')`, info.ID, key); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			fault := sqlfault.Install(t, m.db, filepath.Join(m.root, "frostagent.db"))
 			fault.FailReadback = tc.failReadback
 
@@ -80,8 +90,16 @@ func TestSQLSingleQQPolicyWriteHandlesCommitLoss(t *testing.T) {
 				if response := write(tc.method, tc.key, ""); response.Code != http.StatusServiceUnavailable || fault.Commits.Load() != 1 {
 					t.Fatalf("subsequent request did not reject the unavailable state: %d %s", response.Code, response.Body)
 				}
-			} else if err := config.Error(); err != nil || config.Get(tc.key) != "" {
-				t.Fatalf("successful readback did not publish the revoked policy: %v", err)
+			} else {
+				if err := config.Error(); err != nil || config.Get(tc.key) != "" {
+					t.Fatalf("successful readback did not publish the revoked policy: %v", err)
+				}
+				after := config.Snapshot()
+				for _, key := range retiredKeys {
+					if _, exists := after[key]; exists {
+						t.Fatalf("readback loaded retired setting %s", key)
+					}
+				}
 			}
 		})
 	}

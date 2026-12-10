@@ -72,6 +72,11 @@ var retiredGlobalKeys = sync.OnceValue(func() map[string]string {
 	return aliases
 })
 
+func isRetiredGlobalKey(key string) bool {
+	_, retired := retiredGlobalKeys()[strings.ToUpper(key)]
+	return retired
+}
+
 type Store struct {
 	mu              sync.RWMutex
 	path            string
@@ -109,7 +114,7 @@ func OpenDatabase(db *storage.DB, instanceID string, global bool) (*Store, error
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, err
 		}
-		if _, retired := retiredGlobalKeys()[strings.ToUpper(key)]; retired {
+		if isRetiredGlobalKey(key) {
 			continue
 		}
 		if !allowed(key, global) {
@@ -223,7 +228,7 @@ func allowed(k string, global bool) bool {
 	if !keyPattern.MatchString(k) {
 		return false
 	}
-	if _, retired := retiredGlobalKeys()[strings.ToUpper(k)]; retired {
+	if isRetiredGlobalKey(k) {
 		return false
 	}
 	if SharedKeys[k] {

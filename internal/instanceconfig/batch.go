@@ -135,7 +135,13 @@ func reconcileCommitError(stores map[string]*Store, commitErr error) error {
 			}
 			identity := scope + "\x00" + id
 			store := stores[identity]
-			if store == nil || !allowed(key, store.global) {
+			if store == nil {
+				return errors.New("invalid settings readback")
+			}
+			if isRetiredGlobalKey(key) {
+				continue
+			}
+			if !allowed(key, store.global) {
 				return errors.New("invalid settings readback")
 			}
 			values[identity][key] = value
