@@ -6,8 +6,10 @@ import (
 	"time"
 )
 
-func (s *AuditStore) appendSQL(event AuditEvent) error {
-	ctx := context.Background()
+func (s *AuditStore) appendSQL(ctx context.Context, event AuditEvent) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return err

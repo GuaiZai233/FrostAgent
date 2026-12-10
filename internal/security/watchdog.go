@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 type WatchdogStage string
@@ -119,7 +121,7 @@ type AuditEvent struct {
 type AuditStore struct {
 	path  string
 	limit int
-	mu    sync.Mutex
+	mu    *semaphore.Weighted
 	db    *storage.DB
 }
 
@@ -127,19 +129,31 @@ func NewSQLAuditStore(db *storage.DB, limit int) *AuditStore {
 	if limit <= 0 {
 		limit = 1000
 	}
-	return &AuditStore{db: db, limit: limit}
+	return &AuditStore{db: db, limit: limit, mu: semaphore.NewWeighted(1)}
 }
 
 func NewAuditStore(path string, limit int) *AuditStore {
 	if limit <= 0 {
 		limit = 1000
 	}
-	return &AuditStore{path: path, limit: limit}
+	return &AuditStore{path: path, limit: limit, mu: semaphore.NewWeighted(1)}
 }
 
 func (s *AuditStore) Append(event AuditEvent) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.AppendContext(context.Background(), event)
+}
+
+// AppendContext records an event and abandons the write when ctx is cancelled:
+// a cancelled evaluation must not keep waiting for the store lock or the single
+// database connection.
+func (s *AuditStore) AppendContext(ctx context.Context, event AuditEvent) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.mu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer s.mu.Release(1)
 	if event.At.IsZero() {
 		event.At = time.Now().UTC()
 	}
@@ -147,7 +161,7 @@ func (s *AuditStore) Append(event AuditEvent) error {
 		event.ID = ContentHash(event.At.String() + event.Hash)[:16]
 	}
 	if s.db != nil {
-		return s.appendSQL(event)
+		return s.appendSQL(ctx, event)
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
@@ -198,16 +212,11 @@ func (s *AuditStore) Append(event AuditEvent) error {
 	return atomicReplaceFile(tmpName, s.path)
 }
 
-// AppendDetached records an event without making the caller wait for storage.
-// Append stays the synchronous path for callers that need the record written
-// before they continue.
-func (s *AuditStore) AppendDetached(event AuditEvent) {
-	go func() { _ = s.Append(event) }()
-}
-
 func (s *AuditStore) List(limit int) ([]AuditEvent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.mu.Acquire(context.Background(), 1); err != nil {
+		return nil, err
+	}
+	defer s.mu.Release(1)
 	if s.db != nil {
 		return s.listSQL(limit)
 	}
@@ -412,19 +421,15 @@ const (
 )
 
 // appendAudit records a decision. A cancelled evaluation must not wait for
-// audit storage: the SQL writer begins its transaction with a background
-// context on a single-connection database, so a cancelled turn would block on
-// it. For SQL-backed stores the record is written without making the caller
-// wait; the file store keeps its synchronous write.
+// audit storage: the store lock and the SQL transaction follow the evaluation
+// context, so a cancelled turn stops waiting and the record is abandoned
+// rather than written later, when it could outlive the database, a restore or
+// an instance deletion.
 func (w *Watchdog) appendAudit(ctx context.Context, event AuditEvent) {
 	if w == nil || w.audit == nil {
 		return
 	}
-	if ctx != nil && ctx.Err() != nil && w.audit.db != nil {
-		w.audit.AppendDetached(event)
-		return
-	}
-	_ = w.audit.Append(event)
+	_ = w.audit.AppendContext(ctx, event)
 }
 
 func (w *Watchdog) Evaluate(p Principal, stage WatchdogStage, source WatchdogSource, content string, meta AuditEvent) WatchdogDecision {
@@ -484,7 +489,7 @@ func (w *Watchdog) evaluateWithContext(ctx context.Context, p Principal, stage W
 	hasPriorBlock := false
 	if w.access != nil {
 		var accessErr error
-		lastBlockedHash, accessErr = w.access.LastBlockedHash(p, time.Now().UTC().Add(-w.strikeWindow))
+		lastBlockedHash, accessErr = w.access.LastBlockedHashContext(ctx, p, time.Now().UTC().Add(-w.strikeWindow))
 		if accessErr != nil {
 			logs.Error(logs.SYSTEM, fmt.Sprintf("安全控制存储状态异常 (Fail-Closed): principal=%s error_type=%s reason=%s eval_id=%s", p.Key(), ErrorType(accessErr), SafeErrorSummary(accessErr), evaluationID))
 			meta.At = time.Now().UTC()

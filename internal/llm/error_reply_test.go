@@ -514,9 +514,10 @@ func TestCancelledTurnStopsReceiptInspection(t *testing.T) {
 
 // TestCancelledTurnDoesNotWaitForAuditStorage pins that a turn cancelled during
 // receipt inspection returns without waiting for audit storage: the SQL audit
-// writer begins its transaction with a background context on a single-
-// connection database, so a cancelled turn must not block on it, while the
-// record is still written once the connection frees up.
+// writer begins its transaction on a single-connection database, so a cancelled
+// turn must stop waiting and abandon the record instead of writing it later,
+// when it could outlive a restore or an instance deletion. The receipt stays
+// quarantined in the tool history.
 func TestCancelledTurnDoesNotWaitForAuditStorage(t *testing.T) {
 	const marker = "synthetic-receipt-audit"
 	e, ctx, _ := historyEngine(t)
@@ -588,22 +589,121 @@ func TestCancelledTurnDoesNotWaitForAuditStorage(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		events, err := e.Security.Audit.List(10)
-		if err != nil {
-			t.Fatal(err)
+	// The cancelled evaluation abandons its audit write: nothing may appear
+	// once the single connection frees up.
+	time.Sleep(300 * time.Millisecond)
+	events, err := e.Security.Audit.List(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("cancelled evaluation wrote a late audit record: %+v", events)
+	}
+	records, err := e.ToolHistory.Export(ctx)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("archive missing: %v %v", records, err)
+	}
+	if !records[0].Restricted || records[0].State == "complete" {
+		t.Fatalf("cancelled receipt escaped history quarantine: %+v", records[0])
+	}
+}
+
+// TestCancelledTurnAbandonsQueuedAuditAppend pins that a decision reached while
+// the turn is still live does not hold the turn after cancellation: the
+// classifier returns a filter decision, the audit append queues behind the held
+// SQL connection, and the cancelled turn must exit with context.Canceled before
+// that connection is released. The receipt stays quarantined in history and the
+// abandoned audit write must not appear once the connection frees up.
+func TestCancelledTurnAbandonsQueuedAuditAppend(t *testing.T) {
+	const marker = "synthetic-receipt-append"
+	e, ctx, _ := historyEngine(t)
+	store := logs.New("delivery-append", "test", 100)
+	e.Scope = runtimescope.New(nil, nil, store)
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, output: core.ToolExecutionResult{
+		Content: "fixture-rendered-request", PlatformActionPayload: `{"action":"send","arguments":{}}`,
+	}}
+	e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
+	calls := 0
+	e.Provider = &mockMultiStepProvider{chatFunc: func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		calls++
+		if calls == 1 {
+			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: "{}"}}}}}, nil
 		}
-		if len(events) > 0 {
-			if events[len(events)-1].Stage != security.StageToolResult {
-				t.Fatalf("unexpected audit record: %+v", events[len(events)-1])
+		for _, message := range req.Messages {
+			if message.Role == core.RoleTool {
+				return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: message.Content}}, nil
 			}
-			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("cancelled evaluation lost its audit record")
+		return nil, errors.New("missing tool result")
+	}}
+	auditDB, err := storage.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { auditDB.Close() })
+	e.Security = security.NewControllerSQL(auditDB)
+	e.Security.SetMode(security.ControlModeAggressive)
+	classifierEntered := make(chan struct{}, 1)
+	releaseClassifier := make(chan struct{})
+	e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+		if input.Stage != security.StageToolResult || !strings.Contains(input.Content, marker) {
+			return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case classifierEntered <- struct{}{}:
+		default:
+		}
+		<-releaseClassifier
+		return security.ClassificationResult{Category: security.RiskCategoryMaliciousExecution, RiskLevel: security.RiskLevelHigh}, nil
+	}})
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := mustRun(ctx)
+	run.Context = runCtx
+	run.PlatformActionHook = func(context.Context, string) (core.PlatformActionResult, error) {
+		return core.PlatformActionResult{Content: structuredDeliveryReceipt(t, marker)}, nil
+	}
+	done := make(chan AgentRunResult, 1)
+	go func() { done <- e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run) }()
+	select {
+	case <-classifierEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("receipt inspection never started")
+	}
+	tx, err := auditDB.SQL.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The filter decision is reached while the turn is live; its audit append
+	// then queues behind the held connection.
+	close(releaseClassifier)
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case result := <-done:
+		if !errors.Is(result.Error, context.Canceled) {
+			t.Fatalf("cancelled turn must report cancellation: %+v", result)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled turn waited for audit storage instead of exiting")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	events, err := e.Security.Audit.List(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("cancelled evaluation wrote a late audit record: %+v", events)
+	}
+	records, err := e.ToolHistory.Export(ctx)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("archive missing: %v %v", records, err)
+	}
+	if !records[0].Restricted || records[0].State == "complete" {
+		t.Fatalf("cancelled receipt escaped history quarantine: %+v", records[0])
 	}
 }
 
