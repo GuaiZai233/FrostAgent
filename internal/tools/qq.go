@@ -32,6 +32,7 @@ type QQRequest struct {
 
 type QQArguments struct {
 	TargetGroupID string          `json:"target_group_id,omitempty"`
+	TargetUserID  string          `json:"target_user_id,omitempty"`
 	Messages      []Msg           `json:"messages,omitempty"`
 	Nodes         []QQForwardNode `json:"nodes,omitempty"`
 	MessageID     string          `json:"message_id,omitempty"`
@@ -107,7 +108,7 @@ func qqReadOnlyAction(action string) bool {
 func QQTool() Tool {
 	return Tool{
 		name:        qqextend.ToolName,
-		description: "Native QQ rich messaging, interactions, reading forwarded chat records and looking up members of the active group. First call action=discover for capabilities and configured target groups, or discover with capability for parameters. Execute read_forward, group_user_count, group_user_list, group_user_search, send, forward_bundle, forward_message, poke, reaction, recall using arguments. read_forward reads a forwarded chat record by its trusted containing message_id. group_user_count/group_user_list/group_user_search inspect the active group's members; group_user_search maps a nickname to the real QQ number needed by poke or mention_user. send/forward actions accept target_group_id for cross-session delivery ONLY to an administrator-configured group; omit for the active conversation. Source message IDs must belong to the active conversation. Supports NapCat and SnowLuma. Never retry an unknown delivery. Ordinary replies use send_message.",
+		description: "Native QQ rich messaging, interactions, reading forwarded chat records and looking up members of the active group. First call action=discover for capabilities and configured target groups/users, or discover with capability for parameters. Execute read_forward, group_user_count, group_user_list, group_user_search, send, forward_bundle, forward_message, poke, reaction, recall using arguments. read_forward reads a forwarded chat record by its trusted containing message_id. group_user_count/group_user_list/group_user_search inspect the active group's members; group_user_search maps a nickname to the real QQ number needed by poke or mention_user. send/forward actions accept target_group_id or target_user_id for cross-session delivery ONLY to an administrator-configured group or user; omit for the active conversation. Source message IDs must belong to the active conversation. Supports NapCat and SnowLuma. Never retry an unknown delivery. Ordinary replies use send_message.",
 		parameter: map[string]any{"type": "object", "properties": map[string]any{
 			"action":     map[string]any{"type": "string", "enum": append([]string{"discover"}, qqCapabilities...)},
 			"capability": map[string]any{"type": "string", "description": "Capability name to inspect when action=discover."},
@@ -128,6 +129,10 @@ func QQTool() Tool {
 				if err != nil {
 					groups = []string{}
 				}
+				users, err := qqextend.ParseTargetUsers(qqextend.ConfiguredUserTargets(runtimescope.FromContext(ctx)))
+				if err != nil {
+					users = []string{}
+				}
 				if input.Capability != "" {
 					help, ok := qqHelp[input.Capability]
 					if !ok {
@@ -137,15 +142,15 @@ func QQTool() Tool {
 						help += " To see an image, call inspect_message_image with message_id set to its exact image_ref and image_index (zero-based within the node, default 0)."
 					}
 					if input.Capability == "send" || strings.HasPrefix(input.Capability, "forward_") {
-						help += " Optional target_group_id: exact group ID from target_groups for cross-session delivery; omit to use the active conversation. Source references remain bound to the active conversation. Cross-session sends cannot contain quote components and never inherit automatic reply/@ prefixes."
+						help += " Optional target_group_id: exact group ID from target_groups for cross-session delivery; target_user_id: exact QQ number from target_users for cross-session private delivery; omit both to use the active conversation. Source references remain bound to the active conversation. Cross-session sends cannot contain quote components and never inherit automatic reply/@ prefixes."
 					}
 					if input.Capability == "send" {
 						help += " Image direct links use {type:image,url:HTTP(S)_URL}. For sandbox-generated images, PDF documents or other Python/skill outputs use path=/sandbox/... or sandbox:/sandbox/...; the backend reads bytes from the current SOURCE session and transfers them inline, sharing the 30 MiB budget. Sandbox files cannot use transfer=shared. Do not print file bytes/base64 into tool output."
 					}
-					data, _ := json.Marshal(map[string]any{"capability": input.Capability, "parameters": help, "target_groups": groups, "available": run.PlatformActionHook != nil && !run.Proactive && !run.Mock})
+					data, _ := json.Marshal(map[string]any{"capability": input.Capability, "parameters": help, "target_groups": groups, "target_users": users, "available": run.PlatformActionHook != nil && !run.Proactive && !run.Mock})
 					return textResult(string(data)), nil
 				}
-				data, _ := json.Marshal(map[string]any{"capabilities": qqCapabilities, "components": []string{"face", "dice", "rps", "contact", "music", "share", "location", "mention_all", "mface", "image", "record", "video", "file"}, "available": run.PlatformActionHook != nil && !run.Proactive && !run.Mock, "target_groups": groups, "scope": "active conversation; send/forward may target a configured group; inspect a capability before calling"})
+				data, _ := json.Marshal(map[string]any{"capabilities": qqCapabilities, "components": []string{"face", "dice", "rps", "contact", "music", "share", "location", "mention_all", "mface", "image", "record", "video", "file"}, "available": run.PlatformActionHook != nil && !run.Proactive && !run.Mock, "target_groups": groups, "target_users": users, "scope": "active conversation; send/forward may target a configured group or user; inspect a capability before calling"})
 				return textResult(string(data)), nil
 			}
 			if run.Proactive || run.Mock || run.PlatformActionHook == nil {
@@ -208,7 +213,7 @@ func ValidateQQRequest(r QQRequest) error {
 	}
 	a := r.Arguments
 	// Reject parameters belonging to another capability instead of ignoring a target.
-	allowed := map[string]string{"read_forward": "message_id forward_index path offset limit", "send": "messages target_group_id", "forward_bundle": "nodes source summary prompt news target_group_id", "forward_message": "message_id target_group_id", "group_user_count": "", "group_user_list": "", "group_user_search": "query limit", "poke": "user_id", "reaction": "message_id emoji_id set", "recall": "message_id"}[r.Action]
+	allowed := map[string]string{"read_forward": "message_id forward_index path offset limit", "send": "messages target_group_id target_user_id", "forward_bundle": "nodes source summary prompt news target_group_id target_user_id", "forward_message": "message_id target_group_id target_user_id", "group_user_count": "", "group_user_list": "", "group_user_search": "query limit", "poke": "user_id", "reaction": "message_id emoji_id set", "recall": "message_id"}[r.Action]
 	b, _ := json.Marshal(a)
 	var fields map[string]any
 	_ = json.Unmarshal(b, &fields)
@@ -217,8 +222,16 @@ func ValidateQQRequest(r QQRequest) error {
 			return fmt.Errorf("%s does not accept %s", r.Action, key)
 		}
 	}
+	if a.TargetGroupID != "" && a.TargetUserID != "" {
+		return fmt.Errorf("target_group_id 与 target_user_id 只能指定一个")
+	}
 	if a.TargetGroupID != "" {
 		if _, err := qqextend.ParseGroupID(a.TargetGroupID); err != nil {
+			return err
+		}
+	}
+	if a.TargetUserID != "" {
+		if _, err := qqextend.ParseUserID(a.TargetUserID); err != nil {
 			return err
 		}
 	}

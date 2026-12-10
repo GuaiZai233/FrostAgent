@@ -620,7 +620,7 @@ FrostAgent 为智能体赋予执行 Shell 命令的能力，同时严格维持�
   - 通过固定命名空间与 `SANDBOX_SESSION_NAMESPACE` 对 FrostAgent `SessionID` 进行确定性 RFC4122 v5 UUID 映射，作为 Gateway `user_uuid`；
   - 同一 FrostAgent 会话内的多次命令执行保持文件系统状态（如创建文件、编译中间产物），但每次调用均为干净独立的 Shell 进程；
   - 不同会话严格对应不同的 Worker/用户隔离空间，互不可见且杜绝跨会话状态穿透；禁止在单次命令调用后自动释放沙箱。
-  - 原生 OneBot 的 `send_message` 与 `qq_extend_messages` 可发送 `/sandbox/` 下的图片、PDF、Python/技能产物。`internal/sandbox.ReadFile` 复用 `Backend.Exec`，以隔离模式 Python 读取固定大小分块；逐级目录描述符和 `O_NOFOLLOW` 拒绝符号链接，以 stat 指纹检测读取期间的文件变化，并检查超时、取消和截断。文件内容仅进入协议传输，不进入模型工具结果。白名单跨群仍从来源会话读取，目标授权逐写检查；`shared` 不适用于沙箱产物。
+  - 原生 OneBot 的 `send_message` 与 `qq_extend_messages` 可发送 `/sandbox/` 下的图片、PDF、Python/技能产物。`internal/sandbox.ReadFile` 复用 `Backend.Exec`，以隔离模式 Python 读取固定大小分块；逐级目录描述符和 `O_NOFOLLOW` 拒绝符号链接，以 stat 指纹检测读取期间的文件变化，并检查超时、取消和截断。文件内容仅进入协议传输，不进入模型工具结果。白名单跨会话（目标群或目标用户）仍从来源会话读取，目标授权逐写检查；`shared` 不适用于沙箱产物。
 - **凭据隔离与有界输出保护 (Credential Isolation & Bounded Output)**：
   - 沙箱网关的 `X-Auth-Token` 仅存在于控制面 HTTP 请求头，绝不作为环境变量或参数传递给沙箱容器，日志中对令牌自动脱敏；
   - `SANDBOX_BASE_URL`、`SANDBOX_AUTH_TOKEN` 与 `SANDBOX_SESSION_NAMESPACE` 作为同一 Control Plane 配置快照加载，修改后仅在重启 FrostAgent 时整体生效；运行期只允许热切换 `SANDBOX_ENABLED`，防止网关迁移或密钥轮换期间产生混合端点与凭据泄露窗口；

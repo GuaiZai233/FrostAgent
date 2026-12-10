@@ -49,6 +49,7 @@ var knownEnvVars = map[string]envEntry{
 	chathistory.PrivateEnabledKey:              {"是否保存私聊原文（默认开启；关闭后保留已有档案）", false, false, false},
 	chathistory.GroupWhitelistKey:              {"群聊原文持久化白名单（默认空；群内未触发回复的消息也记录；移除后保留历史）", false, false, false},
 	qqextend.TargetGroupsKey:                   {"QQ 扩展消息允许跨会话发送到的目标群白名单，空列表禁止跨会话发送", false, false, false},
+	qqextend.TargetUsersKey:                    {"QQ 扩展消息允许跨会话发送到的目标用户白名单（QQ 号），空列表禁止跨会话私发", false, false, false},
 	proactive.AwarenessEnabled:                 {"主动感知：不定期自动注入提示词，主动开启私聊或群聊话题", false, true, false},
 	proactive.AwarenessInterval:                {"主动感知活跃阈值，例如 30m - 2h", false, true, false},
 	proactive.AwarenessQuietHoursEnabled:       {"主动感知免打扰开关，默认开启", false, true, false},
@@ -894,6 +895,10 @@ func validateUpdate(key, value string) error {
 	}
 	if key == qqextend.TargetGroupsKey {
 		_, err := qqextend.ParseTargetGroups(value)
+		return err
+	}
+	if key == qqextend.TargetUsersKey {
+		_, err := qqextend.ParseTargetUsers(value)
 		return err
 	}
 	if key == proactive.AwarenessInterval {

@@ -151,20 +151,35 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 		sessionID := sourceSessionID
 		destination := event
 		external := false
-		if groupID := request.Arguments.TargetGroupID; groupID != "" {
+		switch {
+		case request.Arguments.TargetGroupID != "":
+			groupID := request.Arguments.TargetGroupID
 			id, _ := qqextend.ParseGroupID(groupID) // ValidateQQRequest checked the ID.
 			external = event.MessageType != "group" || event.GroupID != id
 			if external {
 				if !qqextend.TargetAllowed(qqextend.ConfiguredTargets(c.Scope), groupID) {
 					return core.PlatformActionResult{}, fmt.Errorf("目标群不在 qq_extend_messages 跨会话白名单中")
 				}
-				for _, m := range request.Arguments.Messages {
-					if m.Type == "quote" {
-						return core.PlatformActionResult{}, fmt.Errorf("跨会话发送不能引用来源会话消息，请使用转发")
-					}
+				if err := rejectCrossSessionQuotes(request.Arguments.Messages); err != nil {
+					return core.PlatformActionResult{}, err
 				}
 				destination.MessageType, destination.GroupID = "group", id
 				destination.UserID, destination.MessageID, destination.Message = 0, 0, nil
+				sessionID = c.historyKey(destination)
+			}
+		case request.Arguments.TargetUserID != "":
+			userID := request.Arguments.TargetUserID
+			id, _ := qqextend.ParseUserID(userID) // ValidateQQRequest checked the ID.
+			external = event.MessageType != "private" || event.UserID != id
+			if external {
+				if !qqextend.TargetAllowed(qqextend.ConfiguredUserTargets(c.Scope), userID) {
+					return core.PlatformActionResult{}, fmt.Errorf("目标用户不在 qq_extend_messages 跨会话白名单中")
+				}
+				if err := rejectCrossSessionQuotes(request.Arguments.Messages); err != nil {
+					return core.PlatformActionResult{}, err
+				}
+				destination.MessageType, destination.UserID = "private", id
+				destination.GroupID, destination.MessageID, destination.Message = 0, 0, nil
 				sessionID = c.historyKey(destination)
 			}
 		}
@@ -226,11 +241,17 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 					return oneBotAPIResponse{}, context.Canceled
 				}
 				// Settings are hot: revocation must also stop later split parts and fallbacks.
-				if external && !qqextend.TargetAllowed(qqextend.ConfiguredTargets(c.Scope), request.Arguments.TargetGroupID) {
-					return oneBotAPIResponse{Status: "failed", RetCode: 403}, fmt.Errorf("目标群已移出跨会话白名单，未发送")
+				if external {
+					if err := crossSessionTargetAllowed(c.Scope, request.Arguments); err != nil {
+						return oneBotAPIResponse{Status: "failed", RetCode: 403}, err
+					}
 				}
 				if external && targetSession.Epoch() != targetEpoch {
-					return oneBotAPIResponse{Status: "failed", RetCode: 403}, fmt.Errorf("目标群会话已重置，未发送")
+					label := "目标群"
+					if request.Arguments.TargetUserID != "" {
+						label = "目标用户"
+					}
+					return oneBotAPIResponse{Status: "failed", RetCode: 403}, fmt.Errorf("%s会话已重置，未发送", label)
 				}
 				action.TempChat = origin
 				action.Model = modelName
@@ -256,9 +277,9 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 			confirmed: func(response oneBotAPIResponse, messages []tools.Msg) {
 				c.rememberActionMessageSession(response, sessionID)
 				if external {
-					// The target group's next normal turn must not see a temporary reply.
+					// The target's next normal turn must not see a temporary reply.
 					if origin == nil {
-						recordQQTargetDelivery(engine, targetSession, targetEpoch, messages)
+						recordQQTargetDelivery(engine, targetSession, targetEpoch, destination.MessageType == "group", messages)
 					}
 				} else if delivered != nil {
 					var visible *llm.RenderedReply
@@ -298,7 +319,37 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 	}
 }
 
-func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epoch uint64, messages []tools.Msg) {
+// rejectCrossSessionQuotes refuses source-conversation quotes on external
+// targets: the quote's message ID would not resolve in the destination.
+func rejectCrossSessionQuotes(messages []tools.Msg) error {
+	for _, m := range messages {
+		if m.Type == "quote" {
+			return fmt.Errorf("跨会话发送不能引用来源会话消息，请使用转发")
+		}
+	}
+	return nil
+}
+
+// crossSessionTargetAllowed re-checks the instance whitelist at each write:
+// settings are hot and revocation must stop later split parts and fallbacks.
+func crossSessionTargetAllowed(scope *runtimescope.Scope, a tools.QQArguments) error {
+	if a.TargetGroupID != "" {
+		if !qqextend.TargetAllowed(qqextend.ConfiguredTargets(scope), a.TargetGroupID) {
+			return fmt.Errorf("目标群已移出跨会话白名单，未发送")
+		}
+	}
+	if a.TargetUserID != "" {
+		if !qqextend.TargetAllowed(qqextend.ConfiguredUserTargets(scope), a.TargetUserID) {
+			return fmt.Errorf("目标用户已移出跨会话白名单，未发送")
+		}
+	}
+	return nil
+}
+
+// recordQQTargetDelivery records an external delivery in the target session.
+// group selects the group compact buffer projection: private targets only get
+// history, mirroring how in-conversation private replies are recorded.
+func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epoch uint64, group bool, messages []tools.Msg) {
 	text := qqDeliveredText(messages)
 	if text == "" {
 		return
@@ -306,6 +357,9 @@ func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epo
 	session.WithEpochCommit(epoch, func() {
 		id := session.AddMessageAtEpoch(core.ChatMessage{Role: core.RoleAssistant, Content: text}, epoch)
 		session.SetHistoryImageKeys(id, qqDeliveredImageKeys(messages))
+		if !group {
+			return
+		}
 		name := engine.Getenv("BOT_NAME")
 		if name == "" {
 			name = defaultBotName

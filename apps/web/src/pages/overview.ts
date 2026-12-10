@@ -12,7 +12,7 @@ import { renderStorageUsage } from '../components/storage-usage';
 import { renderTokenUsage } from '../components/token-usage';
 import { mountVersionControl } from '../components/version-panel';
 import { mountInstanceRequired } from '../components/instance-required';
-import { openQQExtendConfig, qqExtendGroupsKey } from './qq-extend-config';
+import { openQQExtendConfig, qqExtendGroupsKey, qqExtendUsersKey } from './qq-extend-config';
 import { openTimeSleepConfig, timeSleepTimeoutKey } from './time-sleep-config';
 import '../styles/overview.css';
 
@@ -346,14 +346,17 @@ export function mountOverviewPage(container: HTMLElement): () => void {
       const values = await api.listEnvVars();
       if (isUnmounted || instanceState.selected?.id !== instanceID) return;
       await openQQExtendConfig({
-        value: values.find((item) => item.key === qqExtendGroupsKey)?.value ?? '',
+        groups: values.find((item) => item.key === qqExtendGroupsKey)?.value ?? '',
+        users: values.find((item) => item.key === qqExtendUsersKey)?.value ?? '',
         active: () => !isUnmounted && instanceState.selected?.id === instanceID,
         mounted: (close) => { closeConfigDialog = close; },
         closed: () => { closeConfigDialog = undefined; },
-        save: async (value) => {
+        save: async (groups, users) => {
           if (isUnmounted || instanceState.selected?.id !== instanceID) throw new Error('实例已切换，请重新打开配置');
-          const result = await api.updateEnvVar({ key: qqExtendGroupsKey, value, isSecret: false });
-          if (!result.success) throw new Error(result.error || '保存白名单失败');
+          const groupResult = await api.updateEnvVar({ key: qqExtendGroupsKey, value: groups, isSecret: false });
+          if (!groupResult.success) throw new Error(groupResult.error || '保存群白名单失败');
+          const userResult = await api.updateEnvVar({ key: qqExtendUsersKey, value: users, isSecret: false });
+          if (!userResult.success) throw new Error(userResult.error || '保存用户白名单失败');
           if (!isUnmounted && instanceState.selected?.id === instanceID) {
             toolRevision++;
             toast.success('QQ 扩展消息白名单已保存');
