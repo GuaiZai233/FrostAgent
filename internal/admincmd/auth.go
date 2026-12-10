@@ -15,15 +15,20 @@ const AdminQQIDsEnv = "ADMIN_QQ_IDS"
 // An empty list means nobody has admin permission.
 func IsAdmin(callerUserID string, scopes ...*runtimescope.Scope) bool {
 	scope := runtimescope.First(scopes)
-	callerUserID = strings.TrimSpace(callerUserID)
-	if callerUserID == "" {
-		return false
-	}
 	rawIDs := ""
 	if scope != nil {
 		rawIDs = scope.Getenv(AdminQQIDsEnv)
 	} else {
 		rawIDs = os.Getenv(AdminQQIDsEnv)
+	}
+	return MatchesAdminQQIDs(callerUserID, rawIDs)
+}
+
+// MatchesAdminQQIDs checks membership in a list of configured administrator IDs.
+func MatchesAdminQQIDs(callerUserID, rawIDs string) bool {
+	callerUserID = strings.TrimSpace(callerUserID)
+	if callerUserID == "" {
+		return false
 	}
 	configuredIDs := strings.FieldsFunc(rawIDs, func(r rune) bool {
 		return r == ',' || r == ';' || unicode.IsSpace(r)
