@@ -160,6 +160,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
       return true;
     } catch (err) {
       toast.error('同步配置失败: ' + errorText(err));
+      if (!updatePage && api.hasCatalogDraftToReconcile) render();
       return false;
     } finally {
       if (updatePage) {
@@ -235,7 +236,8 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
       return;
     }
 
-    const dirty = hasDraftSecretChanges || configurationFingerprint(draft) !== configurationFingerprint(activeConfiguration);
+    const dirty = hasDraftSecretChanges || api.hasCatalogDraftToReconcile
+      || configurationFingerprint(draft) !== configurationFingerprint(activeConfiguration);
 
     container.innerHTML = `
       <div class="page-container fade-in">

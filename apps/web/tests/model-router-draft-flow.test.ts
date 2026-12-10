@@ -39,6 +39,7 @@ function fixture() {
   let holdList = false;
   let failSecret = false;
   let failSave = false;
+  let loseSaveResponse = false;
   let publishes = 0;
   let tests = 0;
   const catalog = {
@@ -49,6 +50,7 @@ function fixture() {
       if (holdSave) await new Promise<void>((resolve) => { releaseSave = resolve; });
       if (failSave) return { success: false, error: 'synthetic draft save failure' };
       draft = structuredClone(configuration);
+      if (loseSaveResponse) throw new Error('synthetic lost save response');
       return { success: true, draft: structuredClone(draft), error: '' };
     },
     async setDraftEndpointSecret(endpointId: string, value: string) {
@@ -98,6 +100,7 @@ function fixture() {
     set holdList(value: boolean) { holdList = value; },
     set failSecret(value: boolean) { failSecret = value; },
     set failSave(value: boolean) { failSave = value; },
+    set loseSaveResponse(value: boolean) { loseSaveResponse = value; },
     releaseSecret() { assert.ok(releaseSecret); releaseSecret(); },
     releaseSave() { assert.ok(releaseSave); releaseSave(); },
     releaseList() { assert.ok(releaseList); releaseList(); },
@@ -192,21 +195,35 @@ try {
     assert.equal(f.draftKeys.size, 0);
     assert.doesNotMatch(f.root.textContent ?? '', /synthetic-draft-key/);
 
-    // Preview saves the temporarily enabled value on the server. Reverting
-    // and publishing must not leave that value behind as a pending edit.
-    f.root.querySelector<HTMLInputElement>(switchSelector)!.click();
-    click(f.root, testSelector);
-    await settle();
-    click(document.querySelector('dialog')!, '.dialog-close-btn');
-    assert.equal(f.draft.endpoints[0].enabled, true);
-    f.root.querySelector<HTMLInputElement>(switchSelector)!.click();
-    click(f.root, '#router-publish');
-    await settle();
-    assert.equal(f.publishes, 1, 'a reverted preview must not publish a new catalog revision');
-    f.remount();
-    await settle();
-    assert.equal(f.root.querySelector<HTMLInputElement>(switchSelector)!.checked, false);
-    assert.equal(f.root.querySelector('.router-unsaved-warning'), null);
+    // A preview can leave the temporary value on the server even if its
+    // save response is lost. Reverting locally must not hide that state.
+    for (const loseResponse of [false, true]) {
+      f.loseSaveResponse = loseResponse;
+      f.root.querySelector<HTMLInputElement>(switchSelector)!.click();
+      click(f.root, testSelector);
+      await settle();
+      if (loseResponse) assert.match(errors.at(-1) ?? '', /synthetic lost save response/);
+      else click(document.querySelector('dialog')!, '.dialog-close-btn');
+      f.loseSaveResponse = false;
+      assert.equal(f.draft.endpoints[0].enabled, true);
+      f.root.querySelector<HTMLInputElement>(switchSelector)!.click();
+      assert.ok(f.root.querySelector('.router-unsaved-warning'));
+
+      f.failSave = true;
+      click(f.root, '#router-publish');
+      await settle();
+      assert.match(errors.at(-1) ?? '', /synthetic draft save failure/);
+      assert.ok(f.root.querySelector('.router-unsaved-warning'), 'a failed reconciliation must keep the warning visible');
+      f.failSave = false;
+      click(f.root, '#router-publish');
+      await settle();
+      assert.equal(f.publishes, 1, 'a reverted preview must not publish a new catalog revision');
+      assert.equal(f.root.querySelector('.router-unsaved-warning'), null);
+      f.remount();
+      await settle();
+      assert.equal(f.root.querySelector<HTMLInputElement>(switchSelector)!.checked, false);
+      assert.equal(f.root.querySelector('.router-unsaved-warning'), null);
+    }
 
     f.advanceActiveRevision();
     f.remount();
