@@ -116,12 +116,23 @@ func (s *AccessStore) isLockedContext(ctx context.Context, p Principal) (bool, A
 }
 
 func (s *AccessStore) LastBlockedHash(p Principal, cutoff time.Time) (string, error) {
+	return s.LastBlockedHashContext(context.Background(), p, cutoff)
+}
+
+// LastBlockedHashContext is LastBlockedHash bound to ctx: a cancelled
+// evaluation must not keep waiting for the store lock or the database read.
+func (s *AccessStore) LastBlockedHashContext(ctx context.Context, p Principal, cutoff time.Time) (string, error) {
 	if s == nil {
 		return "", nil
 	}
-	s.mu.Acquire(context.Background(), 1)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.mu.Acquire(ctx, 1); err != nil {
+		return "", err
+	}
 	defer s.mu.Release(1)
-	file, err := s.load()
+	file, err := s.loadContext(ctx)
 	if err != nil {
 		return "", err
 	}
