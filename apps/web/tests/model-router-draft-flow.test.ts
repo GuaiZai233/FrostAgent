@@ -69,7 +69,7 @@ function fixture() {
     async testModel(modelId: string) {
       const model = draft.models.find((item) => item.id === modelId);
       assert.ok(model, 'preview could not see the unpublished model');
-      assert.equal(draftKeys.get(model.endpointId), 'synthetic-draft-key', 'preview lost the unpublished key');
+      assert.equal(draftKeys.get(model.endpointId) ?? storedKeys.get(model.endpointId), 'synthetic-draft-key', 'preview lost the configured key');
       tests++;
       return { success: true, content: 'Synthetic response', durationMs: 1n, error: '' };
     },
@@ -101,6 +101,7 @@ function fixture() {
     releaseSecret() { assert.ok(releaseSecret); releaseSecret(); },
     releaseSave() { assert.ok(releaseSave); releaseSave(); },
     releaseList() { assert.ok(releaseList); releaseList(); },
+    advanceActiveRevision() { active.revision++; },
     remount() { stop(); stop = mountModelRouterPage(root, createModelRouterEditorAPI(catalog as CatalogAPI)); },
     dispose() { stop(); root.remove(); document.querySelectorAll('dialog').forEach((dialog) => dialog.remove()); },
   };
@@ -134,11 +135,17 @@ try {
     await settle();
     assert.equal(f.draftKeys.size, 1, 'editing an unpublished endpoint with a blank key must preserve its staged key');
 
-    click(f.root, '[data-router-tab="models"]');
-    click(f.root, '#add-model');
+    click(f.root, '[data-action="add-model"]');
     const modelDialog = document.querySelector<HTMLDialogElement>('dialog')!;
+    f.holdSave = true;
     f.holdList = true;
     click(modelDialog, '#fetch-models');
+    await settle();
+    click(modelDialog, '.dialog-close-btn');
+    modelDialog.dispatchEvent(new dom.window.Event('cancel', { cancelable: true }));
+    assert.equal(modelDialog.isConnected, true, 'the dialog must not expose the switch while its draft save is pending');
+    f.holdSave = false;
+    f.releaseSave();
     await settle();
     assert.equal(modelDialog.querySelector<HTMLButtonElement>('#model-confirm')!.disabled, true, 'model saving must wait for model-list draft synchronization');
     f.releaseList();
@@ -153,18 +160,59 @@ try {
 
     f.remount();
     await settle();
-    click(f.root, '[data-router-tab="models"]');
-    click(f.root, '[data-action="test-model"]');
+    const switchSelector = '[data-endpoint-toggle]';
+    const testSelector = '[data-action="test-model"]';
+    f.holdSave = true;
+    click(f.root, testSelector);
+    await settle();
+    assert.equal(f.root.querySelector<HTMLInputElement>(switchSelector)!.disabled, true, 'the endpoint switch must wait for preview draft synchronization');
+    assert.equal(f.root.querySelector(testSelector)?.getAttribute('aria-busy'), 'true');
+    f.holdSave = false;
+    f.releaseSave();
     await settle();
     assert.equal(f.tests, 1);
     click(document.querySelector('dialog')!, '.dialog-close-btn');
     assert.equal(f.publishes, 0, 'testing must not publish the draft');
+
+    const endpointSwitch = f.root.querySelector<HTMLInputElement>(switchSelector)!;
+    assert.equal(endpointSwitch.checked, true);
+    endpointSwitch.focus();
+    endpointSwitch.click();
+    const updatedSwitch = f.root.querySelector<HTMLInputElement>(switchSelector)!;
+    assert.equal(updatedSwitch.checked, false);
+    assert.equal(document.activeElement, updatedSwitch, 'keyboard focus must survive the draft update');
+    assert.ok(f.root.querySelector('.router-unsaved-warning'));
+    assert.equal(f.draft.endpoints[0].enabled, true, 'switching does not immediately sync or publish the endpoint');
+
     click(f.root, '#router-publish');
     await settle();
     assert.equal(f.publishes, 1);
+    assert.equal(f.draft.endpoints[0].enabled, false, 'publishing must apply the endpoint switch');
     assert.equal(f.storedKeys.get(f.draft.endpoints[0].id), 'synthetic-draft-key');
     assert.equal(f.draftKeys.size, 0);
     assert.doesNotMatch(f.root.textContent ?? '', /synthetic-draft-key/);
+
+    // Preview saves the temporarily enabled value on the server. Reverting
+    // and publishing must not leave that value behind as a pending edit.
+    f.root.querySelector<HTMLInputElement>(switchSelector)!.click();
+    click(f.root, testSelector);
+    await settle();
+    click(document.querySelector('dialog')!, '.dialog-close-btn');
+    assert.equal(f.draft.endpoints[0].enabled, true);
+    f.root.querySelector<HTMLInputElement>(switchSelector)!.click();
+    click(f.root, '#router-publish');
+    await settle();
+    assert.equal(f.publishes, 1, 'a reverted preview must not publish a new catalog revision');
+    f.remount();
+    await settle();
+    assert.equal(f.root.querySelector<HTMLInputElement>(switchSelector)!.checked, false);
+    assert.equal(f.root.querySelector('.router-unsaved-warning'), null);
+
+    f.advanceActiveRevision();
+    f.remount();
+    await settle();
+    assert.equal(f.root.querySelector<HTMLInputElement>(switchSelector)!.disabled, true, 'stale drafts must be discarded before switching endpoints');
+    assert.equal(f.root.querySelector<HTMLButtonElement>('#router-discard')!.disabled, false);
     f.dispose();
   }
 
@@ -195,8 +243,7 @@ try {
     await settle();
     click(fillEndpoint(f.root), '#endpoint-confirm');
     await settle();
-    click(f.root, '[data-router-tab="models"]');
-    click(f.root, '#add-model');
+    click(f.root, '[data-action="add-model"]');
     const dialog = document.querySelector<HTMLDialogElement>('dialog')!;
     dialog.querySelector<HTMLInputElement>('#model-upstream')!.value = 'synthetic-model';
     f.holdSave = true;
@@ -232,8 +279,7 @@ try {
     await settle();
     assert.equal(dialog.isConnected, false);
     assert.equal(f.draftKeys.size, 1);
-    click(f.root, '[data-router-tab="models"]');
-    click(f.root, '#add-model');
+    click(f.root, '[data-action="add-model"]');
     const modelDialog = document.querySelector<HTMLDialogElement>('dialog')!;
     modelDialog.querySelector<HTMLInputElement>('#model-upstream')!.value = 'synthetic-model';
     f.failSave = true;

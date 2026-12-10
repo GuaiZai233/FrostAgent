@@ -201,8 +201,8 @@ try {
   const hintRoot = root();
   const hintConfig = create(ModelRouterConfigurationSchema, {
     version: active.version,
-    endpoints: active.endpoints,
-    models: [{ id: 'dialogue', endpointId: 'provider', capabilities: ['vision', 'audio', 'video'] }],
+    endpoints: active.endpoints.map((endpoint) => ({ ...endpoint, enabled: true })),
+    models: [{ id: 'dialogue', endpointId: 'provider', enabled: true, capabilities: ['vision', 'audio', 'video'] }],
     globalBindings: [
       { workload: ModelWorkload.DIALOGUE, mode: ModelBindingMode.MODEL, modelId: 'dialogue' },
       { workload: ModelWorkload.VISION, mode: ModelBindingMode.DISABLED },
@@ -217,6 +217,12 @@ try {
   await settle();
   const visionHint = '跟随主对话模型时，图片作为原生内容随主对话请求发送，要求主模型支持识图。指定模型时，主对话接收该模型的转述文本。禁用或未配置时仅提供占位符和不可用提示，图片识别工具也会停用。';
   click(hintRoot, '[data-router-tab="global"]');
+  const abilitySections = Array.from(hintRoot.querySelectorAll('#router-tab-content section'));
+  assert.deepEqual(abilitySections.map((section) => section.querySelector('h2')?.textContent), ['对话与多模态', '后台处理与检索']);
+  assert.deepEqual(abilitySections.map((section) => Array.from(section.querySelectorAll<HTMLSelectElement>('[data-global-workload]'), (select) => Number(select.dataset.globalWorkload))), [
+    [ModelWorkload.DIALOGUE, ModelWorkload.SUBAGENT, ModelWorkload.VISION, ModelWorkload.MEDIA],
+    [ModelWorkload.REFLECTION, ModelWorkload.MEMORY_EXTRACT, ModelWorkload.GROUP_COMPACT, ModelWorkload.EMBEDDING],
+  ]);
   const globalVision = hintRoot.querySelector<HTMLSelectElement>(`[data-global-workload="${ModelWorkload.VISION}"]`)!;
   assert.equal(globalVision.value, 'disabled');
   assert.equal(globalVision.nextElementSibling?.textContent, visionHint);
@@ -228,6 +234,15 @@ try {
   assert.equal(globalMedia.previousElementSibling?.querySelector('strong')?.textContent, '多模态（全链路）');
   // The media workload sits right after the image workload.
   assert.equal(globalVision.closest('.card')?.nextElementSibling, globalMedia.closest('.card'));
+  const abilityBadge = (workload: ModelWorkload) => hintRoot.querySelector(`[data-global-workload="${workload}"]`)?.closest('.card')?.querySelector('.badge')?.textContent;
+  assert.equal(abilityBadge(ModelWorkload.DIALOGUE), '已配置');
+  assert.equal(abilityBadge(ModelWorkload.REFLECTION), '已配置');
+  click(hintRoot, '[data-router-tab="catalog"]');
+  hintRoot.querySelector<HTMLInputElement>('[data-endpoint-toggle="provider"]')!.click();
+  click(hintRoot, '[data-router-tab="global"]');
+  assert.equal(abilityBadge(ModelWorkload.DIALOGUE), '模型不可用');
+  assert.equal(abilityBadge(ModelWorkload.REFLECTION), '模型不可用');
+  assert.equal(abilityBadge(ModelWorkload.VISION), '已禁用');
   click(hintRoot, '[data-router-tab="groups"]');
   click(hintRoot, '#add-group');
   const groupDialog = document.querySelector('dialog')!;
