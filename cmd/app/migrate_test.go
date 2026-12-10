@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -92,7 +93,7 @@ func TestMigrateUpAndDownCreateSQLiteBackups(t *testing.T) {
 		assertCLIBackups(t, root, "*", 0)
 	}
 	out, err := runTestMigration(t, root, false, "", "migrate", "up", "--yes")
-	if err != nil || !strings.Contains(out, "Applied v23") || !strings.Contains(out, "Database is at schema v23") || strings.Contains(out, "synthetic-cli-token") {
+	if err != nil || !strings.Contains(out, "Applied v23") || !strings.Contains(out, "Database is at schema v24") || strings.Contains(out, "synthetic-cli-token") {
 		t.Fatalf("upgrade output = %q, error = %v", out, err)
 	}
 	upBackup := assertCLIBackups(t, root, "22", 1)[0]
@@ -100,7 +101,7 @@ func TestMigrateUpAndDownCreateSQLiteBackups(t *testing.T) {
 		t.Fatalf("backup path missing from output: %q", out)
 	}
 	assertCLIStoredToken(t, upBackup, 22, "MCP_CONTROL_TOKEN")
-	assertCLIStoredToken(t, dbPath, 23, "CONTROL_TOKEN")
+	assertCLIStoredToken(t, dbPath, storage.SchemaVersion, "CONTROL_TOKEN")
 	if out, err := runTestMigration(t, root, false, "", "migrate", "status"); err != nil || !strings.Contains(out, "Applied: v23") || !strings.Contains(out, "No pending YAML migrations") {
 		t.Fatalf("applied status = %q, error = %v", out, err)
 	}
@@ -108,25 +109,25 @@ func TestMigrateUpAndDownCreateSQLiteBackups(t *testing.T) {
 	if err != nil || !strings.Contains(out, "CONTROL_TOKEN → MCP_CONTROL_TOKEN") || !strings.Contains(out, "CONTROL_TOKEN → ADMIN_TOKEN") {
 		t.Fatalf("rollback preview = %q, error = %v", out, err)
 	}
-	assertCLIBackups(t, root, "23", 0)
-	assertCLIStoredToken(t, dbPath, 23, "CONTROL_TOKEN")
+	assertCLIBackups(t, root, strconv.Itoa(storage.SchemaVersion), 0)
+	assertCLIStoredToken(t, dbPath, storage.SchemaVersion, "CONTROL_TOKEN")
 	out, err = runTestMigration(t, root, false, "", "migrate", "down", "--to", "22", "--yes")
 	if err != nil || !strings.Contains(out, "Rolled back v23") || !strings.Contains(out, "Database is at schema v22") {
 		t.Fatalf("rollback output = %q, error = %v", out, err)
 	}
-	downBackup := assertCLIBackups(t, root, "23", 1)[0]
+	downBackup := assertCLIBackups(t, root, strconv.Itoa(storage.SchemaVersion), 1)[0]
 	if !strings.Contains(out, downBackup) {
 		t.Fatalf("backup path missing from output: %q", out)
 	}
-	assertCLIStoredToken(t, downBackup, 23, "CONTROL_TOKEN")
+	assertCLIStoredToken(t, downBackup, storage.SchemaVersion, "CONTROL_TOKEN")
 	assertCLIStoredToken(t, dbPath, 22, "MCP_CONTROL_TOKEN")
 	assertCLIStoredToken(t, dbPath, 22, "ADMIN_TOKEN")
 }
 
 func TestMigratePreviewRejectsInvalidHistory(t *testing.T) {
 	for _, tc := range []struct{ name, mutation, want string }{
-		{"v23 missing table", `DROP TABLE schema_migrations; UPDATE schema_meta SET min_compatible_version=22`, "read migration history"},
-		{"future missing table", `DROP TABLE schema_migrations; UPDATE schema_meta SET version=24, min_compatible_version=22`, "read migration history"},
+		{"current schema missing table", `DROP TABLE schema_migrations; UPDATE schema_meta SET min_compatible_version=22`, "read migration history"},
+		{"future missing table", `DROP TABLE schema_migrations; UPDATE schema_meta SET version=25, min_compatible_version=22`, "read migration history"},
 		{"missing row", `DELETE FROM schema_migrations`, "read migration history"},
 		{"tampered checksum", `UPDATE schema_migrations SET checksum='synthetic-altered'`, "checksum mismatch"},
 		{"tampered floor", `UPDATE schema_meta SET min_compatible_version=22`, "migration history and compatibility floor disagree"},
@@ -161,14 +162,14 @@ func TestSQLiteHotJournalStartupAndMigrationCommands(t *testing.T) {
 		wantKey     string
 		args        []string
 	}{
-		{"startup", 22, "MCP_CONTROL_TOKEN", 23, "CONTROL_TOKEN", nil},
-		{"upgrade", 22, "MCP_CONTROL_TOKEN", 23, "CONTROL_TOKEN", []string{"migrate", "up", "--yes"}},
-		{"rollback", 23, "CONTROL_TOKEN", 22, "MCP_CONTROL_TOKEN", []string{"migrate", "down", "--to", "22", "--yes"}},
+		{"startup", 22, "MCP_CONTROL_TOKEN", storage.SchemaVersion, "CONTROL_TOKEN", nil},
+		{"upgrade", 22, "MCP_CONTROL_TOKEN", storage.SchemaVersion, "CONTROL_TOKEN", []string{"migrate", "up", "--yes"}},
+		{"rollback", storage.SchemaVersion, "CONTROL_TOKEN", 22, "MCP_CONTROL_TOKEN", []string{"migrate", "down", "--to", "22", "--yes"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			root := seedMigrationCLI(t)
-			if tc.version == 23 {
+			if tc.version == storage.SchemaVersion {
 				if err := storage.ApplyPendingMigrations(ctx, root, storage.Config{Backend: storage.SQLite}, storage.MigrationOptions{}); err != nil {
 					t.Fatal(err)
 				}
@@ -254,14 +255,14 @@ func TestMigrateDownRequiresSQLiteLease(t *testing.T) {
 		t.Fatalf("rollback with writer open: %q, %v", out, err)
 	}
 	assertCLIBackups(t, root, "*", 0)
-	assertCLIStoredToken(t, path, 23, "CONTROL_TOKEN")
+	assertCLIStoredToken(t, path, storage.SchemaVersion, "CONTROL_TOKEN")
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := runTestMigration(t, root, false, "", "migrate", "down", "--to", "22", "--yes"); err != nil || !strings.Contains(out, "Rolled back v23") {
 		t.Fatalf("rollback after closing writer: %q, %v", out, err)
 	}
-	assertCLIBackups(t, root, "23", 1)
+	assertCLIBackups(t, root, strconv.Itoa(storage.SchemaVersion), 1)
 	assertCLIStoredToken(t, path, 22, "MCP_CONTROL_TOKEN")
 }
 
@@ -294,7 +295,7 @@ func TestMigrateConfirmation(t *testing.T) {
 	if err != nil || !strings.Contains(out, "Press Enter") || !strings.Contains(out, "Applied v23") {
 		t.Fatalf("confirmed upgrade = %q, error = %v", out, err)
 	}
-	assertCLIStoredToken(t, dbPath, 23, "CONTROL_TOKEN")
+	assertCLIStoredToken(t, dbPath, storage.SchemaVersion, "CONTROL_TOKEN")
 }
 
 func TestStorageGatewayFailsFastOnSQLiteLeaseContention(t *testing.T) {
@@ -363,7 +364,7 @@ func TestStorageGatewayStartupRespectsSelectionLease(t *testing.T) {
 func TestMigrateUpInitializesEmptyDataDir(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "fresh")
 	out, err := runTestMigration(t, root, false, "", "migrate", "up", "--yes")
-	if err != nil || !strings.Contains(out, "Current version: 0") || !strings.Contains(out, "Applied v23") || !strings.Contains(out, "Database is at schema v23") {
+	if err != nil || !strings.Contains(out, "Current version: 0") || !strings.Contains(out, "Applied v23") || !strings.Contains(out, "Database is at schema v24") {
 		t.Fatalf("fresh migrate up = %q, error = %v", out, err)
 	}
 	assertCLIBackups(t, root, "*", 0)
@@ -373,7 +374,7 @@ func TestMigrateUpInitializesEmptyDataDir(t *testing.T) {
 	}
 	defer db.Close()
 	var version, floor int
-	if err := db.QueryRow(`SELECT version, min_compatible_version FROM schema_meta WHERE id=1`).Scan(&version, &floor); err != nil || version != 23 || floor != 23 {
+	if err := db.QueryRow(`SELECT version, min_compatible_version FROM schema_meta WHERE id=1`).Scan(&version, &floor); err != nil || version != storage.SchemaVersion || floor != 23 {
 		t.Fatalf("initialized schema = (%d, %d), error = %v", version, floor, err)
 	}
 }
@@ -576,7 +577,7 @@ func TestPostgresStorageSwitchExcludesExplicitMigrations(t *testing.T) {
 		t.Fatalf("apply during switch: %v", err)
 	}
 	assertCLIBackups(t, root, "*", 0)
-	assertCLIStoredToken(t, filepath.Join(root, "frostagent.db"), 23, "CONTROL_TOKEN")
+	assertCLIStoredToken(t, filepath.Join(root, "frostagent.db"), storage.SchemaVersion, "CONTROL_TOKEN")
 	close(finishSwitch)
 	if err := <-switchDone; err != nil {
 		t.Fatal(err)
@@ -629,7 +630,7 @@ func TestPostgresStorageSwitchExcludesExplicitMigrations(t *testing.T) {
 		t.Fatalf("result of paused migration: %v", err)
 	}
 	assertCLIBackups(t, root, "*", 0)
-	assertCLIStoredToken(t, filepath.Join(root, "frostagent.db"), 23, "CONTROL_TOKEN")
+	assertCLIStoredToken(t, filepath.Join(root, "frostagent.db"), storage.SchemaVersion, "CONTROL_TOKEN")
 }
 
 func migrationTestPostgres(t *testing.T) (storage.Config, *sql.DB, string) {
@@ -708,7 +709,8 @@ func assertCLIStoredToken(t *testing.T, path string, version int, key string) {
 	}
 	defer db.Close()
 	var current, floor int
-	if err := db.QueryRow(`SELECT version,min_compatible_version FROM schema_meta WHERE id=1`).Scan(&current, &floor); err != nil || current != version || floor != version {
+	wantFloor := min(version, 23) // Schema v24 is an additive migration.
+	if err := db.QueryRow(`SELECT version,min_compatible_version FROM schema_meta WHERE id=1`).Scan(&current, &floor); err != nil || current != version || floor != wantFloor {
 		t.Fatalf("database version = %d, floor = %d, error = %v", current, floor, err)
 	}
 	var storedKey, value string

@@ -612,6 +612,18 @@ func (s *ServerRuntime) SetToolEnabled(remoteName string, enabled bool) {
 }
 
 func (s *ServerRuntime) CallTool(ctx context.Context, remoteName string, args string) (string, error) {
+	return s.callTool(ctx, remoteName, args, false)
+}
+
+func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, readOnly bool) (string, error) {
+	fail := func(summary string, err error) (string, error) {
+		if readOnly {
+			// Failures in background tasks have their own run status. Do not
+			// send tool errors (which may include connector secrets) to a chat.
+			return "", errors.New(summary)
+		}
+		return reportToolError(ctx, summary, err), nil
+	}
 	s.mu.RLock()
 	enabled := s.cfg.Enabled
 	serverID := s.cfg.ID
@@ -622,21 +634,24 @@ func (s *ServerRuntime) CallTool(ctx context.Context, remoteName string, args st
 
 	// Double-check 1: server enabled and still owned.
 	if retired || !enabled {
-		return reportToolError(ctx, "MCP 工具调用失败：服务器已禁用", fmt.Errorf("server=%s tool=%s", serverID, remoteName)), nil
+		return fail("MCP 工具调用失败：服务器已禁用", fmt.Errorf("server=%s tool=%s", serverID, remoteName))
 	}
 
 	// Double-check 2: tool enabled in catalog
 	item, exists := s.catalog.Get(remoteName)
 	if !exists {
-		return reportToolError(ctx, "MCP 工具调用失败：工具未找到", fmt.Errorf("server=%s tool=%s", serverID, remoteName)), nil
+		return fail("MCP 工具调用失败：工具未找到", fmt.Errorf("server=%s tool=%s", serverID, remoteName))
 	}
 	if !item.Enabled {
-		return reportToolError(ctx, "MCP 工具调用失败：工具已禁用", fmt.Errorf("server=%s tool=%s", serverID, remoteName)), nil
+		return fail("MCP 工具调用失败：工具已禁用", fmt.Errorf("server=%s tool=%s", serverID, remoteName))
+	}
+	if readOnly && !item.ReadOnly {
+		return "", errors.New("MCP 工具已撤销只读能力")
 	}
 
 	// Double-check 3: server available
 	if status != StatusConnected || session == nil {
-		return reportToolError(ctx, "MCP 工具调用失败：服务器未连接", fmt.Errorf("server=%s tool=%s", serverID, remoteName)), nil
+		return fail("MCP 工具调用失败：服务器未连接", fmt.Errorf("server=%s tool=%s", serverID, remoteName))
 	}
 
 	// Parse arguments string into map
@@ -644,12 +659,12 @@ func (s *ServerRuntime) CallTool(ctx context.Context, remoteName string, args st
 	if args != "" && args != "{}" {
 		var rawArgs json.RawMessage
 		if err := json.Unmarshal([]byte(args), &rawArgs); err != nil {
-			return reportToolError(ctx, "MCP 工具调用失败：参数 JSON 解析失败", err), nil
+			return fail("MCP 工具调用失败：参数 JSON 解析失败", err)
 		}
 		decoder := json.NewDecoder(strings.NewReader(args))
 		decoder.UseNumber()
 		if err := decoder.Decode(&argMap); err != nil {
-			return reportToolError(ctx, "MCP 工具调用失败：参数 JSON 解析失败", err), nil
+			return fail("MCP 工具调用失败：参数 JSON 解析失败", err)
 		}
 	}
 	if argMap == nil {
@@ -663,14 +678,17 @@ func (s *ServerRuntime) CallTool(ctx context.Context, remoteName string, args st
 
 	result, err := session.CallTool(ctx, callParams)
 	if err != nil {
-		return reportToolError(ctx, "MCP 工具执行失败", fmt.Errorf("server=%s tool=%s: %w", serverID, remoteName, err)), nil
+		return fail("MCP 工具执行失败", fmt.Errorf("server=%s tool=%s: %w", serverID, remoteName, err))
+	}
+	if readOnly && (result == nil || result.IsError) {
+		return "", errors.New("MCP 工具返回错误或空响应")
 	}
 	if data, marshalErr := json.Marshal(result); marshalErr == nil {
 		core.CaptureRawToolResult(ctx, string(data))
 	}
 
 	if result != nil && result.IsError {
-		return reportToolError(ctx, "MCP 工具执行失败", errors.New(FormatToolResult(result))), nil
+		return fail("MCP 工具执行失败", errors.New(FormatToolResult(result)))
 	}
 	return FormatToolResult(result), nil
 }

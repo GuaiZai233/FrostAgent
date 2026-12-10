@@ -81,7 +81,7 @@ func exerciseEmbeddingCacheCompatibility(t *testing.T, backend Backend) {
 				defer opened.Close()
 				expectedVersion, expectedFloor := test.version, 14
 				if !test.declared {
-					expectedVersion, expectedFloor = SchemaVersion, SchemaVersion
+					expectedVersion, expectedFloor = SchemaVersion, currentSchemaCompatibilityFloor
 				}
 				assertCompatibilityVersions(t, opened, expectedVersion, expectedFloor)
 				compatibilityUpdateInstance(t, opened)

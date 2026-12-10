@@ -38,6 +38,7 @@ for (const testFile of [
   'session-history.test.ts',
   'dialogue-page.test.ts',
   'skills.test.ts',
+  'scheduled-tasks-page.test.ts',
   'backend-settings-page.test.ts',
   'group-compact-whitelist-card.test.ts',
   'awareness-settings.test.ts',
