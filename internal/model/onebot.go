@@ -40,6 +40,8 @@ type OneBotEvent struct {
 	// HistoryID is the chat archive row of this inbound message, set locally once
 	// it was collected so later stages can annotate exactly that row.
 	HistoryID string `json:"-"`
+	// IsAdmin records whether the sender matched the instance's bot admin list at intake.
+	IsAdmin bool `json:"-"`
 }
 
 type OneBotAction struct {
