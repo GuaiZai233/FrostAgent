@@ -72,6 +72,11 @@ var retiredGlobalKeys = sync.OnceValue(func() map[string]string {
 	return aliases
 })
 
+func isRetiredGlobalKey(key string) bool {
+	_, retired := retiredGlobalKeys()[strings.ToUpper(key)]
+	return retired
+}
+
 type Store struct {
 	mu              sync.RWMutex
 	path            string
@@ -109,7 +114,7 @@ func OpenDatabase(db *storage.DB, instanceID string, global bool) (*Store, error
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, err
 		}
-		if _, retired := retiredGlobalKeys()[strings.ToUpper(key)]; retired {
+		if isRetiredGlobalKey(key) {
 			continue
 		}
 		if !allowed(key, global) {
@@ -223,7 +228,7 @@ func allowed(k string, global bool) bool {
 	if !keyPattern.MatchString(k) {
 		return false
 	}
-	if _, retired := retiredGlobalKeys()[strings.ToUpper(k)]; retired {
+	if isRetiredGlobalKey(k) {
 		return false
 	}
 	if SharedKeys[k] {
@@ -342,6 +347,13 @@ func (s *Store) updateLocked(k, v string, remove bool) error {
 	if s.db != nil {
 		if strings.ContainsRune(v, 0) {
 			return fmt.Errorf("setting %s contains NUL", k)
+		}
+		switch k {
+		case "ADMIN_QQ_IDS", "QQ_EXTEND_MESSAGES_TARGET_GROUPS", "QQ_EXTEND_MESSAGES_TARGET_USERS":
+			// These keys authorize QQ cross-session sends. Keep statement errors
+			// separate from commit errors that require a readback under this lock.
+			return applyDatabaseChangesLocked(context.Background(), []DatabaseChange{{Store: s, Key: k, Value: v, Clear: remove}},
+				map[string]*Store{s.dbScope + "\x00" + s.dbID: s})
 		}
 		if remove {
 			if _, err := s.db.SQL.Exec(s.db.Bind(`DELETE FROM settings WHERE scope = ? AND instance_id = ? AND key = ?`),

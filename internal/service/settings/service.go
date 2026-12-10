@@ -387,7 +387,11 @@ func (s *Service) UpdateEnvVar(
 				res.Success = false
 				res.Error = err.Error()
 			}
-			return connect.NewResponse(res), nil
+			response := connect.NewResponse(res)
+			if errors.Is(err, instanceconfig.ErrOutcomeUnknown) {
+				response.Header().Set(WriteStateHeader, "unknown")
+			}
+			return response, nil
 		}
 	}
 	s.mu.Lock()
@@ -460,7 +464,11 @@ func (s *Service) DeleteEnvVar(
 				res.Success = false
 				res.Error = err.Error()
 			}
-			return connect.NewResponse(res), nil
+			response := connect.NewResponse(res)
+			if errors.Is(err, instanceconfig.ErrOutcomeUnknown) {
+				response.Header().Set(WriteStateHeader, "unknown")
+			}
+			return response, nil
 		}
 	}
 	s.mu.Lock()

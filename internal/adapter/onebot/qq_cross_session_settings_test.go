@@ -2,6 +2,7 @@ package onebot
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -20,8 +21,10 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/testutil/sqlfault"
 )
 
-func qqCrossSessionSQLPolicy(t *testing.T, key, value string) (*runtimescope.Scope, func() error) {
+func qqCrossSessionSQLPolicy(t *testing.T, key, value, method string) (*runtimescope.Scope, func() error) {
 	t.Helper()
+	t.Setenv("FROSTAGENT_DB_DRIVER", "sqlite")
+	t.Setenv("FROSTAGENT_DB_DSN", "")
 	const instanceID = "synthetic-qq-instance"
 	ctx := context.Background()
 	root := t.TempDir()
@@ -46,12 +49,27 @@ func qqCrossSessionSQLPolicy(t *testing.T, key, value string) (*runtimescope.Sco
 	scope := runtimescope.New(config, nil, nil)
 	t.Cleanup(scope.Cancel)
 	return scope, func() error {
-		err := instanceconfig.ApplyDatabaseChanges(ctx, []instanceconfig.DatabaseChange{{Store: config, Key: key, Value: ""}})
+		var err error
+		switch method {
+		case "batch":
+			err = instanceconfig.ApplyDatabaseChanges(ctx, []instanceconfig.DatabaseChange{{Store: config, Key: key}})
+		case "update":
+			err = config.Update(key, "", false)
+		case "delete":
+			err = config.Update(key, "", true)
+		default:
+			return fmt.Errorf("invalid policy mutation %q", method)
+		}
 		if !errors.Is(err, instanceconfig.ErrOutcomeUnknown) || !errors.Is(err, instanceconfig.ErrStateUnavailable) || fault.Commits.Load() != 1 {
 			return fmt.Errorf("expected one ambiguous commit with failed readback, got %v (commits=%d)", err, fault.Commits.Load())
 		}
 		var actual string
-		if err := persisted.QueryRow(`SELECT value FROM settings WHERE scope = 'instance' AND instance_id = ? AND key = ?`, instanceID, key).Scan(&actual); err != nil || actual != "" {
+		err = persisted.QueryRow(`SELECT value FROM settings WHERE scope = 'instance' AND instance_id = ? AND key = ?`, instanceID, key).Scan(&actual)
+		if method == "delete" {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("expected a persisted deletion, got %q (%v)", actual, err)
+			}
+		} else if err != nil || actual != "" {
 			return fmt.Errorf("expected a persisted revocation, got %q (%v)", actual, err)
 		}
 		if got := config.Get(key); got != value {
@@ -70,39 +88,41 @@ func TestQQCrossSessionUnconfirmedSettingsPreflight(t *testing.T) {
 		{"group allowlist", qqextend.TargetGroupsKey, "42", "target_group_id", false},
 		{"private allowlist", qqextend.TargetUsersKey, "42", "target_user_id", false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			scope, revoke := qqCrossSessionSQLPolicy(t, tc.key, tc.value)
-			actions := make(chan model.OneBotAction, 2)
-			c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
-				actions <- action
-				return qqOK(201)
+		for _, method := range []string{"batch", "update", "delete"} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				scope, revoke := qqCrossSessionSQLPolicy(t, tc.key, tc.value, method)
+				actions := make(chan model.OneBotAction, 2)
+				c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
+					actions <- action
+					return qqOK(201)
+				})
+				c.Scope = scope
+				engine := newTestEngine(nil)
+				engine.Scope = scope
+				event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, MessageType: "private", MessageID: 101, IsAdmin: tc.admin}
+				if err := revoke(); err != nil {
+					t.Fatal(err)
+				}
+				hook := c.qqActionHook(event, nil, nil, engine)
+				const requestFormat = `{"action":"send","arguments":{%q:%q,"messages":[{"type":"plain","text":"fixture"}]}}`
+				if _, err := hook(context.Background(), fmt.Sprintf(requestFormat, tc.targetArgument, "42")); !errors.Is(err, instanceconfig.ErrStateUnavailable) || len(actions) != 0 {
+					t.Fatalf("preflight err=%v writes=%d", err, len(actions))
+				}
+				sameSession := fmt.Sprintf(requestFormat, "target_user_id", strconv.FormatInt(testUserID, 10))
+				result, err := hook(context.Background(), sameSession)
+				if err != nil || result.MessagesSent != 1 || result.ExternalMessagesSent != 0 || len(actions) != 1 {
+					t.Fatalf("same-session result=%+v err=%v writes=%d", result, err, len(actions))
+				}
+				if action := <-actions; action.Action != "send_private_msg" || fmt.Sprint(action.Params.(map[string]any)["user_id"]) != strconv.FormatInt(testUserID, 10) {
+					t.Fatalf("unexpected same-session action: %+v", action)
+				}
 			})
-			c.Scope = scope
-			engine := newTestEngine(nil)
-			engine.Scope = scope
-			event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, MessageType: "private", MessageID: 101, IsAdmin: tc.admin}
-			if err := revoke(); err != nil {
-				t.Fatal(err)
-			}
-			hook := c.qqActionHook(event, nil, nil, engine)
-			const requestFormat = `{"action":"send","arguments":{%q:%q,"messages":[{"type":"plain","text":"fixture"}]}}`
-			if _, err := hook(context.Background(), fmt.Sprintf(requestFormat, tc.targetArgument, "42")); !errors.Is(err, instanceconfig.ErrStateUnavailable) || len(actions) != 0 {
-				t.Fatalf("preflight err=%v writes=%d", err, len(actions))
-			}
-			sameSession := fmt.Sprintf(requestFormat, "target_user_id", strconv.FormatInt(testUserID, 10))
-			result, err := hook(context.Background(), sameSession)
-			if err != nil || result.MessagesSent != 1 || result.ExternalMessagesSent != 0 || len(actions) != 1 {
-				t.Fatalf("same-session result=%+v err=%v writes=%d", result, err, len(actions))
-			}
-			if action := <-actions; action.Action != "send_private_msg" || fmt.Sprint(action.Params.(map[string]any)["user_id"]) != strconv.FormatInt(testUserID, 10) {
-				t.Fatalf("unexpected same-session action: %+v", action)
-			}
-		})
+		}
 	}
 }
 
 func TestQQCrossSessionUnconfirmedSettingsRejectQueuedWrite(t *testing.T) {
-	scope, revoke := qqCrossSessionSQLPolicy(t, qqextend.TargetUsersKey, "42")
+	scope, revoke := qqCrossSessionSQLPolicy(t, qqextend.TargetUsersKey, "42", "update")
 	actions := make(chan model.OneBotAction, 1)
 	c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
 		actions <- action
@@ -160,7 +180,7 @@ func TestQQCrossSessionUnconfirmedSettingsRejectQueuedWrite(t *testing.T) {
 }
 
 func TestQQCrossSessionUnconfirmedSettingsStopSplitSend(t *testing.T) {
-	scope, revoke := qqCrossSessionSQLPolicy(t, admincmd.AdminQQIDsEnv, strconv.FormatInt(testUserID, 10))
+	scope, revoke := qqCrossSessionSQLPolicy(t, admincmd.AdminQQIDsEnv, strconv.FormatInt(testUserID, 10), "batch")
 	actions := make(chan string, 3)
 	c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
 		actions <- action.Action
