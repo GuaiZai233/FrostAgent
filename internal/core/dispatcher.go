@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -64,4 +65,23 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, platform string, msg O
 	}
 
 	return adapter.Send(ctx, msg)
+}
+
+// ErrDeliveryUnconfirmed means an adapter may have submitted the message but
+// cannot establish whether the platform delivered it.
+var ErrDeliveryUnconfirmed = errors.New("platform delivery was not confirmed")
+
+// DispatchConfirmed only uses adapters that can send once and wait for a platform ACK.
+func (d *DefaultDispatcher) DispatchConfirmed(ctx context.Context, adapterID string, msg OutgoingMessage) error {
+	adapter, ok := d.GetAdapter(adapterID)
+	if !ok {
+		return fmt.Errorf("未找到平台适配器: %s", adapterID)
+	}
+	sender, ok := adapter.(interface {
+		SendConfirmed(context.Context, OutgoingMessage) error
+	})
+	if !ok {
+		return fmt.Errorf("平台适配器 %s 不支持确认投递", adapterID)
+	}
+	return sender.SendConfirmed(ctx, msg)
 }

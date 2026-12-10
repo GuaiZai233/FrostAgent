@@ -15,6 +15,8 @@ var compatiblePrimaryKeys = map[string]string{
 	"computer_use_projects":   "instance_id,id",
 	"computer_use_tasks":      "instance_id,id",
 	"module_payloads":         "instance_id,module_id,record_id",
+	"scheduled_tasks":         "instance_id,id",
+	"scheduled_task_runs":     "instance_id,task_id,id",
 	"session_images":          "instance_id,key",
 	"session_states":          "instance_id,session_id",
 	"tool_history":            "instance_id,ref_id",
@@ -53,8 +55,10 @@ func compatibleForeignKeys(table string) []schemaForeignKey {
 	switch table {
 	case "session_images", "session_states", "tool_history", "computer_use_config", "computer_use_projects", "computer_use_tasks", "module_payloads", "chat_history", "dialogues", "group_profiles", "group_summaries", "mcp_servers", "memory_catalogs",
 		"memory_entries", "memory_merge_archives", "model_bindings", "model_revisions",
-		"pending_deletions", "skills", "sticker_entries", "memory_embedding_scopes":
+		"pending_deletions", "scheduled_tasks", "skills", "sticker_entries", "memory_embedding_scopes":
 		key = schemaForeignKey{"instance_id", "instances", "id", "CASCADE", "NO ACTION"}
+	case "scheduled_task_runs":
+		key = schemaForeignKey{"instance_id,task_id", "scheduled_tasks", "instance_id,id", "CASCADE", "NO ACTION"}
 	case "memory_embeddings":
 		key = schemaForeignKey{"instance_id,scope_type,platform,group_id,owner", "memory_embedding_scopes",
 			"instance_id,scope_type,platform,group_id,owner", "CASCADE", "NO ACTION"}
@@ -84,6 +88,12 @@ func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, tabl
 		}
 		position := slices.Index(primary, column.name) + 1
 		notNull := true
+		switch table {
+		case "scheduled_tasks":
+			notNull = column.name != "run_at" && column.name != "next_run_at" && column.name != "deleted_at"
+		case "scheduled_task_runs":
+			notNull = column.name != "started_at" && column.name != "finished_at"
+		}
 		if d.Backend == SQLite && len(primary) == 1 && position == 1 {
 			// SQLite's single-column PRIMARY KEY is reported separately from NOT NULL.
 			notNull = false
@@ -111,8 +121,11 @@ func (d *DB) validateWriterConstraints(ctx context.Context, q schemaReader, tabl
 		}
 	}
 	var unique []string
-	if table == "instances" {
+	switch table {
+	case "instances":
 		unique = []string{"name"}
+	case "scheduled_task_runs":
+		unique = []string{"instance_id,task_id,scheduled_at"}
 	}
 	return d.validateTableConstraints(ctx, q, table, schema, compatibleForeignKeys(table), unique)
 }

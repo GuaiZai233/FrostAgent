@@ -17,7 +17,7 @@ func TestToolHistoryMigrationPreservesV17(t *testing.T) {
 			compatibilityClose(t, db)
 			db = compatibilityReopen(t, root, cfg)
 			defer db.Close()
-			assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+			assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 			assertMigrationFixture(t, db)
 			var body string
 			if err := db.SQL.QueryRow(`SELECT content FROM chat_history WHERE id='fixture-message'`).Scan(&body); err != nil || body != "original" {

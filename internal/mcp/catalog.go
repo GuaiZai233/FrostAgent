@@ -13,6 +13,7 @@ type CatalogItem struct {
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
 	Enabled     bool           `json:"enabled"`
+	ReadOnly    bool           `json:"-"`
 }
 
 type ToolCatalog struct {
@@ -50,6 +51,7 @@ func (c *ToolCatalog) UpdateRemote(tools []*officialmcp.Tool, policies map[strin
 			Description: t.Description,
 			Parameters:  params,
 			Enabled:     enabled,
+			ReadOnly:    t.Annotations != nil && t.Annotations.ReadOnlyHint,
 		}
 	}
 
