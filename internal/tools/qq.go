@@ -157,10 +157,7 @@ func QQTool() Tool {
 				return textResult(""), fmt.Errorf("QQ 扩展操作需要活动的 OneBot 对话，且不能用于主动或模拟轮次")
 			}
 			request := QQRequest{Action: input.Action}
-			if err := rejectEmptyExplicitTargets(input.Arguments); err != nil {
-				return textResult(""), err
-			}
-			if err := decodeQQJSON(input.Arguments, &request.Arguments); err != nil {
+			if err := decodeQQArguments(input.Arguments, &request.Arguments); err != nil {
 				return textResult(""), err
 			}
 			if err := ValidateQQRequest(request); err != nil {
@@ -202,24 +199,40 @@ func decodeQQJSON(data []byte, out any) error {
 	return nil
 }
 
-// rejectEmptyExplicitTargets keeps an omitted target (active conversation)
-// distinct from an explicit empty or null one: a failed recipient lookup must
-// fail the call instead of silently delivering into the active conversation.
-func rejectEmptyExplicitTargets(raw json.RawMessage) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil // decodeQQJSON reports the real shape error.
+func decodeQQArguments(data []byte, args *QQArguments) error {
+	// Shadow the internal target strings so the same decoder that matches each
+	// field also rejects explicit empty values (including null and case variants).
+	input := struct {
+		*QQArguments
+		TargetGroupID qqTargetInput `json:"target_group_id"`
+		TargetUserID  qqTargetInput `json:"target_user_id"`
+	}{
+		QQArguments:   args,
+		TargetGroupID: qqTargetInput{field: "target_group_id"},
+		TargetUserID:  qqTargetInput{field: "target_user_id"},
 	}
-	for _, key := range []string{"target_group_id", "target_user_id"} {
-		value, ok := fields[key]
-		if !ok {
-			continue
-		}
-		var text string
-		if string(bytes.TrimSpace(value)) == "null" || (json.Unmarshal(value, &text) == nil && strings.TrimSpace(text) == "") {
-			return fmt.Errorf("%s 不允许为空或 null；不指定目标时请省略该字段", key)
-		}
+	if err := decodeQQJSON(data, &input); err != nil {
+		return err
 	}
+	args.TargetGroupID = input.TargetGroupID.id
+	args.TargetUserID = input.TargetUserID.id
+	return nil
+}
+
+type qqTargetInput struct {
+	field string
+	id    string
+}
+
+func (t *qqTargetInput) UnmarshalJSON(data []byte) error {
+	var id string // JSON null leaves this empty, unlike an omitted field that never calls UnmarshalJSON.
+	if err := json.Unmarshal(data, &id); err != nil {
+		return fmt.Errorf("%s: %w", t.field, err)
+	}
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%s 不允许为空或 null；不指定目标时请省略该字段", t.field)
+	}
+	t.id = id
 	return nil
 }
 

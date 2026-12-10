@@ -103,6 +103,8 @@ func TestQQRejectsInvalidRequestsAndRawActions(t *testing.T) {
 		`{"action":"send","arguments":{"target_user_id":"","messages":[{"type":"plain","text":"sample"}]}}`,
 		`{"action":"send","arguments":{"target_group_id":null,"messages":[{"type":"plain","text":"sample"}]}}`,
 		`{"action":"forward_message","arguments":{"message_id":"101","target_user_id":null}}`,
+		`{"action":"send","arguments":{"Target_User_ID":null,"messages":[{"type":"plain","text":"sample"}]}}`,
+		`{"action":"send","arguments":{"TARGET_GROUP_ID":"","messages":[{"type":"plain","text":"sample"}]}}`,
 		`{"action":"poke","arguments":{"target_user_id":"10001"}}`,
 		`{"action":"reaction","arguments":{"target_user_id":"10001","message_id":"101","emoji_id":"14"}}`,
 		`{"action":"forward_message","arguments":{"message_id":"101","target_user_id":"0"}}`,
@@ -156,6 +158,7 @@ func TestQQDiscoveryShowsOnlyConfiguredTargets(t *testing.T) {
 	for _, test := range []struct{ raw, want string }{
 		{`{"action":"send","arguments":{"target_group_id":"42","messages":[{"type":"plain","text":"fixture"}]}}`, `"target_group_id":"42"`},
 		{`{"action":"send","arguments":{"target_user_id":"10001","messages":[{"type":"plain","text":"fixture"}]}}`, `"target_user_id":"10001"`},
+		{`{"action":"send","arguments":{"Target_User_ID":"10001","messages":[{"type":"plain","text":"fixture"}]}}`, `"target_user_id":"10001"`},
 		{`{"action":"forward_message","arguments":{"target_group_id":"42","message_id":"101"}}`, `"target_group_id":"42"`},
 		{`{"action":"forward_message","arguments":{"target_user_id":"10001","message_id":"101"}}`, `"target_user_id":"10001"`},
 		{`{"action":"forward_bundle","arguments":{"target_group_id":"42","nodes":[{"message_id":"101"}]}}`, `"target_group_id":"42"`},
