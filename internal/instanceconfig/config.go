@@ -194,6 +194,10 @@ func (s *Store) AccessError() error { s.mu.RLock(); defer s.mu.RUnlock(); return
 func (s *Store) Error() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.errorLocked()
+}
+
+func (s *Store) errorLocked() error {
 	if s.unconfirmed {
 		return ErrStateUnavailable
 	}
@@ -234,6 +238,19 @@ func (s *Store) Get(k string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.getLocked(k)
+}
+
+// ReadConfirmed calls read with a consistent view of settings only when the
+// store state is confirmed. The getter is valid only inside read, which must
+// not block or reenter the store.
+func (s *Store) ReadConfirmed(read func(get func(string) string)) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.errorLocked(); err != nil {
+		return err
+	}
+	read(s.getLocked)
+	return nil
 }
 
 // TryRead calls read with a consistent view unless a settings writer is pending.

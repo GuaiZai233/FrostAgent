@@ -152,42 +152,42 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 		sessionID := sourceSessionID
 		destination := event
 		external := false
+		var targetID, targetKey, targetLabel string
 		switch {
 		case request.Arguments.TargetGroupID != "":
 			groupID := request.Arguments.TargetGroupID
 			id, _ := qqextend.ParseGroupID(groupID) // ValidateQQRequest checked the ID.
 			external = event.MessageType != "group" || event.GroupID != id
 			if external {
-				if !c.qqCrossSessionAdmin(event) && !qqextend.TargetAllowed(qqextend.ConfiguredTargets(c.Scope), groupID) {
-					return core.PlatformActionResult{}, fmt.Errorf("目标群不在 qq_extend_messages 跨会话白名单中")
-				}
-				if err := rejectCrossSessionQuotes(request.Arguments.Messages); err != nil {
-					return core.PlatformActionResult{}, err
-				}
+				targetID, targetKey, targetLabel = groupID, qqextend.TargetGroupsKey, "目标群"
 				destination.MessageType, destination.GroupID = "group", id
 				destination.UserID, destination.MessageID, destination.Message = 0, 0, nil
-				sessionID = c.historyKey(destination)
 			}
 		case request.Arguments.TargetUserID != "":
 			userID := request.Arguments.TargetUserID
 			id, _ := qqextend.ParseUserID(userID) // ValidateQQRequest checked the ID.
 			external = event.MessageType != "private" || event.UserID != id
 			if external {
-				if !c.qqCrossSessionAdmin(event) && !qqextend.TargetAllowed(qqextend.ConfiguredUserTargets(c.Scope), userID) {
-					return core.PlatformActionResult{}, fmt.Errorf("目标用户不在 qq_extend_messages 跨会话白名单中")
-				}
-				if err := rejectCrossSessionQuotes(request.Arguments.Messages); err != nil {
-					return core.PlatformActionResult{}, err
-				}
+				targetID, targetKey, targetLabel = userID, qqextend.TargetUsersKey, "目标用户"
 				destination.MessageType, destination.UserID = "private", id
 				destination.GroupID, destination.MessageID, destination.Message = 0, 0, nil
-				sessionID = c.historyKey(destination)
 			}
 		}
 		var targetSession *llm.SessionContext
 		var targetEpoch uint64
 		var confirmTarget func() bool
 		if external {
+			allowed, err := c.qqCrossSessionTargetAllowed(event, targetKey, targetID)
+			if err != nil {
+				return core.PlatformActionResult{}, err
+			}
+			if !allowed {
+				return core.PlatformActionResult{}, fmt.Errorf("%s不在 qq_extend_messages 跨会话白名单中", targetLabel)
+			}
+			if err := rejectCrossSessionQuotes(request.Arguments.Messages); err != nil {
+				return core.PlatformActionResult{}, err
+			}
+			sessionID = c.historyKey(destination)
 			if engine == nil || engine.SessionManager == nil {
 				return core.PlatformActionResult{}, fmt.Errorf("目标群会话不可用")
 			}
@@ -251,17 +251,15 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 					if !external {
 						return nil
 					}
-					if !c.qqCrossSessionAdmin(event) {
-						if err := crossSessionTargetAllowed(c.Scope, request.Arguments); err != nil {
-							return err
-						}
+					allowed, err := c.qqCrossSessionTargetAllowed(event, targetKey, targetID)
+					if err != nil {
+						return err
+					}
+					if !allowed {
+						return fmt.Errorf("%s已移出跨会话白名单，未发送", targetLabel)
 					}
 					if targetSession.Epoch() != targetEpoch {
-						label := "目标群"
-						if request.Arguments.TargetUserID != "" {
-							label = "目标用户"
-						}
-						return fmt.Errorf("%s会话已重置，未发送", label)
+						return fmt.Errorf("%s会话已重置，未发送", targetLabel)
 					}
 					return nil
 				}
@@ -342,33 +340,29 @@ func rejectCrossSessionQuotes(messages []tools.Msg) error {
 	return nil
 }
 
-// qqCrossSessionAdmin requires both the original message's trusted role and
-// current membership, so hot removal revokes the exemption without promoting
-// an older non-admin message when its sender is added to the list.
-func (c *wsConnection) qqCrossSessionAdmin(event model.OneBotEvent) bool {
-	return event.IsAdmin && isConfiguredQQAdmin(event.UserID, c.Scope)
+// qqCrossSessionTargetAllowed evaluates both authorization paths from the same
+// confirmed instance settings. The admin exemption also requires the trusted
+// intake role, so later grants cannot promote an already accepted message.
+func (c *wsConnection) qqCrossSessionTargetAllowed(event model.OneBotEvent, targetKey, targetID string) (bool, error) {
+	if c.Scope == nil || c.Scope.Config == nil {
+		return false, nil
+	}
+	var allowed bool
+	err := c.Scope.Config.ReadConfirmed(func(get func(string) string) {
+		allowed = event.IsAdmin && event.UserID > 0 &&
+			admincmd.MatchesAdminQQIDs(strconv.FormatInt(event.UserID, 10), get(admincmd.AdminQQIDsEnv))
+		allowed = allowed || qqextend.TargetAllowed(get(targetKey), targetID)
+	})
+	if err != nil {
+		return false, fmt.Errorf("无法确认跨会话发送权限: %w", err)
+	}
+	return allowed, nil
 }
 
 func isConfiguredQQAdmin(userID int64, scope *runtimescope.Scope) bool {
 	// Use live instance settings even when a startup-injected value exists.
 	return userID > 0 && scope != nil && scope.Config != nil &&
 		admincmd.MatchesAdminQQIDs(strconv.FormatInt(userID, 10), scope.Config.Get(admincmd.AdminQQIDsEnv))
-}
-
-// crossSessionTargetAllowed re-checks the instance whitelist at each write:
-// settings are hot and revocation must stop later split parts and fallbacks.
-func crossSessionTargetAllowed(scope *runtimescope.Scope, a tools.QQArguments) error {
-	if a.TargetGroupID != "" {
-		if !qqextend.TargetAllowed(qqextend.ConfiguredTargets(scope), a.TargetGroupID) {
-			return fmt.Errorf("目标群已移出跨会话白名单，未发送")
-		}
-	}
-	if a.TargetUserID != "" {
-		if !qqextend.TargetAllowed(qqextend.ConfiguredUserTargets(scope), a.TargetUserID) {
-			return fmt.Errorf("目标用户已移出跨会话白名单，未发送")
-		}
-	}
-	return nil
 }
 
 // commitQQTargetDelivery publishes a confirmed destination at the same reset
