@@ -56,7 +56,8 @@ func TestSQLHotSettingsKeepRunningRuntime(t *testing.T) {
 	}
 	update("ENABLE_QUOTE_TRACE", "false")
 	update("QQ_EXTEND_MESSAGES_TARGET_GROUPS", "42,43")
-	if before.Scope.Getenv("QQ_EXTEND_MESSAGES_TARGET_GROUPS") != "42,43" {
+	update("QQ_EXTEND_MESSAGES_TARGET_USERS", "10001,10002")
+	if before.Scope.Getenv("QQ_EXTEND_MESSAGES_TARGET_GROUPS") != "42,43" || before.Scope.Getenv("QQ_EXTEND_MESSAGES_TARGET_USERS") != "10001,10002" {
 		t.Fatal("QQ target whitelist was not applied live")
 	}
 	update("QUOTE_TRACE_DEPTH", "3")

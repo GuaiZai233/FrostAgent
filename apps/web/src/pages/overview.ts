@@ -12,7 +12,7 @@ import { renderStorageUsage } from '../components/storage-usage';
 import { renderTokenUsage } from '../components/token-usage';
 import { mountVersionControl } from '../components/version-panel';
 import { mountInstanceRequired } from '../components/instance-required';
-import { openQQExtendConfig, qqExtendGroupsKey } from './qq-extend-config';
+import { normalizeTargetList, openQQExtendConfig, qqExtendGroupsKey, qqExtendUsersKey } from './qq-extend-config';
 import { openTimeSleepConfig, timeSleepTimeoutKey } from './time-sleep-config';
 import '../styles/overview.css';
 
@@ -345,14 +345,24 @@ export function mountOverviewPage(container: HTMLElement): () => void {
     try {
       const values = await api.listEnvVars();
       if (isUnmounted || instanceState.selected?.id !== instanceID) return;
+      const loadedGroups = values.find((item) => item.key === qqExtendGroupsKey)?.value ?? '';
+      const loadedUsers = values.find((item) => item.key === qqExtendUsersKey)?.value ?? '';
       await openQQExtendConfig({
-        value: values.find((item) => item.key === qqExtendGroupsKey)?.value ?? '',
+        groups: loadedGroups,
+        users: loadedUsers,
         active: () => !isUnmounted && instanceState.selected?.id === instanceID,
         mounted: (close) => { closeConfigDialog = close; },
         closed: () => { closeConfigDialog = undefined; },
-        save: async (value) => {
+        save: async (groups, users) => {
           if (isUnmounted || instanceState.selected?.id !== instanceID) throw new Error('实例已切换，请重新打开配置');
-          const result = await api.updateEnvVar({ key: qqExtendGroupsKey, value, isSecret: false });
+          // Submit only the lists actually edited, in one batch: a stale dialog
+          // must not restore a list another admin just revoked, and one request
+          // must not commit half of a combined change.
+          const changes: { key: string; value: string; isSecret: boolean }[] = [];
+          if (groups !== normalizeTargetList(loadedGroups)) changes.push({ key: qqExtendGroupsKey, value: groups, isSecret: false });
+          if (users !== normalizeTargetList(loadedUsers)) changes.push({ key: qqExtendUsersKey, value: users, isSecret: false });
+          if (changes.length === 0) return;
+          const result = await api.updateEnvVars(changes);
           if (!result.success) throw new Error(result.error || '保存白名单失败');
           if (!isUnmounted && instanceState.selected?.id === instanceID) {
             toolRevision++;

@@ -269,6 +269,10 @@ func (w *subagentWake) limitPlatformAction(next func(context.Context, string) (c
 			(w.destination.event.MessageType != "group" || group != strconv.FormatInt(w.destination.event.GroupID, 10)) {
 			return core.PlatformActionResult{}, errors.New("subagent completion cannot send to another conversation")
 		}
+		if user := request.Arguments.TargetUserID; user != "" &&
+			(w.destination.event.MessageType != "private" || user != strconv.FormatInt(w.destination.event.UserID, 10)) {
+			return core.PlatformActionResult{}, errors.New("subagent completion cannot send to another conversation")
+		}
 		return next(ctx, raw)
 	}
 }

@@ -209,9 +209,20 @@ func (c *wsConnection) writeTurnMessage(messageType int, data []byte, turn *llm.
 // native multipart sends or while a fallback is waiting for the socket.
 type subagentWriteDestinationKey struct{}
 
+// writeRefusedError is a deterministic rejection found while holding the socket
+// lock, before any bytes were written (e.g. hot revocation of a cross-session
+// target re-checked after waiting for the socket). Callers map it to a failed
+// action response instead of a write error: the message provably did not go out.
+type writeRefusedError struct{ cause error }
+
+func (e *writeRefusedError) Error() string { return e.cause.Error() }
+func (e *writeRefusedError) Unwrap() error { return e.cause }
+
 // writeTurnMessagePending leaves delivery completion to the caller, allowing
 // ACK-backed actions to publish their platform result instead of the socket write.
-func (c *wsConnection) writeTurnMessagePending(messageType int, data []byte, turn *llm.SessionTurn) (key string, reply *previousErrorReply, err error) {
+// The optional recheck runs under the socket lock right before writing: policy
+// can change while a writer waits for the socket.
+func (c *wsConnection) writeTurnMessagePending(messageType int, data []byte, turn *llm.SessionTurn, recheck ...func() error) (key string, reply *previousErrorReply, err error) {
 	destination, _ := turn.Context().Value(subagentWriteDestinationKey{}).(*subagentDestination)
 	if destination == nil {
 		c.writeMu.Lock()
@@ -219,6 +230,11 @@ func (c *wsConnection) writeTurnMessagePending(messageType int, data []byte, tur
 		return "", nil, context.Canceled
 	}
 	defer c.writeMu.Unlock()
+	if len(recheck) > 0 && recheck[0] != nil {
+		if err := recheck[0](); err != nil {
+			return "", nil, &writeRefusedError{cause: err}
+		}
+	}
 	if c.conn == nil || c.isClosed() {
 		return "", nil, fmt.Errorf("websocket connection is closed")
 	}

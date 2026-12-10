@@ -75,6 +75,7 @@
   {"key": "PROACTIVE_REPLY_GROUP_WHITELIST", "scope": "instance", "catalog": "live", "instanceRestart": false, "controlRestart": false, "sqlHot": true, "frontend": "dedicated", "seed": null},
   {"key": "PROACTIVE_REPLY_PROBABILITY", "scope": "instance", "catalog": "live", "instanceRestart": false, "controlRestart": false, "sqlHot": true, "frontend": "dedicated", "seed": null},
   {"key": "QQ_EXTEND_MESSAGES_TARGET_GROUPS", "scope": "instance", "catalog": "live", "instanceRestart": false, "controlRestart": false, "sqlHot": true, "frontend": "dedicated", "seed": null},
+  {"key": "QQ_EXTEND_MESSAGES_TARGET_USERS", "scope": "instance", "catalog": "live", "instanceRestart": false, "controlRestart": false, "sqlHot": true, "frontend": "dedicated", "seed": null},
   {"key": "QUOTE_TRACE_DEPTH", "scope": "instance", "catalog": "live", "instanceRestart": false, "controlRestart": false, "sqlHot": true, "frontend": "dedicated", "seed": "5"},
   {"key": "SANDBOX_ALLOW_NETWORK", "scope": "global", "catalog": "live", "instanceRestart": false, "controlRestart": false, "sqlHot": true, "frontend": "hot", "seed": null},
   {"key": "SANDBOX_AUTH_TOKEN", "scope": "global", "catalog": "live", "instanceRestart": false, "controlRestart": true, "sqlHot": true, "frontend": "hot", "seed": null},
