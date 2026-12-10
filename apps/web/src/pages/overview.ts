@@ -16,6 +16,8 @@ import { openQQExtendConfig, qqExtendGroupsKey } from './qq-extend-config';
 import { openTimeSleepConfig, timeSleepTimeoutKey } from './time-sleep-config';
 import '../styles/overview.css';
 
+const toolSwitchWarning = '更改工具开关会重载实例，可能中断正在进行的回复。';
+
 // Preset curl templates for balance_query. The backend only substitutes {{API_KEY}};
 // NewAPI's host is a placeholder the user must replace with their own address.
 // path: the New API endpoint path, appended to a provider's base origin when the endpoint is reused.
@@ -190,6 +192,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
             </h2>
             ${renderOverviewToolsAction(data.tools.length)}
           </div>
+          ${data.tools.length ? `<p class="text-xs text-muted">${toolSwitchWarning}</p>` : ''}
           <div id="overview-tools-strip" class="overview-tools-strip" tabindex="0" role="region" aria-label="已注册工具能力，横向滚动查看">
             ${renderOverviewTools(data.tools)}
           </div>
@@ -226,7 +229,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
         if (closeToolsDialog) return;
         void openDialog({
           title: '已注册工具能力',
-          description: `共 ${data.tools.length} 个工具`,
+          description: `共 ${data.tools.length} 个工具。${toolSwitchWarning}`,
           maxWidth: '64rem',
           bodyHtml: `<div class="overview-all-tools">${renderOverviewTools(data.tools, false)}</div>`,
           onMount: (dialog, close) => {

@@ -99,8 +99,11 @@ continue to distinguish an absent key from a stored empty value.
 - Manager regressions use SQLite. Existing PostgreSQL draft/rollback CI coverage
   is complementary; this change adds no PostgreSQL lifecycle matrix, actual QQ /
   LLM conversation, socket-rebind or process-restart test.
-- `BALANCE_QUERY_CONFIG` is catalog-managed and omitted from `ListEnvVars`.
-  Manager lifecycle tests access it through its dedicated configuration API.
+- `BALANCE_QUERY_CONFIG` is catalog-managed. The default unscoped, unredacted
+  `ListEnvVars` response omits the entry. The instance-scoped redacted response
+  returns the entry with an empty value and a `SecretConfigured` flag indicating
+  whether a value is configured. Manager lifecycle tests access it through its
+  dedicated configuration API.
 - The internal global keys `ALLOW_REMOTE_MCP_MANAGEMENT` and
   `DEFAULT_DIALOGUE_TEMPLATE` remain hidden from the settings catalog/UI.
 - `MCP_ENFORCE_LOCAL_TOKEN` is retained in the catalog for saved-config compatibility
