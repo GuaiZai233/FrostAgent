@@ -59,11 +59,17 @@ func ApplyDatabaseChanges(ctx context.Context, changes []DatabaseChange) error {
 			stores[ordered[index]].mu.Unlock()
 		}
 	}()
-	for _, scope := range ordered {
-		if stores[scope].unconfirmed {
+	return applyDatabaseChangesLocked(ctx, changes, stores)
+}
+
+// applyDatabaseChangesLocked requires all affected stores to be write-locked.
+func applyDatabaseChangesLocked(ctx context.Context, changes []DatabaseChange, stores map[string]*Store) error {
+	for _, store := range stores {
+		if store.unconfirmed {
 			return ErrStateUnavailable
 		}
 	}
+	db := changes[0].Store.db
 	tx, err := db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return err

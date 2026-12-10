@@ -343,6 +343,13 @@ func (s *Store) updateLocked(k, v string, remove bool) error {
 		if strings.ContainsRune(v, 0) {
 			return fmt.Errorf("setting %s contains NUL", k)
 		}
+		switch k {
+		case "ADMIN_QQ_IDS", "QQ_EXTEND_MESSAGES_TARGET_GROUPS", "QQ_EXTEND_MESSAGES_TARGET_USERS":
+			// These keys authorize QQ cross-session sends. Keep statement errors
+			// separate from commit errors that require a readback under this lock.
+			return applyDatabaseChangesLocked(context.Background(), []DatabaseChange{{Store: s, Key: k, Value: v, Clear: remove}},
+				map[string]*Store{s.dbScope + "\x00" + s.dbID: s})
+		}
 		if remove {
 			if _, err := s.db.SQL.Exec(s.db.Bind(`DELETE FROM settings WHERE scope = ? AND instance_id = ? AND key = ?`),
 				s.dbScope, s.dbID, k); err != nil {
