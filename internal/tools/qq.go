@@ -157,6 +157,9 @@ func QQTool() Tool {
 				return textResult(""), fmt.Errorf("QQ 扩展操作需要活动的 OneBot 对话，且不能用于主动或模拟轮次")
 			}
 			request := QQRequest{Action: input.Action}
+			if err := rejectEmptyExplicitTargets(input.Arguments); err != nil {
+				return textResult(""), err
+			}
 			if err := decodeQQJSON(input.Arguments, &request.Arguments); err != nil {
 				return textResult(""), err
 			}
@@ -195,6 +198,27 @@ func decodeQQJSON(data []byte, out any) error {
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return fmt.Errorf("QQ 参数包含多余 JSON")
+	}
+	return nil
+}
+
+// rejectEmptyExplicitTargets keeps an omitted target (active conversation)
+// distinct from an explicit empty or null one: a failed recipient lookup must
+// fail the call instead of silently delivering into the active conversation.
+func rejectEmptyExplicitTargets(raw json.RawMessage) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil // decodeQQJSON reports the real shape error.
+	}
+	for _, key := range []string{"target_group_id", "target_user_id"} {
+		value, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var text string
+		if string(bytes.TrimSpace(value)) == "null" || (json.Unmarshal(value, &text) == nil && strings.TrimSpace(text) == "") {
+			return fmt.Errorf("%s 不允许为空或 null；不指定目标时请省略该字段", key)
+		}
 	}
 	return nil
 }

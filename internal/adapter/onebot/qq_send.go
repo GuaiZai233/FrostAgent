@@ -240,18 +240,27 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 				if turn.Interrupted() {
 					return oneBotAPIResponse{}, context.Canceled
 				}
-				// Settings are hot: revocation must also stop later split parts and fallbacks.
-				if external {
+				// Settings are hot: revocation must also stop later split parts and
+				// fallbacks. Re-check before the write and again under the socket
+				// lock, so a revocation landing while this writer queues also wins.
+				recheck := func() error {
+					if !external {
+						return nil
+					}
 					if err := crossSessionTargetAllowed(c.Scope, request.Arguments); err != nil {
-						return oneBotAPIResponse{Status: "failed", RetCode: 403}, err
+						return err
 					}
+					if targetSession.Epoch() != targetEpoch {
+						label := "目标群"
+						if request.Arguments.TargetUserID != "" {
+							label = "目标用户"
+						}
+						return fmt.Errorf("%s会话已重置，未发送", label)
+					}
+					return nil
 				}
-				if external && targetSession.Epoch() != targetEpoch {
-					label := "目标群"
-					if request.Arguments.TargetUserID != "" {
-						label = "目标用户"
-					}
-					return oneBotAPIResponse{Status: "failed", RetCode: 403}, fmt.Errorf("%s会话已重置，未发送", label)
+				if err := recheck(); err != nil {
+					return oneBotAPIResponse{Status: "failed", RetCode: 403}, err
 				}
 				action.TempChat = origin
 				action.Model = modelName
@@ -259,7 +268,7 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 				if strings.HasPrefix(action.Action, "upload_") && timeout == defaultActionACKTimeout {
 					timeout = 120 * time.Second
 				}
-				response, err := c.sendActionAndWaitTurn(action, timeout, turn)
+				response, err := c.sendActionAndWaitTurn(action, timeout, turn, recheck)
 				if err == nil {
 					c.recordBotMessageRef(sessionID, action, response, true)
 					lastSent = outboundMessageBody(action.Params)

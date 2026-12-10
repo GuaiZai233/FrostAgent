@@ -32,17 +32,23 @@ globalThis.fetch = async (input, init) => {
     if (deferLoad) await new Promise<void>((resolve) => { releaseLoad = resolve; });
     return Response.json({ envVars: [{ key: groupsKey, value: groups }, { key: usersKey, value: users }] });
   }
-  assert.ok(path.endsWith('/UpdateEnvVar'), path);
-  const body = (await (input instanceof Request ? input : new Request(new URL(path, dom.window.location.origin), init)).json()) as { key: string; value?: string };
+  assert.ok(path.endsWith('/UpdateEnvVars'), path);
+  const body = (await (input instanceof Request ? input : new Request(new URL(path, dom.window.location.origin), init)).json()) as {
+    updates: { key: string; value?: string }[];
+    clearKeys: string[];
+  };
   writes.push(body);
   if (failSave) return Response.json({ success: false, error: 'synthetic save failure' });
-  if (body.key === groupsKey) groups = body.value ?? '';
-  else users = body.value ?? '';
+  for (const update of body.updates) {
+    if (update.key === groupsKey) groups = update.value ?? '';
+    else users = update.value ?? '';
+  }
   return Response.json({ success: true });
 };
 const flush = async () => { for (let i = 0; i < 8; i++) await setImmediate(); };
 const open = async () => { root.querySelector<HTMLButtonElement>('[data-tool-config="qq_extend_messages"]')!.click(); await flush(); };
 const submit = async () => { document.querySelector<HTMLFormElement>('#qq-extend-form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); await flush(); };
+const dialogsOpen = () => document.querySelectorAll('dialog').length;
 let cleanup = () => {};
 try {
   instanceState.select(instance);
@@ -69,12 +75,40 @@ try {
   assert.equal(groupsInput.value, '44\n45,44');
   assert.match(document.querySelector('#qq-extend-error')!.textContent!, /synthetic save failure/);
   failSave = false;
+  const writesBeforeSuccess = writes.length;
   await submit();
   assert.equal(groups, '44,45');
   assert.equal(users, '10002,10003');
-  assert.deepEqual(writes.at(-2), { key: groupsKey, value: '44,45' });
-  assert.deepEqual(writes.at(-1), { key: usersKey, value: '10002,10003' });
-  assert.equal(document.querySelectorAll('dialog').length, 0);
+  // Proto3 JSON omits default fields (isSecret: false, empty clearKeys).
+  assert.deepEqual(writes.at(-1), {
+    updates: [
+      { key: groupsKey, value: '44,45' },
+      { key: usersKey, value: '10002,10003' },
+    ],
+  });
+  assert.equal(writes.length, writesBeforeSuccess + 1, 'both lists must commit in one batch request');
+  assert.equal(dialogsOpen(), 0);
+  // Editing only the group list must not restore a user list changed elsewhere.
+  const writesBeforeGroupOnly = writes.length;
+  await open();
+  groupsInput = document.querySelector<HTMLTextAreaElement>('#qq-extend-groups')!;
+  groupsInput.value = '44';
+  await submit();
+  assert.equal(writes.length, writesBeforeGroupOnly + 1);
+  assert.deepEqual(writes.at(-1), {
+    updates: [{ key: groupsKey, value: '44' }],
+  });
+  assert.equal(users, '10002,10003', 'untouched user list must not be rewritten');
+  // Re-typing the same normalized lists is not an edit.
+  const writesBeforeNoop = writes.length;
+  await open();
+  groupsInput = document.querySelector<HTMLTextAreaElement>('#qq-extend-groups')!;
+  usersInput = document.querySelector<HTMLTextAreaElement>('#qq-extend-users')!;
+  groupsInput.value = '44';
+  usersInput.value = '10002, 10003';
+  await submit();
+  assert.equal(writes.length, writesBeforeNoop, 'unchanged lists must not be submitted');
+  assert.equal(dialogsOpen(), 0, 'no-op save must still close the dialog');
   await open();
   groupsInput = document.querySelector<HTMLTextAreaElement>('#qq-extend-groups')!;
   usersInput = document.querySelector<HTMLTextAreaElement>('#qq-extend-users')!;
@@ -90,7 +124,7 @@ try {
   instanceState.select(null);
   releaseLoad!();
   await flush();
-  assert.equal(document.querySelectorAll('dialog').length, 0, 'late load must not open a dialog for the previous instance');
+  assert.equal(dialogsOpen(), 0, 'late load must not open a dialog for the previous instance');
 } finally {
   cleanup();
   Object.assign(globalThis, originals);

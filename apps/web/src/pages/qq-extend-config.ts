@@ -10,6 +10,12 @@ function parseTargets(value: string): string[] {
   return [...new Set(value.split(/[,;\s]+/).filter(Boolean))];
 }
 
+// normalizeTargetList is the canonical save form; comparing it on both sides
+// avoids rewriting a list that was only re-typed with different separators.
+export function normalizeTargetList(value: string): string {
+  return parseTargets(value).join(',');
+}
+
 function invalidTargets(targets: string[]): boolean {
   return targets.some((id) => !targetPattern.test(id) || BigInt(id) > 9223372036854775807n);
 }

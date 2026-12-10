@@ -356,6 +356,54 @@ func TestQQCrossSessionPrivateUserRejectsAndRevokes(t *testing.T) {
 	})
 }
 
+func TestQQCrossSessionRevocationUnderWriteLockStopsQueuedSend(t *testing.T) {
+	scope := newTestScopeWithEnv(t, map[string]string{qqextend.TargetUsersKey: "10002"})
+	defer scope.Cancel()
+	engine := newTestEngine(nil)
+	engine.Scope = scope
+	actions := make(chan string, 8)
+	c := qqCrossSessionConnection(t, func(action model.OneBotAction) oneBotAPIResponse {
+		actions <- action.Action
+		return qqOK(201)
+	})
+	c.Scope = scope
+	event := model.OneBotEvent{SelfID: testBotID, UserID: testUserID, MessageType: "private", MessageID: 101}
+	c.rememberMessageSession(101, c.historyKey(event))
+	request := tools.QQRequest{Action: "send", Arguments: tools.QQArguments{TargetUserID: "10002", Messages: []tools.Msg{{Type: "plain", Text: "queued"}}}}
+	raw, _ := json.Marshal(request)
+	// Hold the socket lock so the send queues behind it while the admin revokes.
+	c.writeMu.Lock()
+	done := make(chan struct{})
+	content := ""
+	go func() {
+		defer close(done)
+		result, err := c.qqActionHook(event, nil, nil, engine)(context.Background(), string(raw))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		content = result.Content
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := scope.Config.Update(qqextend.TargetUsersKey, "", false); err != nil {
+		t.Fatal(err)
+	}
+	c.writeMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("send did not finish after the socket was released")
+	}
+	if items := qqItems(t, content); items[0].Status != "rejected" {
+		t.Fatal(content)
+	}
+	select {
+	case action := <-actions:
+		t.Fatalf("sent after revocation: %s", action)
+	default:
+	}
+}
+
 func TestQQCrossSessionSQLWhitelistIgnoresInjectedEnvironment(t *testing.T) {
 	previous := envinject.Suspend()
 	t.Cleanup(func() {
