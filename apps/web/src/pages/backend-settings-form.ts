@@ -28,7 +28,7 @@ export function renderBackendSettingsForm(
             const label = escapeHtml(field.label);
             const key = escapeHtml(item.key);
             const global = isGlobal(item.key);
-            const status = field.hot ? '保存时保留实例运行时' : global ? '保存时重载各实例' : '保存时重载实例';
+            const status = field.hot ? '仅更改此项时保留实例运行时' : global ? '保存时重载各实例' : '保存时重载实例';
             const kind = field.type ?? 'text';
             const enabled = item.key === 'ACTIONSCAT_ENABLED'
               ? !['false', '0', 'no', 'off'].includes(item.value.trim().toLowerCase())

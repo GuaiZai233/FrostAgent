@@ -326,7 +326,7 @@ try {
     assert.equal(switchControl.type, 'checkbox', 'Sandbox must use a switch in the new form');
     assert.equal(switchControl.checked, enabled, 'Sandbox display must match stored setting value');
     assert.match(el('settings-form').innerHTML, /启用隔离命令执行/);
-    assert.match(el('settings-form').innerHTML, /全局共享 · 保存时保留实例运行时/);
+    assert.match(el('settings-form').innerHTML, /全局共享 · 仅更改此项时保留实例运行时/);
     const before = writes.length;
     switchControl.checked = !enabled;
     emit(switchControl, 'change');
@@ -353,7 +353,7 @@ try {
   cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
   await settle();
   const lifecycleText = (key: string) => root.querySelector(`[data-setting-row="${key}"]`)!.textContent;
-  assert.match(lifecycleText('LISTEN_ADDR'), /保存时保留实例运行时.*管理面会重新绑定监听地址/s);
+  assert.match(lifecycleText('LISTEN_ADDR'), /仅更改此项时保留实例运行时.*管理面会重新绑定监听地址/s);
   assert.match(lifecycleText('WS_LISTEN_ADDR'), /保存时重载各实例.*重新绑定适配器监听地址/s);
   assert.match(lifecycleText('TIME_SLEEP_TIMEOUT_SECONDS'), /保存时重载实例/);
   cleanup();

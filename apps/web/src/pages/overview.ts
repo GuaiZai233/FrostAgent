@@ -376,7 +376,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
       const missingProvider = cfg.providerId && !cfg.providers.some((provider) => provider.id === cfg.providerId);
       await openDialog({
         title: '配置 balance_query',
-        description: 'FrostAgent 使用已保存的请求查询额度，模型不能传入或修改请求参数。更改会在下次额度查询时生效。',
+        description: 'FrostAgent 使用已保存的请求查询额度，模型不能传入或修改请求参数。保存或清除配置时，如果配置发生变化，实例会重载并取消正在进行的对话。',
         maxWidth: '42rem',
         canDismiss: () => !saving,
         bodyHtml: `<form id="balance-query-form" class="flex flex-col gap-4">
@@ -488,7 +488,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
             error.textContent = '';
             const confirmed = await confirmDialog({
               title: '清除额度查询配置',
-              message: '将删除已保存的请求模板与 Key，balance_query 会恢复为未配置状态。确定继续吗？',
+              message: '将删除已保存的请求模板与 Key，balance_query 会恢复为未配置状态。如果配置发生变化，实例会重载并取消正在进行的对话。确定继续吗？',
               confirmLabel: '清除配置',
               destructive: true,
             });

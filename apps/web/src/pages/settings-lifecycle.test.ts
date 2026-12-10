@@ -20,6 +20,13 @@ test('frontend lifecycle metadata matches the reviewed backend inventory', () =>
   ));
   assert.ok(Array.isArray(rows) && rows.length > 0, 'lifecycle inventory must contain entries');
   const entries = new Map<string, string>();
+  const hiddenRegisteredKeys = new Set([
+    'ACTIONSCAT_DISPATCH_TOKEN',
+    'ACTIONSCAT_ENABLED',
+    'ACTIONSCAT_ENDPOINT',
+    'ACTIONSCAT_MANAGEMENT_TOKEN',
+    'LOG_STORAGE_MIB',
+  ]);
   for (const row of rows) {
     const { key, frontend: expected } = row;
     assert.deepEqual(Object.keys(row).sort(), [
@@ -34,6 +41,8 @@ test('frontend lifecycle metadata matches the reviewed backend inventory', () =>
     }
     assert.ok(row.seed === null || typeof row.seed === 'string', `${key}: invalid seed`);
     entries.set(key, expected);
+    const expectedRegistration = expected === 'hot' || expected === 'reload' || hiddenRegisteredKeys.has(key);
+    assert.equal(Object.hasOwn(settingFields, key), expectedRegistration, `${key}: unexpected settingFields registration`);
     const field = settingFields[key];
     const visible = field && backendSettingGroups.includes(field.group);
     const actual = dedicatedSettingKeys.has(key) ? 'dedicated' : visible ? (field.hot ? 'hot' : 'reload') : 'hidden';
