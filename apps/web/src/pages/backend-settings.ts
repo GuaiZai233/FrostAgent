@@ -21,7 +21,7 @@ import { escapeHtml } from '../utils/formatters';
 import { icon } from '../components/icons';
 import { toast } from '../components/toast';
 import { openDialog } from '../components/dialog';
-import { renderBackendSettingsForm } from './backend-settings-form';
+import { renderBackendSettingsForm, sandboxNetworkEnabled } from './backend-settings-form';
 import { SettingsDraft } from './settings-draft';
 import { dedicatedSettingKeys, settingFields } from './backend-setting-fields';
 import {
@@ -786,7 +786,16 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
       input.disabled = disabled;
       return;
     }
-    for (const { key, value } of draft.pending()) {
+    const changes = draft.pending();
+    if (changes.some(({ key }) => key === 'SANDBOX_ALLOW_NETWORK' || key === 'SANDBOX_SESSION_NAMESPACE')) {
+      const allowNetwork = sandboxNetworkEnabled(draft.get('SANDBOX_ALLOW_NETWORK'));
+      const namespace = draft.get('SANDBOX_SESSION_NAMESPACE').trim();
+      if (allowNetwork && (!namespace || namespace === 'frostagent')) {
+        toast.error('开启「允许沙箱联网」前，请将「沙箱会话命名空间」设为本部署独有的名称（例如 my-frostagent），默认名称 frostagent 不可用于联网');
+        return;
+      }
+    }
+    for (const { key, value } of changes) {
       if (value === null) continue;
       if (key === 'MULTI_SEGMENT_REPLY_MAX_SEGMENTS' && Number(value) === 1) {
         toast.error('分段消息上限不能为 1；如需单条回复，请关闭“允许多段回复”');
@@ -809,7 +818,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
     try {
       extraChanges.forEach(({ key, value }) => validateExtra(key, value ?? ''));
     } catch (error) { toast.error(String(error)); return; }
-    const changes = current.pending();
+    const saveFailure = '保存未完成，剩余更改仍保留在草稿中';
     saving = true;
     renderAll();
     try {
@@ -822,7 +831,15 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
       if (changes.length) {
         controller.signal.throwIfAborted();
         const response = await api.updateEnvVars(changes, controller.signal);
-        if (!response.success) throw new Error(response.error);
+        if (!response.success) {
+          if (!isUnmounted) {
+            const validationMessage = response.errors?.map(({ message }) => message).join('；');
+            toast.error(validationMessage
+              ? `设置校验未通过，剩余更改仍保留在草稿中：${validationMessage}`
+              : `${saveFailure}：${response.error || '请重试'}`);
+          }
+          return;
+        }
         current.acknowledgeSettings(changes);
         if (changes.some(({ key }) => key === 'CONTROL_TOKEN')) {
           setControlToken(current.get('CONTROL_TOKEN').trim());
@@ -833,7 +850,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
       saving = false;
       await loadData();
     } catch (error) {
-      if (!isUnmounted) toast.error('保存未完成，剩余更改仍保留在草稿中: ' + String(error));
+      if (!isUnmounted) toast.error(`${saveFailure}：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       saving = false;
       if (!isUnmounted) renderAll();

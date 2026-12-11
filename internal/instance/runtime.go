@@ -489,7 +489,7 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 			}
 			return platforms
 		},
-		DialogueModel: func(ctx context.Context) (string, error) {
+		DialogueModel: func(ctx context.Context) (upstreamModel, displayName string, err error) {
 			return llm.DialogueModelForRun(ctx, engine.ModelRouter)
 		},
 		Features: func() map[string]bool {

@@ -79,6 +79,8 @@ process.stdout.write('PASS: merged session actions and Bot model label\n');
 const privateContext = {
   sessionId: 'fixture:private:test_user',
   platform: 'fixture',
+  model: 'fixture-upstream',
+  modelDisplayName: 'Fixture <Chat>',
   runningSummary: 'compact <script>payload</script>',
   summaryGroups: [{
     summary: 'compact <script>payload</script>',
@@ -105,6 +107,7 @@ renderPromptInspector(container, privatePrompt, { onViewSummary() {} });
 assert.match(container.innerHTML, /私聊总结/);
 assert.match(container.innerHTML, /当前私聊 compact 内容/);
 assert.match(container.innerHTML, /当前私聊消息 \(history\)/);
+assert.match(container.innerHTML, /title="fixture-upstream\n当前上下文模型[^"]*">Bot \(Fixture &lt;Chat&gt;\)/);
 assert.match(container.innerHTML, /compact &lt;script&gt;payload&lt;\/script&gt;/);
 assert.match(container.innerHTML, />助手</, 'missing sender must fall back to the neutral bot name');
 assert.doesNotMatch(container.innerHTML, />霜降</);

@@ -44,6 +44,14 @@ type envEntry struct {
 // when Connect has already compressed or framed the response body.
 const WriteStateHeader = "X-FrostAgent-Write-State"
 
+type managedGlobalApplyKey struct{}
+
+// WithManagedGlobalApply marks a batch whose changes will be applied by its
+// manager after the handler returns. before is the manager's pre-write snapshot.
+func WithManagedGlobalApply(ctx context.Context, before map[string]string) context.Context {
+	return context.WithValue(ctx, managedGlobalApplyKey{}, before)
+}
+
 // knownEnvVars is the registry of all env keys the settings page manages.
 var knownEnvVars = map[string]envEntry{
 	chathistory.PrivateEnabledKey:              {"是否保存私聊原文（默认开启；关闭后保留已有档案）", false, false, false},
@@ -712,20 +720,25 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	}
 	changes := make([]change, 0, len(req.Msg.Updates)+len(req.Msg.ClearKeys))
 	seen := make(map[string]bool)
-	failure := func(err error) (*connect.Response[v1.UpdateEnvVarsResponse], error) {
+	failure := func(err error) *connect.Response[v1.UpdateEnvVarsResponse] {
 		state := "failed"
 		if errors.Is(err, instanceconfig.ErrOutcomeUnknown) {
 			state = "unknown"
 		}
 		response := connect.NewResponse(&v1.UpdateEnvVarsResponse{Error: err.Error(), State: state})
 		response.Header().Set(WriteStateHeader, state)
-		return response, nil
+		return response
+	}
+	validationFailure := func(err error) *connect.Response[v1.UpdateEnvVarsResponse] {
+		response := failure(err)
+		response.Msg.Errors = []*v1.ConfigValidationError{{Message: response.Msg.Error}}
+		return response
 	}
 	if len(req.Msg.Updates)+len(req.Msg.ClearKeys) > len(knownEnvVars) {
-		return failure(errors.New("too many setting changes"))
+		return failure(errors.New("too many setting changes")), nil
 	}
 	if err := s.databaseStateError(); err != nil {
-		return failure(err)
+		return failure(err), nil
 	}
 	add := func(key, value string, clear bool) error {
 		key = strings.TrimSpace(key)
@@ -788,15 +801,13 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 		}
 	}
 	if err := s.validateConnectionChanges(connectionChanges); err != nil {
-		return failure(err)
+		return validationFailure(err), nil
 	}
-	if req.Msg.Scope != "" {
-		if err := s.validateScopedCandidate(connectionChanges); err != nil {
-			return failure(err)
-		}
+	if err := s.validateSandboxCandidate(connectionChanges); err != nil {
+		return validationFailure(err), nil
 	}
 	if err := s.validateListenerChanges(connectionChanges); err != nil {
-		return failure(err)
+		return validationFailure(err), nil
 	}
 	diff := []*v1.ConfigChange{}
 	for _, change := range changes {
@@ -816,7 +827,7 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	for _, change := range changes {
 		if !change.clear {
 			if err := s.validateEmbeddingUpdate(ctx, change.key, change.value); err != nil {
-				return failure(err)
+				return failure(err), nil
 			}
 		}
 	}
@@ -828,7 +839,7 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	}
 	if hasDatabase {
 		if err := instanceconfig.ApplyDatabaseChanges(ctx, databaseChanges); err != nil {
-			return failure(err)
+			return failure(err), nil
 		}
 	} else {
 		for index, change := range changes {
@@ -840,14 +851,22 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 				for _, previous := range changes[:index] {
 					err = errors.Join(err, previous.store.Update(previous.key, previous.previous, !previous.existed))
 				}
-				return failure(err)
+				return failure(err), nil
 			}
 		}
 	}
-	for _, key := range []string{"SANDBOX_ENABLED", "SANDBOX_ALLOW_NETWORK"} {
-		if seen[key] {
-			if err := s.refreshSandboxFlag(ctx, key); err != nil {
-				return failure(err)
+	// The manager applies the full committed snapshot, including the endpoint
+	// and owner. Refreshing individual flags first would use the old destination.
+	// Keep the inline path for standalone callers and same-value sync retries.
+	if seen["SANDBOX_ENABLED"] || seen["SANDBOX_ALLOW_NETWORK"] {
+		globalBefore, managed := ctx.Value(managedGlobalApplyKey{}).(map[string]string)
+		if !managed || s.global == nil || maps.Equal(globalBefore, s.global.Snapshot()) {
+			for _, key := range []string{"SANDBOX_ENABLED", "SANDBOX_ALLOW_NETWORK"} {
+				if seen[key] {
+					if err := s.refreshSandboxFlag(ctx, key); err != nil {
+						return failure(err), nil
+					}
+				}
 			}
 		}
 	}
@@ -888,7 +907,11 @@ func (s *Service) refreshSandboxFlag(ctx context.Context, key string) error {
 }
 
 func networkSyncFailure(err error) string {
-	return fmt.Sprintf("沙箱联网开关已保存，但同步到沙箱网关失败（关闭联网时已有沙箱的联网权限可能尚未回收）：%v", err)
+	if errors.Is(err, sandbox.ErrSharedOwner) {
+		return sandboxConfigError(sandbox.ErrSharedOwner).Error()
+	}
+	// Gateway errors can include a URL with credentials or an untrusted body.
+	return "沙箱联网开关已保存，但同步到沙箱网关失败（关闭联网时已有沙箱的联网权限可能尚未回收），请检查网关配置及可用性"
 }
 
 func validateUpdate(key, value string) error {

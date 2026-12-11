@@ -116,18 +116,20 @@ func (s *Service) GetOverview(
 		return toolInfos[i].Name < toolInfos[j].Name
 	})
 
+	currentModel, currentModelDisplayName := s.currentModelNames()
 	resp := &v1.GetOverviewResponse{
-		BotName:                envOrDefault(s.engine, "BOT_NAME", "助手"),
-		Version:                s.version,
-		UptimeSeconds:          uptime,
-		TotalMessagesProcessed: s.engine.TotalMessagesProcessed.Load(),
-		ActiveSessions:         activeSessions,
-		CurrentModel:           currentModelName(s.engine),
-		Status:                 status,
-		Tools:                  toolInfos,
-		WsListenAddr:           s.wsListenAddr,
-		TokenUsage:             s.tokenUsage(ctx),
-		StorageUsage:           s.storageUsage(ctx),
+		BotName:                 envOrDefault(s.engine, "BOT_NAME", "助手"),
+		Version:                 s.version,
+		UptimeSeconds:           uptime,
+		TotalMessagesProcessed:  s.engine.TotalMessagesProcessed.Load(),
+		ActiveSessions:          activeSessions,
+		CurrentModel:            currentModel,
+		CurrentModelDisplayName: currentModelDisplayName,
+		Status:                  status,
+		Tools:                   toolInfos,
+		WsListenAddr:            s.wsListenAddr,
+		TokenUsage:              s.tokenUsage(ctx),
+		StorageUsage:            s.storageUsage(ctx),
 	}
 
 	return connect.NewResponse(resp), nil
@@ -147,15 +149,25 @@ func defaultString(value, fallback string) string {
 	return fallback
 }
 
-func currentModelName(engine *llm.Engine) string {
-	if engine == nil || engine.ModelRouter == nil {
-		return "未配置"
+func (s *Service) publishedModelDisplayNames(ctx context.Context) modelrouter.ModelDisplayNames {
+	if s.engine == nil || s.engine.ModelRouter == nil {
+		return nil
 	}
-	target, err := engine.ModelRouter.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{})
+	// Labels are optional: preserve the recorded model on catalog failures and
+	// don't expose database or credential diagnostics in inspection responses.
+	names, _ := s.engine.ModelRouter.PublishedModelDisplayNames(ctx)
+	return names
+}
+
+func (s *Service) currentModelNames() (upstreamModel, displayName string) {
+	if s.engine == nil || s.engine.ModelRouter == nil {
+		return "未配置", ""
+	}
+	target, err := s.engine.ModelRouter.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{})
 	if err != nil {
-		return "已禁用"
+		return "已禁用", ""
 	}
-	return target.UpstreamModel
+	return target.UpstreamModel, target.DisplayNameOrUpstream()
 }
 
 // GetSessions merges active sessions with durable group summaries before
@@ -497,6 +509,9 @@ func (s *Service) GetSessionContext(
 	}
 	for _, message := range recentStructuredMessages {
 		resp.RecentStructuredMessages = append(resp.RecentStructuredMessages, groupMessageToProto(message))
+	}
+	if resp.Model != "" {
+		resp.ModelDisplayName = s.publishedModelDisplayNames(ctx).Resolve(resp.Model)
 	}
 
 	if isPrivateSession(sessionID) {

@@ -44,6 +44,30 @@ func TestFollowDialogueUsesEffectiveGroupDialogue(t *testing.T) {
 	}
 }
 
+func TestResolveModelDisplayName(t *testing.T) {
+	names := make(ModelDisplayNames)
+	names.add("fixture-chat[1m]", "Fixture Chat")
+	names.add("fixture-retired", "Retired Model")
+	for _, label := range []string{"First", "Second", "Third"} {
+		names.add("fixture-shared", label)
+	}
+	for upstream, want := range map[string]string{
+		"fixture-chat[1m]": "Fixture Chat",
+		"fixture-retired":  "Retired Model",
+		"fixture-shared":   "fixture-shared",
+		"fixture-unknown":  "fixture-unknown",
+		"":                 "",
+	} {
+		if got := names.Resolve(upstream); got != want {
+			t.Errorf("Resolve(%q) = %q, want %q", upstream, got, want)
+		}
+	}
+	var unavailable ModelDisplayNames
+	if got := unavailable.Resolve("fixture-chat[1m]"); got != "fixture-chat[1m]" {
+		t.Errorf("missing catalog resolved to %q", got)
+	}
+}
+
 func TestResolveVisionBindingModes(t *testing.T) {
 	for _, scopeName := range []string{"global", "group"} {
 		for _, tc := range []struct {

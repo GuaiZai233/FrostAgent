@@ -235,7 +235,7 @@ func completeInterruptedTranscript(messages []ChatMessage, started map[string]bo
 	return result
 }
 
-func executeInterruptibleTool(ctx context.Context, tool ToolExecutor, call ToolCall) (core.ToolExecutionResult, error) {
+func (e *Engine) executeInterruptibleTool(ctx context.Context, tool ToolExecutor, call ToolCall) (core.ToolExecutionResult, error) {
 	if runCanceled(ctx) {
 		return core.ToolExecutionResult{}, context.Canceled
 	}
@@ -244,8 +244,12 @@ func executeInterruptibleTool(ctx context.Context, tool ToolExecutor, call ToolC
 		err    error
 	}
 	done := make(chan response, 1)
+	run, _ := RunContextFromContext(ctx)
+	sandboxUse := e.reserveRunSandbox(run)
 	go func() {
-		if runCanceled(ctx) {
+		// An interrupted turn may stop waiting while the tool still uses the sandbox.
+		defer sandboxUse.Done()
+		if !sandboxUse.Wait(ctx) || runCanceled(ctx) {
 			done <- response{err: context.Canceled}
 			return
 		}

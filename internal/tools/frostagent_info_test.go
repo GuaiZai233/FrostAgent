@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 )
 
 func fixedFrostInfoSource() FrostAgentInfoSource {
@@ -18,8 +22,8 @@ func fixedFrostInfoSource() FrostAgentInfoSource {
 		StartedAt: func() time.Time { return started },
 		Now:       func() time.Time { return started.Add(2*24*time.Hour + 3*time.Hour + 4*time.Minute + 30*time.Second) },
 		Platforms: func() []string { return []string{"onebot"} },
-		DialogueModel: func(context.Context) (string, error) {
-			return "upstream-chat-model", nil
+		DialogueModel: func(context.Context) (string, string, error) {
+			return "upstream-chat-model", "Chat Display Name", nil
 		},
 		Features: func() map[string]bool {
 			return map[string]bool{FeatureMemory: true, FeatureMCP: true}
@@ -111,31 +115,81 @@ func TestFrostAgentInfoOverviewDefaultsWithoutSources(t *testing.T) {
 	}
 }
 
-func TestFrostAgentInfoModelReturnsOnlyUpstreamName(t *testing.T) {
+func TestFrostAgentInfoModelReturnsUpstreamAndDisplayNames(t *testing.T) {
 	tool := FrostAgentInfoTool(fixedFrostInfoSource())
 	raw, err := tool.Execute(`{"section":"model"}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw != `{"available":true,"upstream_model":"upstream-chat-model"}` {
+	if raw != `{"available":true,"upstream_model":"upstream-chat-model","display_name":"Chat Display Name"}` {
 		t.Fatalf("model = %s", raw)
+	}
+}
+
+func TestFrostAgentInfoUsesSelectedModelFromRunSnapshot(t *testing.T) {
+	ctx := context.Background()
+	const upstream = "fixture-shared"
+	const groupID = "fixture-group"
+	router := modelrouter.New(filepath.Join(t.TempDir(), "router.json"))
+	cfg := router.Draft()
+	cfg.Endpoints = []modelrouter.Endpoint{
+		{ID: "primary-endpoint", DisplayName: "Primary Endpoint", BaseURL: "https://primary.example/v1", Enabled: true},
+		{ID: "backup-endpoint", DisplayName: "Backup Endpoint", BaseURL: "https://backup.example/v1", Enabled: true},
+	}
+	cfg.Models = []modelrouter.Model{
+		{ID: "primary", DisplayName: "Primary", EndpointID: "primary-endpoint", UpstreamModel: upstream, Enabled: true},
+		{ID: "backup", DisplayName: "Backup", EndpointID: "backup-endpoint", UpstreamModel: upstream, Enabled: true},
+	}
+	cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "primary"}
+	cfg.GroupOverrides = []modelrouter.GroupOverride{{
+		Platform: "qq", GroupID: groupID,
+		Bindings: map[modelrouter.Workload]modelrouter.Binding{modelrouter.WorkloadDialogue: {Mode: modelrouter.BindingModel, ModelID: "backup"}},
+	}}
+	publish := func(cfg modelrouter.Configuration) {
+		t.Helper()
+		if err := router.SaveDraft(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := router.Publish(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(cfg)
+	group := llm.WithRunContext(ctx, llm.RunContext{
+		RouteSnapshot: router.Snapshot(), RouteScope: modelrouter.Scope{Platform: "onebot", GroupID: groupID},
+	})
+	cfg = router.Draft()
+	cfg.GroupOverrides = nil
+	publish(cfg)
+
+	tool := FrostAgentInfoTool(FrostAgentInfoSource{
+		DialogueModel: func(ctx context.Context) (string, string, error) {
+			return llm.DialogueModelForRun(ctx, router)
+		},
+	})
+	for _, tc := range []struct {
+		ctx     context.Context
+		display string
+	}{{ctx, "Primary"}, {group, "Backup"}} {
+		got, err := tool.ExecuteContext(tc.ctx, `{"section":"model"}`)
+		want := `{"available":true,"upstream_model":"` + upstream + `","display_name":"` + tc.display + `"}`
+		if err != nil || got != want {
+			t.Errorf("model result = %q, %v, want %q", got, err, want)
+		}
 	}
 }
 
 func TestFrostAgentInfoModelDoesNotEchoResolverErrors(t *testing.T) {
 	secret := "https://internal.example/v1?key=synthetic-secret"
-	source := FrostAgentInfoSource{DialogueModel: func(context.Context) (string, error) {
-		return "", errors.New(secret)
+	source := FrostAgentInfoSource{DialogueModel: func(context.Context) (string, string, error) {
+		return "synthetic-upstream", "synthetic-label", errors.New(secret)
 	}}
 	raw, err := FrostAgentInfoTool(source).Execute(`{"section":"model"}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(raw, "synthetic-secret") || strings.Contains(raw, "internal.example") {
-		t.Fatalf("resolver error leaked into tool output: %s", raw)
-	}
-	if !strings.Contains(raw, `"available":false`) {
-		t.Fatalf("model should be reported unavailable: %s", raw)
+	if raw != `{"available":false,"reason":"主对话模型未配置或已禁用"}` {
+		t.Fatalf("resolver diagnostics or partial metadata leaked into unavailable response: %s", raw)
 	}
 }
 

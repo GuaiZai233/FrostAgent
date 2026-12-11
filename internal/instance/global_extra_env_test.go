@@ -327,7 +327,7 @@ func TestGlobalSettingsBackupRestoresExtraEnvOnApplyFailure(t *testing.T) {
 	data.Values["WS_ALLOWED_ORIGINS"] = "https://synthetic.example"
 	requestCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	m.SetGlobalApplyHook(func() error {
+	m.SetGlobalApplyHook(func(func() error) error {
 		cancel()
 		return errors.New("synthetic apply failure after request cancellation")
 	})

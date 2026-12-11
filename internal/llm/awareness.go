@@ -198,10 +198,12 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 	if session.IsMock() {
 		return
 	}
+	sandboxUse := e.ReserveSandboxSession(target.SessionID)
+	defer sandboxUse.Done()
 	turn := session.ReserveSequenceTurn("awareness", true, true)
 	defer turn.Done()
 	turn.Wait()
-	if turn.Interrupted() || parent.Err() != nil || !s.allowed(target) {
+	if turn.Interrupted() || !sandboxUse.Wait(parent) || !s.allowed(target) {
 		return
 	}
 	ctx, cancel := context.WithCancel(parent)

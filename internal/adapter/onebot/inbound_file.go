@@ -645,11 +645,19 @@ func (t *inboundFileTurn) importFile(ctx context.Context, ref string) llm.Receiv
 	defer cancel()
 	stop := context.AfterFunc(c.Context(), cancel)
 	defer stop()
+	if !c.mock {
+		use := c.engine.ReserveSandboxSession(file.sessionID)
+		defer use.Done()
+		if !use.Wait(ctx) {
+			result.Error = "附件准备已取消"
+			return result
+		}
+	}
 	// Imports in one turn are serialized so concurrent tool calls cannot spend
 	// the same remaining budget twice.
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	backend := c.inboundSandbox()
+	backend := sandbox.BindDestination(c.engine.SandboxBackend)
 	var healthErr error
 	if backend == nil {
 		healthErr = sandbox.ErrSandboxDisabled
@@ -667,17 +675,12 @@ func (t *inboundFileTurn) importFile(ctx context.Context, ref string) llm.Receiv
 	limit := t.remaining + t.charged[file]
 	info := c.prepareInboundFile(ctx, backend, file, limit)
 	if info.Status == "ready" {
+		if !c.mock {
+			c.engine.TrackSandboxImport(file.sessionID, backend, inboundFileLifetime)
+		}
 		t.remaining = limit - info.Size
 		t.charged[file] = info.Size
 	}
 	result.Size, result.Path, result.Status, result.Error = info.Size, info.Path, info.Status, info.Error
 	return result
-}
-
-func (c *wsConnection) inboundSandbox() sandbox.Backend {
-	backend := c.engine.SandboxBackend
-	if dynamic, ok := backend.(*sandbox.DynamicBackend); ok && dynamic == nil {
-		return nil
-	}
-	return backend
 }

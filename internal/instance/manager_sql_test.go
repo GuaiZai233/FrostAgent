@@ -419,12 +419,12 @@ func TestSQLGlobalSettingWaitsForApplyAndRollsBackFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	applyCount := 0
-	m.SetGlobalApplyHook(func() error {
+	m.SetGlobalApplyHook(func(applyRuntime func() error) error {
 		applyCount++
 		if applyCount == 1 {
 			return errors.New("synthetic listener failure")
 		}
-		return m.ApplyGlobalSettings()
+		return applyRuntime()
 	})
 	request := httptest.NewRequest(http.MethodPost,
 		"/instances/"+info.ID+"/frostagent.v1.SettingsService/UpdateEnvVar",
@@ -465,12 +465,12 @@ func TestSQLGlobalSettingsImportReportsApplyFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	applyCount := 0
-	m.SetGlobalApplyHook(func() error {
+	m.SetGlobalApplyHook(func(applyRuntime func() error) error {
 		applyCount++
 		if applyCount == 1 {
 			return errors.New("synthetic listener failure")
 		}
-		return m.ApplyGlobalSettings()
+		return applyRuntime()
 	})
 	data := backup.ExportGlobalSettings(m.global)
 	data.Values["WS_ALLOWED_ORIGINS"] = "https://trusted.example"
