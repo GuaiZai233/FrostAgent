@@ -25,9 +25,20 @@ func TestChatScopesDashScopeAudioPrefix(t *testing.T) {
 		{"DashScope streaming Omni", "dashscope.aliyuncs.com", "qwen-omni-turbo", true, prefix + bareAudio},
 		{"DashScope international streaming Omni", "dashscope-intl.aliyuncs.com", "qwen3-omni-flash", true, prefix + bareAudio},
 		{"DashScope US streaming Omni", "dashscope-us.aliyuncs.com", "qwen2.5-omni-7b", true, prefix + bareAudio},
+		{"DashScope Singapore workspace streaming Omni", "llm-synthetic-test.ap-southeast-1.maas.aliyuncs.com", "qwen3.5-omni-plus", true, prefix + bareAudio},
+		{"DashScope Beijing workspace streaming Omni", "llm-synthetic-test.cn-beijing.maas.aliyuncs.com", "qwen3.5-omni-plus", true, prefix + bareAudio},
+		{"DashScope Virginia workspace streaming Omni", "llm-synthetic-test.us-east-1.maas.aliyuncs.com", "qwen3.5-omni-plus", true, prefix + bareAudio},
+		{"DashScope Frankfurt workspace streaming Omni", "llm-synthetic-test.eu-central-1.maas.aliyuncs.com", "qwen3.5-omni-plus", true, prefix + bareAudio},
+		{"DashScope Tokyo workspace streaming Omni", "llm-synthetic-test.ap-northeast-1.maas.aliyuncs.com", "qwen3.5-omni-plus", true, prefix + bareAudio},
+		{"DashScope Hong Kong workspace streaming Omni", "llm-synthetic-test.cn-hongkong.maas.aliyuncs.com", "qwen3.5-omni-plus", true, prefix + bareAudio},
 		{"DashScope non-streaming Omni", "dashscope.aliyuncs.com", "qwen-omni-turbo", false, bareAudio},
+		{"DashScope workspace non-streaming Omni", "llm-synthetic-test.ap-southeast-1.maas.aliyuncs.com", "qwen3.5-omni-plus", false, bareAudio},
 		{"DashScope other streaming model", "dashscope.aliyuncs.com", "qwen-audio-turbo", true, bareAudio},
 		{"other streaming endpoint", "dashscope.aliyuncs.com.example.invalid", "qwen-omni-turbo", true, bareAudio},
+		{"workspace suffix lookalike", "llm-synthetic-test.ap-southeast-1.maas.aliyuncs.com.example.invalid", "qwen3.5-omni-plus", true, bareAudio},
+		{"extra workspace label", "extra.llm-synthetic-test.ap-southeast-1.maas.aliyuncs.com", "qwen3.5-omni-plus", true, bareAudio},
+		{"no workspace label", "ap-southeast-1.maas.aliyuncs.com", "qwen3.5-omni-plus", true, bareAudio},
+		{"undocumented workspace region", "llm-synthetic-test.ap-southeast-2.maas.aliyuncs.com", "qwen3.5-omni-plus", true, bareAudio},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +71,7 @@ func TestChatScopesDashScopeAudioPrefix(t *testing.T) {
 				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 			}}
 			defer transport.CloseIdleConnections()
-			client := NewClient("http://"+tc.host, "")
+			client := NewClient("http://"+tc.host+"/compatible-mode/v1", "")
 			client.HTTPClient.Transport = transport
 			client.Stream = tc.stream
 			client.Logger = logs.New("synthetic-instance", "synthetic", 100)

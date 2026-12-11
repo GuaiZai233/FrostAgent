@@ -2448,6 +2448,7 @@ type SessionManager struct {
 	Checkpoints *sessionstate.Store
 	*runtimescope.Scope
 	sessions          map[string]*SessionContext
+	pendingOutbound   map[string]*pendingOutboundSession
 	cold              map[string]time.Time
 	groupNames        map[string]string
 	mu                sync.RWMutex
@@ -2460,12 +2461,13 @@ type SessionManager struct {
 func NewSessionManager(scopes ...*runtimescope.Scope) *SessionManager {
 	scope := runtimescope.First(scopes)
 	sm := &SessionManager{
-		Scope:      scope,
-		sessions:   make(map[string]*SessionContext),
-		cold:       make(map[string]time.Time),
-		groupNames: make(map[string]string),
-		MaxHistory: 50,
-		TTL:        24 * time.Hour,
+		Scope:           scope,
+		sessions:        make(map[string]*SessionContext),
+		pendingOutbound: make(map[string]*pendingOutboundSession),
+		cold:            make(map[string]time.Time),
+		groupNames:      make(map[string]string),
+		MaxHistory:      50,
+		TTL:             24 * time.Hour,
 	}
 	// MAX_CONTEXT_MESSAGES env 覆盖默认值；运行期再修改 env 会在每次裁剪时生效
 	// （见 agent.go effectiveMaxHistory）。
@@ -2570,6 +2572,16 @@ func (sm *SessionManager) GetOrCreate(sessionID string) *SessionContext {
 		}
 	}
 
+	if pending := sm.pendingOutbound[canonicalID]; pending != nil {
+		sm.publishSessionLocked(canonicalID, pending.session)
+		return pending.session
+	}
+	session := sm.newSessionLocked(sessionID, canonicalID)
+	sm.publishSessionLocked(canonicalID, session)
+	return session
+}
+
+func (sm *SessionManager) newSessionLocked(sessionID, canonicalID string) *SessionContext {
 	summary := ""
 	s := strings.ToLower(canonicalID)
 	isGroupSession := strings.HasPrefix(s, "group:") || strings.Contains(s, ":group:")
@@ -2585,8 +2597,7 @@ func (sm *SessionManager) GetOrCreate(sessionID string) *SessionContext {
 	if gName == "" {
 		gName = sm.groupNames[sessionID]
 	}
-	session := &SessionContext{
-		checkpoints:         sm.Checkpoints,
+	return &SessionContext{
 		ConversationID:      sessionID,
 		History:             make([]ChatMessage, 0),
 		CreatedAt:           time.Now(),
@@ -2596,14 +2607,65 @@ func (sm *SessionManager) GetOrCreate(sessionID string) *SessionContext {
 		scope:               sm.Scope,
 		groupName:           gName,
 	}
+}
+
+func (sm *SessionManager) publishSessionLocked(canonicalID string, session *SessionContext) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.checkpoints = sm.Checkpoints
 	if sm.Checkpoints != nil {
 		session.checkpointRevision = sm.Checkpoints.Revision(canonicalID)
 	}
-	sm.sessions[canonicalID] = session
 	if data, err := json.Marshal(session.checkpointLocked()); err == nil {
 		session.checkpointHash = sha256.Sum256(data)
 	}
-	return session
+	delete(sm.pendingOutbound, canonicalID)
+	sm.sessions[canonicalID] = session
+}
+
+type pendingOutboundSession struct {
+	session *SessionContext
+	users   int
+}
+
+// ReserveOutboundSession shares the destination's reset epoch across sends and
+// inbound turns. A new destination stays outside the session store until a
+// confirmed delivery or regular GetOrCreate. Call release when delivery ends
+// and confirm under the session's WithEpochCommit after an ACK.
+func (sm *SessionManager) ReserveOutboundSession(sessionID string) (session *SessionContext, confirm func() bool, release func()) {
+	sessionID = strings.TrimSpace(sessionID)
+	canonicalID := memory.CanonicalSessionKey(sessionID)
+	if canonicalID == "" {
+		canonicalID = sessionID
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if session, ok := sm.getLocked(sessionID, canonicalID); ok {
+		return session, func() bool { return true }, func() {}
+	}
+	pending := sm.pendingOutbound[canonicalID]
+	if pending == nil {
+		pending = &pendingOutboundSession{session: sm.newSessionLocked(sessionID, canonicalID)}
+		sm.pendingOutbound[canonicalID] = pending
+	}
+	pending.users++
+	confirm = func() bool {
+		sm.mu.Lock()
+		defer sm.mu.Unlock()
+		if sm.pendingOutbound[canonicalID] == pending {
+			sm.publishSessionLocked(canonicalID, pending.session)
+		}
+		return sm.sessions[canonicalID] == pending.session
+	}
+	release = func() {
+		sm.mu.Lock()
+		defer sm.mu.Unlock()
+		pending.users--
+		if pending.users == 0 && sm.pendingOutbound[canonicalID] == pending {
+			delete(sm.pendingOutbound, canonicalID)
+		}
+	}
+	return pending.session, confirm, release
 }
 
 // SetGroupName records or updates the cached human-readable group name for a session.
@@ -2628,6 +2690,8 @@ func (sm *SessionManager) SetGroupName(sessionID, name string) {
 		s.SetGroupName(name)
 	} else if s, exists := sm.sessions[sessionID]; exists {
 		s.SetGroupName(name)
+	} else if pending := sm.pendingOutbound[canonicalID]; pending != nil {
+		pending.session.SetGroupName(name)
 	}
 }
 
@@ -2827,6 +2891,11 @@ func (sm *SessionManager) ResetGroupCompact(sessionID string) bool {
 			}
 		}
 	}
+	if !ok {
+		if pending := sm.pendingOutbound[canonicalID]; pending != nil {
+			session, ok = pending.session, true
+		}
+	}
 	sm.mu.RUnlock()
 	if !ok {
 		return false
@@ -2868,6 +2937,11 @@ func (sm *SessionManager) ResetSession(sessionID string) error {
 			}
 		}
 	}
+	if !ok {
+		if pending := sm.pendingOutbound[canonicalID]; pending != nil {
+			session, ok = pending.session, true
+		}
+	}
 	store := sm.groupSummaryStore
 	sm.mu.RUnlock()
 
@@ -2890,6 +2964,14 @@ func (sm *SessionManager) Get(sessionID string) (core.Session, bool) {
 	}
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	session, ok := sm.getLocked(sessionID, canonicalID)
+	if !ok {
+		return nil, false
+	}
+	return session, true
+}
+
+func (sm *SessionManager) getLocked(sessionID, canonicalID string) (*SessionContext, bool) {
 	if s, ok := sm.sessions[canonicalID]; ok {
 		return s, true
 	}
@@ -2917,6 +2999,12 @@ func (sm *SessionManager) Delete(sessionID string) {
 	canonicalID := memory.CanonicalSessionKey(strings.TrimSpace(sessionID))
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	if pending := sm.pendingOutbound[canonicalID]; pending != nil {
+		pending.session.mu.Lock()
+		pending.session.epoch++
+		pending.session.mu.Unlock()
+		delete(sm.pendingOutbound, canonicalID)
+	}
 	session, ok := sm.sessions[canonicalID]
 	if !ok {
 		session, ok = sm.restoreColdLocked(canonicalID)

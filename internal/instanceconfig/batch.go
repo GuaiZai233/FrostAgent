@@ -59,11 +59,17 @@ func ApplyDatabaseChanges(ctx context.Context, changes []DatabaseChange) error {
 			stores[ordered[index]].mu.Unlock()
 		}
 	}()
-	for _, scope := range ordered {
-		if stores[scope].unconfirmed {
+	return applyDatabaseChangesLocked(ctx, changes, stores)
+}
+
+// applyDatabaseChangesLocked requires all affected stores to be write-locked.
+func applyDatabaseChangesLocked(ctx context.Context, changes []DatabaseChange, stores map[string]*Store) error {
+	for _, store := range stores {
+		if store.unconfirmed {
 			return ErrStateUnavailable
 		}
 	}
+	db := changes[0].Store.db
 	tx, err := db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -129,7 +135,13 @@ func reconcileCommitError(stores map[string]*Store, commitErr error) error {
 			}
 			identity := scope + "\x00" + id
 			store := stores[identity]
-			if store == nil || !allowed(key, store.global) {
+			if store == nil {
+				return errors.New("invalid settings readback")
+			}
+			if isRetiredGlobalKey(key) {
+				continue
+			}
+			if !allowed(key, store.global) {
 				return errors.New("invalid settings readback")
 			}
 			values[identity][key] = value

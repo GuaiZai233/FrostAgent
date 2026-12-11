@@ -26,9 +26,9 @@ func TestChatStreamAggregatesDeltasAndUsage(t *testing.T) {
 		for _, transportChunk := range []string{
 			": heartbeat\r\n\r\nid: fixture\r\nda",
 			"ta: {\"choices\":[{\"index\":0,\"delta\":\r\n",
-			`data: {"role":"assistant","content":"He","reasoning_content":"step ","tool_calls":[{"index":1,"id":"call-B","type":"function","function":{"name":"lookup","arguments":"{\"id\":"}}]}}],"usage":null}` + "\r\n\r\n",
-			`data: {"choices":[{"index":0,"delta":{"content":"llo","reasoning_content":"one","tool_calls":[{"index":0,"id":"call-A","type":"function","function":{"name":"search","arguments":"{\"q\":\"fr"}},{"index":1,"function":{"arguments":"2}"}}]}}]}` + "\n\n",
-			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ost\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n",
+			`data: {"role":"assistant","content":"He","reasoning_content":"step ","tool_calls":[{"index":1,"id":"call-B","type":"function","function":{"name":"look","arguments":"{\"id\":"}}]}}],"usage":null}` + "\r\n\r\n",
+			`data: {"choices":[{"index":0,"delta":{"content":"llo","reasoning_content":"one","tool_calls":[{"index":0,"id":"call-A","type":"function","function":{"name":"sea","arguments":"{\"q\":\"fr"}},{"index":1,"function":{"name":"up","arguments":"2}"}}]}}]}` + "\n\n",
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"rch","arguments":"ost\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n",
 			`data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0}}}` + "\n\ndata: [DO",
 			"NE]\n\n",
 		} {
@@ -69,6 +69,29 @@ func TestChatStreamAggregatesDeltasAndUsage(t *testing.T) {
 	}
 }
 
+func TestChatStreamAcceptsSSEFraming(t *testing.T) {
+	for _, tc := range []struct{ name, prefix, eol string }{
+		{"leading BOM", "\xef\xbb\xbf", "\n"},
+		{"CR only", "", "\r"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tc.prefix+strings.ReplaceAll("data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n"+
+					"data: {\"choices\":[{\"delta\":{\"content\":\" last\"},\"finish_reason\":\"stop\"}]}\n\n"+
+					"data: [DONE]\n\n", "\n", tc.eol))
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "")
+			client.Stream = true
+			resp, err := client.Chat(context.Background(), core.ChatRequest{Model: "test-model"})
+			if err != nil || resp.Message.Content != "first last" {
+				t.Fatalf("Chat returned response=%+v error=%v, want all content", resp, err)
+			}
+		})
+	}
+}
+
 func TestChatStreamRejectsFailures(t *testing.T) {
 	const partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
 	const finished = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
@@ -86,6 +109,7 @@ func TestChatStreamRejectsFailures(t *testing.T) {
 		{"error finish", http.StatusOK, partial + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n" + done, "finished with an error"},
 		{"malformed json", http.StatusOK, partial + "data: {\n\n" + done, "decode Chat Completions stream event"},
 		{"missing DONE", http.StatusOK, partial + finished, "before [DONE]"},
+		{"undispatched DONE at EOF", http.StatusOK, partial + finished + strings.TrimSuffix(done, "\n"), "before [DONE]"},
 		{"missing finish reason", http.StatusOK, partial + done, "without a finish reason"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

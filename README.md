@@ -98,6 +98,10 @@ Group and private conversations support background compaction. Private chats ret
 
 Memory is isolated by user and group scope. Group turns may recall the current sender's user memories, while all group writes belong to the current group. See [memory scopes](docs/memory-scopes.md) for access and existing-data behavior (Chinese).
 
+### Native Scheduled Tasks
+
+Schedule one-time or recurring OneBot notifications from the instance panel without ActionsCat. Tasks can send fixed text or run an isolated Agent with explicitly approved read-only MCP tools. See the [scheduled tasks guide](.frostagent/whitepaper/scheduled-tasks.md) (Chinese).
+
 ### Integration with ActionsCat
 
 [ActionsCat](https://github.com/actionscat/actionscat) supports statically orchestrated automated workflows.

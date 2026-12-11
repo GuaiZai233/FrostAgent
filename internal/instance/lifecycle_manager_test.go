@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
@@ -224,6 +225,41 @@ func TestSQLLifecycleMixedDraftSaveClearAndNoop(t *testing.T) {
 	}
 	lifecycleStored(t, m, info.ID, "AGENT_MAX_ITERATIONS", "", false)
 	lifecycleStored(t, m, "", "SECURITY_CONTROL_MODE", "", false)
+}
+
+func TestSQLLifecycleDedicatedToolWrites(t *testing.T) {
+	m := testManager(t)
+	info := create(t, m, "Dedicated tool lifecycle")
+	if err := m.Enable(info.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	checkWrite := func(t *testing.T, method string, body any) {
+		t.Helper()
+		payload, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := m.instances[info.ID].runtime
+		// The first call changes the store. Repeating it writes the same state.
+		for _, rebuilt := range []bool{true, false} {
+			response := rpc(t, m, info.ID, "BotStatusService/"+method, string(payload), false)
+			if response.Code != http.StatusOK {
+				t.Fatalf("%s: HTTP %d %s", method, response.Code, response.Body.String())
+			}
+			current = lifecycleRuntime(t, m, info.ID, current, rebuilt)
+		}
+	}
+	t.Run("tool toggle", func(t *testing.T) {
+		checkWrite(t, "SetToolEnabled", map[string]any{"name": "send_message", "enabled": false})
+	})
+	t.Run("balance save and clear", func(t *testing.T) {
+		checkWrite(t, "SaveBalanceQueryConfig", map[string]string{
+			"curl":   balancequery.DefaultCurl,
+			"apiKey": "synthetic-lifecycle-key",
+		})
+		checkWrite(t, "ClearBalanceQueryConfig", struct{}{})
+	})
 }
 
 func TestSQLLifecycleInitializedDefaults(t *testing.T) {

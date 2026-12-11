@@ -12,6 +12,9 @@ import (
 	"testing"
 )
 
+// The current live compatibility floor is v23; the v24 migration is additive.
+const currentSchemaCompatibilityFloor = 23
+
 // Keep this fixture independent of the compatibility implementation: these are
 // the three tables shipped by the original computer-use v15 migration.
 var compatibilityComputerUseTables = []string{
@@ -51,7 +54,7 @@ func exerciseSchemaCompatibility(t *testing.T, backend Backend) {
 	ctx := context.Background()
 	t.Run("fresh-metadata", func(t *testing.T) {
 		_, _, db := compatibilityDatabase(t, backend)
-		assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+		assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 	})
 	for _, preserves := range []bool{false, true} {
 		t.Run(fmt.Sprintf("migration-preserves-compatibility-%v", preserves), func(t *testing.T) {
@@ -79,14 +82,14 @@ func exerciseSchemaCompatibility(t *testing.T, backend Backend) {
 			}
 			floor := SchemaVersion + 1
 			if preserves {
-				floor = SchemaVersion
+				floor = currentSchemaCompatibilityFloor
 			}
 			assertCompatibilityVersions(t, db, SchemaVersion+1, floor)
 			assertMigrationFixture(t, db)
 			compatibilityClose(t, db)
 			if preserves {
 				db = compatibilityReopen(t, root, config)
-				assertCompatibilityVersions(t, db, SchemaVersion+1, SchemaVersion)
+				assertCompatibilityVersions(t, db, SchemaVersion+1, currentSchemaCompatibilityFloor)
 				assertMigrationFixture(t, db)
 			} else if opened, err := OpenWithConfig(ctx, root, config); err == nil {
 				opened.Close()
@@ -103,7 +106,7 @@ func exerciseSchemaCompatibility(t *testing.T, backend Backend) {
 			compatibilityClose(t, db)
 			for range 2 {
 				db = compatibilityReopen(t, root, config)
-				assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+				assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 				assertMigrationFixture(t, db)
 				compatibilityClose(t, db)
 			}
@@ -117,7 +120,7 @@ func exerciseSchemaCompatibility(t *testing.T, backend Backend) {
 		compatibilityClose(t, db)
 		for range 2 {
 			db = compatibilityReopen(t, root, config)
-			assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+			assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 
 			compatibilityUpdateInstance(t, db)
 			assertCompatibilityJSON(t, db)
@@ -330,6 +333,9 @@ func compatibilityMetadata(t *testing.T, db *DB, version int, declared bool, flo
 	t.Helper()
 	if version <= v1BaselineVersion {
 		compatibilityExec(t, db, `DROP TABLE IF EXISTS schema_migrations`)
+	}
+	if version < scheduledTasksSchemaVersion {
+		dropScheduledTaskTables(t, db)
 	}
 	if version < 22 {
 		restoreLegacyColumns(t, db)

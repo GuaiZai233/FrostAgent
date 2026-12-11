@@ -38,7 +38,7 @@ func TestV1CleanupAllowsSQLiteShorthandForeignKey(t *testing.T) {
 	compatibilityClose(t, db)
 
 	db = compatibilityReopen(t, root, config)
-	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+	assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 	var instanceID string
 	if err := db.SQL.QueryRow(`SELECT instance_id FROM future_extension`).Scan(&instanceID); err != nil || instanceID != "synthetic-parent" {
 		t.Fatalf("extension data changed: %q, %v", instanceID, err)
@@ -128,7 +128,7 @@ func TestV1CleanupLeavesPostgresFallbackTablesAlone(t *testing.T) {
 	dsn.RawQuery = query.Encode()
 	config.DSN = dsn.String()
 	db = compatibilityReopen(t, root, config)
-	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+	assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 	for _, table := range retiredTables {
 		var marker string
 		if err := unrelated.QueryRow(`SELECT value FROM ` + table).Scan(&marker); err != nil || marker != "preserve me" {
@@ -158,7 +158,7 @@ func TestV1CleanupUsesPostgresMetadataSchema(t *testing.T) {
 	dsn.RawQuery = query.Encode()
 	config.DSN = dsn.String()
 	db = compatibilityReopen(t, root, config)
-	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+	assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 
 	var current, moduleSchema string
 	var retiredExists bool

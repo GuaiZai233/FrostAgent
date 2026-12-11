@@ -38,53 +38,40 @@ func newInboundMediaBudget() *inboundMediaBudget {
 	return &inboundMediaBudget{remaining: maxInboundMediaBytes}
 }
 
-// inboundMediaKinds selects which media kinds a consumer can accept.
-type inboundMediaKinds struct {
-	audio, video bool
-}
-
-func (k inboundMediaKinds) accepts(kind content.MediaKind) bool {
-	return (kind == content.MediaAudio && k.audio) || (kind == content.MediaVideo && k.video)
-}
-
-func (k inboundMediaKinds) any() bool {
-	return k.audio || k.video
-}
-
-// loadInboundMedia reads accepted audio/video segments into request-local
-// content parts. failed counts media segments that are present but could not be
-// read, were rejected, or were not accepted by the consumer.
-func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotEvent, segments []content.MessageSegment, kinds inboundMediaKinds, budget *inboundMediaBudget) (parts []core.ContentPart, failed int) {
+func (c *wsConnection) loadInboundMedia(ctx context.Context, event model.OneBotEvent, segments []content.MessageSegment, budget *inboundMediaBudget) (parts []core.ContentPart, failed int) {
 	for _, seg := range segments {
 		kind := content.SegmentMediaKind(seg)
 		if kind == content.MediaNone {
 			continue
 		}
-		if !kinds.accepts(kind) {
+		part, err := c.loadInboundMediaPart(ctx, event, seg, budget, kind)
+		if err != nil {
 			failed++
 			continue
 		}
-		if budget.items >= maxInboundMediaItems {
-			failed++
-			continue
-		}
-		budget.items++
-		data, err := c.fetchInboundMedia(ctx, event, seg, kind, budget.remaining)
-		if err == nil {
-			var part core.ContentPart
-			part, err = content.MediaContentPart(kind, data)
-			if err == nil {
-				budget.remaining -= int64(len(data))
-				parts = append(parts, part)
-				continue
-			}
-		}
-		failed++
-		if c != nil && c.Scope != nil {
-			c.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取%s消息段失败: %v", mediaKindLabel(kind), err))
-		}
+		parts = append(parts, part)
 	}
 	return parts, failed
+}
+
+func (c *wsConnection) loadInboundMediaPart(ctx context.Context, event model.OneBotEvent, seg content.MessageSegment, budget *inboundMediaBudget, kind content.MediaKind) (core.ContentPart, error) {
+	if budget.items >= maxInboundMediaItems {
+		return core.ContentPart{}, errInboundMediaBudget
+	}
+	budget.items++
+	data, err := c.fetchInboundMedia(ctx, event, seg, kind, budget.remaining)
+	if err == nil {
+		var part core.ContentPart
+		part, err = content.MediaContentPart(kind, data)
+		if err == nil {
+			budget.remaining -= int64(len(data))
+			return part, nil
+		}
+	}
+	if c != nil && c.Scope != nil {
+		c.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取%s消息段失败: %v", mediaKindLabel(kind), err))
+	}
+	return core.ContentPart{}, err
 }
 
 func mediaKindLabel(kind content.MediaKind) string {
@@ -225,16 +212,24 @@ func (c *wsConnection) fetchMediaAction(ctx context.Context, action string, para
 	return nil, fmt.Errorf("OneBot %s 未返回 Base64 或受信任的下载地址", action)
 }
 
-// redactInlineMediaForLog renders a raw OneBot message for transport logs and
-// ingress review with inline audio/video payloads replaced by size
-// placeholders. Messages without inline media are returned unchanged.
+// redactInlineMediaForLog removes embedded forward content and CQ transport
+// parameters, and replaces inline audio/video in segment arrays with size markers.
 func redactInlineMediaForLog(raw json.RawMessage) string {
 	var segments []content.MessageSegment
 	if json.Unmarshal(raw, &segments) != nil {
+		var text string
+		if json.Unmarshal(raw, &text) == nil && historyCQCode.MatchString(text) {
+			return extractUserText(ParseMessageSegments(raw))
+		}
 		return string(raw)
 	}
 	changed := false
 	for i, seg := range segments {
+		if seg.Type == "forward" || seg.Type == "node" {
+			segments[i].Data = nil
+			changed = true
+			continue
+		}
 		kind := content.SegmentMediaKind(seg)
 		if kind == content.MediaNone {
 			continue

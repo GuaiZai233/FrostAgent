@@ -24,6 +24,9 @@ var GlobalKeys = map[string]bool{
 	"DEFAULT_DIALOGUE_TEMPLATE": true,
 	"SECURITY_CONTROL_MODE":     true,
 }
+
+// InstanceRestartKeys describes instance-scoped Settings RPC writes that
+// rebuild the runtime, including keys whose consumers also support live reads.
 var InstanceRestartKeys = map[string]bool{
 	"ONEBOT_WS_ENABLED": true,
 	"ONEBOT_WS_MODE":    true, "ONEBOT_WS_URL": true, "ONEBOT_WS_TOKEN": true,
@@ -31,14 +34,29 @@ var InstanceRestartKeys = map[string]bool{
 	"MEMORY_REFLECTION_TIMEOUT": true, "GROUP_COMPACT_BUFFER_SIZE": true, "GROUP_COMPACT_MAX_BUFFER_SIZE": true, "GROUP_COMPACT_MIN_INTERVAL": true,
 	"BILLING_ENABLED": true, "BILLING_MAX_OUTPUT_TOKENS": true, "BILLING_SAFETY_MULTIPLIER": true, "BILLING_PROMPT_PRICE_PER_MILLION": true, "BILLING_COMPLETION_PRICE_PER_MILLION": true,
 	"SECURITY_GATEWAY_TIMEOUT": true, "SECURITY_CLASSIFIER_TIMEOUT": true,
-	"AGENT_MAX_ITERATIONS": true,
+	"AGENT_MAX_ITERATIONS": true, "ENABLE_EMBEDDING": true,
+	"ENABLE_PROACTIVE_AWARENESS": true, "PROACTIVE_AWARENESS_INTERVAL": true,
+	"ENABLE_PROACTIVE_AWARENESS_QUIET_HOURS": true, "PROACTIVE_AWARENESS_QUIET_HOURS_START": true, "PROACTIVE_AWARENESS_QUIET_HOURS_END": true,
+	"ENABLE_PROACTIVE_AWARENESS_PRIVATE_WHITELIST": true, "PROACTIVE_AWARENESS_PRIVATE_WHITELIST": true,
+	"ENABLE_PROACTIVE_AWARENESS_GROUP_WHITELIST": true, "PROACTIVE_AWARENESS_GROUP_WHITELIST": true,
+	"ENABLE_MULTI_SEGMENT_REPLY": true, "MULTI_SEGMENT_REPLY_MAX_SEGMENTS": true,
+	"DISABLED_TOOLS": true, "BALANCE_QUERY_CONFIG": true, "TIME_SLEEP_TIMEOUT_SECONDS": true, "RICH_IMAGE_THEME_MODE": true,
 }
+
+// ControlPlaneRestartKeys retains the legacy Control Plane classification.
+// SQL saves apply these settings in-process. The specific effects below are
+// independent of whether saving also rebuilds instance runtimes.
 var ControlPlaneRestartKeys = map[string]bool{
-	"LISTEN_ADDR": true, "WS_LISTEN_ADDR": true, "HTTP_ALLOWED_ORIGINS": true,
+	// Rebind listeners on address change.
+	"LISTEN_ADDR": true, "WS_LISTEN_ADDR": true,
+	// Read current origin policy and credentials on management requests.
+	"HTTP_ALLOWED_ORIGINS": true, "CONTROL_TOKEN": true,
+	// Replace the billing client, update the sandbox snapshot or refresh the controller timeout.
 	"ALCYONE_BASE_URL": true, "ALCYONE_SERVICE_TOKEN": true, "ALCYONE_TIMEOUT": true,
 	"SANDBOX_BASE_URL": true, "SANDBOX_AUTH_TOKEN": true, "SANDBOX_SESSION_NAMESPACE": true,
-	"CONTROL_TOKEN": true, "ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
 	"SECURITY_GATEWAY_TIMEOUT": true, "SECURITY_CLASSIFIER_TIMEOUT": true,
+	// Reserved compatibility keys with no effect on management authentication.
+	"ALLOW_REMOTE_MCP_MANAGEMENT": true, "MCP_ENFORCE_LOCAL_TOKEN": true,
 }
 
 // SharedKeys can be configured at both global (control plane) and instance scopes.
@@ -53,6 +71,11 @@ var retiredGlobalKeys = sync.OnceValue(func() map[string]string {
 	aliases, _ := storage.LegacySettingAliases("global")
 	return aliases
 })
+
+func isRetiredGlobalKey(key string) bool {
+	_, retired := retiredGlobalKeys()[strings.ToUpper(key)]
+	return retired
+}
 
 type Store struct {
 	mu              sync.RWMutex
@@ -91,7 +114,7 @@ func OpenDatabase(db *storage.DB, instanceID string, global bool) (*Store, error
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, err
 		}
-		if _, retired := retiredGlobalKeys()[strings.ToUpper(key)]; retired {
+		if isRetiredGlobalKey(key) {
 			continue
 		}
 		if !allowed(key, global) {
@@ -176,6 +199,10 @@ func (s *Store) AccessError() error { s.mu.RLock(); defer s.mu.RUnlock(); return
 func (s *Store) Error() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.errorLocked()
+}
+
+func (s *Store) errorLocked() error {
 	if s.unconfirmed {
 		return ErrStateUnavailable
 	}
@@ -201,7 +228,7 @@ func allowed(k string, global bool) bool {
 	if !keyPattern.MatchString(k) {
 		return false
 	}
-	if _, retired := retiredGlobalKeys()[strings.ToUpper(k)]; retired {
+	if isRetiredGlobalKey(k) {
 		return false
 	}
 	if SharedKeys[k] {
@@ -216,6 +243,19 @@ func (s *Store) Get(k string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.getLocked(k)
+}
+
+// ReadConfirmed calls read with a consistent view of settings only when the
+// store state is confirmed. The getter is valid only inside read, which must
+// not block or reenter the store.
+func (s *Store) ReadConfirmed(read func(get func(string) string)) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.errorLocked(); err != nil {
+		return err
+	}
+	read(s.getLocked)
+	return nil
 }
 
 // TryRead calls read with a consistent view unless a settings writer is pending.
@@ -307,6 +347,13 @@ func (s *Store) updateLocked(k, v string, remove bool) error {
 	if s.db != nil {
 		if strings.ContainsRune(v, 0) {
 			return fmt.Errorf("setting %s contains NUL", k)
+		}
+		switch k {
+		case "ADMIN_QQ_IDS", "QQ_EXTEND_MESSAGES_TARGET_GROUPS", "QQ_EXTEND_MESSAGES_TARGET_USERS":
+			// These keys authorize QQ cross-session sends. Keep statement errors
+			// separate from commit errors that require a readback under this lock.
+			return applyDatabaseChangesLocked(context.Background(), []DatabaseChange{{Store: s, Key: k, Value: v, Clear: remove}},
+				map[string]*Store{s.dbScope + "\x00" + s.dbID: s})
 		}
 		if remove {
 			if _, err := s.db.SQL.Exec(s.db.Bind(`DELETE FROM settings WHERE scope = ? AND instance_id = ? AND key = ?`),

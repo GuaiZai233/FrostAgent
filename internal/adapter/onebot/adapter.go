@@ -295,8 +295,17 @@ func ToIncomingMessage(event model.OneBotEvent) core.IncomingMessage {
 		MessageType: event.MessageType,
 		GroupID:     groupID,
 		CreatedAt:   time.Now(),
+		Metadata:    map[string]any{"is_admin": event.IsAdmin},
 		RawMessage:  event,
 	}
+}
+
+func (a *Adapter) incomingSenderIsAdmin(event model.OneBotEvent, mock bool) bool {
+	if mock || a.engine == nil || a.engine.Scope == nil || event.UserID <= 0 || event.PokeID != "" ||
+		event.PostType != "message" || (event.MessageType != "group" && event.MessageType != "private") {
+		return false
+	}
+	return isConfiguredQQAdmin(event.UserID, a.engine.Scope)
 }
 
 // Handler 返回用于注册到 HTTP mux 的 WebSocket Handler
@@ -426,6 +435,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		if a.silentlyIgnored(wsConn, event) {
 			continue
 		}
+		event.IsAdmin = a.incomingSenderIsAdmin(event, wsConn.mock)
 		wsConn.rememberInboundFileNotice(event)
 		previousError := wsConn.takePreviousError(event)
 		// A temporary conversation never enters the chat archive.
@@ -551,10 +561,11 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 				continue
 			}
 			var decision security.WatchdogDecision
+			reviewText := extractUserText(ParseMessageSegments(event.Message))
 			if wsConn.mock {
-				decision = a.engine.Security.GateIngressDryRun(principal, redactInlineMediaForLog(event.Message), security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
+				decision = a.engine.Security.GateIngressDryRun(principal, reviewText, security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
 			} else {
-				decision = a.engine.Security.GateIngressWithContext(a.engine.Context(), principal, redactInlineMediaForLog(event.Message), security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
+				decision = a.engine.Security.GateIngressWithContext(a.engine.Context(), principal, reviewText, security.AuditEvent{Instance: a.engine.InstanceID, Session: wsConn.historyKey(event)})
 			}
 			if security.Blocks(decision.Action) {
 				directReply := shouldSendSecurityDirectReply(event, a.engine, routing)
@@ -620,7 +631,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 			routeSnapshot = a.engine.ModelRouter.Snapshot()
 		}
 		botLoopEligible := isWoken(event, a.engine, routing) && (routeSnapshot == nil ||
-			(routeSnapshot.LoadError() == nil && !routeSnapshot.IsDisabled(modelrouter.WorkloadDialogue, oneBotRouteScope(event))))
+			(routeSnapshot.LoadError() == nil && !routeSnapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(event))))
 		var botLoopExceeded bool
 		if event.PokeID != "" {
 			var admitted bool
@@ -669,7 +680,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 				a.engine.PauseOnStorageError(err)
 				continue
 			}
-			if routeSnapshot.IsDisabled(modelrouter.WorkloadDialogue, oneBotRouteScope(event)) {
+			if routeSnapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(event)) {
 				continue
 			}
 		}

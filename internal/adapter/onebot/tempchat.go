@@ -41,7 +41,7 @@ func parseTempChatCommand(event model.OneBotEvent) (*tempChatRequest, bool) {
 		event.PokeID != "" || (len(event.Messages) > 0 && string(event.Messages) != "null") {
 		return nil, false
 	}
-	segments := ParseMessageSegments(event.Message)
+	segments := parseCommandMessageSegments(event.Message)
 	var (
 		prefix []content.MessageSegment
 		found  = -1
@@ -104,7 +104,11 @@ func parseTempChatCommand(event model.OneBotEvent) (*tempChatRequest, bool) {
 
 	rebuilt := append([]content.MessageSegment(nil), prefix...)
 	if rest != "" {
-		rebuilt = append(rebuilt, content.MessageSegment{Type: "text", Data: map[string]any{"text": rest}})
+		if strings.HasPrefix(strings.TrimSpace(string(event.Message)), `"`) {
+			rebuilt = append(rebuilt, content.NormalizeMessageSegments(parseCQSegments(rest))...)
+		} else {
+			rebuilt = append(rebuilt, content.MessageSegment{Type: "text", Data: map[string]any{"text": rest}})
+		}
 	}
 	rebuilt = append(rebuilt, segments[found+1:]...)
 	request.empty = rest == "" && found+1 >= len(segments)

@@ -27,7 +27,7 @@ func extractOneBotAdminCommand(event model.OneBotEvent, prefix string, scope *ru
 	if selfIDStr == "0" || selfIDStr == "" {
 		return cmd, false, nil
 	}
-	segments := ParseMessageSegments(event.Message)
+	segments := parseCommandMessageSegments(event.Message)
 	if len(segments) == 0 {
 		return cmd, false, nil
 	}

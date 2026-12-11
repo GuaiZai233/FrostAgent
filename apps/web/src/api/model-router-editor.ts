@@ -50,12 +50,14 @@ export function createModelRouterEditorAPI(
   let catalogActive = emptyConfiguration();
   let routesActive = emptyConfiguration();
   let pending = emptyConfiguration();
+  let savedCatalogDraft: string | undefined = fingerprint(catalogActive);
   let secretDirty = false;
   let ready = false;
   const merge = () => structuredClone({ ...routesActive, endpoints: catalogActive.endpoints, models: catalogActive.models });
   const catalogConfiguration = () => structuredClone({ ...catalogActive, endpoints: pending.endpoints, models: pending.models });
   const routeConfiguration = () => structuredClone({ ...routesActive, globalBindings: pending.globalBindings, groupOverrides: pending.groupOverrides });
   const catalogChanged = () => fingerprint(catalogConfiguration()) !== fingerprint(catalogActive);
+  const catalogDraftNeedsReconciliation = () => savedCatalogDraft !== fingerprint(catalogActive);
   const routesChanged = () => routes && fingerprint(routeConfiguration()) !== fingerprint(routesActive);
   const assertReady = () => { if (!ready) throw new Error('模型配置尚未成功加载，请刷新后重试'); };
   const snapshotError = (error: unknown, completed: string[]) => new ModelRouterEditorError(
@@ -64,8 +66,14 @@ export function createModelRouterEditorAPI(
   );
 
   async function syncCatalog(configuration = catalogConfiguration(), preservePending = false) {
-    const response = await catalog.saveModelRouterDraft(configuration);
-    if (!response.success || !response.draft) throw new Error(response.error || '同步共享供应商失败');
+    const response = await catalog.saveModelRouterDraft(configuration).catch((error: unknown) => {
+      // A transport failure can hide an already committed draft write.
+      savedCatalogDraft = undefined;
+      throw error;
+    });
+    if (!response.success) throw new Error(response.error || '同步共享供应商失败');
+    savedCatalogDraft = response.draft ? fingerprint(response.draft) : undefined;
+    if (!response.draft) throw new Error('同步共享供应商失败');
     if (!preservePending) {
       pending.endpoints = structuredClone(response.draft.endpoints);
       pending.models = structuredClone(response.draft.models);
@@ -74,6 +82,7 @@ export function createModelRouterEditorAPI(
 
   return {
     hasInstance: !!routes,
+    get hasCatalogDraftToReconcile() { return catalogDraftNeedsReconciliation(); },
     async getModelRouterState() {
       ready = false;
       const [catalogState, routeState] = await Promise.all([
@@ -84,6 +93,7 @@ export function createModelRouterEditorAPI(
       pending = merge();
       pending.endpoints = structuredClone(catalogState.draft?.endpoints ?? catalogActive.endpoints);
       pending.models = structuredClone(catalogState.draft?.models ?? catalogActive.models);
+      savedCatalogDraft = fingerprint(catalogState.draft ?? catalogActive);
       secretDirty = catalogState.hasDraftSecretChanges;
       const staleCatalogDraft = catalogState.draft && catalogState.draft.revision !== catalogActive.revision;
       const loadError = [catalogState.loadError, routeState?.loadError,
@@ -104,11 +114,16 @@ export function createModelRouterEditorAPI(
       assertReady();
       const completed: string[] = [];
       const publishCatalog = async (configuration = catalogConfiguration(), preservePending = false) => {
-        if (!catalogChanged() && !secretDirty) return;
+        if (!catalogChanged() && !secretDirty) {
+          // A preview can have saved edits that were subsequently reverted in the editor.
+          if (catalogDraftNeedsReconciliation()) await syncCatalog(configuration);
+          return;
+        }
         await syncCatalog(configuration, preservePending);
         const response = await catalog.publishModelRouter();
         if (!response.success || !response.active) throw new Error(response.error || '发布共享供应商失败');
         catalogActive = structuredClone(response.active);
+        savedCatalogDraft = fingerprint(catalogActive);
         if (!preservePending) {
           pending.endpoints = structuredClone(catalogActive.endpoints);
           pending.models = structuredClone(catalogActive.models);
@@ -167,6 +182,7 @@ export function createModelRouterEditorAPI(
         const discardedCatalog = await catalog.resetSharedCatalogDraft();
         if (!discardedCatalog) throw new Error('放弃共享供应商改动失败');
         catalogActive = structuredClone(discardedCatalog);
+        savedCatalogDraft = fingerprint(catalogActive);
         completed.push('共享供应商改动已放弃');
         pending.endpoints = structuredClone(catalogActive.endpoints);
         pending.models = structuredClone(catalogActive.models);

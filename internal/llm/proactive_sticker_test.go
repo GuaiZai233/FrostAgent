@@ -257,7 +257,7 @@ func TestProactiveFailedDeliveryDoesNotConsumeStickerGrace(t *testing.T) {
 			return errors.New("synthetic delivery failure")
 		},
 	})
-	_, sent := e.deliverToolResult(ctx, core.ToolExecutionResult{MessagePayload: tc.payload}, "prepared")
+	_, sent, _ := e.deliverToolResult(ctx, "send_message", core.ToolExecutionResult{MessagePayload: tc.payload}, "prepared")
 	if sent {
 		t.Fatal("failed hook counted as delivered")
 	}

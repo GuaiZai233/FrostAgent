@@ -107,7 +107,12 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 			IsError bool `json:"isError"`
 		}
 		_ = json.Unmarshal([]byte(output.RawResult), &envelope)
-		output.HistoryRestricted = output.HistoryRestricted || execErr != nil || envelope.IsError
+		output.HistoryRestricted = output.HistoryRestricted || envelope.IsError
+		// Tool errors quarantine their originals unless the tool's errors are
+		// model-visible diagnostics (see IsToolErrorVisible).
+		if execErr != nil && !IsToolErrorVisible(call.Function.Name) {
+			output.HistoryRestricted = true
+		}
 		record.ResultRaw, record.MCPResultRaw = output.Content, output.RawResult
 		record.State, record.CompletedAt = "executed", time.Now().UTC()
 		if execErr != nil {

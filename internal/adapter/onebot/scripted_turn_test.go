@@ -26,8 +26,8 @@ type scriptedTurn struct {
 	wantSends int
 	// acks overrides the platform response of a send, by zero-based index.
 	acks map[int]map[string]any
-	// afterSend runs once the send at index has been acknowledged.
-	afterSend func(index int)
+	// beforeACK runs after the send at index is captured, before it is acknowledged.
+	beforeACK func(index int)
 	// prepare adjusts the engine before the turn starts.
 	prepare func(*llm.Engine)
 }
@@ -87,24 +87,23 @@ func runScriptedTurn(t *testing.T, spec scriptedTurn) scriptedResult {
 			t.Fatalf("解析 action 失败: err=%v raw=%s", err, raw)
 		}
 		response := map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 9000 + len(sent)}}
-		index := -1
 		switch action.Action {
 		case "get_group_info":
 			response["data"] = map[string]any{"group_id": event.GroupID, "group_name": "归档测试群"}
 		default:
-			index = len(sent)
+			index := len(sent)
 			sent = append(sent, action)
 			for key, value := range spec.acks[index] {
 				response[key] = value
+			}
+			if spec.beforeACK != nil {
+				spec.beforeACK(index)
 			}
 		}
 		response["echo"] = action.Echo
 		body, _ := json.Marshal(response)
 		if err := conn.WriteMessage(websocket.TextMessage, body); err != nil {
 			t.Fatalf("发送 ACK 失败: %v", err)
-		}
-		if index >= 0 && spec.afterSend != nil {
-			spec.afterSend(index)
 		}
 	}
 
@@ -268,8 +267,8 @@ func TestWS_GroupSplitFinalMatchingDecoratedAndBareDeliveries(t *testing.T) {
 	}
 }
 
-// Decoration is hot-reloadable: when it is switched off between a delivery's ACK
-// and the final, the final renders differently from what was delivered and both
+// Decoration is hot-reloadable: switching it off after capturing the interim
+// delivery but before ACKing it makes the final render differently, so both
 // messages stay in history.
 func TestWS_GroupDecorationToggledBeforeFinalKeepsBoth(t *testing.T) {
 	t.Setenv("ENABLE_AT_IN_GROUP_MSG", "true")
@@ -279,7 +278,7 @@ func TestWS_GroupDecorationToggledBeforeFinalKeepsBoth(t *testing.T) {
 		toolCalls:    []core.ToolCall{toolCall("call_h_1", "send_message", map[string]any{"messages": plainChain("好的")})},
 		finalContent: "好的",
 		wantSends:    2,
-		afterSend: func(index int) {
+		beforeACK: func(index int) {
 			if index == 0 {
 				t.Setenv("ENABLE_AT_IN_GROUP_MSG", "false")
 			}

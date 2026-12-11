@@ -22,12 +22,12 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox/codeinterpreter"
+	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	actionscatsvc "github.com/GuaiZai233/FrostAgent/internal/service/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/service/botstatus"
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
 	logsvc "github.com/GuaiZai233/FrostAgent/internal/service/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
 	mcpsvc "github.com/GuaiZai233/FrostAgent/internal/service/mcp"
 	memsvc "github.com/GuaiZai233/FrostAgent/internal/service/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/service/messages"
@@ -39,6 +39,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -58,6 +59,7 @@ type Runtime struct {
 	Engine         *llm.Engine
 	Handler        http.Handler
 	Onebot         *onebot.Adapter
+	scheduledTasks *scheduledtasks.Service
 	backgroundOnce sync.Once
 	onebotClient   bool
 }
@@ -453,6 +455,12 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	ob.SetIncomingDispatcher(actionsCatClient)
 	ob.SetStealer(stealer)
 	dispatcher.RegisterAdapter(ob)
+	scheduled := newScheduledTasks(db, instanceID, engine, mcpManager, dispatcher, scope)
+	scheduledHandler := scheduledTasksHandler(scheduled, scope, mcpGetenv)
+	mux.Handle(scheduledtasks.Path, scheduledHandler)
+	mux.Handle(scheduledtasks.Path+"/", scheduledHandler)
+	scheduleTool := tools.ScheduleTaskTool(scheduled, scope)
+	engine.ToolRegistry[scheduleTool.Name()] = scheduleTool
 	engine.Awareness = &llm.AwarenessService{Engine: engine, Resolve: func(target llm.AwarenessTarget) (llm.AwarenessSender, bool) {
 		if (target.AdapterID != "" && target.AdapterID != "onebot") || !memory.IsQQPlatform(target.Platform) {
 			return nil, false
@@ -514,7 +522,7 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	}
 	success = true
 	return &Runtime{
-		Scope: scope, Engine: engine, Handler: mux, Onebot: ob,
+		Scope: scope, Engine: engine, Handler: mux, Onebot: ob, scheduledTasks: scheduled,
 		onebotClient: !onebotConnection.Disabled && onebotConnection.Mode == wsclient.Forward,
 	}, nil
 }
@@ -535,6 +543,9 @@ func (r *Runtime) StartBackground() {
 		r.StartEmbeddings()
 		if r.Engine.Awareness != nil {
 			r.Scope.Go(func() { r.Engine.Awareness.Run(r.Scope.Context()) })
+		}
+		if r.scheduledTasks != nil {
+			r.Scope.Go(func() { r.scheduledTasks.Run(r.Scope.Context()) })
 		}
 		if r.onebotClient {
 			r.Scope.Go(func() { r.Onebot.RunClient(r.Scope.Context()) })

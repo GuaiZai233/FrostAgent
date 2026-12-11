@@ -2,10 +2,13 @@ package settings
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"testing"
 
+	"connectrpc.com/connect"
+	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/settingscontract"
 	"github.com/joho/godotenv"
@@ -27,6 +30,17 @@ func TestSettingsLifecycleCatalogScopesAndDefaults(t *testing.T) {
 	}
 	scoped := NewScoped(instance, global, nil)
 	globalOnly := NewScoped(nil, global, nil)
+	schema, err := scoped.GetConfigSchema(context.Background(), connect.NewRequest(&v1.GetConfigSchemaRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := make(map[string]*v1.ConfigField, len(schema.Msg.Fields))
+	for _, field := range schema.Msg.Fields {
+		if _, exists := entries[field.Key]; !exists || fields[field.Key] != nil {
+			t.Fatalf("%s: unclassified or duplicate schema field", field.Key)
+		}
+		fields[field.Key] = field
+	}
 	for key, entry := range entries {
 		t.Run(key, func(t *testing.T) {
 			meta, exists := knownEnvVars[key]
@@ -35,6 +49,12 @@ func TestSettingsLifecycleCatalogScopesAndDefaults(t *testing.T) {
 			}
 			if exists && meta.RequiresRestart != (entry.Catalog == "restart") {
 				t.Errorf("%s: catalog RequiresRestart=%v, inventory=%s", key, meta.RequiresRestart, entry.Catalog)
+			}
+			if exists && (fields[key] == nil || fields[key].RestartRequired != !entry.SQLHot) {
+				t.Errorf("%s: schema must report SQL instance rebuild=%v", key, !entry.SQLHot)
+			}
+			if !exists && fields[key] != nil {
+				t.Errorf("%s: internal key is unexpectedly listed in the schema", key)
 			}
 			for _, check := range []struct {
 				name      string

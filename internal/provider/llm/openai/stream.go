@@ -35,18 +35,19 @@ type chatChunk struct {
 
 type streamedToolCall struct {
 	call      toolCall
+	name      strings.Builder
 	arguments strings.Builder
 }
 
 func decodeChatStream(body io.Reader) (chatResponse, error) {
-	reader := bufio.NewReader(body)
+	reader := chatEventReader{reader: bufio.NewReader(body)}
 	var usage *apiUsage
 	var content, reasoning strings.Builder
 	var hasContent, hasReasoning bool
 	choice := chatChoice{Message: chatMessage{Role: "assistant"}}
 	tools := make(map[int]*streamedToolCall)
 	for {
-		event, data, err := readChatEvent(reader)
+		event, data, err := reader.readEvent()
 		if err != nil {
 			return chatResponse{}, fmt.Errorf("read Chat Completions stream before [DONE]: %w", err)
 		}
@@ -119,6 +120,7 @@ func decodeChatStream(body io.Reader) (chatResponse, error) {
 	slices.Sort(indices)
 	for _, index := range indices {
 		tool := tools[index]
+		tool.call.Function.Name = tool.name.String()
 		tool.call.Function.Arguments = tool.arguments.String()
 		choice.Message.ToolCalls = append(choice.Message.ToolCalls, tool.call)
 	}
@@ -132,22 +134,57 @@ func (t *streamedToolCall) append(delta toolCall) {
 	if delta.Type != "" {
 		t.call.Type = delta.Type
 	}
-	if delta.Function.Name != "" {
-		t.call.Function.Name = delta.Function.Name
-	}
+	t.name.WriteString(delta.Function.Name)
 	t.arguments.WriteString(delta.Function.Arguments)
 }
 
-// readChatEvent reads a complete SSE event. Data lines are joined with LF and
+type chatEventReader struct {
+	reader  *bufio.Reader
+	started bool
+	skipLF  bool
+}
+
+// readLine recognizes all SSE line endings. Consume a CR immediately, skipping
+// an optional LF on the next read so a CR-terminated event need not wait for
+// more input from the server.
+func (r *chatEventReader) readLine() (string, error) {
+	var line strings.Builder
+	for {
+		b, err := r.reader.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if r.skipLF {
+			r.skipLF = false
+			if b == '\n' {
+				continue
+			}
+		}
+		switch b {
+		case '\r':
+			r.skipLF = true
+			return line.String(), nil
+		case '\n':
+			return line.String(), nil
+		default:
+			line.WriteByte(b)
+		}
+	}
+}
+
+// readEvent reads a complete SSE event. Data lines are joined with LF and
 // comment, id, and retry lines have no effect on a Chat Completions response.
-func readChatEvent(reader *bufio.Reader) (event, data string, err error) {
+func (r *chatEventReader) readEvent() (event, data string, err error) {
 	var payload strings.Builder
 	for {
-		line, err := reader.ReadString('\n')
+		line, err := r.readLine()
 		if err != nil {
 			return "", "", err
 		}
-		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if !r.started {
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+			r.started = true
+		}
 		if line == "" {
 			if payload.Len() != 0 {
 				return event, strings.TrimSuffix(payload.String(), "\n"), nil

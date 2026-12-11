@@ -54,6 +54,8 @@ func TestDatabaseStartupClearsRecoveredDisabledError(t *testing.T) {
 		`ALTER TABLE provider_endpoints DROP COLUMN api_format`,
 		`ALTER TABLE provider_models DROP COLUMN max_input_tokens`,
 		`ALTER TABLE memory_entries DROP COLUMN summary_dirty`,
+		`DROP TABLE scheduled_task_runs`,
+		`DROP TABLE scheduled_tasks`,
 		`DROP TABLE schema_migrations`,
 		`UPDATE schema_meta SET version=12, min_compatible_version=12 WHERE id=1`,
 	} {

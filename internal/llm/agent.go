@@ -45,6 +45,10 @@ const (
 	StaySilentToolName    = "stay_silent"
 	AssistantSilentMarker = "<assistant_silent />"
 
+	// sendRichImageToolName mirrors tools.SendRichImageToolName; internal/llm
+	// must not import internal/tools (import cycle).
+	sendRichImageToolName = "send_rich_image"
+
 	// DefaultMaxIterations is the fallback loop iteration limit for LLM execution.
 	DefaultMaxIterations = 35
 
@@ -59,6 +63,14 @@ var ErrMaxIterationsReached = errors.New("达到最大迭代次数，未能得�
 // IsStaySilentTool reports whether the tool name matches stay_silent.
 func IsStaySilentTool(name string) bool {
 	return name == StaySilentToolName
+}
+
+// IsToolErrorVisible reports whether the tool's execution errors are authored
+// as model-safe, actionable diagnostics. Their error results reach the model
+// verbatim instead of a masked [FrostAgent 错误] (Ref_ID) reference, and their
+// tool history originals are not quarantined.
+func IsToolErrorVisible(name string) bool {
+	return name == sendRichImageToolName
 }
 
 func truncateRunes(value string, limit int) string {
@@ -910,6 +922,9 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		result.MemoryWritten = runCtx.Turn.memoryState(result.MemoryWritten || memoryWritten)
 		if runCtx.Turn != nil {
 			result.Transcript = completeInterruptedTranscript(messages, startedTools)
+			for i := range result.Transcript {
+				result.Transcript[i].dialogueAttachmentOrigin = false
+			}
 			runCtx.Turn.saveTranscript(result.Transcript)
 		}
 		if billingActive {
@@ -952,6 +967,16 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 	if err := e.activateRequestedSkill(ctx, messages); err != nil {
 		return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "技能激活失败", err, runCtx.SessionID), Error: err}
+	}
+
+	if len(runCtx.DialogueAttachments) > 0 {
+		for i := len(messages) - 1; i >= 0; i-- {
+			if messages[i].Role == "user" {
+				messages = slices.Clone(messages)
+				messages[i].dialogueAttachmentOrigin = true
+				break
+			}
+		}
 	}
 
 	// 主循环
@@ -1069,7 +1094,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 			sess.SetLastUserPromptAtEpoch(traceEpoch, lastUser)
 		}
-		modelTools := e.EffectiveTools()
+		modelTools := e.effectiveTools(ctx)
 		if hasRunCtx && runCtx.Proactive {
 			var proactiveTools []core.Tool
 			for _, t := range modelTools {
@@ -1092,10 +1117,24 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			modelTools = tempChatTools(modelTools, runCtx.TempChat)
 		}
 		modelTools = e.withoutUnavailableSubagentTool(modelTools, runCtx)
+		toolCtx := context.WithValue(ctx, turnToolCatalogKey{}, modelTools)
+		if hasRunCtx && runCtx.Proactive && !runCtx.Awareness && TurnHasTool(toolCtx, "inspect_message_image") {
+			requestMessages = slices.Insert(requestMessages, 1, ChatMessage{Role: "system", Content: WrapRuntimeGuidance(proactive.ImageInspectionGuidance)})
+		}
 
 		// Build transient constraints from current availability so a disabled
 		// tool cannot leave an impossible instruction in later model requests.
 		coreMsgs := convertToCoreMessages(requestMessages)
+		if len(runCtx.DialogueAttachments) > 0 {
+			for j, message := range requestMessages {
+				if message.dialogueAttachmentOrigin {
+					if prompt, ok := message.Content.(string); ok {
+						coreMsgs[j].Content = append([]core.ContentPart{{Type: string(core.ContentPartTypeText), Text: prompt}}, runCtx.DialogueAttachments...)
+					}
+					break
+				}
+			}
+		}
 		if enforceStickerActivity() {
 			if notice := e.stickerActivityPrompt(); notice != "" {
 				for j := len(coreMsgs) - 1; j >= 0; j-- {
@@ -1467,11 +1506,12 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			var toolResult string
 			var execution core.ToolExecutionResult
 			toolSucceeded := false
+			toolErrored := false
 			// 从 map 或 MCP Manager 中找到工具执行
 			if tool, exists := e.findToolExecutor(tc.Function.Name); exists && !(hasRunCtx && tempChatToolBlocked(tc.Function.Name, runCtx.TempChat)) {
 				var err error
 				startedTools[tc.ID] = true
-				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(ctx, tc.Function.Name, runCtx), tool, tc)
+				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(toolCtx, tc.Function.Name, runCtx), tool, tc)
 				if errors.Is(err, errToolHistoryStorage) {
 					return AgentRunResult{Error: err, MemoryWritten: memoryWritten, Usage: totalUsage}
 				}
@@ -1485,6 +1525,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					refreshPromptPending = true
 				}
 				if err != nil {
+					toolErrored = true
 					if errors.Is(err, security.ErrBanUserSuccess) {
 						if _, archiveErr := e.finishToolHistory(ctx, execution, err.Error(), false); archiveErr != nil {
 							return AgentRunResult{Error: archiveErr}
@@ -1504,7 +1545,11 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 							Usage:         totalUsage,
 						}
 					}
-					if errors.Is(err, timesleep.ErrTimeout) {
+					if IsToolErrorVisible(tc.Function.Name) {
+						// send_rich_image 报错是模型可读、可行动的渲染/参数诊断，
+						// 一律原文交给模型以便修正输入重试，不做 Ref_ID 遮蔽。
+						toolResult = e.Log().ReportErrorVisible(logs.TOOL, "工具执行失败", err, runCtx.SessionID)
+					} else if errors.Is(err, timesleep.ErrTimeout) {
 						toolResult = e.Log().ReportError(logs.TOOL, "Timeout", err, runCtx.SessionID)
 					} else if errors.Is(err, actionscat.ErrDisabled) {
 						toolResult = e.Log().ReportError(logs.TOOL, "工具调用失败：ActionsCat 已被管理员禁用", err, runCtx.SessionID)
@@ -1540,6 +1585,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 
 			// 单条工具结果过大保护
+			fullToolResult := toolResult
 			if len(toolResult) > MaxToolOutputBytes {
 				largeOutputLog := fmt.Sprintf("工具 [%s] 输出过大 (%d 字节)，已截断至 %d 字节", tc.Function.Name, len(toolResult), MaxToolOutputBytes)
 				e.Log().WarnWithConsoleSummary(logs.TOOL, largeOutputLog, "工具输出过大，已截断")
@@ -1551,25 +1597,28 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 
 			historyRestricted := false
-			securityContent := toolResult
-			if execution.MessagePayload != "" && execution.MessagePayload != toolResult && len(execution.MessagePayload) <= MaxToolOutputBytes {
+			// 报错原文会随历史记录（ForModel / read_tool_history）整段回到模型
+			// 面前，安全审查必须覆盖完整报错文本；截断只决定模型当场看到的窗口。
+			// 超出审查输入上限的尾部无法检查，历史保持受限，完整原文仅留在
+			// 运营侧档案（record.Error / 日志）里。
+			inspectBase := toolResult
+			if toolErrored && fullToolResult != toolResult {
+				if len(fullToolResult) <= security.MaxInspectionSize {
+					inspectBase = fullToolResult
+				} else {
+					historyRestricted = true
+				}
+			}
+			securityContent := inspectBase
+			if execution.MessagePayload != "" && execution.MessagePayload != inspectBase && len(execution.MessagePayload) <= MaxToolOutputBytes {
 				securityContent += "\n" + execution.MessagePayload
 			}
-			if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != toolResult && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
+			if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != inspectBase && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
 				securityContent += "\n" + execution.PlatformActionPayload
 			}
 			if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
 				historyRestricted = true
-				if decision.IsFailure {
-					toolResult = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，外部工具结果已隔离", decision, runCtx.SessionID)
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果因安全审查服务异常被隔离: tool=%s eval_id=%s", tc.Function.Name, decision.EvaluationID))
-				} else if decision.Action == security.WatchdogFilter && decision.SanitizedContent != "" {
-					toolResult = decision.SanitizedContent
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果被安全控制过滤脱敏: tool=%s category=%s eval_id=%s", tc.Function.Name, decision.Classification.Category, decision.EvaluationID))
-				} else {
-					toolResult = security.ReportRejection(e.Log(), "安全审查拦截：外部工具结果已隔离", decision, runCtx.SessionID)
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果被安全控制拦截: tool=%s reason=%s eval_id=%s", tc.Function.Name, decision.Reason, decision.EvaluationID))
-				}
+				toolResult = e.isolatedToolResult(tc.Function.Name, runCtx.SessionID, decision)
 				toolSucceeded = false
 			} else if decision.Action == security.WatchdogWarn && hasRunCtx {
 				mergeSecurityNotice(&runCtx, decision.WarningNotice)
@@ -1595,11 +1644,23 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 						continue
 					}
 				}
-				var delivered bool
-				toolResult, delivered = e.deliverToolResult(ctx, execution, toolResult)
+				var delivered, deliveryText bool
+				toolResult, delivered, deliveryText = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
 				if delivered && hasRunCtx && runCtx.Proactive && tc.Function.Name == "send_message" {
 					specificReplyDelivered = true
 					specificReplyEchoes.Record(execution.MessagePayload)
+				}
+				if deliveryText {
+					// 投递返回的文本（错误诊断，或适配器以 nil error 返回的结构化结果）
+					// 产生于结果审查之后：先收敛到模型可见窗口，再过一遍结果安全审查，
+					// 通过后才允许进入模型上下文与历史记录；被拦下时记录保持受限。
+					toolResult = truncateUTF8(toolResult, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
+					if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, toolResult, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
+						historyRestricted = true
+						toolResult = e.isolatedToolResult(tc.Function.Name, runCtx.SessionID, decision)
+					} else if decision.Action == security.WatchdogWarn && hasRunCtx {
+						mergeSecurityNotice(&runCtx, decision.WarningNotice)
+					}
 				}
 			}
 
@@ -1756,8 +1817,20 @@ func (e *Engine) findToolExecutor(name string) (ToolExecutor, bool) {
 	return nil, false
 }
 
+type turnToolCatalogKey struct{}
+
+// TurnHasTool reports whether this request advertised the named tool.
+func TurnHasTool(ctx context.Context, name string) bool {
+	catalog, _ := ctx.Value(turnToolCatalogKey{}).([]core.Tool)
+	return slices.ContainsFunc(catalog, func(tool core.Tool) bool { return tool.Name == name })
+}
+
 // EffectiveTools returns the current effective tool definitions (builtins + enabled MCP tools).
 func (e *Engine) EffectiveTools() []core.Tool {
+	return e.effectiveTools(context.Background())
+}
+
+func (e *Engine) effectiveTools(ctx context.Context) []core.Tool {
 	if e == nil {
 		return nil
 	}
@@ -1767,7 +1840,11 @@ func (e *Engine) EffectiveTools() []core.Tool {
 			if !e.ToolEnabled(t.Name()) {
 				continue
 			}
-			if availability, ok := t.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
+			if availability, ok := t.(interface{ IsEnabledForContext(context.Context) bool }); ok {
+				if !availability.IsEnabledForContext(ctx) {
+					continue
+				}
+			} else if availability, ok := t.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
 				continue
 			}
 			modelTools = append(modelTools, core.Tool{
@@ -1823,6 +1900,7 @@ func convertToCoreMessages(msgs []ChatMessage) []core.ChatMessage {
 	for i, m := range msgs {
 		coreMsg := core.ChatMessage{
 			SyntheticToolCall: m.SyntheticToolCall,
+			SystemTrigger:     m.systemTrigger,
 			Role:              core.MessageRole(m.Role),
 			Content:           m.Content,
 			ToolCallID:        m.ToolCallID,

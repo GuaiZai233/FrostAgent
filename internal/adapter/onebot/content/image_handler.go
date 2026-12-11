@@ -5,16 +5,19 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
-	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 const marketFaceURLPrefix = "https://gxh.vip.qq.com/club/item/parcel/item/"
@@ -32,18 +35,17 @@ var (
 	}
 )
 
+func IsImageSegment(seg MessageSegment) bool {
+	return seg.Type == "image" || seg.Type == "mface"
+}
+
 func IsContainImage(segments []MessageSegment) bool {
 	for _, seg := range segments {
-		if seg.Type == "image" || seg.Type == "mface" {
+		if IsImageSegment(seg) {
 			return true
 		}
 	}
 	return false
-}
-
-func ProcessImage(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext) string {
-	text, _ := processImage(ctx, segments, provider, route, false)
-	return text
 }
 
 // ProcessImageWithFallback includes available image bytes from the same quoted
@@ -56,94 +58,64 @@ func ProcessImageWithFallback(ctx context.Context, segments, forwarded []Message
 }
 
 func processImage(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext, deduplicate bool) (string, bool) {
-	var userTexts []string
-	var imageBase64List []string
+	caption := SegmentsText(segments)
+	parts := []core.ContentPart{{Type: string(core.ContentPartTypeText), Text: caption}}
 	seenImages := make(map[[32]byte]struct{})
-
-	// dispatch text and image
+	attachmentIndex := 0
 	for _, seg := range segments {
-		if seg.Type == "text" {
-			if text, ok := seg.Data["text"].(string); ok {
-				userTexts = append(userTexts, text)
+		if !IsImageSegment(seg) {
+			if seg.Type == "file" || SegmentMediaKind(seg) != MediaNone {
+				attachmentIndex++
 			}
-		} else if seg.Type == "image" || seg.Type == "mface" {
-			source := SegmentImageSource(seg)
-			if strings.TrimSpace(source) == "" {
-				runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, fmt.Sprintf("图片消息缺少可读取的数据: %+v", seg.Data))
+			continue
+		}
+		attachmentIndex++
+		part, err := ImageContentPart(ctx, seg)
+		if err != nil {
+			runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取第 %d 个附件（图片）失败: %v", attachmentIndex, err))
+			continue
+		}
+		if deduplicate {
+			digest := sha256.Sum256([]byte(part.ImageURL.URL))
+			if _, exists := seenImages[digest]; exists {
 				continue
 			}
-			if b64, err := imageSourceToBase64(source, ctx); err == nil {
-				if deduplicate {
-					imageBytes, err := base64.StdEncoding.DecodeString(b64)
-					if err != nil {
-						continue
-					}
-					digest := sha256.Sum256(imageBytes)
-					if _, exists := seenImages[digest]; exists {
-						continue
-					}
-					seenImages[digest] = struct{}{}
-				}
-				imageBase64List = append(imageBase64List, b64)
-			} else {
-				runtimescope.FromContext(ctx).Log().Error(logs.WEBSOCKET, fmt.Sprintf("下载图片失败: %v", err))
-			}
+			seenImages[digest] = struct{}{}
 		}
+		parts = append(parts, part)
 	}
-
-	combinedText := strings.Join(userTexts, "")
-	// eg: call Qwen-VL
-	if len(imageBase64List) > 0 {
-		contentBlocks := []ContentBlock{
-			{Type: "text", Text: combinedText},
-		}
-
-		for _, b64 := range imageBase64List {
-			contentBlocks = append(contentBlocks, ContentBlock{
-				Type:     "image_url",
-				ImageURL: map[string]string{"url": "data:image/jpeg;base64," + b64},
-			})
-		}
-		jsonBytes, err := json.Marshal(contentBlocks)
-		if err != nil {
-			runtimescope.FromContext(ctx).Log().Error(logs.WEBSOCKET, fmt.Sprintf("序列化消息失败: %v", err))
-			return "无法读取图片", false
-		}
-		description := llm.CallVisionModel(ctx, provider, route, string(jsonBytes))
-		return description, description != "" && description != llm.VisionEmptyPlaceholder
+	if len(parts) == 1 {
+		return caption, false
 	}
-	return combinedText, false
+	jsonBytes, err := json.Marshal(parts)
+	if err != nil {
+		runtimescope.FromContext(ctx).Log().Error(logs.WEBSOCKET, fmt.Sprintf("序列化消息失败: %v", err))
+		return "无法读取图片", false
+	}
+	description := llm.CallVisionModel(ctx, provider, route, string(jsonBytes))
+	return description, description != "" && description != llm.VisionEmptyPlaceholder
 }
 
-// ImageContentParts converts trusted inbound image segments into OpenAI
-// compatible content parts for a vision-capable dialogue model. Failed image
-// loads are skipped so the caller can retain the textual [图片] placeholder.
-func ImageContentParts(ctx context.Context, segments []MessageSegment) []core.ContentPart {
-	parts := make([]core.ContentPart, 0)
-	for _, seg := range segments {
-		if seg.Type != "image" && seg.Type != "mface" {
-			continue
-		}
-		source := SegmentImageSource(seg)
-		if strings.TrimSpace(source) == "" {
-			continue
-		}
-		encoded, err := imageSourceToBase64(source, ctx)
-		if err != nil || strings.TrimSpace(encoded) == "" {
-			continue
-		}
-		mimeType := "image/jpeg"
-		if data, decodeErr := base64.StdEncoding.DecodeString(encoded); decodeErr == nil {
-			if detected := http.DetectContentType(data); strings.HasPrefix(detected, "image/") {
-				mimeType = detected
-			}
-		}
-		parts = append(parts, core.ContentPart{
-			Type:     string(core.ContentPartTypeImage),
-			ImageURL: &core.ImageURL{URL: "data:" + mimeType + ";base64," + encoded},
-		})
+// ImageContentPart loads one image using the trusted OneBot sources and
+// verifies its MIME type from the decoded bytes.
+func ImageContentPart(ctx context.Context, seg MessageSegment) (core.ContentPart, error) {
+	encoded, err := imageSourceToBase64(SegmentImageSource(seg), ctx)
+	if err != nil {
+		return core.ContentPart{}, err
 	}
-	return parts
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return core.ContentPart{}, err
+	}
+	mimeType := http.DetectContentType(data)
+	if !strings.HasPrefix(mimeType, "image/") {
+		return core.ContentPart{}, fmt.Errorf("图片内容不是图像格式 (%s)", mimeType)
+	}
+	// Canonicalize the Base64 so equivalent transport encodings deduplicate.
+	return core.ContentPart{
+		Type:     string(core.ContentPartTypeImage),
+		ImageURL: &core.ImageURL{URL: "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)},
+	}, nil
 }
 
 // IsMarketFaceSegment reports whether a OneBot segment represents a QQ
@@ -256,15 +228,15 @@ func imageSourceToBase64(source string, contexts ...context.Context) (string, er
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
-		return "", err
+		return "", errors.New("图片下载请求无效")
 	}
 	resp, err := imageHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", imageDownloadError(err, "图片下载请求失败")
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, fmt.Sprintf("关闭图片响应体失败: %v", err))
+			runtimescope.FromContext(ctx).Log().Warn(logs.WEBSOCKET, "关闭图片响应体失败")
 		}
 	}()
 
@@ -274,13 +246,26 @@ func imageSourceToBase64(source string, contexts ...context.Context) (string, er
 
 	imgBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", err
+		return "", imageDownloadError(err, "读取图片响应体失败")
 	}
 
 	return base64.StdEncoding.EncodeToString(imgBytes), nil
 }
 
-// ProcessImageDescribed is ProcessImage that also reports whether the returned
+// HTTP errors can include a signed source URL. Return only a fixed category.
+func imageDownloadError(err error, fallback string) error {
+	var timeout net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return errors.New("图片下载已取消")
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return errors.New("图片下载超时")
+	default:
+		return errors.New(fallback)
+	}
+}
+
+// ProcessImageDescribed processes inbound images and reports whether the returned
 // text is a vision model transcription. Without readable images the caller's
 // own caption is returned unchanged and described is false.
 func ProcessImageDescribed(ctx context.Context, segments []MessageSegment, provider core.LLMProvider, route core.RouteContext) (string, bool) {

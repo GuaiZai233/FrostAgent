@@ -38,8 +38,8 @@ func TestVendorParity_GroupText(t *testing.T) {
 	napcatSegs := ParseMessageSegments(napcatRaw)
 	llSegs := ParseMessageSegments(luckylilliaRaw)
 
-	napcatText := extractUserText(napcatSegs, napcatRaw)
-	llText := extractUserText(llSegs, luckylilliaRaw)
+	napcatText := extractUserText(napcatSegs)
+	llText := extractUserText(llSegs)
 
 	if napcatText != llText || napcatText != "hello from group" {
 		t.Fatalf("group text mismatch: napcat=%q, luckylillia=%q", napcatText, llText)
@@ -65,8 +65,8 @@ func TestVendorParity_At(t *testing.T) {
 		t.Fatalf("luckylillia at was not recognized as mentioning bot")
 	}
 
-	napcatText := extractUserText(ParseMessageSegments(napcatEvent.Message), napcatEvent.Message)
-	llText := extractUserText(ParseMessageSegments(llEvent.Message), llEvent.Message)
+	napcatText := extractUserText(ParseMessageSegments(napcatEvent.Message))
+	llText := extractUserText(ParseMessageSegments(llEvent.Message))
 
 	if napcatText != llText || napcatText != "[@20001]  please help" {
 		t.Fatalf("at text mismatch: napcat=%q, luckylillia=%q", napcatText, llText)
@@ -94,8 +94,8 @@ func TestVendorParity_Reply(t *testing.T) {
 		t.Fatalf("luckylillia reply message id = %d (ok=%v), want -201", llMsgID, ok)
 	}
 
-	napcatText := extractUserText(ParseMessageSegments(napcatEvent.Message), napcatEvent.Message)
-	llText := extractUserText(ParseMessageSegments(llEvent.Message), llEvent.Message)
+	napcatText := extractUserText(ParseMessageSegments(napcatEvent.Message))
+	llText := extractUserText(ParseMessageSegments(llEvent.Message))
 
 	if !strings.Contains(napcatText, "[回复:101]") {
 		t.Fatalf("napcat reply text missing placeholder: %q", napcatText)
@@ -122,8 +122,8 @@ func TestVendorParity_OrdinaryImage(t *testing.T) {
 		t.Fatalf("ordinary image should NOT be recognized as sticker: napcat=%v, ll=%v", napcatStickers, llStickers)
 	}
 
-	napcatText := extractUserText(napcatSegs, napcatRaw)
-	llText := extractUserText(llSegs, llRaw)
+	napcatText := extractUserText(napcatSegs)
+	llText := extractUserText(llSegs)
 	if napcatText != "[图片]" || llText != "[图片]" {
 		t.Fatalf("ordinary image placeholder mismatch: napcat=%q, ll=%q", napcatText, llText)
 	}
@@ -153,8 +153,8 @@ func TestVendorParity_StickerImageSubtype(t *testing.T) {
 		t.Fatalf("luckylillia segment normalization failed: %+v", llSegs[0].Data)
 	}
 
-	napcatText := extractUserText(napcatSegs, napcatRaw)
-	llText := extractUserText(llSegs, llRaw)
+	napcatText := extractUserText(napcatSegs)
+	llText := extractUserText(llSegs)
 	if napcatText != "[图片]" || llText != "[图片]" {
 		t.Fatalf("sticker text placeholder mismatch: napcat=%q, ll=%q", napcatText, llText)
 	}
@@ -201,8 +201,8 @@ func TestVendorParity_MarketFace(t *testing.T) {
 	}
 
 	// Canonical placeholder in text extraction must be identical: [图片]
-	napcatText := extractUserText(napcatSegs, napcatRaw)
-	llText := extractUserText(llSegs, llRaw)
+	napcatText := extractUserText(napcatSegs)
+	llText := extractUserText(llSegs)
 	if napcatText != "[图片]" || llText != "[图片]" {
 		t.Fatalf("market face text placeholder mismatch: napcat=%q, ll=%q", napcatText, llText)
 	}
@@ -222,7 +222,7 @@ func TestVendorParity_RecordVoice(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			segs := ParseMessageSegments(tt.raw)
-			text := extractUserText(segs, tt.raw)
+			text := extractUserText(segs)
 			if text != "[语音]" {
 				t.Fatalf("%s text = %q, want '[语音]'", tt.name, text)
 			}
@@ -233,20 +233,20 @@ func TestVendorParity_RecordVoice(t *testing.T) {
 func TestVendorParity_VideoAndFile(t *testing.T) {
 	videoRaw := []byte(`[{"type":"video","data":{"file":"clip.mp4"}}]`)
 	videoSegs := ParseMessageSegments(videoRaw)
-	if text := extractUserText(videoSegs, videoRaw); text != "[视频]" {
+	if text := extractUserText(videoSegs); text != "[视频]" {
 		t.Fatalf("video text = %q, want '[视频]'", text)
 	}
 
 	fileRaw := []byte(`[{"type":"file","data":{"file":"doc.pdf","name":"doc.pdf"}}]`)
 	fileSegs := ParseMessageSegments(fileRaw)
-	if text := extractUserText(fileSegs, fileRaw); text != "[文件:doc.pdf]" {
+	if text := extractUserText(fileSegs); text != "[文件:doc.pdf]" {
 		t.Fatalf("file text = %q, want '[文件:doc.pdf]'", text)
 	}
 
 	// File with only file field (LuckyLillia variant)
 	fileRaw2 := []byte(`[{"type":"file","data":{"file":"doc.pdf"}}]`)
 	fileSegs2 := ParseMessageSegments(fileRaw2)
-	if text := extractUserText(fileSegs2, fileRaw2); text != "[文件:doc.pdf]" {
+	if text := extractUserText(fileSegs2); text != "[文件:doc.pdf]" {
 		t.Fatalf("file text = %q, want '[文件:doc.pdf]'", text)
 	}
 }

@@ -28,6 +28,66 @@ func persistentManager(t *testing.T, dir string) *SessionManager {
 	return sm
 }
 
+func TestOutboundSessionReservationSharesEpochAndPublishesConfirmedHistory(t *testing.T) {
+	dir := t.TempDir()
+	sm := persistentManager(t, dir)
+	const id = "group:synthetic"
+	first, _, releaseFirst := sm.ReserveOutboundSession(id)
+	second, _, releaseSecond := sm.ReserveOutboundSession("onebot:" + id)
+	defer releaseSecond()
+	releaseFirst()
+	if second != first {
+		t.Fatal("concurrent reservations used different sessions")
+	}
+	if sm.CountVisible() != 0 || len(sm.ListSessions(0, 0)) != 0 {
+		t.Fatal("a pending destination was published")
+	}
+	epoch := second.Epoch()
+	if err := sm.ResetSession(id); err != nil {
+		t.Fatal(err)
+	}
+	if second.WithEpochCommit(epoch, func() { t.Error("stale ACK crossed the reset boundary") }) {
+		t.Fatal("reset did not invalidate the reserved epoch")
+	}
+	if sm.HasCheckpoint(id) || len(persistentManager(t, dir).ListSessions(0, 0)) != 0 {
+		t.Fatal("reset persisted a destination with no confirmed delivery")
+	}
+	current, confirmCurrent, releaseCurrent := sm.ReserveOutboundSession(id)
+	defer releaseCurrent()
+	if current != second {
+		t.Fatal("a new send did not reuse the destination after reset")
+	}
+	if !current.WithEpochCommit(current.Epoch(), func() {
+		if !confirmCurrent() {
+			t.Fatal("publication did not preserve the shared session")
+		}
+		current.AddMessage(core.ChatMessage{Role: core.RoleAssistant, Content: "confirmed"})
+	}) {
+		t.Fatal("current delivery did not commit")
+	}
+	visible := persistentManager(t, dir).ListSessions(0, 0)
+	if len(visible) != 1 || visible[0].ID() != id || len(visible[0].Snapshot()) != 1 {
+		t.Fatalf("confirmed history did not survive restart: %v", visible)
+	}
+}
+
+func TestDeletedOutboundReservationCannotPublishReplacement(t *testing.T) {
+	sm := NewSessionManager()
+	const id = "private:synthetic"
+	stale, confirmStale, releaseStale := sm.ReserveOutboundSession(id)
+	defer releaseStale()
+	epoch := stale.Epoch()
+	sm.Delete(id)
+	current, _, releaseCurrent := sm.ReserveOutboundSession(id)
+	if current == stale || stale.Epoch() == epoch || confirmStale() {
+		t.Fatal("deletion did not invalidate the pending destination")
+	}
+	releaseCurrent()
+	if len(sm.ListSessions(0, 0)) != 0 || sm.GetOrCreate(id) == current {
+		t.Fatal("an abandoned reservation survived delivery")
+	}
+}
+
 func TestCheckpointRestartPreservesPrivateInspectionAndMedia(t *testing.T) {
 	dir := t.TempDir()
 	sm := persistentManager(t, dir)

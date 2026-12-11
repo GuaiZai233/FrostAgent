@@ -360,6 +360,101 @@ input[type="checkbox"].checkbox:indeterminate::after {
   flex-shrink: 0;
 }
 
+.card.router-catalog {
+  container-type: inline-size;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.router-endpoint-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.router-endpoint-group + .router-endpoint-group {
+  border-top: 1px solid var(--border);
+}
+
+.router-endpoint-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 1rem;
+  border-bottom: 1px solid var(--border);
+  background-color: var(--muted);
+}
+
+.router-endpoint-name,
+.router-endpoint-models td {
+  overflow-wrap: anywhere;
+}
+
+.router-endpoint-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.table.router-endpoint-models {
+  table-layout: fixed;
+}
+
+.table.router-endpoint-models :is(th, td) {
+  padding: 0.5rem 0.375rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.table.router-endpoint-models th {
+  background-color: var(--card);
+}
+
+.router-endpoint-models .badge {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.router-endpoint-models th:nth-child(-n + 2) {
+  width: 23%;
+}
+
+.router-endpoint-models th:last-child {
+  width: 31%;
+  text-align: right;
+}
+
+@container (min-width: 52rem) {
+  .router-endpoint-group {
+    grid-template-columns: minmax(0, 35%) minmax(0, 1fr);
+  }
+
+  .router-endpoint-details {
+    border-right: 1px solid var(--border);
+    border-bottom: 0;
+  }
+
+  .table.router-endpoint-models :is(th, td) {
+    padding-inline: 0.75rem;
+  }
+
+  .router-endpoint-models th:last-child {
+    width: 10.75rem;
+  }
+}
+
+.router-ability-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 0.75rem;
+}
+
+.router-ability-grid > .card {
+  gap: 0.5rem;
+}
+
 .table-card {
   padding-block: 0;
   gap: 0;
@@ -588,9 +683,10 @@ dialog.dialog-modal::backdrop {
   background-color: var(--muted);
 }
 
-/* Keep log and history footers visible while the body scrolls, including at UI zoom. */
+/* Keep footers visible while long dialog bodies scroll, including at UI zoom. */
 dialog.log-summary-dialog[open],
-dialog.session-history-dialog[open] {
+dialog.session-history-dialog[open],
+dialog.scheduled-task-dialog[open] {
   width: calc(100vw / var(--ui-zoom) - 2rem);
   display: flex;
   flex-direction: column;
@@ -600,19 +696,27 @@ dialog.session-history-dialog[open] {
 .log-summary-dialog .dialog-header,
 .log-summary-dialog .dialog-footer,
 .session-history-dialog .dialog-header,
-.session-history-dialog .dialog-footer {
+.session-history-dialog .dialog-footer,
+.scheduled-task-dialog .dialog-header,
+.scheduled-task-dialog .dialog-footer {
   flex: none;
 }
 
 .log-summary-dialog .dialog-header > div,
-.session-history-dialog .dialog-header > div {
+.session-history-dialog .dialog-header > div,
+.scheduled-task-dialog .dialog-header > div {
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
 .log-summary-dialog .dialog-body,
-.session-history-dialog .dialog-body {
+.session-history-dialog .dialog-body,
+.scheduled-task-dialog .dialog-body {
   min-height: 0;
+}
+
+.scheduled-task-dialog .dialog-footer {
+  flex-wrap: wrap;
 }
 
 .session-history-dialog .prompt-inspector-card {

@@ -12,12 +12,17 @@ import (
 // a group interaction consists solely of an @Bot mention without text or image attachments.
 const MentionOnlyGuidance = "This is an explicit mention-only invitation to respond. Infer the relevant preceding discussion from group_running_summary and recent_group_messages; if no useful context exists, acknowledge naturally and ask what the sender needs."
 
-// NoVisionGuidance explains why an image remains a placeholder when neither
-// the dedicated vision route nor the dialogue model can inspect it.
-const NoVisionGuidance = "你不具备多模态的能力，因此图片无法查看，需要管理员在 FrostAgent 后端配置或模型能力支持。"
+// NoVisionGuidance explains why a disabled vision route leaves an image placeholder.
+const NoVisionGuidance = "视觉能力已禁用，无法查看图片。请让管理员在模型路由中将多模态绑定为跟随主对话模型或指定模型。"
 
-// NoMediaGuidance tells the model it cannot hear or watch the attached media.
-const NoMediaGuidance = "你不具备听语音或看视频的能力，因此语音、音频或视频内容无法读取，需要管理员在 FrostAgent 后端配置或模型能力支持。"
+// VisionRouteUnavailableGuidance reports that the configured vision route could not be used.
+const VisionRouteUnavailableGuidance = "已配置的视觉模型路由不可用，无法查看图片。"
+
+// NoMediaGuidance explains why a disabled media route leaves audio and video placeholders.
+const NoMediaGuidance = "音视频处理能力已禁用，无法读取语音、音频或视频。请让管理员在模型路由中将多模态（全链路）绑定为跟随主对话模型或指定模型。"
+
+// MediaRouteUnavailableGuidance reports that the configured media route could not be used.
+const MediaRouteUnavailableGuidance = "已配置的音视频模型路由不可用，无法读取语音、音频或视频。"
 
 // MediaUnavailableGuidance tells the model the attached media could not be read this turn.
 const MediaUnavailableGuidance = "本条消息中的部分语音、音频或视频内容未能读取（下载失败、格式不受支持或超出大小限制），不要假装已经听到或看到这些内容。"

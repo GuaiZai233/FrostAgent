@@ -210,12 +210,16 @@ func validateBasicMessageFields(raw string) error {
 	var input struct {
 		Messages      []map[string]json.RawMessage `json:"messages"`
 		TargetGroupID json.RawMessage              `json:"target_group_id"`
+		TargetUserID  json.RawMessage              `json:"target_user_id"`
 	}
 	if err := json.Unmarshal([]byte(raw), &input); err != nil {
 		return err
 	}
 	if input.TargetGroupID != nil {
 		return fmt.Errorf("target_group_id 请通过 qq_extend_messages 指定")
+	}
+	if input.TargetUserID != nil {
+		return fmt.Errorf("target_user_id 请通过 qq_extend_messages 指定")
 	}
 	for i, message := range input.Messages {
 		for field := range message {

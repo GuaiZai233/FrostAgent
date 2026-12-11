@@ -45,7 +45,7 @@ export function mountConnectionsPage(container: HTMLElement, api = createInstanc
       </header>
       <p id="connections-loading" class="text-xs text-muted" role="status">正在加载连接配置…</p>
       <p id="connections-error" class="text-xs text-destructive" role="alert" hidden></p>
-      <div id="connections-draft" class="settings-draft-banner" role="status" hidden>当前更改尚未保存，离开将丢弃。保存后自动应用，并关闭当前实例的旧连接。</div>
+      <div id="connections-draft" class="settings-draft-banner" role="status" hidden>当前更改尚未保存，离开将丢弃。保存连接更改会重载当前实例并关闭旧连接。</div>
       <div class="flex flex-col gap-4">
         ${adapters.map((adapter) => `
           <article class="card p-4 flex flex-col gap-3">
@@ -54,7 +54,7 @@ export function mountConnectionsPage(container: HTMLElement, api = createInstanc
               <input id="${adapter.id}-enabled" type="checkbox" class="checkbox" disabled>
               启用 ${adapter.name}
             </label>
-            <p id="${adapter.id}-disabled-hint" class="text-xs text-muted" hidden>连接已停用；保存后关闭真实 Endpoint 连接并停止重连，保留方向、地址和令牌。网页直接对话不受影响。</p>
+            <p id="${adapter.id}-disabled-hint" class="text-xs text-muted" hidden>连接已停用；保存后关闭真实 Endpoint 连接并停止重连，保留方向、地址和令牌。实例重载后仍可使用网页直接对话。</p>
             <label class="text-xs font-medium" for="${adapter.id}-mode">连接方式</label>
             <select id="${adapter.id}-mode" class="input w-full" disabled>
               <option value="reverse">反向 WebSocket（FrostAgent 作为服务端）</option>

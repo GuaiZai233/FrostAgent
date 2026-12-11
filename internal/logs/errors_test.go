@@ -104,6 +104,32 @@ func TestReportErrorWithoutUnderlyingError(t *testing.T) {
 	}
 }
 
+func TestReportErrorVisibleReturnsFullDiagnostics(t *testing.T) {
+	store := New("synthetic-instance", "test", 2)
+	const raw = "渲染失败: synthetic-detail"
+	var reply string
+	captureConsole(t, func() {
+		reply = store.ReportErrorVisible(TOOL, "工具执行失败", errors.New(raw), "synthetic-trace")
+	})
+	if want := "工具执行失败：" + raw; reply != want {
+		t.Fatalf("unexpected visible reply: %q", reply)
+	}
+	if strings.Contains(reply, "Ref_ID") || strings.Contains(reply, "[FrostAgent 错误]") {
+		t.Fatalf("visible reply must not mask the error: %q", reply)
+	}
+	entries := store.Snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("unexpected entries: %+v", entries)
+	}
+	entry := entries[0]
+	if entry.Content != "工具执行失败："+raw || entry.TraceID != "synthetic-trace" {
+		t.Fatalf("lost diagnostics: %+v", entry)
+	}
+	if _, valid := NormalizeErrorUUID(entry.ErrorUUID); !valid {
+		t.Fatalf("missing error reference: %+v", entry)
+	}
+}
+
 func TestNormalizeErrorUUIDRejectsOtherFormats(t *testing.T) {
 	for _, value := range []string{
 		"", "not-a-uuid", "00000000-0000-0000-0000-000000000000",

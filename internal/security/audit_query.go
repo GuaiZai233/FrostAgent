@@ -23,8 +23,10 @@ func (s *AuditStore) Query(ctx context.Context, query AuditQuery) ([]AuditEvent,
 	if query.Limit < 1 || query.Limit > 1000 || query.Offset < 0 || query.Offset > 10000 {
 		return nil, errors.New("invalid audit pagination")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.mu.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer s.mu.Release(1)
 	if s.db != nil {
 		return s.querySQL(ctx, query)
 	}
