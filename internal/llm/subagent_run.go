@@ -241,7 +241,9 @@ func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
 // ignored and the run gets no sandbox.
 func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, workDir string) bool {
 	done := make(chan bool, 1)
+	sandboxUse := e.reserveRunSandbox(runCtx)
 	go func() {
+		defer sandboxUse.Done()
 		// A panicking backend must not take the process down from a goroutine
 		// the task worker's recovery cannot see.
 		defer func() {
@@ -250,6 +252,10 @@ func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, wo
 				done <- false
 			}
 		}()
+		if !sandboxUse.Wait(ctx) {
+			done <- false
+			return
+		}
 		done <- e.prepareSubagentWorkDir(ctx, runCtx, workDir)
 	}()
 	select {

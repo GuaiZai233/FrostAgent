@@ -156,6 +156,7 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 		return nil, ErrSubagentQueueFull
 	}
 
+	sandboxUse := e.reserveRunSandbox(run)
 	var remaining atomic.Int32
 	remaining.Store(int32(len(jobs)))
 	for _, job := range jobs {
@@ -164,10 +165,13 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 			defer func() {
 				e.subagentJobs.finish()
 				if remaining.Add(-1) == 0 {
+					sandboxUse.Done()
 					batchDone()
 				}
 			}()
-			e.runSubagentJob(engineCtx, workers, child, job, run.SubagentCompletion)
+			if sandboxUse.Wait(engineCtx) {
+				e.runSubagentJob(engineCtx, workers, child, job, run.SubagentCompletion)
+			}
 		}()
 	}
 	return tickets, nil
