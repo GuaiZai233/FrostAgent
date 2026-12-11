@@ -1,11 +1,6 @@
 import type { SettingValue } from './settings-draft';
 import { escapeHtml } from '../utils/formatters';
-import { dedicatedSettingKeys, settingFields } from './backend-setting-fields';
-
-const groupOrder = [
-  '对话与上下文', '聊天记录', '记忆与压缩', '模型与智能体', '适配器',
-  '网络与连接', '安全与权限', '计费', '沙箱',
-];
+import { backendSettingGroups, dedicatedSettingKeys, settingFields } from './backend-setting-fields';
 
 export function renderBackendSettingsForm(
   root: HTMLElement,
@@ -22,7 +17,7 @@ export function renderBackendSettingsForm(
     items.push(value);
     groups.set(field.group, items);
   }
-  root.innerHTML = groupOrder
+  root.innerHTML = backendSettingGroups
     .filter((group) => groups.has(group))
     .map((group) => `
       <article class="card p-4">
@@ -32,7 +27,8 @@ export function renderBackendSettingsForm(
             const field = settingFields[item.key];
             const label = escapeHtml(field.label);
             const key = escapeHtml(item.key);
-            const status = field.hot ? '保存后生效' : '保存时重载实例';
+            const global = isGlobal(item.key);
+            const status = field.hot ? '仅更改此项时保留实例运行时' : global ? '保存时重载各实例' : '保存时重载实例';
             const kind = field.type ?? 'text';
             const enabled = item.key === 'ACTIONSCAT_ENABLED'
               ? !['false', '0', 'no', 'off'].includes(item.value.trim().toLowerCase())
@@ -59,10 +55,11 @@ export function renderBackendSettingsForm(
             return `<div class="min-w-0" data-setting-row="${key}">
               <div class="flex items-center justify-between gap-2 mb-1.5">
                 <label class="text-xs font-semibold text-foreground" for="setting-${key}">${label}</label>
-                <span class="text-[11px] text-muted shrink-0">${isGlobal(item.key) ? '全局共享' : '当前实例'} · ${status}</span>
+                <span class="text-[11px] text-muted shrink-0">${global ? '全局共享' : '当前实例'} · ${status}</span>
               </div>
               ${input}
               ${field.hint ? `<p class="text-[11px] text-muted mt-1">${escapeHtml(field.hint)}</p>` : ''}
+              ${field.controlPlaneHint ? `<p class="text-[11px] text-muted mt-1">${escapeHtml(field.controlPlaneHint)}</p>` : ''}
             </div>`;
           }).join('')}
         </div>

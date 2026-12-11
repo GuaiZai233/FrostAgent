@@ -16,6 +16,10 @@ import (
 type ChatMessage struct {
 	// Adapter-only, transient; never deserialize this marker from a transcript.
 	SyntheticToolCall bool `json:"-"`
+	// Request-local marker for the system message that starts an autonomous turn.
+	systemTrigger bool
+	// Request-local identity of the user message that owns the turn's attachments.
+	dialogueAttachmentOrigin bool
 	// Inspection metadata; checkpointed separately, never sent to a model.
 	RecordedAt time.Time `json:"-"`
 	// ImageKeys lists console preview keys per image placeholder in Content

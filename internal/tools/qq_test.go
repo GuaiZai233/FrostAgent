@@ -98,6 +98,16 @@ func TestQQRejectsInvalidRequestsAndRawActions(t *testing.T) {
 		`{"action":"forward_bundle","arguments":{"nodes":[{"messages":[{"type":"file","url":"https://example.invalid"}]}]}}`,
 		`{"action":"recall","arguments":{"message_id":"101","user_id":"10001"}}`,
 		`{"action":"send","arguments":{"target_group_id":"group:42","messages":[{"type":"dice"}]}}`,
+		`{"action":"send","arguments":{"target_user_id":"user:42","messages":[{"type":"dice"}]}}`,
+		`{"action":"send","arguments":{"target_group_id":"42","target_user_id":"10001","messages":[{"type":"plain","text":"sample"}]}}`,
+		`{"action":"send","arguments":{"target_user_id":"","messages":[{"type":"plain","text":"sample"}]}}`,
+		`{"action":"send","arguments":{"target_group_id":null,"messages":[{"type":"plain","text":"sample"}]}}`,
+		`{"action":"forward_message","arguments":{"message_id":"101","target_user_id":null}}`,
+		`{"action":"send","arguments":{"Target_User_ID":null,"messages":[{"type":"plain","text":"sample"}]}}`,
+		`{"action":"send","arguments":{"TARGET_GROUP_ID":"","messages":[{"type":"plain","text":"sample"}]}}`,
+		`{"action":"poke","arguments":{"target_user_id":"10001"}}`,
+		`{"action":"reaction","arguments":{"target_user_id":"10001","message_id":"101","emoji_id":"14"}}`,
+		`{"action":"forward_message","arguments":{"message_id":"101","target_user_id":"0"}}`,
 		`{"action":"poke","arguments":{"target_group_id":"42"}}`,
 		`{"action":"reaction","arguments":{"target_group_id":"42","message_id":"101","emoji_id":"14"}}`,
 		`{"action":"recall","arguments":{"target_group_id":"42","message_id":"101"}}`,
@@ -135,21 +145,28 @@ func TestQQDiscoveryShowsOnlyConfiguredTargets(t *testing.T) {
 	if err := config.Update(qqextend.TargetGroupsKey, "42,43", false); err != nil {
 		t.Fatal(err)
 	}
+	if err := config.Update(qqextend.TargetUsersKey, "10001,10002", false); err != nil {
+		t.Fatal(err)
+	}
 	scope := runtimescope.New(config, nil, nil)
 	defer scope.Cancel()
 	ctx := runtimescope.WithContext(qqTestContext(), scope)
 	result, err := QQTool().ExecuteResult(ctx, `{"action":"discover","capability":"send"}`)
-	if err != nil || !strings.Contains(result.Content, `"target_groups":["42","43"]`) || !strings.Contains(result.Content, "target_group_id") {
+	if err != nil || !strings.Contains(result.Content, `"target_groups":["42","43"]`) || !strings.Contains(result.Content, `"target_users":["10001","10002"]`) || !strings.Contains(result.Content, "target_group_id") || !strings.Contains(result.Content, "target_user_id") {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
-	for _, raw := range []string{
-		`{"action":"send","arguments":{"target_group_id":"42","messages":[{"type":"plain","text":"fixture"}]}}`,
-		`{"action":"forward_message","arguments":{"target_group_id":"42","message_id":"101"}}`,
-		`{"action":"forward_bundle","arguments":{"target_group_id":"42","nodes":[{"message_id":"101"}]}}`,
+	for _, test := range []struct{ raw, want string }{
+		{`{"action":"send","arguments":{"target_group_id":"42","messages":[{"type":"plain","text":"fixture"}]}}`, `"target_group_id":"42"`},
+		{`{"action":"send","arguments":{"target_user_id":"10001","messages":[{"type":"plain","text":"fixture"}]}}`, `"target_user_id":"10001"`},
+		{`{"action":"send","arguments":{"Target_User_ID":"10001","messages":[{"type":"plain","text":"fixture"}]}}`, `"target_user_id":"10001"`},
+		{`{"action":"forward_message","arguments":{"target_group_id":"42","message_id":"101"}}`, `"target_group_id":"42"`},
+		{`{"action":"forward_message","arguments":{"target_user_id":"10001","message_id":"101"}}`, `"target_user_id":"10001"`},
+		{`{"action":"forward_bundle","arguments":{"target_group_id":"42","nodes":[{"message_id":"101"}]}}`, `"target_group_id":"42"`},
+		{`{"action":"forward_bundle","arguments":{"target_user_id":"10001","nodes":[{"message_id":"101"}]}}`, `"target_user_id":"10001"`},
 	} {
-		result, err := QQTool().ExecuteResult(ctx, raw)
-		if err != nil || !strings.Contains(result.PlatformActionPayload, `"target_group_id":"42"`) {
-			t.Fatalf("%+v %v", result, err)
+		result, err := QQTool().ExecuteResult(ctx, test.raw)
+		if err != nil || !strings.Contains(result.PlatformActionPayload, test.want) {
+			t.Fatalf("%s -> %+v %v", test.raw, result, err)
 		}
 	}
 }

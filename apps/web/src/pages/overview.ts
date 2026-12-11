@@ -12,9 +12,11 @@ import { renderStorageUsage } from '../components/storage-usage';
 import { renderTokenUsage } from '../components/token-usage';
 import { mountVersionControl } from '../components/version-panel';
 import { mountInstanceRequired } from '../components/instance-required';
-import { openQQExtendConfig, qqExtendGroupsKey } from './qq-extend-config';
+import { normalizeTargetList, openQQExtendConfig, qqExtendGroupsKey, qqExtendUsersKey } from './qq-extend-config';
 import { openTimeSleepConfig, timeSleepTimeoutKey } from './time-sleep-config';
 import '../styles/overview.css';
+
+const toolSwitchWarning = '更改工具开关会重载实例，可能中断正在进行的回复。';
 
 // Preset curl templates for balance_query. The backend only substitutes {{API_KEY}};
 // NewAPI's host is a placeholder the user must replace with their own address.
@@ -190,6 +192,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
             </h2>
             ${renderOverviewToolsAction(data.tools.length)}
           </div>
+          ${data.tools.length ? `<p class="text-xs text-muted">${toolSwitchWarning}</p>` : ''}
           <div id="overview-tools-strip" class="overview-tools-strip" tabindex="0" role="region" aria-label="已注册工具能力，横向滚动查看">
             ${renderOverviewTools(data.tools)}
           </div>
@@ -226,7 +229,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
         if (closeToolsDialog) return;
         void openDialog({
           title: '已注册工具能力',
-          description: `共 ${data.tools.length} 个工具`,
+          description: `共 ${data.tools.length} 个工具。${toolSwitchWarning}`,
           maxWidth: '64rem',
           bodyHtml: `<div class="overview-all-tools">${renderOverviewTools(data.tools, false)}</div>`,
           onMount: (dialog, close) => {
@@ -342,14 +345,24 @@ export function mountOverviewPage(container: HTMLElement): () => void {
     try {
       const values = await api.listEnvVars();
       if (isUnmounted || instanceState.selected?.id !== instanceID) return;
+      const loadedGroups = values.find((item) => item.key === qqExtendGroupsKey)?.value ?? '';
+      const loadedUsers = values.find((item) => item.key === qqExtendUsersKey)?.value ?? '';
       await openQQExtendConfig({
-        value: values.find((item) => item.key === qqExtendGroupsKey)?.value ?? '',
+        groups: loadedGroups,
+        users: loadedUsers,
         active: () => !isUnmounted && instanceState.selected?.id === instanceID,
         mounted: (close) => { closeConfigDialog = close; },
         closed: () => { closeConfigDialog = undefined; },
-        save: async (value) => {
+        save: async (groups, users) => {
           if (isUnmounted || instanceState.selected?.id !== instanceID) throw new Error('实例已切换，请重新打开配置');
-          const result = await api.updateEnvVar({ key: qqExtendGroupsKey, value, isSecret: false });
+          // Submit only the lists actually edited, in one batch: a stale dialog
+          // must not restore a list another admin just revoked, and one request
+          // must not commit half of a combined change.
+          const changes: { key: string; value: string; isSecret: boolean }[] = [];
+          if (groups !== normalizeTargetList(loadedGroups)) changes.push({ key: qqExtendGroupsKey, value: groups, isSecret: false });
+          if (users !== normalizeTargetList(loadedUsers)) changes.push({ key: qqExtendUsersKey, value: users, isSecret: false });
+          if (changes.length === 0) return;
+          const result = await api.updateEnvVars(changes);
           if (!result.success) throw new Error(result.error || '保存白名单失败');
           if (!isUnmounted && instanceState.selected?.id === instanceID) {
             toolRevision++;
@@ -376,7 +389,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
       const missingProvider = cfg.providerId && !cfg.providers.some((provider) => provider.id === cfg.providerId);
       await openDialog({
         title: '配置 balance_query',
-        description: 'FrostAgent 使用已保存的请求查询额度，模型不能传入或修改请求参数。',
+        description: 'FrostAgent 使用已保存的请求查询额度，模型不能传入或修改请求参数。保存或清除配置时，如果配置发生变化，实例会重载并取消正在进行的对话。',
         maxWidth: '42rem',
         canDismiss: () => !saving,
         bodyHtml: `<form id="balance-query-form" class="flex flex-col gap-4">
@@ -488,7 +501,7 @@ export function mountOverviewPage(container: HTMLElement): () => void {
             error.textContent = '';
             const confirmed = await confirmDialog({
               title: '清除额度查询配置',
-              message: '将删除已保存的请求模板与 Key，balance_query 会恢复为未配置状态。确定继续吗？',
+              message: '将删除已保存的请求模板与 Key，balance_query 会恢复为未配置状态。如果配置发生变化，实例会重载并取消正在进行的对话。确定继续吗？',
               confirmLabel: '清除配置',
               destructive: true,
             });

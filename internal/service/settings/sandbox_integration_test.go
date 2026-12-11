@@ -205,9 +205,8 @@ func TestSettingsService_DynamicBackend_Integration(t *testing.T) {
 		t.Fatalf("Phase 7 setup: unexpected stdout: %s", res.Stdout)
 	}
 
-	// User calls UpdateEnvVar on SANDBOX_BASE_URL (RequiresRestart: true).
-	// Because single-field update requires restart and cannot atomically update the token,
-	// the active running ConfigManager snapshot must NOT expose token-for-a to gateway-b.internal!
+	// A single-key file-mode write persists the endpoint without publishing a
+	// new sandbox snapshot. Keep the active endpoint and its token paired.
 	_, err = svc.UpdateEnvVar(ctx, connect.NewRequest(&v1.UpdateEnvVarRequest{
 		Key:   "SANDBOX_BASE_URL",
 		Value: "http://gateway-b.internal",

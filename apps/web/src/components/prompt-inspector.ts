@@ -1283,12 +1283,16 @@ export function renderSingleMessageRow(
   const defaultSender = isAssistant ? botName : '用户';
   const displaySender = msg.sender || defaultSender;
   const isArchivedReply = msg.model !== undefined;
-  const names = isArchivedReply ? msg : contextModel;
-  const modelLabel = names?.modelDisplayName || names?.model || (isArchivedReply ? '未记录' : '未知模型');
-  const modelNote = isArchivedReply
-    ? '生成该回复时记录的模型；早期记录未保存'
-    : '当前上下文模型，历史回复当时使用的模型可能不同';
-  const modelTitle = names?.model ? `${names.model}\n${modelNote}` : modelNote;
+  const archivedMapping = msg.model && msg.modelDisplayName !== msg.model ? msg.modelDisplayName : undefined;
+  const modelLabel = isArchivedReply
+    ? archivedMapping || msg.model || '未记录'
+    : contextModel?.modelDisplayName || contextModel?.model || '未知模型';
+  const contextModelNote = '当前上下文模型，历史回复当时使用的模型可能不同';
+  const modelTitle = isArchivedReply
+    ? msg.model
+      ? `记录的上游模型：${msg.model}${archivedMapping ? `\n当前目录映射：${archivedMapping}` : ''}`
+      : '未记录该回复的上游模型'
+    : contextModel?.model ? `${contextModel.model}\n${contextModelNote}` : contextModelNote;
 
   return `
     <div class="group-msg-row ${uncompactedClass} ${roleClass}" ${msg.id ? `data-msg-id="${escapeHtml(msg.id)}"` : ''}>

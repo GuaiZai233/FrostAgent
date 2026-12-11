@@ -28,5 +28,5 @@ func DialogueModelForRun(ctx context.Context, router *modelrouter.Manager) (upst
 	if err != nil {
 		return "", "", err
 	}
-	return target.UpstreamModel, snapshot.ResolveModelDisplayName(target.UpstreamModel), nil
+	return target.UpstreamModel, target.DisplayNameOrUpstream(), nil
 }

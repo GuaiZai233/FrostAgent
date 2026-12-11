@@ -132,7 +132,7 @@ func (s *SessionContext) privateCompactReadyLocked(threshold int) bool {
 func (e *Engine) triggerPrivateCompact(session *SessionContext, route modelrouter.Scope, threshold int) {
 	c := e.GroupCompactor
 	if c == nil || c.provider == nil || session.IsMock() || !isPrivateConversation(session.ConversationID) ||
-		(e.ModelRouter != nil && e.ModelRouter.Snapshot().IsDisabled(modelrouter.WorkloadGroupCompact, route)) {
+		(e.ModelRouter != nil && e.ModelRouter.Snapshot().IsUnavailable(modelrouter.WorkloadGroupCompact, route)) {
 		return
 	}
 	key := session.ConversationID

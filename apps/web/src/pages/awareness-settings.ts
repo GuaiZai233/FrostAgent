@@ -51,8 +51,8 @@ export function mountAwarenessSettings(root: HTMLElement, options: AwarenessSett
     </div>
     <label for="awareness-interval" class="text-xs font-semibold">活跃阈值</label>
     <input id="awareness-interval" class="input input-sm mt-2 w-full font-mono" value="${escapeHtml(get(awarenessKeys[1]))}" placeholder="30m - 2h" aria-describedby="awareness-interval-hint">
-    <p id="awareness-interval-hint" class="text-xs text-muted mt-1">例如 30m - 2h：每个会话每隔 30 分钟到 2 小时随机触发一次逻辑。时长以 m 或 h 结尾；正在聊天也会触发，普通消息不重置计时。保存后生效。</p>
-    <p class="text-xs text-muted mt-2">仅在实例运行且发送连接可用时计时；重载后重新计时。触发后由 Bot 结合上下文决定内容。</p>
+    <p id="awareness-interval-hint" class="text-xs text-muted mt-1">例如 30m - 2h：每个会话每隔 30 分钟到 2 小时随机触发一次逻辑。时长以 m 或 h 结尾；正在聊天也会触发，普通消息不重置计时。</p>
+    <p class="text-xs text-muted mt-2">更改主动感知设置会在保存时重载当前实例并重新计时。仅在实例运行且发送连接可用时计时；触发后由 Bot 结合上下文决定内容。</p>
     <section class="rounded-lg border border-border p-3 mt-4">
       <div class="flex justify-between items-center gap-2 mb-2"><h3 class="text-xs font-semibold">免打扰时段</h3>
         <label class="toggle-switch"><input id="awareness-quiet-enabled" type="checkbox" role="switch" aria-label="主动感知免打扰" ${get('ENABLE_PROACTIVE_AWARENESS_QUIET_HOURS').trim().toLowerCase() !== 'false' ? 'checked' : ''}><span aria-hidden="true"></span></label>

@@ -1,0 +1,68 @@
+version: 24
+from_version: 23
+id: 0024-scheduled-tasks
+summary: "添加实例定时任务及运行记录（Add per-instance scheduled tasks and run history）"
+requires_confirmation: false
+preserves_compatibility: true
+reversible: true
+steps:
+  - type: sql
+    description: "仅在无定时任务数据时允许回滚。 Rollback is allowed only when no scheduled task data exists."
+    statements:
+      - |
+        CREATE TABLE scheduled_tasks (
+          instance_id TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+          id TEXT NOT NULL,
+          revision BIGINT NOT NULL,
+          name TEXT NOT NULL,
+          enabled INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          cron TEXT NOT NULL,
+          run_at BIGINT,
+          timezone TEXT NOT NULL,
+          platform TEXT NOT NULL,
+          adapter_id TEXT NOT NULL,
+          message_type TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          content TEXT NOT NULL,
+          tools_json TEXT NOT NULL,
+          next_run_at BIGINT,
+          created_at BIGINT NOT NULL,
+          updated_at BIGINT NOT NULL,
+          deleted_at BIGINT,
+          PRIMARY KEY (instance_id, id)
+        )
+      - |
+        CREATE INDEX scheduled_tasks_due_idx ON scheduled_tasks(instance_id, next_run_at, id)
+          WHERE enabled = 1 AND deleted_at IS NULL AND next_run_at IS NOT NULL
+      - |
+        CREATE TABLE scheduled_task_runs (
+          instance_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          id TEXT NOT NULL,
+          task_revision BIGINT NOT NULL,
+          platform TEXT NOT NULL,
+          adapter_id TEXT NOT NULL,
+          message_type TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          scheduled_at BIGINT NOT NULL,
+          started_at BIGINT,
+          finished_at BIGINT,
+          status TEXT NOT NULL,
+          output TEXT NOT NULL DEFAULT '',
+          error TEXT NOT NULL DEFAULT '',
+          model TEXT NOT NULL DEFAULT '',
+          usage INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (instance_id, task_id, id),
+          UNIQUE (instance_id, task_id, scheduled_at),
+          FOREIGN KEY (instance_id, task_id) REFERENCES scheduled_tasks(instance_id, id) ON DELETE CASCADE
+        )
+      - |
+        CREATE INDEX scheduled_task_runs_recovery_idx ON scheduled_task_runs(instance_id, status)
+          WHERE status IN ('running', 'sending')
+    down_statements:
+      - "CREATE TABLE scheduled_tasks_rollback_guard (occupied INTEGER CHECK (occupied = 0))"
+      - "INSERT INTO scheduled_tasks_rollback_guard (occupied) SELECT 1 FROM scheduled_tasks LIMIT 1"
+      - "DROP TABLE scheduled_tasks_rollback_guard"
+      - "DROP TABLE scheduled_task_runs"
+      - "DROP TABLE scheduled_tasks"

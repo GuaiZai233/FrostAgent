@@ -85,3 +85,12 @@ func TestBotNameWakeUsesInstanceScope(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizedCQDoesNotCreateAttachmentSegments(t *testing.T) {
+	const replacement = "safe text [CQ:image,file=base64://synthetic]"
+	filtered := SanitizeOneBotMessage(json.RawMessage(`"unsafe text"`), replacement)
+	segments := ParseMessageSegments(filtered)
+	if len(segments) != 1 || segments[0].Type != "text" || segments[0].Data["text"] != replacement {
+		t.Fatalf("sanitizer output was parsed as transport: %+v", segments)
+	}
+}

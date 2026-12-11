@@ -432,10 +432,8 @@ func (s *ServerRuntime) runReservedStart(ctx context.Context, reservation *start
 		return errors.New("server start was aborted or superseded")
 	}
 
-	policies := maps.Clone(s.cfg.Tools)
-	// Publish the catalog while the generation check is still protected by s.mu,
-	// so a newer Start cannot connect and then be overwritten by stale catalog data.
-	s.catalog.UpdateRemote(toolsRes.Tools, policies)
+	// Publish with live policies while the startup generation is protected by s.mu.
+	s.catalog.UpdateRemote(toolsRes.Tools, s.cfg.Tools)
 	s.client = client
 	s.session = session
 	s.status = StatusConnected
@@ -494,9 +492,9 @@ func (s *ServerRuntime) SyncCatalog(ctx context.Context) error {
 	s.mu.RLock()
 	status := s.status
 	session := s.session
+	generation := s.generation
 	enabled := s.cfg.Enabled
 	retired := s.retired
-	policies := maps.Clone(s.cfg.Tools)
 	s.mu.RUnlock()
 
 	if retired {
@@ -511,16 +509,7 @@ func (s *ServerRuntime) SyncCatalog(ctx context.Context) error {
 		return s.Restart(ctx)
 	}
 
-	toolsRes, err := session.ListTools(ctx, nil)
-	if err != nil {
-		s.mu.Lock()
-		s.lastError = fmt.Sprintf("sync catalog failed: %v", err)
-		s.mu.Unlock()
-		return err
-	}
-
-	s.catalog.UpdateRemote(toolsRes.Tools, policies)
-	return nil
+	return s.refreshCatalog(ctx, generation, session)
 }
 
 // syncCatalogForNotification refreshes only the connection that emitted the
@@ -529,31 +518,37 @@ func (s *ServerRuntime) SyncCatalog(ctx context.Context) error {
 // delayed work from the previous session stale.
 func (s *ServerRuntime) syncCatalogForNotification(ctx context.Context, generation uint64, session *officialmcp.ClientSession) error {
 	s.mu.RLock()
-	current := !s.retired && s.cfg.Enabled && s.status == StatusConnected &&
-		s.generation == generation && s.session == session && session != nil
-	policies := maps.Clone(s.cfg.Tools)
+	current := s.isCurrentSessionLocked(generation, session)
 	s.mu.RUnlock()
 	if !current {
 		return errors.New("tool catalog notification belongs to a stale session")
 	}
 
+	return s.refreshCatalog(ctx, generation, session)
+}
+
+func (s *ServerRuntime) isCurrentSessionLocked(generation uint64, session *officialmcp.ClientSession) bool {
+	return !s.retired && s.cfg.Enabled && s.status == StatusConnected &&
+		s.generation == generation && s.session == session && session != nil
+}
+
+func (s *ServerRuntime) refreshCatalog(ctx context.Context, generation uint64, session *officialmcp.ClientSession) error {
 	toolsRes, err := session.ListTools(ctx, nil)
-	if err != nil {
-		s.mu.Lock()
-		if s.generation == generation && s.session == session && !s.retired {
-			s.lastError = fmt.Sprintf("sync catalog failed: %v", err)
-		}
-		s.mu.Unlock()
-		return err
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.retired || !s.cfg.Enabled || s.status != StatusConnected ||
-		s.generation != generation || s.session != session {
-		return errors.New("tool catalog notification was superseded")
+	current := s.isCurrentSessionLocked(generation, session)
+	if err != nil {
+		if current {
+			s.lastError = fmt.Sprintf("sync catalog failed: %v", err)
+		}
+		return err
 	}
-	s.catalog.UpdateRemote(toolsRes.Tools, policies)
+	if !current {
+		return errors.New("tool catalog sync was superseded")
+	}
+	// A tool policy may have changed while ListTools was in flight.
+	s.catalog.UpdateRemote(toolsRes.Tools, s.cfg.Tools)
 	return nil
 }
 
@@ -598,58 +593,39 @@ func (s *ServerRuntime) SetEnabledForRuntime(ctx context.Context, enabled, runti
 
 func (s *ServerRuntime) SetToolEnabled(remoteName string, enabled bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.retired {
-		s.mu.Unlock()
 		return
 	}
 	if s.cfg.Tools == nil {
 		s.cfg.Tools = make(map[string]ToolPolicy)
 	}
 	s.cfg.Tools[remoteName] = ToolPolicy{Enabled: enabled}
-	s.mu.Unlock()
-
 	s.catalog.SetPolicy(remoteName, enabled)
 }
 
 func (s *ServerRuntime) CallTool(ctx context.Context, remoteName string, args string) (string, error) {
-	s.mu.RLock()
-	enabled := s.cfg.Enabled
-	serverID := s.cfg.ID
-	status := s.status
-	session := s.session
-	retired := s.retired
-	s.mu.RUnlock()
+	return s.callTool(ctx, remoteName, args, false)
+}
 
-	// Double-check 1: server enabled and still owned.
-	if retired || !enabled {
-		return reportToolError(ctx, "MCP 工具调用失败：服务器已禁用", fmt.Errorf("server=%s tool=%s", serverID, remoteName)), nil
+func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, readOnly bool) (string, error) {
+	fail := func(summary string, err error) (string, error) {
+		if readOnly {
+			// Failures in background tasks have their own run status. Do not
+			// send tool errors (which may include connector secrets) to a chat.
+			return "", errors.New(summary)
+		}
+		return reportToolError(ctx, summary, err), nil
 	}
-
-	// Double-check 2: tool enabled in catalog
-	item, exists := s.catalog.Get(remoteName)
-	if !exists {
-		return reportToolError(ctx, "MCP 工具调用失败：工具未找到", fmt.Errorf("server=%s tool=%s", serverID, remoteName)), nil
-	}
-	if !item.Enabled {
-		return reportToolError(ctx, "MCP 工具调用失败：工具已禁用", fmt.Errorf("server=%s tool=%s", serverID, remoteName)), nil
-	}
-
-	// Double-check 3: server available
-	if status != StatusConnected || session == nil {
-		return reportToolError(ctx, "MCP 工具调用失败：服务器未连接", fmt.Errorf("server=%s tool=%s", serverID, remoteName)), nil
-	}
-
-	// Parse arguments string into map
 	var argMap map[string]any
+	var parseErr error
 	if args != "" && args != "{}" {
 		var rawArgs json.RawMessage
-		if err := json.Unmarshal([]byte(args), &rawArgs); err != nil {
-			return reportToolError(ctx, "MCP 工具调用失败：参数 JSON 解析失败", err), nil
-		}
-		decoder := json.NewDecoder(strings.NewReader(args))
-		decoder.UseNumber()
-		if err := decoder.Decode(&argMap); err != nil {
-			return reportToolError(ctx, "MCP 工具调用失败：参数 JSON 解析失败", err), nil
+		parseErr = json.Unmarshal([]byte(args), &rawArgs)
+		if parseErr == nil {
+			decoder := json.NewDecoder(strings.NewReader(args))
+			decoder.UseNumber()
+			parseErr = decoder.Decode(&argMap)
 		}
 	}
 	if argMap == nil {
@@ -661,16 +637,45 @@ func (s *ServerRuntime) CallTool(ctx context.Context, remoteName string, args st
 		Arguments: argMap,
 	}
 
+	// Admit the call against the live policy and catalog for the session it will use.
+	s.mu.RLock()
+	serverID, session := s.cfg.ID, s.session
+	item, exists := s.catalog.Get(remoteName)
+	policy, configured := s.cfg.Tools[remoteName]
+	var rejection string
+	switch {
+	case s.retired || !s.cfg.Enabled:
+		rejection = "MCP 工具调用失败：服务器已禁用"
+	case !exists:
+		rejection = "MCP 工具调用失败：工具未找到"
+	case !item.Enabled || (configured && !policy.Enabled):
+		rejection = "MCP 工具调用失败：工具已禁用"
+	case readOnly && !item.ReadOnly:
+		rejection = "MCP 工具已撤销只读能力"
+	case s.status != StatusConnected || session == nil:
+		rejection = "MCP 工具调用失败：服务器未连接"
+	}
+	s.mu.RUnlock()
+	if rejection != "" {
+		return fail(rejection, fmt.Errorf("server=%s tool=%s", serverID, remoteName))
+	}
+	if parseErr != nil {
+		return fail("MCP 工具调用失败：参数 JSON 解析失败", parseErr)
+	}
+
 	result, err := session.CallTool(ctx, callParams)
 	if err != nil {
-		return reportToolError(ctx, "MCP 工具执行失败", fmt.Errorf("server=%s tool=%s: %w", serverID, remoteName, err)), nil
+		return fail("MCP 工具执行失败", fmt.Errorf("server=%s tool=%s: %w", serverID, remoteName, err))
+	}
+	if readOnly && (result == nil || result.IsError) {
+		return "", errors.New("MCP 工具返回错误或空响应")
 	}
 	if data, marshalErr := json.Marshal(result); marshalErr == nil {
 		core.CaptureRawToolResult(ctx, string(data))
 	}
 
 	if result != nil && result.IsError {
-		return reportToolError(ctx, "MCP 工具执行失败", errors.New(FormatToolResult(result))), nil
+		return fail("MCP 工具执行失败", errors.New(FormatToolResult(result)))
 	}
 	return FormatToolResult(result), nil
 }

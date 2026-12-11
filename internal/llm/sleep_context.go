@@ -72,11 +72,18 @@ func (e *Engine) GroupContextPrompt(ctx context.Context, run RunContext, snapsho
 
 func replaceCurrentPrompt(messages []ChatMessage, content any) []ChatMessage {
 	messages = append([]ChatMessage(nil), messages...)
+	lastUser := -1
 	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role == "user" {
+		if messages[i].dialogueAttachmentOrigin {
 			messages[i].Content = content
-			break
+			return messages
 		}
+		if lastUser < 0 && messages[i].Role == "user" {
+			lastUser = i
+		}
+	}
+	if lastUser >= 0 {
+		messages[lastUser].Content = content
 	}
 	return messages
 }

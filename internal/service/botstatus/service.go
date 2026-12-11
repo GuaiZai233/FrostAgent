@@ -149,23 +149,25 @@ func defaultString(value, fallback string) string {
 	return fallback
 }
 
-func (s *Service) modelRouterSnapshot() *modelrouter.Snapshot {
+func (s *Service) publishedModelDisplayNames(ctx context.Context) modelrouter.ModelDisplayNames {
 	if s.engine == nil || s.engine.ModelRouter == nil {
 		return nil
 	}
-	return s.engine.ModelRouter.Snapshot()
+	// Labels are optional: preserve the recorded model on catalog failures and
+	// don't expose database or credential diagnostics in inspection responses.
+	names, _ := s.engine.ModelRouter.PublishedModelDisplayNames(ctx)
+	return names
 }
 
 func (s *Service) currentModelNames() (upstreamModel, displayName string) {
-	routes := s.modelRouterSnapshot()
-	if routes == nil {
+	if s.engine == nil || s.engine.ModelRouter == nil {
 		return "未配置", ""
 	}
-	target, err := routes.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{})
+	target, err := s.engine.ModelRouter.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{})
 	if err != nil {
 		return "已禁用", ""
 	}
-	return target.UpstreamModel, routes.ResolveModelDisplayName(target.UpstreamModel)
+	return target.UpstreamModel, target.DisplayNameOrUpstream()
 }
 
 // GetSessions merges active sessions with durable group summaries before
@@ -459,9 +461,6 @@ func (s *Service) GetSessionContext(
 				lastSysPrompt, lastModel := sess.LastPromptTrace()
 				resp.SystemPrompt = lastSysPrompt
 				resp.Model = lastModel
-				if lastModel != "" {
-					resp.ModelDisplayName = s.modelRouterSnapshot().ResolveModelDisplayName(lastModel)
-				}
 				lastUserPrompt = sess.LastUserPrompt()
 				actualRequest, requestAt := sess.LastActualRequest()
 				resp.ActualRequestJson = actualRequest
@@ -510,6 +509,9 @@ func (s *Service) GetSessionContext(
 	}
 	for _, message := range recentStructuredMessages {
 		resp.RecentStructuredMessages = append(resp.RecentStructuredMessages, groupMessageToProto(message))
+	}
+	if resp.Model != "" {
+		resp.ModelDisplayName = s.publishedModelDisplayNames(ctx).Resolve(resp.Model)
 	}
 
 	if isPrivateSession(sessionID) {

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 func TestMarketFaceSegmentSource(t *testing.T) {
@@ -107,7 +110,12 @@ func (p *imageFallbackProvider) Chat(_ context.Context, request core.ChatRequest
 func TestProcessImageWithFallbackHandlesRemoteFailureAndDeduplicates(t *testing.T) {
 	originalClient := imageHTTPClient
 	t.Cleanup(func() { imageHTTPClient = originalClient })
-	forwardedBytes := []byte("forwarded-image")
+	forwardedBytes, err := base64.StdEncoding.DecodeString("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherImage := append([]byte(nil), forwardedBytes...)
+	otherImage[13] ^= 0xff // Change a color in the GIF palette.
 	for _, tc := range []struct {
 		name        string
 		status      int
@@ -115,8 +123,9 @@ func TestProcessImageWithFallbackHandlesRemoteFailureAndDeduplicates(t *testing.
 		wantImages  int
 	}{
 		{"expired_remote_403", http.StatusForbidden, nil, 1},
+		{"html_error_with_status_200", http.StatusOK, []byte("<!DOCTYPE html><title>expired</title>"), 1},
 		{"same_remote_image", http.StatusOK, forwardedBytes, 1},
-		{"lookup_only_image", http.StatusOK, []byte("another-image"), 2},
+		{"lookup_only_image", http.StatusOK, otherImage, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			downloads := 0
@@ -168,17 +177,31 @@ func TestProcessImageWithFallbackHandlesRemoteFailureAndDeduplicates(t *testing.
 	}
 }
 
-func TestImageContentPartsPreserveBase64Image(t *testing.T) {
-	encoded := base64.StdEncoding.EncodeToString([]byte("GIF89a image"))
-	parts := ImageContentParts(context.Background(), []MessageSegment{{
-		Type: "image",
-		Data: map[string]any{"file": "base64://" + encoded},
-	}})
-	if len(parts) != 1 || parts[0].ImageURL == nil {
-		t.Fatalf("expected one image content part, got %+v", parts)
+func TestImageDownloadTimeoutDoesNotExposeSignedURL(t *testing.T) {
+	const source = "https://gchat.qpic.cn/image?signature=synthetic-image-token"
+	originalClient := imageHTTPClient
+	t.Cleanup(func() { imageHTTPClient = originalClient })
+	imageHTTPClient = &http.Client{Transport: imageRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.String() != source {
+			t.Errorf("download did not use the fixture URL: %s", request.URL)
+		}
+		return nil, context.DeadlineExceeded
+	})}
+	logger := logs.New("synthetic", "Test", 16)
+	scope := runtimescope.New(nil, nil, logger)
+	image := MessageSegment{Type: "image", Data: map[string]any{"url": source}}
+	// Both native and dedicated loading use ImageContentPart.
+	if _, err := ImageContentPart(scope.Context(), image); err == nil || err.Error() != "图片下载超时" {
+		t.Fatalf("native image load error must contain only the timeout category: %v", err)
 	}
-	if !strings.HasPrefix(parts[0].ImageURL.URL, "data:image/") || !strings.HasSuffix(parts[0].ImageURL.URL, encoded) {
-		t.Fatalf("unexpected image URL: %q", parts[0].ImageURL.URL)
+	provider := &imageFallbackProvider{}
+	_, described := ProcessImageDescribed(scope.Context(), []MessageSegment{image}, provider, core.RouteContext{})
+	if described || len(provider.requests) != 0 {
+		t.Fatal("the failed image reached the vision provider")
+	}
+	entries := logger.Snapshot()
+	if len(entries) != 1 || entries[0].Level != logs.WARN || entries[0].Content != "读取第 1 个附件（图片）失败: 图片下载超时" {
+		t.Fatalf("expected a warning with only the image position and timeout category: %+v", entries)
 	}
 }
 

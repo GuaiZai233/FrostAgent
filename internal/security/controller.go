@@ -38,8 +38,10 @@ type Controller struct {
 func (c *Controller) WithStateLock(fn func() error) error {
 	c.Access.mu.Acquire(context.Background(), math.MaxInt64)
 	defer c.Access.mu.Release(math.MaxInt64)
-	c.Audit.mu.Lock()
-	defer c.Audit.mu.Unlock()
+	if err := c.Audit.mu.Acquire(context.Background(), 1); err != nil {
+		return err
+	}
+	defer c.Audit.mu.Release(1)
 	return fn()
 }
 

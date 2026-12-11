@@ -76,6 +76,84 @@ func TestToIncomingMessage(t *testing.T) {
 	if inMsg.MessageType != "group" {
 		t.Errorf("expected MessageType 'group', got %s", inMsg.MessageType)
 	}
+	if got := inMsg.Metadata["is_admin"]; got != false {
+		t.Errorf("unclassified event is_admin = %v, want false", got)
+	}
+}
+
+type adminMetadataDispatcher chan core.IncomingMessage
+
+func (adminMetadataDispatcher) IsConfigured() bool { return true }
+func (adminMetadataDispatcher) IsEnabled() bool    { return true }
+func (d adminMetadataDispatcher) DispatchIncoming(ctx context.Context, message core.IncomingMessage) error {
+	select {
+	case d <- message:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestOneBotIncomingAdminMetadata(t *testing.T) {
+	// Numeric identities are synthetic fixtures. The process value must not win.
+	t.Setenv("ADMIN_QQ_IDS", "303")
+	engine := newTestEngine(&mockLLMProvider{})
+	engine.Scope = newTestScopeWithEnv(t, map[string]string{
+		"ADMIN_QQ_IDS": "202", "ENABLE_POKE": "true", "ENABLE_PROACTIVE_REPLY": "false",
+	})
+	adapter := NewAdapter(engine)
+	dispatched := make(adminMetadataDispatcher, 1)
+	adapter.SetIncomingDispatcher(dispatched)
+	server := httptest.NewServer(adapter.Handler())
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"private bot admin", `{"post_type":"message","message_type":"private","self_id":101,"user_id":202,"message_id":1,"message":"private message","is_admin":false}`, true},
+		{"passive group bot admin", `{"post_type":"message","message_type":"group","self_id":101,"user_id":202,"group_id":404,"message_id":2,"message":"group message","sender":{"role":"member"}}`, true},
+		{"group owner with forged flag", `{"post_type":"message","message_type":"group","self_id":101,"user_id":303,"group_id":404,"message_id":3,"message":"ordinary message","sender":{"user_id":202,"role":"owner"},"is_admin":true,"IsAdmin":true,"metadata":{"is_admin":true}}`, false},
+		{"poke from bot admin", `{"post_type":"notice","notice_type":"notify","sub_type":"poke","self_id":101,"target_id":101,"user_id":202,"group_id":404}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(tc.body)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case message := <-dispatched:
+				if got := message.Metadata["is_admin"]; got != tc.want {
+					t.Fatalf("is_admin = %v (%T), want %t", got, got, tc.want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("received no normalized message")
+			}
+		})
+	}
+}
+
+func TestIncomingSenderIsAdminRequiresTrustedIdentity(t *testing.T) {
+	t.Setenv("ADMIN_QQ_IDS", "202")
+	engine := newTestEngine(&mockLLMProvider{})
+	adapter := NewAdapter(engine)
+	event := model.OneBotEvent{PostType: "message", MessageType: "private", UserID: 202}
+	if adapter.incomingSenderIsAdmin(event, false) {
+		t.Fatal("an event without an instance scope used the process admin list")
+	}
+	engine.Scope = newTestScopeWithEnv(t, map[string]string{"ADMIN_QQ_IDS": "202,0"})
+	if adapter.incomingSenderIsAdmin(event, true) {
+		t.Fatal("a Direct Chat event matched the real admin list")
+	}
+	event.UserID = 0
+	if adapter.incomingSenderIsAdmin(event, false) {
+		t.Fatal("a missing sender matched the admin list")
+	}
 }
 
 func TestStickerSourcesFromSegmentsOnlyReturnsStickerImages(t *testing.T) {

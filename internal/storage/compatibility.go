@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 )
@@ -151,7 +152,8 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 			return err
 		}
 	}
-	if err := d.validateCompatibleLayout(ctx, q, schema); err != nil {
+	includeScheduled := version >= scheduledTasksSchemaVersion
+	if err := d.validateCompatibleLayout(ctx, q, schema, includeScheduled); err != nil {
 		return fmt.Errorf("%s cannot preserve the database layout: %w", operation, err)
 	}
 	if d.Backend == Postgres {
@@ -162,7 +164,7 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 			FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 			WHERE n.nspname=$1 AND c.relname=ANY($2) AND c.relkind IN ('r','p')
 			AND c.oid<>pg_catalog.to_regclass(pg_catalog.quote_ident(c.relname))
-			ORDER BY c.relname LIMIT 1`, schema, postgresManagedTables()).Scan(&shadowed)
+			ORDER BY c.relname LIMIT 1`, schema, postgresManagedTables(includeScheduled)).Scan(&shadowed)
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
@@ -189,7 +191,9 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 		return err
 	}
 	for _, table := range tables {
-		if _, known := compatibleCoreColumns[table]; known {
+		_, core := compatibleCoreColumns[table]
+		_, scheduled := compatibleScheduledTaskColumns[table]
+		if core || (includeScheduled && scheduled) {
 			continue
 		}
 		switch table {
@@ -250,6 +254,11 @@ var compatibleCoreColumns = map[string]string{
 	"skills":                "instance_id=text name=text enabled=integer info_json=text body=text package_json=text size_bytes=integer",
 	"sticker_entries":       "instance_id=text id=text file_name=text description=text weight=integer status=text model_suspected=integer manual_blocked=integer created_at=bigint updated_at=bigint position=integer",
 	"sticker_keywords":      "instance_id=text sticker_id=text position=integer keyword=text",
+}
+
+var compatibleScheduledTaskColumns = map[string]string{
+	"scheduled_tasks":     "instance_id=text id=text revision=bigint name=text enabled=integer kind=text cron=text run_at=bigint timezone=text platform=text adapter_id=text message_type=text target_id=text content=text tools_json=text next_run_at=bigint created_at=bigint updated_at=bigint deleted_at=bigint",
+	"scheduled_task_runs": "instance_id=text task_id=text id=text task_revision=bigint platform=text adapter_id=text message_type=text target_id=text scheduled_at=bigint started_at=bigint finished_at=bigint status=text output=text error=text model=text usage=integer",
 }
 
 type schemaColumn struct {
@@ -425,13 +434,18 @@ func (d *DB) tableForeignKeys(ctx context.Context, q schemaReader, table, schema
 }
 
 func (d *DB) validateFutureLayout(ctx context.Context, q schemaReader) error {
-	return d.validateCompatibleLayout(ctx, q, "")
+	return d.validateCompatibleLayout(ctx, q, "", true)
 }
 
 // A complete PostgreSQL operation supplies the metadata schema. An empty scope
 // retains the ordinary startup rules, including the first schema on search_path.
-func (d *DB) validateCompatibleLayout(ctx context.Context, q schemaReader, schema string) error {
-	if err := d.validateLayout(ctx, q, compatibleCoreColumns, schema); err != nil {
+func (d *DB) validateCompatibleLayout(ctx context.Context, q schemaReader, schema string, includeScheduled bool) error {
+	columns := compatibleCoreColumns
+	if includeScheduled {
+		columns = maps.Clone(columns)
+		maps.Copy(columns, compatibleScheduledTaskColumns)
+	}
+	if err := d.validateLayout(ctx, q, columns, schema); err != nil {
 		return err
 	}
 	for table, expected := range compatibleComputerUseColumns {
@@ -510,7 +524,8 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 		if rules != 0 {
 			return fmt.Errorf("unrecognized database rewrite rules require a newer program")
 		}
-		if err := validatePostgresCrossSchemaReferences(ctx, q, schema); err != nil {
+		_, scheduled := coreColumns["scheduled_tasks"]
+		if err := validatePostgresCrossSchemaReferences(ctx, q, schema, scheduled); err != nil {
 			return err
 		}
 		if err := d.validateEmbeddingCacheLayout(ctx, q, schema); err != nil {
@@ -555,8 +570,13 @@ func (d *DB) validateLayout(ctx context.Context, q schemaReader, coreColumns map
 	return nil
 }
 
-func postgresManagedTables() []string {
+func postgresManagedTables(includeScheduled bool) []string {
 	tables := []string{"schema_migrations", "memory_embedding_scopes", "memory_embeddings"}
+	if includeScheduled {
+		for table := range compatibleScheduledTaskColumns {
+			tables = append(tables, table)
+		}
+	}
 	for table := range compatibleCoreColumns {
 		tables = append(tables, table)
 	}
@@ -566,10 +586,10 @@ func postgresManagedTables() []string {
 	return tables
 }
 
-func validatePostgresCrossSchemaReferences(ctx context.Context, q schemaReader, schema string) error {
+func validatePostgresCrossSchemaReferences(ctx context.Context, q schemaReader, schema string, includeScheduled bool) error {
 	// Foreign keys can reach writer-owned rows from any schema. Resolve targets
 	// by OID so unrelated schemas with identically named tables are not rejected.
-	references, args := postgresRelationReferences(postgresManagedTables())
+	references, args := postgresRelationReferences(postgresManagedTables(includeScheduled))
 	args = append(args, schema)
 	schemaExpr := fmt.Sprintf("COALESCE(NULLIF($%d, ''), current_schema())", len(args))
 	// Do not filter by FK action: cascades can mutate unknown data, while

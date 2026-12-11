@@ -10,6 +10,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 	"io"
@@ -312,6 +313,11 @@ func (m *Manager) RestoreInstanceZIP(name string, archive []byte) (result Info, 
 	}
 	if decoded.ComputerUse != nil {
 		if err := backup.ImportComputerUse(m.db, info.ID, *decoded.ComputerUse); err != nil {
+			return Info{}, err
+		}
+	}
+	if decoded.ScheduledTasks != nil {
+		if err := scheduledtasks.ImportSnapshot(context.Background(), m.db, info.ID, *decoded.ScheduledTasks); err != nil {
 			return Info{}, err
 		}
 	}

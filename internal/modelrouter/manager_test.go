@@ -1,6 +1,7 @@
 package modelrouter
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,12 +45,12 @@ func TestFollowDialogueUsesEffectiveGroupDialogue(t *testing.T) {
 }
 
 func TestResolveModelDisplayName(t *testing.T) {
-	snapshot := &Snapshot{config: Configuration{Models: []Model{
-		{UpstreamModel: "fixture-chat[1m]", DisplayName: "Fixture Chat", Enabled: true},
-		{UpstreamModel: "fixture-retired", DisplayName: "Retired Model"},
-		{UpstreamModel: "fixture-shared", DisplayName: "First", Enabled: true},
-		{UpstreamModel: "fixture-shared", DisplayName: "Second"},
-	}}}
+	names := make(ModelDisplayNames)
+	names.add("fixture-chat[1m]", "Fixture Chat")
+	names.add("fixture-retired", "Retired Model")
+	for _, label := range []string{"First", "Second", "Third"} {
+		names.add("fixture-shared", label)
+	}
 	for upstream, want := range map[string]string{
 		"fixture-chat[1m]": "Fixture Chat",
 		"fixture-retired":  "Retired Model",
@@ -57,13 +58,87 @@ func TestResolveModelDisplayName(t *testing.T) {
 		"fixture-unknown":  "fixture-unknown",
 		"":                 "",
 	} {
-		if got := snapshot.ResolveModelDisplayName(upstream); got != want {
-			t.Errorf("ResolveModelDisplayName(%q) = %q, want %q", upstream, got, want)
+		if got := names.Resolve(upstream); got != want {
+			t.Errorf("Resolve(%q) = %q, want %q", upstream, got, want)
 		}
 	}
-	var unavailable *Snapshot
-	if got := unavailable.ResolveModelDisplayName("fixture-chat[1m]"); got != "fixture-chat[1m]" {
-		t.Errorf("missing snapshot resolved to %q", got)
+	var unavailable ModelDisplayNames
+	if got := unavailable.Resolve("fixture-chat[1m]"); got != "fixture-chat[1m]" {
+		t.Errorf("missing catalog resolved to %q", got)
+	}
+}
+
+func TestResolveVisionBindingModes(t *testing.T) {
+	for _, scopeName := range []string{"global", "group"} {
+		for _, tc := range []struct {
+			name        string
+			binding     Binding
+			globalModel string
+			groupModel  string
+			wantError   string
+		}{
+			{name: "unconfigured", groupModel: "global-vision"},
+			{name: "inherit", binding: Binding{Mode: BindingInherit}, groupModel: "global-vision"},
+			{name: "follow dialogue", binding: Binding{Mode: BindingFollowDialogue}, globalModel: "global-dialogue", groupModel: "group-dialogue"},
+			{name: "model", binding: Binding{Mode: BindingModel, ModelID: "vision"}, globalModel: "vision", groupModel: "vision"},
+			{name: "unavailable model", binding: Binding{Mode: BindingModel, ModelID: "missing-vision"}, wantError: `model target "missing-vision" is unavailable`},
+			{name: "empty model binding", binding: Binding{Mode: BindingModel}, wantError: "vision model binding has no model target"},
+			{name: "disabled", binding: Binding{Mode: BindingDisabled}},
+		} {
+			t.Run(scopeName+"/"+tc.name, func(t *testing.T) {
+				cfg := defaultConfiguration()
+				cfg.Endpoints = []Endpoint{{ID: "endpoint", Enabled: true}}
+				cfg.Models = []Model{
+					{ID: "global-dialogue", EndpointID: "endpoint", Enabled: true},
+					{ID: "group-dialogue", EndpointID: "endpoint", Enabled: true},
+					{ID: "global-vision", EndpointID: "endpoint", Enabled: true},
+					{ID: "vision", EndpointID: "endpoint", Enabled: true},
+				}
+				cfg.GlobalBindings[WorkloadDialogue] = Binding{Mode: BindingModel, ModelID: "global-dialogue"}
+				delete(cfg.GlobalBindings, WorkloadVision)
+				var scope Scope
+				wantModel := tc.globalModel
+				if scopeName == "group" {
+					scope = Scope{Platform: "onebot", GroupID: "synthetic-group"}
+					cfg.GlobalBindings[WorkloadVision] = Binding{Mode: BindingModel, ModelID: "global-vision"}
+					overrides := map[Workload]Binding{WorkloadDialogue: {Mode: BindingModel, ModelID: "group-dialogue"}}
+					if tc.binding.Mode != "" {
+						overrides[WorkloadVision] = tc.binding
+					}
+					cfg.GroupOverrides = []GroupOverride{{Platform: "qq", GroupID: scope.GroupID, Bindings: overrides}}
+					wantModel = tc.groupModel
+				} else if tc.binding.Mode != "" {
+					cfg.GlobalBindings[WorkloadVision] = tc.binding
+				}
+				normalizeConfiguration(&cfg)
+				snapshot := &Snapshot{config: cfg}
+				wantMode := tc.binding.Mode
+				if wantMode == "" || wantMode == BindingInherit {
+					wantMode = BindingDisabled
+					if scopeName == "group" {
+						wantMode = BindingModel
+					}
+				}
+				if mode, err := snapshot.BindingMode(WorkloadVision, scope); err != nil || mode != wantMode {
+					t.Fatalf("vision binding mode = %q, %v, want %q", mode, err, wantMode)
+				}
+				target, err := snapshot.Resolve(WorkloadVision, scope)
+				switch {
+				case tc.wantError != "":
+					if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+						t.Fatalf("expected vision route error %q, got %+v, %v", tc.wantError, target, err)
+					}
+				case wantModel == "":
+					if !errors.Is(err, ErrDisabled) {
+						t.Fatalf("expected disabled vision, got %+v, %v", target, err)
+					}
+				default:
+					if err != nil || target.ModelID != wantModel {
+						t.Fatalf("vision = %+v, %v, want %s", target, err, wantModel)
+					}
+				}
+			})
+		}
 	}
 }
 

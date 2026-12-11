@@ -8,6 +8,7 @@ import (
 	"time"
 
 	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
@@ -79,17 +80,29 @@ func TestGetOverviewUsesEffectiveInstanceAndControlPlaneSettings(t *testing.T) {
 	}
 }
 
+func displayNameTestCatalog(cfg *modelrouter.Configuration) {
+	cfg.Endpoints = []modelrouter.Endpoint{
+		{ID: "fixture", DisplayName: "Fixture Endpoint", BaseURL: "https://example.com/v1", Enabled: true},
+		{ID: "backup", DisplayName: "Backup Endpoint", BaseURL: "https://backup.example/v1", Enabled: true},
+	}
+	cfg.Models = []modelrouter.Model{
+		{ID: "known", DisplayName: "Fixture Chat", EndpointID: "fixture", UpstreamModel: "fixture-chat[1m]", Enabled: true},
+		{ID: "shared-a", DisplayName: "Primary", EndpointID: "fixture", UpstreamModel: "fixture-shared", Enabled: true},
+		{ID: "shared-b", DisplayName: "Backup", EndpointID: "backup", UpstreamModel: "fixture-shared", Enabled: true},
+		{ID: "retired", DisplayName: "Retired Model", EndpointID: "backup", UpstreamModel: "fixture-retired"},
+	}
+}
+
 func newDisplayNameTestRouter(t *testing.T) *modelrouter.Manager {
 	t.Helper()
 	router := modelrouter.New(filepath.Join(t.TempDir(), "router.json"))
 	cfg := router.Draft()
-	cfg.Endpoints = []modelrouter.Endpoint{{ID: "fixture", DisplayName: "Fixture Endpoint", BaseURL: "https://example.com/v1", Enabled: true}}
-	cfg.Models = []modelrouter.Model{
-		{ID: "known", DisplayName: "Fixture Chat", EndpointID: "fixture", UpstreamModel: "fixture-chat[1m]", Enabled: true},
-		{ID: "shared-a", DisplayName: "Fixture A", EndpointID: "fixture", UpstreamModel: "fixture-shared", Enabled: true},
-		{ID: "shared-b", DisplayName: "Fixture B", EndpointID: "fixture", UpstreamModel: "fixture-shared", Enabled: true},
-	}
-	cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "known"}
+	displayNameTestCatalog(&cfg)
+	cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "shared-a"}
+	cfg.GroupOverrides = []modelrouter.GroupOverride{{
+		Platform: "qq", GroupID: "fixture-group",
+		Bindings: map[modelrouter.Workload]modelrouter.Binding{modelrouter.WorkloadDialogue: {Mode: modelrouter.BindingModel, ModelID: "shared-b"}},
+	}}
 	if err := router.SaveDraft(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +118,7 @@ func TestGetOverviewReportsUpstreamAndDisplayNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.Msg.CurrentModel != "fixture-chat[1m]" || response.Msg.CurrentModelDisplayName != "Fixture Chat" {
+	if response.Msg.CurrentModel != "fixture-shared" || response.Msg.CurrentModelDisplayName != "Primary" {
 		t.Fatalf("overview model = %q / %q", response.Msg.CurrentModel, response.Msg.CurrentModelDisplayName)
 	}
 }
@@ -129,6 +142,39 @@ func TestGetSessionContextReportsUpstreamAndDisplayNames(t *testing.T) {
 		if response.Msg.Model != upstream || response.Msg.ModelDisplayName != display {
 			t.Errorf("session model = %q / %q, want %q / %q", response.Msg.Model, response.Msg.ModelDisplayName, upstream, display)
 		}
+	}
+}
+
+func TestGetSessionContextPreservesPromptAndMockRedaction(t *testing.T) {
+	const sessionID = "private:fixture-user"
+	const upstream = "fixture-chat[1m]"
+	ctx := context.Background()
+	sessions := llm.NewSessionManager()
+	session := sessions.GetOrCreate(sessionID)
+	session.SetLastPromptTrace("fixture system prompt", upstream)
+	session.SetLastActualRequest(session.Epoch(), upstream, core.ChatRequest{Messages: []core.ChatMessage{
+		{Role: core.RoleUser, Content: "fixture request"},
+	}})
+	service := New(&llm.Engine{ModelRouter: newDisplayNameTestRouter(t), SessionManager: sessions}, "test", "")
+	includePrompt := false
+	response, err := service.GetSessionContext(ctx, connect.NewRequest(&v1.GetSessionContextRequest{SessionId: sessionID, IncludePrompt: &includePrompt}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Msg.PromptText != "" || response.Msg.SystemPrompt != "" || response.Msg.ActualRequestJson != "" {
+		t.Fatal("prompt redaction did not suppress diagnostic fields")
+	}
+	if response.Msg.Model != upstream || response.Msg.ModelDisplayName != "Fixture Chat" {
+		t.Fatal("prompt redaction removed model metadata")
+	}
+
+	session.MarkMock()
+	response, err = service.GetSessionContext(ctx, connect.NewRequest(&v1.GetSessionContextRequest{SessionId: sessionID}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Msg.Model != "" || response.Msg.ModelDisplayName != "" || response.Msg.SystemPrompt != "" || response.Msg.ActualRequestJson != "" {
+		t.Fatal("inspector exposed mock metadata or prompt fields")
 	}
 }
 

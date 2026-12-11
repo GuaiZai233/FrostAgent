@@ -2,6 +2,7 @@ package botstatus
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
@@ -102,7 +104,7 @@ func TestSessionHistoryResolvesModelDisplayNamesLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := chathistory.NewStore(db, instanceID)
-	models := map[string]string{"known": "fixture-chat[1m]", "shared": "fixture-shared", "unknown": "fixture-unknown", "legacy": ""}
+	models := map[string]string{"known": "fixture-chat[1m]", "shared": "fixture-shared", "retired": "fixture-retired", "unknown": "fixture-unknown", "legacy": ""}
 	for id, upstream := range models {
 		record := chathistory.Record{
 			Scope: chathistory.Scope{Platform: "qq", MessageType: "private", TargetID: "fixture-user"},
@@ -114,9 +116,31 @@ func TestSessionHistoryResolvesModelDisplayNamesLive(t *testing.T) {
 		}
 	}
 
-	router := newDisplayNameTestRouter(t)
-	service := New(&llm.Engine{ModelRouter: router, ChatHistory: chathistory.NewRecorder(store, nil, nil)}, "test", "")
-	assertModels := func(knownDisplay string) {
+	catalog := modelrouter.NewSQL(db, "")
+	cfg := catalog.Draft()
+	displayNameTestCatalog(&cfg)
+	if err := catalog.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	router := modelrouter.NewSQL(db, instanceID)
+	const sessionID = "private:fixture-user"
+	sessions := llm.NewSessionManager()
+	sessions.GetOrCreate(sessionID).SetLastPromptTrace("fixture prompt", models["known"])
+	service := New(&llm.Engine{ModelRouter: router, SessionManager: sessions, ChatHistory: chathistory.NewRecorder(store, nil, nil)}, "test", "")
+	assertContext := func(ctx context.Context, wantLabel string) {
+		t.Helper()
+		response, err := service.GetSessionContext(ctx, connect.NewRequest(&v1.GetSessionContextRequest{SessionId: sessionID}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.Msg.Model != models["known"] || response.Msg.ModelDisplayName != wantLabel {
+			t.Errorf("context model = %q / %q, want %q / %q", response.Msg.Model, response.Msg.ModelDisplayName, models["known"], wantLabel)
+		}
+	}
+	assertModels := func(knownDisplay, sharedDisplay, retiredDisplay string) {
 		t.Helper()
 		response, err := service.GetSessionHistory(ctx, connect.NewRequest(&v1.GetSessionHistoryRequest{SessionId: "private:fixture-user"}))
 		if err != nil {
@@ -128,8 +152,13 @@ func TestSessionHistoryResolvesModelDisplayNamesLive(t *testing.T) {
 		for _, record := range response.Msg.Records {
 			upstream, ok := models[record.Id]
 			display := upstream
-			if record.Id == "known" {
+			switch record.Id {
+			case "known":
 				display = knownDisplay
+			case "shared":
+				display = sharedDisplay
+			case "retired":
+				display = retiredDisplay
 			}
 			if !ok || record.Model != upstream || record.ModelDisplayName != display {
 				t.Errorf("archive record %q model = %q / %q, want %q / %q", record.Id, record.Model, record.ModelDisplayName, upstream, display)
@@ -137,21 +166,44 @@ func TestSessionHistoryResolvesModelDisplayNamesLive(t *testing.T) {
 		}
 	}
 
-	assertModels("Fixture Chat")
-	cfg := router.Draft()
+	assertModels("Fixture Chat", models["shared"], "Retired Model")
+	cfg = catalog.Draft()
 	for i := range cfg.Models {
 		if cfg.Models[i].ID == "known" {
 			cfg.Models[i].DisplayName = "Renamed Fixture"
 		}
 	}
-	if err := router.SaveDraft(cfg); err != nil {
+	// Remove one of two entries with an identical upstream ID. This changes the
+	// current mapping but must not change what was recorded in the archive.
+	cfg.Models = slices.DeleteFunc(cfg.Models, func(model modelrouter.Model) bool { return model.ID == "shared-a" })
+	if err := catalog.SaveDraft(cfg); err != nil {
 		t.Fatal(err)
 	}
-	assertModels("Fixture Chat")
-	if _, err := router.Publish(); err != nil {
+	assertModels("Fixture Chat", models["shared"], "Retired Model")
+	if _, err := catalog.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	assertModels("Renamed Fixture")
+	assertModels("Renamed Fixture", "Backup", "Retired Model")
+
+	// A broken manual credential backend makes the production runtime snapshot
+	// fail. Neither inspector should read it or expose its diagnostics.
+	if _, err := db.SQL.ExecContext(ctx, `DROP TABLE provider_secrets`); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Snapshot().LoadError(); err == nil {
+		t.Fatal("expected runtime snapshot to fail on the broken credential backend")
+	}
+	assertModels("Renamed Fixture", "Backup", "Retired Model")
+	assertContext(ctx, "Renamed Fixture")
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	assertContext(cancelled, models["known"])
+	if _, err := db.SQL.ExecContext(ctx, `DROP TABLE provider_models`); err != nil {
+		t.Fatal(err)
+	}
+	assertModels(models["known"], models["shared"], models["retired"])
+	assertContext(ctx, models["known"])
 }
 
 func TestSessionHistoryMockIdentityUsesTrustedFlag(t *testing.T) {

@@ -69,6 +69,8 @@ func testPostgresDialogueCompatibilityColumn(t *testing.T, identity bool) {
 				// Reproduce the unmarked historical v15 layout. The v1 baseline
 				// no longer carries these omitted columns.
 				for _, statement := range []string{
+					`DROP TABLE scheduled_task_runs`,
+					`DROP TABLE scheduled_tasks`,
 					`DROP TABLE module_payloads`,
 					`DELETE FROM module_migrations WHERE id='opaque-instance-payloads/v1'`,
 					`ALTER TABLE dialogues ADD COLUMN scene TEXT NOT NULL DEFAULT ''`,

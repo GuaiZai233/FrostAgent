@@ -57,8 +57,8 @@ func TestMultiSegmentReplySetting(t *testing.T) {
 			t.Fatal("setting persistence/scope")
 		}
 	}
-	if knownEnvVars[replyformat.EnvKey].RequiresRestart || instanceconfig.GlobalKeys[replyformat.EnvKey] {
-		t.Fatal("setting must be live and instance scoped")
+	if !knownEnvVars[replyformat.EnvKey].RequiresRestart || !instanceconfig.InstanceRestartKeys[replyformat.EnvKey] || instanceconfig.GlobalKeys[replyformat.EnvKey] {
+		t.Fatal("segmentation is instance scoped and Settings RPC writes rebuild the runtime")
 	}
 	if err := validateUpdate(replyformat.EnvKey, "yes"); err == nil {
 		t.Fatal("invalid boolean accepted")

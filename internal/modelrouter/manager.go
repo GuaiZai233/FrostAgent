@@ -514,29 +514,6 @@ func (s *Snapshot) Resolve(workload Workload, scope Scope) (Target, error) {
 	return resolveConfiguration(s.config, workload, scope)
 }
 
-// ResolveModelDisplayName looks up an upstream model in this catalog snapshot.
-// Missing or ambiguous mappings fall back to the original upstream name.
-func (s *Snapshot) ResolveModelDisplayName(upstreamModel string) string {
-	if s == nil || s.err != nil || upstreamModel == "" {
-		return upstreamModel
-	}
-	var match *Model
-	for i := range s.config.Models {
-		model := &s.config.Models[i]
-		if model.UpstreamModel != upstreamModel {
-			continue
-		}
-		if match != nil {
-			return upstreamModel
-		}
-		match = model
-	}
-	if match != nil && match.DisplayName != "" {
-		return match.DisplayName
-	}
-	return upstreamModel
-}
-
 func (s *Snapshot) LoadError() error {
 	if s == nil {
 		return fmt.Errorf("model router snapshot is unavailable")
@@ -544,7 +521,9 @@ func (s *Snapshot) LoadError() error {
 	return s.err
 }
 
-func (s *Snapshot) IsDisabled(workload Workload, scope Scope) bool {
+// IsUnavailable reports whether a route fails to resolve for any reason.
+// Use Resolve to distinguish a disabled workload from a broken route.
+func (s *Snapshot) IsUnavailable(workload Workload, scope Scope) bool {
 	_, err := s.Resolve(workload, scope)
 	return err != nil
 }
@@ -573,8 +552,11 @@ func (m *Manager) Effective(scope Scope) []EffectiveBinding {
 
 func resolveConfiguration(cfg Configuration, workload Workload, scope Scope) (Target, error) {
 	binding, _ := effectiveBinding(cfg, workload, scope)
-	if binding.Mode != BindingModel || binding.ModelID == "" {
+	if binding.Mode != BindingModel {
 		return Target{}, ErrDisabled
+	}
+	if binding.ModelID == "" {
+		return Target{}, fmt.Errorf("%s model binding has no model target", workload)
 	}
 	var model *Model
 	for i := range cfg.Models {
@@ -611,26 +593,37 @@ func resolveConfiguration(cfg Configuration, workload Workload, scope Scope) (Ta
 	}, nil
 }
 
+// BindingMode returns the effective selection before a follow-dialogue binding
+// is resolved to its dialogue target.
+func (s *Snapshot) BindingMode(workload Workload, scope Scope) (BindingMode, error) {
+	if err := s.LoadError(); err != nil {
+		return "", err
+	}
+	binding, _ := selectedBinding(s.config, workload, scope)
+	return binding.Mode, nil
+}
+
 func effectiveBinding(cfg Configuration, workload Workload, scope Scope) (Binding, bool) {
+	binding, inherited := selectedBinding(cfg, workload, scope)
+	if workload != WorkloadDialogue && binding.Mode == BindingFollowDialogue {
+		dialogue, _ := selectedBinding(cfg, WorkloadDialogue, scope)
+		return dialogue, true
+	}
+	return binding, inherited
+}
+
+func selectedBinding(cfg Configuration, workload Workload, scope Scope) (Binding, bool) {
 	scope = scope.Normalized()
 	binding, inherited := globalBinding(cfg, workload, scope.GroupID != "")
 	if scope.GroupID != "" {
 		for _, override := range cfg.GroupOverrides {
 			if platformsMatch(override.Platform, scope.Platform) && strings.TrimSpace(override.GroupID) == scope.GroupID {
 				if binding, ok := override.Bindings[workload]; ok && binding.Mode != "" && binding.Mode != BindingInherit {
-					if workload != WorkloadDialogue && binding.Mode == BindingFollowDialogue {
-						dialogue, _ := effectiveBinding(cfg, WorkloadDialogue, scope)
-						return dialogue, true
-					}
 					return binding, false
 				}
 				break
 			}
 		}
-	}
-	if workload != WorkloadDialogue && binding.Mode == BindingFollowDialogue {
-		dialogue, _ := effectiveBinding(cfg, WorkloadDialogue, scope)
-		return dialogue, true
 	}
 	return binding, inherited
 }

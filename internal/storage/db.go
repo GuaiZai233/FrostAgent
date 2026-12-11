@@ -18,7 +18,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 23
+const scheduledTasksSchemaVersion = 24
+
+const SchemaVersion = 24
 
 // SupportedSchemaVersion includes the additive layout understood by this build.
 const SupportedSchemaVersion = SchemaVersion

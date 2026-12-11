@@ -21,6 +21,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox/codeinterpreter"
+	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	logsvc "github.com/GuaiZai233/FrostAgent/internal/service/logs"
 	routersvc "github.com/GuaiZai233/FrostAgent/internal/service/modelrouter"
@@ -732,6 +733,7 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 	stream := strings.HasSuffix(path, "/StreamLogs")
 	isSendMessage := path == "/api/v1/messages/send" || strings.HasSuffix(path, "/api/v1/messages/send")
 	isActionsCat := strings.HasPrefix(path, "/api/actionscat") || strings.HasPrefix(path, "/api/v1/actionscat")
+	scheduledExecution := isScheduledExecution(r.Method, path)
 	if isActionsCat {
 		if err := managementauth.Authorize(r.Context(), r.Header, m.mcpGetenv); err != nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -742,7 +744,7 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 			return
 		}
 	}
-	readOnly := r.Method == "GET" || isSendMessage || isActionsCat
+	readOnly := r.Method == http.MethodGet || isSendMessage || isActionsCat || scheduledExecution
 	method := path[strings.LastIndex(path, "/")+1:]
 	for _, prefix := range []string{"Get", "List", "Search", "Export", "Test"} {
 		if strings.HasPrefix(method, prefix) {
@@ -784,6 +786,15 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 			writeError(w, ErrClosing)
 			return
 		}
+		isSchedule := path == scheduledtasks.Path || strings.HasPrefix(path, scheduledtasks.Path+"/")
+		if isSchedule && r.Method != http.MethodGet && !scheduledExecution {
+			if err := m.rejectDeleting(id); err != nil {
+				if authorizeScheduledTasks(w, r, m.mcpGetenv) {
+					writeError(w, err)
+				}
+				return
+			}
+		}
 	}
 	i.mu.RLock()
 	rt := i.runtime
@@ -810,6 +821,15 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 	urlCopy := *r.URL
 	urlCopy.Path = path
 	req.URL = &urlCopy
+	if scheduledExecution {
+		// Preview and resend are admitted against the selected runtime by
+		// its handler. They must not hold the instance operation lock while
+		// waiting for a model, connector, or platform acknowledgement.
+		opUnlock()
+		opUnlock = nil
+		rt.Handler.ServeHTTP(w, req)
+		return
+	}
 	var before, globalBefore map[string]string
 	settingsDraft := settingsWrite && strings.HasSuffix(path, "/UpdateEnvVars")
 	wasRunning := rt.Scope.Context().Err() == nil

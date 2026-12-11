@@ -51,6 +51,8 @@ try {
   assert.equal(root.querySelector('#quick-config'), null, 'quick configuration must stay in Settings');
   assert.equal(root.querySelector<HTMLElement>('#overview-error')!.style.display, 'none', 'merged overview must load without stale event handlers');
   assert.equal(root.querySelectorAll('#overview-tools-strip article').length, 10);
+  const toolSwitchWarning = /更改工具开关会重载实例，可能中断正在进行的回复/;
+  assert.match(root.querySelector('#overview-tools-strip')!.previousElementSibling!.textContent!, toolSwitchWarning);
   assert.equal(root.querySelectorAll('#overview-tools-strip img').length, 0, 'tool descriptions must remain escaped');
   assert.ok(root.querySelector('#token-usage-title')!.compareDocumentPosition(root.querySelector('#overview-resources-title')!) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, 'usage must appear before resources');
   assert.equal(root.querySelector('[title="fixture-upstream"]')?.textContent?.trim(), 'Fixture <Chat>');
@@ -102,6 +104,7 @@ try {
   assert.equal(document.activeElement?.id, 'overview-all-tools', 'polling must preserve tool-list keyboard focus');
   root.querySelector<HTMLButtonElement>('#overview-all-tools')!.click();
   assert.equal(document.querySelectorAll('dialog .overview-all-tools article').length, 16);
+  assert.match(document.querySelector('dialog .dialog-description')!.textContent!, toolSwitchWarning);
   toggle = document.querySelector<HTMLInputElement>('dialog [data-tool-toggle="tool-0"]')!;
   assert.equal(toggle.checked, false, 'disabled card must remain in all-tools dialog');
   toggle.click();

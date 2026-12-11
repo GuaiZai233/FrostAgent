@@ -105,6 +105,21 @@ func safeInboundFileName(raw string) string {
 	return name
 }
 
+// inboundFileDisplayName derives a label without turning the attachment source
+// into prompt text. An unnamed file can still be imported as attachment.bin.
+func inboundFileDisplayName(data map[string]any) string {
+	name := strings.TrimSpace(fileDataString(data, "name", "file"))
+	if name == "" || strings.Contains(name, "://") || strings.HasPrefix(strings.ToLower(name), "data:") {
+		return ""
+	}
+	for _, key := range []string{"base64", "url"} {
+		if name == strings.TrimSpace(fileDataString(data, key)) {
+			return ""
+		}
+	}
+	return safeInboundFileName(name)
+}
+
 func fileDataString(data map[string]any, keys ...string) string {
 	for _, key := range keys {
 		if value, ok := data[key].(string); ok && value != "" {
@@ -232,10 +247,14 @@ func (c *wsConnection) rememberFileSegments(event model.OneBotEvent, senderID in
 		if len(source) > 8192 || len(fileID) > 512 {
 			source, fileID = "", ""
 		}
+		name := inboundFileDisplayName(seg.Data)
+		if name == "" {
+			name = "attachment.bin"
+		}
 		f := &inboundFile{
 			sessionID: sessionID, session: session, epoch: epoch, messageID: messageID, sourceID: sourceID,
 			senderID: max(senderID, 0), groupID: event.GroupID, index: fileIndex,
-			name: safeInboundFileName(fileDataString(seg.Data, "name", "file")),
+			name: name,
 			url:  source, fileID: fileID, size: fileDataInt(seg.Data, "file_size", "size"),
 			busID: fileDataInt(seg.Data, "busid", "bus_id"), seen: now, gate: make(chan struct{}, 1),
 		}

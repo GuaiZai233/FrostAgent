@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
+	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
@@ -109,7 +110,7 @@ func collectInstanceZIPData(db *storage.DB, instanceID string, checkpoints ...[]
 		return nil, err
 	}
 	manifest := Manifest{DatabaseSchemaVersion: schema, DatabaseMinimumCompatibleVersion: minimum, ApplicationVersion: buildinfo.DisplayVersion(), FormatVersion: FormatVersion, Kind: "instance", InstanceName: instanceName, ExportedAt: time.Now().UTC(), SecretNotice: SecretNotice}
-	return &instanceZIPData{sessions: sessions, stickers: stickers.Entries, members: []zipJSONMember{
+	members := []zipJSONMember{
 		{"manifest.json", manifest},
 		{"modules.json", ModulePayloads{ProtocolVersion: storage.ModulePayloadProtocol, Records: modules}},
 		{"setting.json", settings},
@@ -122,7 +123,20 @@ func collectInstanceZIPData(db *storage.DB, instanceID string, checkpoints ...[]
 		{"tool_history.json", toolHistory},
 		{"group_summaries.json", summaries},
 		{"sticker/metadata.json", stickers},
-	}}, nil
+	}
+	if schema >= scheduledtasks.SchemaVersion {
+		snapshot, err := scheduledtasks.ExportSnapshot(context.Background(), db, instanceID)
+		if err != nil {
+			return nil, err
+		}
+		if len(snapshot.Tasks) != 0 || len(snapshot.Runs) != 0 {
+			if err := snapshot.Validate(); err != nil {
+				return nil, err
+			}
+			members = append(members, zipJSONMember{"scheduled_tasks.json", snapshot})
+		}
+	}
+	return &instanceZIPData{sessions: sessions, stickers: stickers.Entries, members: members}, nil
 }
 
 func (data *instanceZIPData) build(imageDir string) ([]byte, error) {
