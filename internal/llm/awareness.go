@@ -256,7 +256,7 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 	lastActive := session.UpdatedAt
 	session.Unlock()
 	prompt += "\n" + fmt.Sprintf("当前时间：%s。上次会话活动时间：%s。当前会话：%s。没有触发消息，不要引用或自动艾特上一位发言者。", time.Now().Format(time.RFC3339), lastActive.Format(time.RFC3339), target.SessionID)
-	messages = append(messages, ChatMessage{Role: "system", Content: prompt})
+	messages = append(messages, ChatMessage{Role: "system", Content: prompt, systemTrigger: true})
 	// Pin one route snapshot so the archived model is the one that generated.
 	var routeSnapshot *modelrouter.Snapshot
 	dialogueModel := ""

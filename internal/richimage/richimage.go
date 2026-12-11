@@ -9,6 +9,8 @@ import (
 	"image"
 	"image/png"
 	"strings"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
 
 const (
@@ -71,18 +73,18 @@ func RenderContext(ctx context.Context, req Request) (data []byte, err error) {
 		}
 	}()
 	if strings.TrimSpace(req.Content) == "" {
-		return nil, fmt.Errorf("content 不能为空")
+		return nil, core.NewToolFailure(core.ToolInvalidArguments, "content 不能为空", nil)
 	}
 	width := req.Width
 	if width == 0 {
 		width = DefaultWidth
 	}
 	if width < MinWidth || width > MaxWidth {
-		return nil, fmt.Errorf("width 必须在 %d..%d 之间", MinWidth, MaxWidth)
+		return nil, core.NewToolFailure(core.ToolInvalidArguments, fmt.Sprintf("width 必须在 %d..%d 之间", MinWidth, MaxWidth), nil)
 	}
 	fonts, err := loadFonts(ctx, req.FontPath, req.FontDir)
 	if err != nil {
-		return nil, err
+		return nil, core.NewToolFailure(core.ToolUnavailable, "图片渲染所需的字体不可用，请改用文本或等待管理员修复字体配置", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -95,26 +97,26 @@ func RenderContext(ctx context.Context, req Request) (data []byte, err error) {
 	switch req.Format {
 	case FormatMarkdown:
 		if len(req.Content) > MaxMarkdownBytes {
-			return nil, fmt.Errorf("markdown 内容超过 %d 字节，请拆分成多张图", MaxMarkdownBytes)
+			return nil, core.NewToolFailure(core.ToolInvalidArguments, fmt.Sprintf("markdown 内容超过 %d 字节，请拆分成多张图", MaxMarkdownBytes), nil)
 		}
 		switch req.Theme {
 		case "", "light":
 		case "dark":
 			c.th = darkTheme
 		default:
-			return nil, fmt.Errorf("theme 必须是 light 或 dark")
+			return nil, core.NewToolFailure(core.ToolInvalidArguments, "theme 必须是 light 或 dark", nil)
 		}
 		height, err := renderMarkdown(c, req.Content, float64(pxWidth))
 		if err != nil {
 			return nil, err
 		}
 		if height > maxPixelHeight {
-			return nil, fmt.Errorf("内容渲染后过长，请拆分成多张图")
+			return nil, core.NewToolFailure(core.ToolInvalidArguments, "内容渲染后过长，请拆分成多张图", nil)
 		}
 		return encode(c.finish(pxWidth, height))
 	case FormatSVG:
 		if len(req.Content) > MaxSVGBytes {
-			return nil, fmt.Errorf("svg 内容超过 %d 字节", MaxSVGBytes)
+			return nil, core.NewToolFailure(core.ToolInvalidArguments, fmt.Sprintf("svg 内容超过 %d 字节，请缩短或拆分", MaxSVGBytes), nil)
 		}
 		img, err := c.renderSVG(req.Content, pxWidth, maxPixelHeight)
 		if err != nil {
@@ -122,7 +124,7 @@ func RenderContext(ctx context.Context, req Request) (data []byte, err error) {
 		}
 		return encode(img)
 	default:
-		return nil, fmt.Errorf("format 必须是 %s 或 %s", FormatMarkdown, FormatSVG)
+		return nil, core.NewToolFailure(core.ToolInvalidArguments, fmt.Sprintf("format 必须是 %s 或 %s", FormatMarkdown, FormatSVG), nil)
 	}
 }
 

@@ -58,9 +58,9 @@ func (e *Engine) runForcedMentionSleep(ctx context.Context) (guidance string, ab
 		content = "Timeout"
 		status = "后端 time_sleep 等待结果为 Timeout。"
 		if !errors.Is(err, timesleep.ErrTimeout) {
-			content = fmt.Sprintf("后端强制挂起失败: %v", err)
+			run, _ := RunContextFromContext(ctx)
+			content = e.reportToolExecutionError(timesleep.ToolName, err, run.SessionID)
 			status = "后端 time_sleep 等待失败。"
-			e.Log().WarnWithConsoleSummary(logs.TOOL, content, "强制挂起失败")
 		}
 	}
 	if _, archiveErr := e.finishToolHistory(ctx, execution, content, false); archiveErr != nil {

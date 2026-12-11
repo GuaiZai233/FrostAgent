@@ -26,7 +26,7 @@ const click = (root: ParentNode, selector: string) => {
   button.click();
 };
 
-function fixture() {
+function fixture(upstreamModels = ['synthetic-model', 'unlabeled-model']) {
   let active = create(ModelRouterConfigurationSchema, { version: 1 });
   let draft = structuredClone(active);
   const storedKeys = new Map<string, string>();
@@ -66,11 +66,11 @@ function fixture() {
       assert.equal(draftKeys.get(endpointId), 'synthetic-draft-key');
       assert.equal(draft.endpoints.find((endpoint) => endpoint.id === endpointId)?.baseUrl, 'https://provider.invalid/v1');
       return {
-        models: ['synthetic-model', 'unlabeled-model'],
-        modelDetails: [
-          { id: 'synthetic-model', displayName: 'Upstream <Label>' },
-          { id: 'unlabeled-model', displayName: '' },
-        ],
+        models: upstreamModels,
+        modelDetails: upstreamModels.map((id) => ({
+          id,
+          displayName: id === 'synthetic-model' ? 'Upstream <Label>' : '',
+        })),
         error: '',
       };
     },
@@ -128,7 +128,12 @@ function fillEndpoint(root: HTMLElement) {
 
 try {
   {
-    const f = fixture();
+    const upstreamModels = [
+      'synthetic-model',
+      'unlabeled-model',
+      ...Array.from({ length: 13 }, (_, index) => `synthetic-model-${index + 3}`),
+    ];
+    const f = fixture(upstreamModels);
     await settle();
     const endpointDialog = fillEndpoint(f.root);
     click(endpointDialog, '#endpoint-confirm');
@@ -162,6 +167,51 @@ try {
     await settle();
     assert.equal(modelDialog.querySelector<HTMLButtonElement>('#model-confirm')!.disabled, false);
     const upstreamInput = modelDialog.querySelector<HTMLInputElement>('#model-upstream')!;
+
+    // jsdom has no layout or native popovers. Supply viewport geometry and check the applied CSS lengths.
+    const picker = modelDialog.querySelector<HTMLButtonElement>('#upstream-model-picker')!;
+    const options = modelDialog.querySelector<HTMLElement>('#upstream-model-options')!;
+    const dialogBody = modelDialog.querySelector<HTMLElement>('.dialog-body')!;
+    const zoom = 1.1;
+    const { innerWidth, innerHeight } = dom.window;
+    let pickerTop = 360;
+    document.documentElement.style.zoom = String(zoom);
+    dom.window.innerWidth = 1920;
+    dom.window.innerHeight = 920;
+    upstreamInput.getBoundingClientRect = () => new dom.window.DOMRect(650, pickerTop, 420, 40);
+    picker.getBoundingClientRect = () => new dom.window.DOMRect(1086, pickerTop, 34, 40);
+    dialogBody.getBoundingClientRect = () => new dom.window.DOMRect(620, 80, 600, dom.window.innerHeight - 120);
+    options.matches = (selector) => selector === ':popover-open' && options.hasAttribute('data-test-open');
+    options.showPopover = () => options.setAttribute('data-test-open', '');
+    options.hidePopover = () => options.removeAttribute('data-test-open');
+    const viewportLength = (length: string) => Math.round(Number.parseFloat(length) * zoom);
+    picker.click();
+    assert.equal(viewportLength(options.style.left), 650, 'CSS zoom must not shift the menu off the input');
+    assert.equal(viewportLength(options.style.top), 404);
+    assert.equal(viewportLength(options.style.width), 470);
+    assert.equal(viewportLength(options.style.maxHeight), 320);
+
+    pickerTop = 168;
+    dom.window.innerHeight = 325;
+    dom.window.dispatchEvent(new dom.window.Event('resize'));
+    assert.equal(options.style.top, 'auto');
+    assert.equal(viewportLength(options.style.bottom), 161, 'the menu should move above the picker when space below is tight');
+    assert.equal(viewportLength(options.style.maxHeight), 156, 'the menu should fit above the picker');
+    pickerTop = 24;
+    dialogBody.dispatchEvent(new dom.window.Event('scroll'));
+    assert.equal(options.matches(':popover-open'), false, 'scrolling the picker out of the dialog body must dismiss the menu');
+    // Native Enter/Space activation dispatches a click; jsdom does not synthesize it.
+    picker.click();
+    assert.equal(options.matches(':popover-open'), false, 'activation must not reopen the menu while its picker is hidden');
+    pickerTop = 168;
+    picker.click();
+    click(options, `[data-model-index="${upstreamModels.length - 1}"]`);
+    assert.equal(upstreamInput.value, upstreamModels.at(-1));
+    assert.equal(options.matches(':popover-open'), false);
+    document.documentElement.style.removeProperty('zoom');
+    dom.window.innerWidth = innerWidth;
+    dom.window.innerHeight = innerHeight;
+
     const displayInput = modelDialog.querySelector<HTMLInputElement>('#model-name')!;
     const namedOption = '[data-model-index="0"]';
     assert.equal(modelDialog.querySelector(namedOption)?.textContent, 'Upstream <Label> (synthetic-model)');

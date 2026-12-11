@@ -145,7 +145,7 @@ func (p *disablingActionsCatProvider) Chat(ctx context.Context, req core.ChatReq
 	}
 	last := req.Messages[len(req.Messages)-1]
 	content, _ := last.Content.(string)
-	prefix := "[FrostAgent 错误] 工具调用失败：ActionsCat 已被管理员禁用 (Ref_ID: "
+	prefix := "[FrostAgent 错误] 工具调用失败：ActionsCat 已被管理员禁用（工具不可用：请改用其他可用工具） (Ref_ID: "
 	if last.Role != core.RoleTool || !strings.HasPrefix(content, prefix) {
 		p.t.Errorf("stale call response = %+v", last)
 	} else {

@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
+	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
@@ -70,6 +74,89 @@ func TestAwarenessPrivateUsesHistoryWithoutInventingUserInput(t *testing.T) {
 	history := session.Snapshot()
 	if len(history) != 2 || history[1].Role != "assistant" || strings.Contains(fmt.Sprint(history[1].Content), "主动陪伴") {
 		t.Fatalf("trigger polluted history: %+v", history)
+	}
+}
+
+func TestAwarenessGeminiGeneratesAfterSystemTrigger(t *testing.T) {
+	for _, kind := range []string{"private", "group"} {
+		t.Run(kind, func(t *testing.T) {
+			e, service, _, sends := awarenessFixture(t)
+			target := AwarenessTargetFor("fixture-platform", kind, "fixture-target")
+			session := e.SessionManager.GetOrCreate(target.SessionID)
+			var initialRoles []string
+			if kind == "private" {
+				session.AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "Let's discuss a garden"})
+				session.AddMessage(core.ChatMessage{Role: core.RoleAssistant, Content: "We could grow herbs"})
+				initialRoles = []string{"user", "model"}
+			}
+			e.ToolRegistry = map[string]ToolExecutor{"memory": &staticTool{name: "memory", result: "fixture memory"}}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var wire struct {
+					Contents []struct {
+						Role  string
+						Parts []struct {
+							Text             string
+							FunctionResponse *struct{ Name string }
+						}
+					}
+					SystemInstruction json.RawMessage
+				}
+				if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+					t.Error(err)
+					http.Error(w, "invalid JSON", http.StatusBadRequest)
+					return
+				}
+				iteration := calls.Add(1)
+				if len(wire.Contents) == 0 || wire.Contents[len(wire.Contents)-1].Role != "user" {
+					http.Error(w, "Requests ending with a model turn are not supported.", http.StatusBadRequest)
+					return
+				}
+				if !strings.Contains(string(wire.SystemInstruction), "此为触发主动陪伴逻辑的系统提示") {
+					t.Error("system instruction lost the awareness prompt")
+				}
+				trigger := len(initialRoles)
+				wantContents := trigger + 1
+				if iteration == 2 {
+					wantContents += 2
+				}
+				if len(wire.Contents) != wantContents {
+					t.Errorf("iteration %d has %d contents, want %d", iteration, len(wire.Contents), wantContents)
+					http.Error(w, "invalid turn layout", http.StatusBadRequest)
+					return
+				}
+				for i, role := range initialRoles {
+					if wire.Contents[i].Role != role {
+						t.Errorf("history role %d is %q, want %q", i, wire.Contents[i].Role, role)
+					}
+				}
+				cue := wire.Contents[trigger]
+				if cue.Role != "user" || len(cue.Parts) != 1 || !strings.Contains(cue.Parts[0].Text, "系统触发") {
+					t.Error("missing system-originated Gemini turn")
+				}
+				if iteration == 1 {
+					fmt.Fprint(w, `{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fixture-memory","name":"memory","args":{}}}]},"finishReason":"STOP"}]}`)
+					return
+				}
+				toolResult := wire.Contents[trigger+2].Parts
+				if len(toolResult) != 1 || toolResult[0].FunctionResponse == nil || toolResult[0].FunctionResponse.Name != "memory" {
+					t.Error("Gemini tool response was interrupted by the trigger cue")
+				}
+				fmt.Fprint(w, `{"candidates":[{"content":{"parts":[{"text":"How is the garden?"}]},"finishReason":"STOP"}]}`)
+			}))
+			defer server.Close()
+			e.ModelName = "fixture-model"
+			e.Provider = api.NewClient(server.URL, "", api.Gemini, 0)
+
+			service.Trigger(e.Context(), target)
+
+			if calls.Load() != 2 || len(*sends) != 1 || (*sends)[0][0].Text != "How is the garden?" {
+				t.Fatalf("expected a tool continuation and one reply, got %d calls and %v", calls.Load(), *sends)
+			}
+			if history := session.Snapshot(); len(history) != len(initialRoles)+1 || history[len(history)-1].Content != "How is the garden?" {
+				t.Fatalf("unexpected durable history: %+v", history)
+			}
+		})
 	}
 }
 

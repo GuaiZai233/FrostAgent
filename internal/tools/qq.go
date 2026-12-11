@@ -121,7 +121,7 @@ func QQTool() Tool {
 				Arguments  json.RawMessage `json:"arguments,omitempty"`
 			}
 			if err := decodeQQJSON([]byte(raw), &input); err != nil {
-				return textResult(""), err
+				return textResult(""), invalidToolArguments("请提供包含 action 的 JSON 对象，操作参数放在 arguments 中", err)
 			}
 			run, _ := llm.RunContextFromContext(ctx)
 			if input.Action == "discover" {
@@ -136,7 +136,7 @@ func QQTool() Tool {
 				if input.Capability != "" {
 					help, ok := qqHelp[input.Capability]
 					if !ok {
-						return textResult(""), fmt.Errorf("unknown QQ capability %q", input.Capability)
+						return textResult(""), invalidToolArguments("请先调用 action=discover 获取可用的 capability", fmt.Errorf("unknown QQ capability %q", input.Capability))
 					}
 					if input.Capability == "read_forward" && llm.TurnHasTool(ctx, InspectMessageImageToolName) {
 						help += " To see an image, call inspect_message_image with message_id set to its exact image_ref and image_index (zero-based within the node, default 0)."
@@ -154,14 +154,14 @@ func QQTool() Tool {
 				return textResult(string(data)), nil
 			}
 			if run.Proactive || run.Mock || run.PlatformActionHook == nil {
-				return textResult(""), fmt.Errorf("QQ 扩展操作需要活动的 OneBot 对话，且不能用于主动或模拟轮次")
+				return textResult(""), core.NewToolFailure(core.ToolUnavailable, "QQ 扩展操作需要活动的 OneBot 对话，且不能用于主动或模拟轮次", nil)
 			}
 			request := QQRequest{Action: input.Action}
 			if err := decodeQQArguments(input.Arguments, &request.Arguments); err != nil {
-				return textResult(""), err
+				return textResult(""), invalidToolArguments("请按 action=discover 返回的说明修正 arguments", err)
 			}
 			if err := ValidateQQRequest(request); err != nil {
-				return textResult(""), err
+				return textResult(""), invalidToolArguments("请核对 action 及其必填参数；用 action=discover 查询操作定义", err)
 			}
 			if qqReadOnlyAction(input.Action) {
 				if err := ctx.Err(); err != nil {
@@ -175,7 +175,7 @@ func QQTool() Tool {
 			}
 			for _, msg := range qqRequestMessages(request) {
 				if (msg.IsSticker || msg.Type == "mface") && sticker.ActivityLevel(runtimescope.FromContext(ctx).Getenv(sticker.ActivityEnvKey)) == 0 {
-					return textResult(""), fmt.Errorf("表情包发送功能已被禁用")
+					return textResult(""), core.NewToolFailure(core.ToolUnavailable, "表情包发送功能已被禁用，请使用普通消息", nil)
 				}
 			}
 			data, _ := json.Marshal(request)
