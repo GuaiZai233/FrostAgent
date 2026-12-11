@@ -180,7 +180,15 @@ func (s *Service) ListUpstreamModels(
 		}
 		return connect.NewResponse(&v1.ListUpstreamModelsResponse{Error: message}), nil
 	}
-	return connect.NewResponse(&v1.ListUpstreamModelsResponse{Models: models}), nil
+	response := &v1.ListUpstreamModelsResponse{
+		Models:       make([]string, 0, len(models)),
+		ModelDetails: make([]*v1.UpstreamModelInfo, 0, len(models)),
+	}
+	for _, model := range models {
+		response.Models = append(response.Models, model.ID)
+		response.ModelDetails = append(response.ModelDetails, &v1.UpstreamModelInfo{Id: model.ID, DisplayName: model.DisplayName})
+	}
+	return connect.NewResponse(response), nil
 }
 
 // InferModelCapabilities reads the models.dev snapshot that is refreshed at

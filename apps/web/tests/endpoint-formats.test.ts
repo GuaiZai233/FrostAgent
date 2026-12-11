@@ -80,6 +80,7 @@ try {
   assert.equal(fetchModels.disabled, true);
   assert.equal(dialog.querySelector<HTMLButtonElement>('#model-confirm')!.disabled, false);
   dialog.querySelector<HTMLInputElement>('#model-upstream')!.value = 'synthetic-custom-model';
+  dialog.querySelector<HTMLInputElement>('#model-name')!.value = 'Custom model';
   click(dialog, '#model-confirm');
   await settle();
   assert.equal(dialog.isConnected, false, 'custom endpoints must allow manually entered models to save');

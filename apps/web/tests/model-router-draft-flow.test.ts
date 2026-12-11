@@ -65,7 +65,14 @@ function fixture() {
       if (holdList) await new Promise<void>((resolve) => { releaseList = resolve; });
       assert.equal(draftKeys.get(endpointId), 'synthetic-draft-key');
       assert.equal(draft.endpoints.find((endpoint) => endpoint.id === endpointId)?.baseUrl, 'https://provider.invalid/v1');
-      return { models: ['synthetic-model'], error: '' };
+      return {
+        models: ['synthetic-model', 'unlabeled-model'],
+        modelDetails: [
+          { id: 'synthetic-model', displayName: 'Upstream <Label>' },
+          { id: 'unlabeled-model', displayName: '' },
+        ],
+        error: '',
+      };
     },
     async inferModelCapabilities() { return { found: false, capabilities: [] }; },
     async testModel(modelId: string) {
@@ -154,11 +161,32 @@ try {
     f.releaseList();
     await settle();
     assert.equal(modelDialog.querySelector<HTMLButtonElement>('#model-confirm')!.disabled, false);
-    modelDialog.querySelector<HTMLInputElement>('#model-upstream')!.value = 'synthetic-model';
+    const upstreamInput = modelDialog.querySelector<HTMLInputElement>('#model-upstream')!;
+    const displayInput = modelDialog.querySelector<HTMLInputElement>('#model-name')!;
+    const namedOption = '[data-model-index="0"]';
+    assert.equal(modelDialog.querySelector(namedOption)?.textContent, 'Upstream <Label> (synthetic-model)');
+    click(modelDialog, namedOption);
+    assert.equal(upstreamInput.value, 'synthetic-model');
+    assert.equal(displayInput.value, 'Upstream <Label>');
+    click(modelDialog, '[data-model-index="1"]');
+    assert.equal(upstreamInput.value, 'unlabeled-model');
+    assert.equal(displayInput.value, '', 'an unlabeled model clears the automatic suggestion instead of copying its ID');
+    click(modelDialog, '#model-confirm');
+    assert.match(errors.at(-1) ?? '', /请填写显示名称/);
+    assert.equal(f.draft.models.length, 0);
+
+    displayInput.value = 'My model label';
+    displayInput.dispatchEvent(new dom.window.Event('input'));
+    click(modelDialog, namedOption);
+    assert.equal(displayInput.value, 'My model label', 'selecting a model must not overwrite a hand-written label');
+    displayInput.value = '';
+    click(modelDialog, namedOption);
     click(modelDialog, '#model-confirm');
     await settle();
     assert.equal(modelDialog.isConnected, false);
     assert.equal(f.draft.models.length, 1, 'Model Save must retain the model with its unpublished endpoint and key');
+    assert.equal(f.draft.models[0].upstreamModel, 'synthetic-model');
+    assert.equal(f.draft.models[0].displayName, 'Upstream <Label>');
     assert.equal(f.publishes, 0, 'configuration was published before the explicit publish action');
 
     f.remount();
@@ -263,6 +291,7 @@ try {
     click(f.root, '[data-action="add-model"]');
     const dialog = document.querySelector<HTMLDialogElement>('dialog')!;
     dialog.querySelector<HTMLInputElement>('#model-upstream')!.value = 'synthetic-model';
+    dialog.querySelector<HTMLInputElement>('#model-name')!.value = 'Synthetic';
     f.holdSave = true;
     click(dialog, '#model-confirm');
     await settle();
@@ -299,6 +328,7 @@ try {
     click(f.root, '[data-action="add-model"]');
     const modelDialog = document.querySelector<HTMLDialogElement>('dialog')!;
     modelDialog.querySelector<HTMLInputElement>('#model-upstream')!.value = 'synthetic-model';
+    modelDialog.querySelector<HTMLInputElement>('#model-name')!.value = 'Synthetic';
     f.failSave = true;
     click(modelDialog, '#model-confirm');
     await settle();

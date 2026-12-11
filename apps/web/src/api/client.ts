@@ -51,6 +51,7 @@ import {
   type GetStateResponse,
   type SaveDraftResponse,
   type PublishResponse,
+  type ListUpstreamModelsResponse,
   type TestModelResponse,
   type DialogueItem,
   type ListDialoguesResponse,
@@ -874,9 +875,7 @@ export function createInstanceAPI(options: { globalModelCatalog?: boolean; catal
       return modelRouterClient.publish({ expectedConfiguration });
     },
 
-    listUpstreamModels(
-      endpointId: string,
-    ): Promise<{ models: string[]; error: string }> {
+    listUpstreamModels(endpointId: string): Promise<ListUpstreamModelsResponse> {
       return modelRouterClient.listUpstreamModels({ endpointId });
     },
 

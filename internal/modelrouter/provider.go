@@ -92,11 +92,16 @@ func (p *routedProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.
 	return client.Chat(ctx, req)
 }
 
-func (m *Manager) ListUpstreamModels(endpointID string) ([]string, error) {
+type UpstreamModelInfo struct {
+	ID          string
+	DisplayName string
+}
+
+func (m *Manager) ListUpstreamModels(endpointID string) ([]UpstreamModelInfo, error) {
 	return m.ListUpstreamModelsForOwner(endpointID, "")
 }
 
-func (m *Manager) ListUpstreamModelsForOwner(endpointID, owner string) ([]string, error) {
+func (m *Manager) ListUpstreamModelsForOwner(endpointID, owner string) ([]UpstreamModelInfo, error) {
 	endpoint, _, apiKey, err := m.previewEndpointForOwner(endpointID, "", owner)
 	if err != nil {
 		return nil, err
@@ -128,28 +133,42 @@ func (m *Manager) ListUpstreamModelsForOwner(endpointID, owner string) ([]string
 	}
 	var payload struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID          string `json:"id"`
+			DisplayName any    `json:"display_name"`
+			Name        any    `json:"name"`
 		} `json:"data"`
 		Models []struct {
-			Name string `json:"name"`
+			Name        string `json:"name"`
+			DisplayName any    `json:"displayName"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("解析模型列表失败: %w", err)
 	}
-	models := make([]string, 0, len(payload.Data))
+	models := make([]UpstreamModelInfo, 0, len(payload.Data)+len(payload.Models))
 	for _, item := range payload.Data {
-		if name := strings.TrimSpace(item.ID); name != "" {
-			models = append(models, name)
+		if id := strings.TrimSpace(item.ID); id != "" {
+			models = append(models, UpstreamModelInfo{ID: id, DisplayName: upstreamDisplayName(id, item.DisplayName, item.Name)})
 		}
 	}
 	for _, item := range payload.Models {
-		if name := strings.TrimSpace(strings.TrimPrefix(item.Name, "models/")); name != "" {
-			models = append(models, name)
+		if id := strings.TrimSpace(strings.TrimPrefix(item.Name, "models/")); id != "" {
+			models = append(models, UpstreamModelInfo{ID: id, DisplayName: upstreamDisplayName(id, item.DisplayName)})
 		}
 	}
-	sort.Strings(models)
+	sort.SliceStable(models, func(i, j int) bool { return models[i].ID < models[j].ID })
 	return models, nil
+}
+
+// Ignore optional metadata in unexpected formats so it cannot break ID discovery.
+func upstreamDisplayName(id string, candidates ...any) string {
+	for _, candidate := range candidates {
+		name, _ := candidate.(string)
+		if name = strings.TrimSpace(name); name != "" && name != id {
+			return name
+		}
+	}
+	return ""
 }
 
 func (m *Manager) TestModel(modelID string) (string, time.Duration, error) {
