@@ -785,7 +785,13 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         const closeUpstreamOptions = () => {
           if (upstreamOptions.matches(':popover-open')) upstreamOptions.hidePopover();
         };
-        const positionUpstreamOptions = (pickerRect = upstreamPicker.getBoundingClientRect()) => {
+        const visiblePickerRect = () => {
+          const pickerRect = upstreamPicker.getBoundingClientRect();
+          const bodyRect = dialogBody.getBoundingClientRect();
+          return pickerRect.bottom > Math.max(0, bodyRect.top) &&
+            pickerRect.top < Math.min(window.innerHeight, bodyRect.bottom) ? pickerRect : null;
+        };
+        const positionUpstreamOptions = (pickerRect: DOMRect) => {
           const inputRect = upstreamInput.getBoundingClientRect();
           const viewportPadding = 8;
           const gap = 4;
@@ -816,15 +822,15 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
             closeUpstreamOptions();
             return;
           }
-          positionUpstreamOptions();
+          const pickerRect = visiblePickerRect();
+          if (!pickerRect) return;
+          positionUpstreamOptions(pickerRect);
           upstreamOptions.showPopover();
         });
         const repositionUpstreamOptions = () => {
           if (!upstreamOptions.matches(':popover-open')) return;
-          const pickerRect = upstreamPicker.getBoundingClientRect();
-          const bodyRect = dialogBody.getBoundingClientRect();
-          if (pickerRect.bottom <= Math.max(0, bodyRect.top) ||
-              pickerRect.top >= Math.min(window.innerHeight, bodyRect.bottom)) {
+          const pickerRect = visiblePickerRect();
+          if (!pickerRect) {
             closeUpstreamOptions();
             return;
           }

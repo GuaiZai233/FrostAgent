@@ -189,6 +189,9 @@ try {
     pickerTop = 24;
     dialogBody.dispatchEvent(new dom.window.Event('scroll'));
     assert.equal(options.matches(':popover-open'), false, 'scrolling the picker out of the dialog body must dismiss the menu');
+    // Native Enter/Space activation dispatches a click; jsdom does not synthesize it.
+    picker.click();
+    assert.equal(options.matches(':popover-open'), false, 'activation must not reopen the menu while its picker is hidden');
     pickerTop = 168;
     picker.click();
     click(options, `[data-model-index="${upstreamModels.length - 1}"]`);
