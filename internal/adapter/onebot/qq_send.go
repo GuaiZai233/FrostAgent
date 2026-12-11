@@ -603,7 +603,7 @@ func qqActionDescription(action model.OneBotAction) string {
 // Only an explicit, terminal rejection may select a compatibility action.
 // Async/timeout/disconnect responses do not prove that a write was unexecuted.
 func qqUnsupported(response oneBotAPIResponse) bool {
-	if response.Status != "failed" || response.RetCode == 0 {
+	if !actionACKRejected(response) {
 		return false
 	}
 	if response.RetCode == 1404 {
@@ -619,7 +619,7 @@ func qqUnsupported(response oneBotAPIResponse) bool {
 }
 
 func qqPathRejected(response oneBotAPIResponse) bool {
-	if response.Status != "failed" || response.RetCode == 0 {
+	if !actionACKRejected(response) {
 		return false
 	}
 	text := strings.ToLower(response.Message + " " + response.Wording)
@@ -635,7 +635,7 @@ func (s qqSender) result(response oneBotAPIResponse, action, fallback string, er
 	item := qqItemResult{Status: "confirmed", Action: action, Fallback: fallback}
 	if err != nil {
 		item.Status = "unknown"
-		if response.Status == "failed" && response.RetCode != 0 {
+		if actionACKRejected(response) {
 			item.Status = "rejected"
 		}
 		summary := "QQ 操作失败"

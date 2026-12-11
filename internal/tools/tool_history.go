@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 )
 
 func NewToolHistoryTool(engine *llm.Engine) Tool {
@@ -32,11 +33,7 @@ func NewToolHistoryTool(engine *llm.Engine) Tool {
 			if engine.ToolHistory == nil {
 				return "工具历史暂不可用", nil
 			}
-			var args struct {
-				Ref    string `json:"read_target_ref_id"`
-				Offset int    `json:"offset"`
-				Limit  *int   `json:"limit"`
-			}
+			var args toolhistory.ReadArgs
 			decoder := json.NewDecoder(strings.NewReader(raw))
 			decoder.DisallowUnknownFields()
 			if err := decoder.Decode(&args); err != nil {
@@ -45,11 +42,7 @@ func NewToolHistoryTool(engine *llm.Engine) Tool {
 			if decoder.Decode(new(any)) != io.EOF {
 				return "", invalidToolArguments("请提供单个 JSON 对象，移除多余内容", nil)
 			}
-			limit := 8000
-			if args.Limit != nil {
-				limit = *args.Limit
-			}
-			if args.Offset < 0 || limit < 1 || limit > 8000 {
+			if !args.ValidPage() {
 				return "", invalidToolArguments("offset 必须非负，limit 必须在 1～8000 之间", nil)
 			}
 			readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -61,31 +54,11 @@ func NewToolHistoryTool(engine *llm.Engine) Tool {
 			if err != nil {
 				return "", fmt.Errorf("工具历史读取失败，请检查引用或稍后重试")
 			}
-			data, err := json.Marshal(engine.ToolHistory.ModelRecord(readCtx, record))
-			if err != nil {
-				return "", err
-			}
-			text := []rune(string(data))
-			if args.Offset > len(text) {
+			content, err := args.EncodePage(engine.ToolHistory.ModelRecord(readCtx, record))
+			if errors.Is(err, toolhistory.ErrReadOffset) {
 				return "", invalidToolArguments("offset 超过记录长度，请使用上一页返回的 next_offset", nil)
 			}
-			if args.Offset == 0 && len(text) <= limit {
-				return string(data), nil
-			}
-			end := min(len(text), args.Offset+limit)
-			var next *int
-			if end < len(text) {
-				next = &end
-			}
-			page := struct {
-				Ref    string `json:"ref_id"`
-				Offset int    `json:"offset"`
-				Next   *int   `json:"next_offset"`
-				Total  int    `json:"total_chars"`
-				JSON   string `json:"record_json"`
-			}{args.Ref, args.Offset, next, len(text), string(text[args.Offset:end])}
-			data, err = json.Marshal(page)
-			return string(data), err
+			return content, err
 		},
 	}
 }

@@ -364,6 +364,23 @@ func TestToolHistoryHidesLegacyDiagnosticsAndPagedCopies(t *testing.T) {
 		if err != nil || strings.Contains(read, private) || !strings.Contains(read, "原工具引用") {
 			t.Fatalf("unsafe archived read result: %q %v", read, err)
 		}
+		for _, freshArgs := range []string{args, fmt.Sprintf(`{"read_target_ref_id":%q,"offset":10,"limit":160}`, original.RefID)} {
+			safe, err := reader.ExecuteContext(ctx, freshArgs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh := previousRead
+			fresh.RefID, fresh.ArgumentsRaw, fresh.ResultRaw = toolhistory.NewRef(), freshArgs, safe
+			fresh.ModelResultRaw = safe + "\n(ref_id: " + fresh.RefID + ")"
+			if err := engine.ToolHistory.Save(ctx, fresh); err != nil {
+				t.Fatal(err)
+			}
+			nested, err := reader.ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, fresh.RefID))
+			var archivedRead toolhistory.Record
+			if err != nil || json.Unmarshal([]byte(nested), &archivedRead) != nil || archivedRead.Restricted || archivedRead.ResultRaw != safe {
+				t.Fatalf("safe archived read did not round trip: %q %v", nested, err)
+			}
+		}
 		archived, err := engine.ToolHistory.Read(ctx, scope, original.RefID)
 		if err != nil || archived.ModelResultRaw != original.ModelResultRaw {
 			t.Fatal("legacy projection changed the archived original", err)

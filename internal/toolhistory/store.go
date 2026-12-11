@@ -126,26 +126,31 @@ func NewStore(db *storage.DB, instanceID string) *Store { return &Store{db, inst
 // ModelRecord also checks archived read_tool_history results. Older snapshots
 // can contain a direct or paged copy of a diagnostic hidden by ForModel.
 func (s *Store) ModelRecord(ctx context.Context, record Record) Record {
+	return s.modelRecord(ctx, record, 32)
+}
+
+func (s *Store) modelRecord(ctx context.Context, record Record, remaining int) Record {
 	visible := record.ForModel()
 	if visible.Tool != "read_tool_history" || !strings.HasPrefix(visible.ResultRaw, "{") {
 		return visible
 	}
-	original := record
-	for depth := 0; depth < 32; depth++ {
-		var args struct {
-			Ref string `json:"read_target_ref_id"`
+	if remaining > 0 {
+		var args ReadArgs
+		if json.Unmarshal([]byte(record.ArgumentsRaw), &args) == nil && ValidRef(args.Ref) {
+			if target, err := s.Read(ctx, record.Scope, args.Ref); err == nil {
+				projected := s.modelRecord(ctx, target, remaining-1)
+				if projected.ModelResultRaw == target.ModelResultRaw && projected.Restricted == target.Restricted {
+					return visible
+				}
+				// The same record can have stale and safe snapshots. Compare
+				// the original page with the current projection, not its date.
+				expected, err := args.EncodePage(projected)
+				if err == nil && visible.ResultRaw == expected &&
+					visible.ModelResultRaw == expected+"\n(ref_id: "+record.RefID+")" {
+					return visible
+				}
+			}
 		}
-		if json.Unmarshal([]byte(original.ArgumentsRaw), &args) != nil || !ValidRef(args.Ref) {
-			break
-		}
-		target, err := s.Read(ctx, record.Scope, args.Ref)
-		if err != nil || target.ForModel().ModelResultRaw != target.ModelResultRaw {
-			break
-		}
-		if target.Tool != "read_tool_history" || !strings.HasPrefix(target.ResultRaw, "{") {
-			return visible
-		}
-		original = target
 	}
 	visible.Restricted = true
 	visible.ModelResultRaw = "这次历史回查的原始结果已受限，请用原工具引用重新查询。"
