@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/srwiley/oksvg"
 	"github.com/srwiley/rasterx"
 )
@@ -204,22 +205,22 @@ func validateSVG(content string) error {
 			// Fail closed: anything this pass cannot read completely (including
 			// non-UTF-8 encoding declarations the parser might still accept)
 			// must never reach oksvg unchecked.
-			return fmt.Errorf("SVG 不是有效的 UTF-8 XML: %v", err)
+			return core.NewToolFailure(core.ToolInvalidArguments, "请提供有效的 UTF-8 SVG XML", fmt.Errorf("SVG 不是有效的 UTF-8 XML: %w", err))
 		}
 		el, ok := tok.(xml.StartElement)
 		if !ok {
 			continue
 		}
 		if elements++; elements > maxSVGElements {
-			return fmt.Errorf("SVG 元素过多（最多 %d 个）", maxSVGElements)
+			return core.NewToolFailure(core.ToolInvalidArguments, fmt.Sprintf("SVG 元素过多（最多 %d 个）", maxSVGElements), nil)
 		}
 		switch strings.ToLower(el.Name.Local) {
 		case "use", "image", "foreignobject", "script", "symbol", "pattern", "mask", "filter":
-			return fmt.Errorf("SVG 不支持 <%s> 元素", el.Name.Local)
+			return core.NewToolFailure(core.ToolInvalidArguments, "请移除 SVG 中不受支持的元素，仅使用工具说明列出的图形和文本", fmt.Errorf("SVG 不支持 <%s> 元素", el.Name.Local))
 		}
 		for _, a := range el.Attr {
 			if strings.EqualFold(a.Name.Local, "href") {
-				return fmt.Errorf("SVG 不支持 href 引用，请直接内联图形")
+				return core.NewToolFailure(core.ToolInvalidArguments, "SVG 不支持 href 引用，请直接内联图形", nil)
 			}
 		}
 	}
@@ -243,19 +244,19 @@ func (c *canvas) renderSVG(content string, width int, maxHeight int) (*image.RGB
 		icon, rerr = oksvg.ReadIconStream(strings.NewReader(content), oksvg.IgnoreErrorMode)
 	}()
 	if rerr != nil {
-		return nil, fmt.Errorf("SVG 解析失败: %w", rerr)
+		return nil, core.NewToolFailure(core.ToolInvalidArguments, "请检查 SVG 元素和属性，或简化图形后再试", fmt.Errorf("SVG 解析失败: %w", rerr))
 	}
 	vb := icon.ViewBox
 	if vb.W <= 0 || vb.H <= 0 {
-		return nil, fmt.Errorf("SVG 需要 viewBox 或 width/height")
+		return nil, core.NewToolFailure(core.ToolInvalidArguments, "SVG 需要 viewBox 或 width/height", nil)
 	}
 	scale := float64(width) / vb.W
 	height := int(vb.H*scale + 0.5)
 	if height < 1 {
-		return nil, fmt.Errorf("SVG 尺寸无效")
+		return nil, core.NewToolFailure(core.ToolInvalidArguments, "SVG 尺寸无效，请检查 viewBox 和宽高", nil)
 	}
 	if height > maxHeight {
-		return nil, fmt.Errorf("SVG 过高，请降低 viewBox 的高宽比")
+		return nil, core.NewToolFailure(core.ToolInvalidArguments, "SVG 过高，请降低 viewBox 的高宽比", nil)
 	}
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
 	draw.Draw(img, img.Bounds(), image.NewUniform(c.th.bg), image.Point{}, draw.Src)

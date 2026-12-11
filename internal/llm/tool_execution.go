@@ -3,8 +3,13 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 )
 
 type contextualToolExecutor interface {
@@ -63,40 +68,49 @@ func looksLikeMessagePayload(content string) bool {
 	return json.Unmarshal([]byte(content), &probe) == nil && len(probe.Messages) > 0
 }
 
-// reportDeliveryError reports a delivery failure under the tool's error
-// visibility policy (see IsToolErrorVisible): visible tools get the complete
-// diagnostic so the model can act on it, other tools keep the masked
-// reference. The second return value reports whether the returned text is a
-// fresh diagnostic produced after result inspection, which the caller must
-// bound and security-check before releasing it.
-func (e *Engine) reportDeliveryError(category logs.Category, summary, toolName string, err error, traceID ...string) (string, bool) {
-	if IsToolErrorVisible(toolName) {
-		return e.Log().ReportErrorVisible(category, summary, err, traceID...), true
+func (e *Engine) reportToolExecutionError(name string, err error, sessionID string) string {
+	summary := "工具执行失败"
+	switch {
+	case errors.Is(err, timesleep.ErrTimeout):
+		summary = "Timeout"
+		err = core.NewToolFailure(core.ToolTimeout, "等待已结束，请根据刷新后的对话继续", err)
+	case errors.Is(err, actionscat.ErrDisabled):
+		summary = "工具调用失败：ActionsCat 已被管理员禁用"
+		err = core.NewToolFailure(core.ToolUnavailable, "请改用其他可用工具", err)
 	}
-	return e.Log().ReportError(category, summary, err, traceID...), false
+	return e.Log().ReportToolError(logs.TOOL, summary, fmt.Errorf("tool=%s: %w", name, err), sessionID)
 }
+
+func (e *Engine) reportMissingTool(name, sessionID string) string {
+	err := core.NewToolFailure(core.ToolUnavailable, "请从当前提供的工具中选择", fmt.Errorf("tool=%s", name))
+	return e.Log().ReportToolError(logs.TOOL, "工具调用失败：工具未找到", err, sessionID)
+}
+
+type toolDeliveryStatus int
+
+const (
+	deliveryUnchanged toolDeliveryStatus = iota
+	deliveryInspect
+	deliveryFailed
+)
 
 // deliverToolResult owns pending message delivery and session validity checks.
 // Call only after tool-result security inspection permits delivery. The third
-// return value reports whether the returned text was produced after that
-// inspection: for visible tools both the hook's error diagnostic and the hook's
-// own result content qualify, because adapters may report a rejected send as
-// structured content with a nil error. The caller must bound such text and run
-// the tool-result security check on it before the model or the history record
-// can see it.
-func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string) (string, bool, bool) {
+// return value describes fresh adapter text and whether delivery failed, in
+// which case the prepared payload must stay private in tool history.
+func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string) (string, bool, toolDeliveryStatus) {
 	run, ok := RunContextFromContext(ctx)
 	if ok && result.PlatformActionPayload != "" {
 		if run.Proactive || run.Mock || run.PlatformActionHook == nil || len(result.PlatformActionPayload) > MaxToolOutputBytes {
-			return "QQ 扩展操作不可用，未发送", false, false
+			return "QQ 扩展操作不可用，未发送", false, deliveryUnchanged
 		}
 		if runCanceled(ctx) {
-			return "QQ 操作取消：会话已取消", false, false
+			return "QQ 操作取消：会话已取消", false, deliveryUnchanged
 		}
 		if run.SessionID != "" && run.Epoch > 0 && e.SessionManager != nil {
 			if current, exists := e.SessionManager.Get(run.SessionID); exists {
 				if s, isSession := current.(*SessionContext); isSession && s.Epoch() != run.Epoch {
-					return "QQ 操作取消：会话已重置", false, false
+					return "QQ 操作取消：会话已重置", false, deliveryUnchanged
 				}
 			}
 		}
@@ -110,28 +124,33 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 			return err
 		})
 		if err != nil {
-			reply, diagnostic := e.reportDeliveryError(logs.WEBSOCKET, "QQ 操作失败", toolName, err, run.SessionID)
-			return reply, false, diagnostic
+			return e.Log().ReportToolError(logs.WEBSOCKET, "QQ 操作失败", err, run.SessionID), false, deliveryFailed
 		}
-		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent, IsToolErrorVisible(toolName)
+		status := deliveryUnchanged
+		if delivery.Failed {
+			status = deliveryFailed
+		} else if toolName == "send_rich_image" {
+			status = deliveryInspect
+		}
+		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent, status
 	}
 	if !ok || run.SendHook == nil || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
-		return content, false, false
+		return content, false, deliveryUnchanged
 	}
 	if runCanceled(ctx) {
-		return "消息发送取消：会话已取消", false, false
+		return "消息发送取消：会话已取消", false, deliveryUnchanged
 	}
 	if run.Proactive {
 		var filtered bool
 		result.MessagePayload, filtered = filterStickerMessages(result.MessagePayload)
 		if filtered && result.MessagePayload == "" {
-			return "主动回复禁止发送表情包。", false, false
+			return "主动回复禁止发送表情包。", false, deliveryUnchanged
 		}
 	}
 	if run.SessionID != "" && run.Epoch > 0 && e.SessionManager != nil {
 		if current, ok := e.SessionManager.Get(run.SessionID); ok {
 			if session, ok := current.(*SessionContext); ok && session.Epoch() != run.Epoch {
-				return "消息发送取消：会话已重置", false, false
+				return "消息发送取消：会话已重置", false, deliveryUnchanged
 			}
 		}
 	}
@@ -142,10 +161,9 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		}
 		return err
 	}); err != nil {
-		reply, diagnostic := e.reportDeliveryError(logs.WEBSOCKET, "消息发送失败", toolName, err, run.SessionID)
-		return reply, false, diagnostic
+		return e.Log().ReportToolError(logs.WEBSOCKET, "消息发送失败", err, run.SessionID), false, deliveryFailed
 	}
-	return "消息已发送", true, false
+	return "消息已发送", true, deliveryUnchanged
 }
 
 func platformActionMessagePayload(raw string) string {

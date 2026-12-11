@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
 
 func TestErrorUUIDCorrelatesReplyStoreAndStream(t *testing.T) {
@@ -104,29 +106,20 @@ func TestReportErrorWithoutUnderlyingError(t *testing.T) {
 	}
 }
 
-func TestReportErrorVisibleReturnsFullDiagnostics(t *testing.T) {
+func TestReportToolErrorSeparatesRepairHintAndPrivateCause(t *testing.T) {
 	store := New("synthetic-instance", "test", 2)
 	const raw = "渲染失败: synthetic-detail"
 	var reply string
 	captureConsole(t, func() {
-		reply = store.ReportErrorVisible(TOOL, "工具执行失败", errors.New(raw), "synthetic-trace")
+		reply = store.ReportToolError(TOOL, "工具执行失败", core.NewToolFailure(core.ToolInvalidArguments, "width 必须是整数", errors.New(raw)), "synthetic-trace")
 	})
-	if want := "工具执行失败：" + raw; reply != want {
-		t.Fatalf("unexpected visible reply: %q", reply)
+	const prefix = "[FrostAgent 错误] 工具执行失败（参数无效：width 必须是整数） (Ref_ID: "
+	if !strings.HasPrefix(reply, prefix) || strings.Contains(reply, raw) {
+		t.Fatalf("unexpected tool diagnosis: %q", reply)
 	}
-	if strings.Contains(reply, "Ref_ID") || strings.Contains(reply, "[FrostAgent 错误]") {
-		t.Fatalf("visible reply must not mask the error: %q", reply)
-	}
-	entries := store.Snapshot()
-	if len(entries) != 1 {
-		t.Fatalf("unexpected entries: %+v", entries)
-	}
-	entry := entries[0]
-	if entry.Content != "工具执行失败："+raw || entry.TraceID != "synthetic-trace" {
+	entry, found := store.FindError(strings.TrimSuffix(strings.TrimPrefix(reply, prefix), ")"))
+	if !found || !strings.HasSuffix(entry.Content, "："+raw) || entry.TraceID != "synthetic-trace" {
 		t.Fatalf("lost diagnostics: %+v", entry)
-	}
-	if _, valid := NormalizeErrorUUID(entry.ErrorUUID); !valid {
-		t.Fatalf("missing error reference: %+v", entry)
 	}
 }
 

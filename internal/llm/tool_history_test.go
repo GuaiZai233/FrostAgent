@@ -152,21 +152,22 @@ func TestToolHistoryDoesNotExposePrivateErrorDiagnostics(t *testing.T) {
 	}
 }
 
-func TestToolHistoryKeepsVisibleToolErrorDiagnostics(t *testing.T) {
+func TestToolHistoryKeepsRepairHintWithPrivateOriginal(t *testing.T) {
 	e, ctx, _ := historyEngine(t)
 	const raw = "渲染失败: fixture-visible-diagnostic"
-	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, err: errors.New(raw)}
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, err: core.NewToolFailure(core.ToolInvalidArguments, "请修正 width", errors.New(raw))}
 	output, execErr := e.executeRecordedTool(ctx, tool, ToolCall{Function: ToolCallFunction{Name: tool.Name(), Arguments: `{"format":"markdown","content":"x"}`}})
 	if execErr == nil || execErr.Error() != raw {
 		t.Fatalf("unexpected execution error: %v", execErr)
 	}
-	if _, err := e.finishToolHistory(ctx, output, "工具执行失败："+raw, false); err != nil {
+	reply := e.reportToolExecutionError(tool.Name(), execErr, "")
+	if _, err := e.finishToolHistory(ctx, output, reply, false); err != nil {
 		t.Fatal(err)
 	}
 	scope, _ := ToolHistoryScope(mustRun(ctx))
 	r, err := e.ToolHistory.Read(ctx, scope, output.HistoryRefID)
-	if err != nil || r.Restricted || r.ForModel().Error != raw || !strings.Contains(r.ForModel().ModelResultRaw, raw) {
-		t.Fatalf("model-visible error diagnostics were quarantined: %+v %v", r, err)
+	if err != nil || !r.Restricted || r.Error != raw || r.ForModel().Error != "" || !strings.Contains(r.ForModel().ModelResultRaw, "请修正 width") || strings.Contains(r.ForModel().ModelResultRaw, raw) {
+		t.Fatalf("unexpected diagnostics in tool history: %+v %v", r, err)
 	}
 }
 
@@ -214,7 +215,7 @@ func TestToolHistoryArchivesActualDeliveryAndSecurityOutcome(t *testing.T) {
 			}
 			r := records[0]
 			blocked := name == "security rejection" || name == "classifier failure"
-			if r.State != "complete" || r.ResultRaw != tool.output.Content || r.Restricted != blocked || (sends == 0) != blocked {
+			if r.State != "complete" || r.ResultRaw != tool.output.Content || r.Restricted != (blocked || name == "delivery failure") || (sends == 0) != blocked {
 				t.Fatalf("execution/security/delivery state changed: %+v sends=%d", r, sends)
 			}
 			if blocked && (r.ForModel().ResultRaw != "" || strings.Contains(r.ForModel().ModelResultRaw, "fixture-private")) {
@@ -379,75 +380,35 @@ func TestToolHistorySystemOriginRequiresTrustedAwarenessGroup(t *testing.T) {
 	}
 }
 
-// TestTruncatedToolErrorIsInspectedBeforeHistoryRelease pins the release rule
-// for oversized visible-tool errors: the live window may be truncated, but the
-// full error text must pass the result security check before ForModel() can
-// hand the tail to the model through read_tool_history. Text beyond the
-// watchdog's inspection budget is never released to model-facing history.
-func TestTruncatedToolErrorIsInspectedBeforeHistoryRelease(t *testing.T) {
-	const tail = "TAIL-MARKER-INSPECTION-GAP"
-	for _, tc := range []struct {
-		name     string
-		size     int
-		inspectable bool
-	}{
-		{name: "inspected tail is released", size: MaxToolOutputBytes, inspectable: true},
-		{name: "over budget tail stays restricted", size: security.MaxInspectionSize},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e, ctx, _ := historyEngine(t)
-			raw := strings.Repeat("x", tc.size) + tail
-			tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, err: errors.New(raw)}
-			e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
-			inspected := ""
-			e.Security = security.NewController(t.TempDir())
-			e.Security.SetMode(security.ControlModeAggressive)
-			e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
-				if input.Stage == security.StageToolResult {
-					inspected += input.Content
-				}
-				return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
-			}})
-			calls := 0
-			e.Provider = &mockMultiStepProvider{chatFunc: func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
-				calls++
-				if calls == 1 {
-					return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: "{}"}}}}}, nil
-				}
-				for _, message := range req.Messages {
-					if message.Role == core.RoleTool {
-						return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: message.Content}}, nil
-					}
-				}
-				return nil, errors.New("missing tool result")
-			}}
-			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, mustRun(ctx))
-			if result.Error != nil {
-				t.Fatal(result.Error)
-			}
-			if strings.Contains(result.Content, tail) || !strings.Contains(result.Content, "已截断") || strings.Contains(result.Content, "Ref_ID") || strings.Contains(result.Content, "[FrostAgent 错误]") {
-				t.Fatalf("live window must stay truncated but un-masked: %q", result.Content)
-			}
-			records, err := e.ToolHistory.Export(ctx)
-			if err != nil || len(records) != 1 {
-				t.Fatalf("archive missing: %v %v", records, err)
-			}
-			r := records[0]
-			if !strings.Contains(r.Error, tail) {
-				t.Fatal("archive lost the full error original")
-			}
-			if tc.inspectable {
-				if !strings.Contains(inspected, tail) {
-					t.Fatal("error tail was released without result inspection")
-				}
-				if r.Restricted || !strings.Contains(r.ForModel().Error, tail) {
-					t.Fatalf("inspected tail must stay readable through history: %+v", r)
-				}
-			} else {
-				if strings.Contains(inspected, tail) || !r.Restricted || r.ForModel().Error != "" {
-					t.Fatalf("uninspected tail leaked into model-facing history: %+v", r)
-				}
-			}
-		})
+func TestOversizedToolCauseNeverReachesModelOrWatchdog(t *testing.T) {
+	const marker = "PRIVATE-TOOL-CAUSE"
+	e, ctx, _ := historyEngine(t)
+	raw := strings.Repeat("x", security.MaxInspectionSize) + marker
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, err: core.NewToolFailure(core.ToolInvalidArguments, "请修正 width", errors.New(raw))}
+	e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
+	inspected := ""
+	e.Security = security.NewController(t.TempDir())
+	e.Security.SetMode(security.ControlModeAggressive)
+	e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+		if input.Stage == security.StageToolResult {
+			inspected = input.Content
+		}
+		return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
+	}})
+	e.Provider = &sequentialProvider{responses: []core.ChatResponse{
+		{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "fixture-call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: `{}`}}}}},
+		{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "done"}},
+	}}
+	if result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, mustRun(ctx)); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	records, err := e.ToolHistory.Export(ctx)
+	if err != nil || len(records) != 1 || !strings.HasSuffix(records[0].Error, marker) {
+		t.Fatal("archive lost the private cause", err)
+	}
+	visible := records[0].ForModel()
+	if !strings.Contains(inspected, "请修正 width") || strings.Contains(inspected, marker) ||
+		!strings.Contains(visible.ModelResultRaw, "请修正 width") || strings.Contains(visible.ModelResultRaw, marker) || visible.Error != "" {
+		t.Fatal("private cause escaped the archive, or the repair hint was lost")
 	}
 }

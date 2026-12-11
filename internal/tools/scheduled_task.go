@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -65,6 +66,9 @@ func ScheduleTaskTool(service *scheduledtasks.Service, scope *runtimescope.Scope
 				Platform: "qq", AdapterID: "onebot", TargetID: target, MessageType: kind,
 			})
 			if err != nil {
+				if errors.Is(err, scheduledtasks.ErrInvalid) {
+					err = invalidToolArguments("请检查任务名称、类型、内容和时区，并提供 cron 或未来的 run_at", err)
+				}
 				return reportToolFailure(ctx, "无法创建定时任务", err), nil
 			}
 			if task.NextRunAt == nil {

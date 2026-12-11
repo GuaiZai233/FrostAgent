@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/google/uuid"
 )
@@ -61,10 +62,58 @@ func (r Record) Validate() error {
 
 // ForModel preserves the quarantine boundary even when originals remain archived.
 func (r Record) ForModel() Record {
+	// Older archives can contain low-level errors in the result itself.
+	// Project a safe view without changing stored data or administrator access.
+	refSuffix := "\n(ref_id: " + r.RefID + ")"
+	body, hasRef := strings.CutSuffix(r.ModelResultRaw, refSuffix)
+	if !hasRef {
+		refSuffix = ""
+	}
+	switch {
+	case r.Tool == "send_rich_image" && (r.Error != "" && strings.HasPrefix(r.ModelResultRaw, "工具执行失败：") ||
+		strings.HasPrefix(r.ModelResultRaw, "QQ 操作失败：") || strings.HasPrefix(r.ModelResultRaw, "消息发送失败：")):
+		r.Restricted = true
+		r.ModelResultRaw = core.ToolFailureSummary("富图工具执行失败", nil) + refSuffix
+	case r.Tool == "time_sleep" && strings.HasPrefix(r.ModelResultRaw, "后端强制挂起失败: "):
+		r.Restricted = true
+		r.ModelResultRaw = "后端 time_sleep 等待失败。" + refSuffix
+	case !r.Restricted && (r.Tool == "send_rich_image" || r.Tool == "send_message" || r.Tool == "qq_extend_messages"):
+		if content, ok := safeLegacyQQReceipt(body); ok {
+			r.Restricted = true
+			r.ModelResultRaw = content + refSuffix
+		}
+	}
 	if r.Restricted || r.State != "complete" {
 		r.ArgumentsRaw, r.ResultRaw, r.MCPResultRaw, r.Error = "", "", "", ""
 	}
 	return r
+}
+
+// QQ receipts archived before failures were marked Restricted could hold
+// adapter error text. Keep receipt statuses and replace those diagnostics.
+func safeLegacyQQReceipt(content string) (string, bool) {
+	var receipt map[string]json.RawMessage
+	if json.Unmarshal([]byte(content), &receipt) != nil {
+		if strings.HasPrefix(content, `{"ok":false,"results":[`) && strings.HasSuffix(content, "\n...(工具输出过长，已截断)") {
+			return core.ToolFailureSummary("QQ 操作失败", nil), true
+		}
+		return "", false
+	}
+	if string(receipt["ok"]) != "false" || string(receipt["retry_unknown"]) != "false" {
+		return "", false
+	}
+	var results []map[string]json.RawMessage
+	if json.Unmarshal(receipt["results"], &results) != nil {
+		return "", false
+	}
+	for _, item := range results {
+		if _, exists := item["error"]; exists {
+			item["error"], _ = json.Marshal(core.ToolFailureSummary("QQ 操作失败", nil))
+		}
+	}
+	receipt["results"], _ = json.Marshal(results)
+	data, _ := json.Marshal(receipt)
+	return string(data), true
 }
 
 type Store struct {
@@ -73,6 +122,35 @@ type Store struct {
 }
 
 func NewStore(db *storage.DB, instanceID string) *Store { return &Store{db, instanceID} }
+
+// ModelRecord also checks archived read_tool_history results. Older snapshots
+// can contain a direct or paged copy of a diagnostic hidden by ForModel.
+func (s *Store) ModelRecord(ctx context.Context, record Record) Record {
+	visible := record.ForModel()
+	if visible.Tool != "read_tool_history" || !strings.HasPrefix(visible.ResultRaw, "{") {
+		return visible
+	}
+	original := record
+	for depth := 0; depth < 32; depth++ {
+		var args struct {
+			Ref string `json:"read_target_ref_id"`
+		}
+		if json.Unmarshal([]byte(original.ArgumentsRaw), &args) != nil || !ValidRef(args.Ref) {
+			break
+		}
+		target, err := s.Read(ctx, record.Scope, args.Ref)
+		if err != nil || target.ForModel().ModelResultRaw != target.ModelResultRaw {
+			break
+		}
+		if target.Tool != "read_tool_history" || !strings.HasPrefix(target.ResultRaw, "{") {
+			return visible
+		}
+		original = target
+	}
+	visible.Restricted = true
+	visible.ModelResultRaw = "这次历史回查的原始结果已受限，请用原工具引用重新查询。"
+	return visible.ForModel()
+}
 
 func (s *Store) Save(ctx context.Context, r Record) error { return s.SaveTx(ctx, s.db.SQL, r) }
 

@@ -609,13 +609,13 @@ func (s *ServerRuntime) CallTool(ctx context.Context, remoteName string, args st
 }
 
 func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, readOnly bool) (string, error) {
-	fail := func(summary string, err error) (string, error) {
+	fail := func(summary string, kind core.ToolFailureKind, detail string, err error) (string, error) {
 		if readOnly {
 			// Failures in background tasks have their own run status. Do not
 			// send tool errors (which may include connector secrets) to a chat.
 			return "", errors.New(summary)
 		}
-		return reportToolError(ctx, summary, err), nil
+		return reportToolError(ctx, summary, core.NewToolFailure(kind, detail, err)), nil
 	}
 	var argMap map[string]any
 	var parseErr error
@@ -642,30 +642,30 @@ func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, r
 	serverID, session := s.cfg.ID, s.session
 	item, exists := s.catalog.Get(remoteName)
 	policy, configured := s.cfg.Tools[remoteName]
-	var rejection string
+	var rejection, detail string
 	switch {
 	case s.retired || !s.cfg.Enabled:
-		rejection = "MCP 工具调用失败：服务器已禁用"
+		rejection, detail = "MCP 工具调用失败：服务器已禁用", "请改用其他工具，或等待管理员启用服务器"
 	case !exists:
-		rejection = "MCP 工具调用失败：工具未找到"
+		rejection, detail = "MCP 工具调用失败：工具未找到", "请从当前提供的工具中选择"
 	case !item.Enabled || (configured && !policy.Enabled):
-		rejection = "MCP 工具调用失败：工具已禁用"
+		rejection, detail = "MCP 工具调用失败：工具已禁用", "请改用其他工具，或等待管理员启用该工具"
 	case readOnly && !item.ReadOnly:
 		rejection = "MCP 工具已撤销只读能力"
 	case s.status != StatusConnected || session == nil:
-		rejection = "MCP 工具调用失败：服务器未连接"
+		rejection, detail = "MCP 工具调用失败：服务器未连接", "请改用其他工具，或等待服务器恢复连接"
 	}
 	s.mu.RUnlock()
 	if rejection != "" {
-		return fail(rejection, fmt.Errorf("server=%s tool=%s", serverID, remoteName))
+		return fail(rejection, core.ToolUnavailable, detail, fmt.Errorf("server=%s tool=%s", serverID, remoteName))
 	}
 	if parseErr != nil {
-		return fail("MCP 工具调用失败：参数 JSON 解析失败", parseErr)
+		return fail("MCP 工具调用失败：参数 JSON 解析失败", core.ToolInvalidArguments, "请按工具参数定义提供有效的 JSON 对象", parseErr)
 	}
 
 	result, err := session.CallTool(ctx, callParams)
 	if err != nil {
-		return fail("MCP 工具执行失败", fmt.Errorf("server=%s tool=%s: %w", serverID, remoteName, err))
+		return fail("MCP 工具执行失败", core.ToolUnknownOutcome, "服务器调用失败，请先确认操作是否已生效", fmt.Errorf("server=%s tool=%s: %w", serverID, remoteName, err))
 	}
 	if readOnly && (result == nil || result.IsError) {
 		return "", errors.New("MCP 工具返回错误或空响应")
@@ -675,13 +675,13 @@ func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, r
 	}
 
 	if result != nil && result.IsError {
-		return fail("MCP 工具执行失败", errors.New(FormatToolResult(result)))
+		return fail("MCP 工具执行失败", core.ToolUnknownOutcome, "服务器报告操作失败，请核对参数及操作状态后再决定是否重试", errors.New(FormatToolResult(result)))
 	}
 	return FormatToolResult(result), nil
 }
 
 func reportToolError(ctx context.Context, summary string, err error) string {
-	return runtimescope.FromContext(ctx).Log().ReportError(logs.TOOL, summary, err)
+	return runtimescope.FromContext(ctx).Log().ReportToolError(logs.TOOL, summary, err)
 }
 
 func (s *ServerRuntime) createTransport(cfg TransportConfig) (officialmcp.Transport, error) {

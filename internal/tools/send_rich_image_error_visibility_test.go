@@ -79,24 +79,19 @@ func runRichImageLoop(t *testing.T, args string) (string, *captureProvider, *log
 	return result.Content, provider, store, e, run
 }
 
-// TestSendRichImageDiagnosticsDisclosureBoundary pins Maintainer decision B:
-// complete underlying errors — host paths included — are disclosed verbatim to
-// the model provider and to conversation-scoped history readers. The marker
-// must survive every model-facing surface and never degrade into a masked
-// [FrostAgent 错误] reference.
 func TestSendRichImageDiagnosticsDisclosureBoundary(t *testing.T) {
 	t.Run("font path diagnostic", func(t *testing.T) {
 		const marker = "synthetic-account-marker"
 		t.Setenv(richimage.FontEnvKey, filepath.Join(t.TempDir(), marker, "missing-font.otf"))
 		content, provider, store, e, run := runRichImageLoop(t, `{"format":"markdown","content":"你好"}`)
-		if !strings.Contains(content, marker) || strings.Contains(content, "Ref_ID") || strings.Contains(content, "FrostAgent 错误") {
-			t.Fatalf("font diagnostic must reach the model verbatim: %q", content)
+		if strings.Contains(content, marker) || !strings.Contains(content, "Ref_ID") || !strings.Contains(content, "字体不可用") {
+			t.Fatalf("font failure must include a safe repair hint: %q", content)
 		}
 		if len(provider.requests) < 2 {
 			t.Fatal("missing follow-up provider request")
 		}
-		if data, err := json.Marshal(provider.requests[1]); err != nil || !strings.Contains(string(data), marker) {
-			t.Fatalf("next provider request lost the diagnostic: %v", err)
+		if data, err := json.Marshal(provider.requests[1]); err != nil || strings.Contains(string(data), marker) {
+			t.Fatalf("next provider request received a private diagnostic: %v", err)
 		}
 		found := false
 		for _, entry := range store.Snapshot() {
@@ -117,15 +112,15 @@ func TestSendRichImageDiagnosticsDisclosureBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(out, marker) {
-			t.Fatalf("history reader lost the disclosed diagnostic: %q", out)
+		if strings.Contains(out, marker) || !strings.Contains(out, "字体不可用") || !strings.Contains(records[0].Error, marker) {
+			t.Fatalf("unexpected tool history: %q", out)
 		}
 	})
 	t.Run("invalid width delivers allowed range", func(t *testing.T) {
 		want := fmt.Sprintf("width 必须在 %d..%d 之间", richimage.MinWidth, richimage.MaxWidth)
 		content, _, _, _, _ := runRichImageLoop(t, `{"format":"markdown","content":"x","width":5}`)
-		if !strings.Contains(content, want) || strings.Contains(content, "Ref_ID") || strings.Contains(content, "FrostAgent 错误") {
-			t.Fatalf("width diagnostic must deliver the allowed range verbatim: %q", content)
+		if !strings.Contains(content, want) || !strings.Contains(content, "参数无效") || !strings.Contains(content, "Ref_ID") {
+			t.Fatalf("width diagnostic must show the allowed range: %q", content)
 		}
 	})
 }

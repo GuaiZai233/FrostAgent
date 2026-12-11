@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
@@ -17,8 +19,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
-	"connectrpc.com/connect"
-	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
 )
 
 func toolHistoryFixture(t *testing.T) (*llm.Engine, llm.RunContext) {
@@ -322,5 +322,51 @@ func TestToolHistoryPanelInspectionDoesNotRelaxModelQuarantine(t *testing.T) {
 	}
 	if !read.Restricted || read.ArgumentsRaw != "" || read.ResultRaw != "" || read.MCPResultRaw != "" || read.Error != "" || read.ModelResultRaw != record.ModelResultRaw {
 		t.Fatalf("model read_tool_history bypassed quarantine: %+v", read)
+	}
+}
+
+func TestToolHistoryHidesLegacyDiagnosticsAndPagedCopies(t *testing.T) {
+	engine, run := toolHistoryFixture(t)
+	scope, _ := llm.ToolHistoryScope(run)
+	ctx := llm.WithRunContext(context.Background(), run)
+	reader := NewToolHistoryTool(engine)
+	const private = "fixture-private-host-path"
+	for _, tc := range []struct {
+		tool, result, rawError string
+	}{
+		{"send_rich_image", "工具执行失败：" + private, private},
+		{"send_rich_image", "QQ 操作失败：" + private, ""},
+		{"send_message", `{"ok":false,"results":[{"index":0,"status":"unknown","error":"` + private + `"}],"retry_unknown":false}`, ""},
+	} {
+		original := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+			Tool: tc.tool, ArgumentsRaw: `{}`, ResultRaw: tc.result, ModelResultRaw: tc.result, Error: tc.rawError,
+			State: "complete", OccurredAt: time.Now().UTC()}
+		original.ModelResultRaw += "\n(ref_id: " + original.RefID + ")"
+		if err := engine.ToolHistory.Save(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+		args := fmt.Sprintf(`{"read_target_ref_id":%q}`, original.RefID)
+		read, err := reader.ExecuteContext(ctx, args)
+		if err != nil || strings.Contains(read, private) || !strings.Contains(read, "先确认操作是否已生效") || !strings.Contains(read, "(ref_id: "+original.RefID+")") {
+			t.Fatalf("unsafe legacy result: %q %v", read, err)
+		}
+		if tc.tool == "send_message" && (!strings.Contains(read, "unknown") || !strings.Contains(read, "retry_unknown")) {
+			t.Fatalf("lost QQ receipt status: %s", read)
+		}
+		previousRead := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+			Tool: reader.Name(), ArgumentsRaw: args, ResultRaw: fmt.Sprintf(`{"ref_id":%q,"record_json":%q}`, original.RefID, private),
+			State: "complete", OccurredAt: time.Now().UTC()}
+		previousRead.ModelResultRaw = previousRead.ResultRaw + "\n(ref_id: " + previousRead.RefID + ")"
+		if err := engine.ToolHistory.Save(ctx, previousRead); err != nil {
+			t.Fatal(err)
+		}
+		read, err = reader.ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, previousRead.RefID))
+		if err != nil || strings.Contains(read, private) || !strings.Contains(read, "原工具引用") {
+			t.Fatalf("unsafe archived read result: %q %v", read, err)
+		}
+		archived, err := engine.ToolHistory.Read(ctx, scope, original.RefID)
+		if err != nil || archived.ModelResultRaw != original.ModelResultRaw {
+			t.Fatal("legacy projection changed the archived original", err)
+		}
 	}
 }

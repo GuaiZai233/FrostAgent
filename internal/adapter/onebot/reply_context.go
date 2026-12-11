@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/quotetrace"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
@@ -103,7 +104,7 @@ func (c *wsConnection) waitActionACK(actionName string, echo string, responseCha
 	response, err := waitActionResponse(ctx, c.Context(), responseChannel, timer.C, func() { c.clearMessageRequest(echo, responseChannel) })
 	if err != nil {
 		if err == context.DeadlineExceeded {
-			err = fmt.Errorf("action %s timeout after %v (echo=%s)", actionName, timeout, echo)
+			err = fmt.Errorf("action %s timeout after %v (echo=%s): %w", actionName, timeout, echo, err)
 		}
 		return response, err
 	}
@@ -115,7 +116,7 @@ func (c *wsConnection) waitActionACK(actionName string, echo string, responseCha
 		if detail == "" {
 			detail = fmt.Sprintf("retcode=%d", response.RetCode)
 		}
-		return response, fmt.Errorf("onebot api error: retcode=%d %s", response.RetCode, detail)
+		return response, core.NewToolFailure(core.ToolRejected, "", fmt.Errorf("onebot api error: retcode=%d %s", response.RetCode, detail))
 	}
 	return response, nil
 }

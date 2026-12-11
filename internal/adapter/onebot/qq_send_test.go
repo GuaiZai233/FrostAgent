@@ -240,7 +240,7 @@ func TestQQInlineTransferBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(result.Content, "30 MiB") {
+	if !result.Failed || !strings.Contains(result.Content, "30 MiB") || strings.Contains(result.Content, "sparse.bin") || strings.Contains(result.Content, "file not found") {
 		t.Fatal(result.Content)
 	}
 }

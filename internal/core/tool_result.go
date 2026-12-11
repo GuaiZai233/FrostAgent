@@ -19,7 +19,9 @@ type ToolExecutionResult struct {
 }
 
 type PlatformActionResult struct {
-	Content      string
+	Content string
+	// Failed indicates that the receipt includes a rejected or unconfirmed action.
+	Failed       bool
 	MessagesSent int
 	StickerSent  bool
 	// ExternalMessagesSent counts sends outside the originating conversation.

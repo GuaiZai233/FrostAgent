@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -45,10 +44,6 @@ const (
 	StaySilentToolName    = "stay_silent"
 	AssistantSilentMarker = "<assistant_silent />"
 
-	// sendRichImageToolName mirrors tools.SendRichImageToolName; internal/llm
-	// must not import internal/tools (import cycle).
-	sendRichImageToolName = "send_rich_image"
-
 	// DefaultMaxIterations is the fallback loop iteration limit for LLM execution.
 	DefaultMaxIterations = 35
 
@@ -63,14 +58,6 @@ var ErrMaxIterationsReached = errors.New("达到最大迭代次数，未能得�
 // IsStaySilentTool reports whether the tool name matches stay_silent.
 func IsStaySilentTool(name string) bool {
 	return name == StaySilentToolName
-}
-
-// IsToolErrorVisible reports whether the tool's execution errors are authored
-// as model-safe, actionable diagnostics. Their error results reach the model
-// verbatim instead of a masked [FrostAgent 错误] (Ref_ID) reference, and their
-// tool history originals are not quarantined.
-func IsToolErrorVisible(name string) bool {
-	return name == sendRichImageToolName
 }
 
 func truncateRunes(value string, limit int) string {
@@ -1506,7 +1493,6 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			var toolResult string
 			var execution core.ToolExecutionResult
 			toolSucceeded := false
-			toolErrored := false
 			// 从 map 或 MCP Manager 中找到工具执行
 			if tool, exists := e.findToolExecutor(tc.Function.Name); exists && !(hasRunCtx && tempChatToolBlocked(tc.Function.Name, runCtx.TempChat)) {
 				var err error
@@ -1525,7 +1511,6 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					refreshPromptPending = true
 				}
 				if err != nil {
-					toolErrored = true
 					if errors.Is(err, security.ErrBanUserSuccess) {
 						if _, archiveErr := e.finishToolHistory(ctx, execution, err.Error(), false); archiveErr != nil {
 							return AgentRunResult{Error: archiveErr}
@@ -1545,17 +1530,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 							Usage:         totalUsage,
 						}
 					}
-					if IsToolErrorVisible(tc.Function.Name) {
-						// send_rich_image 报错是模型可读、可行动的渲染/参数诊断，
-						// 一律原文交给模型以便修正输入重试，不做 Ref_ID 遮蔽。
-						toolResult = e.Log().ReportErrorVisible(logs.TOOL, "工具执行失败", err, runCtx.SessionID)
-					} else if errors.Is(err, timesleep.ErrTimeout) {
-						toolResult = e.Log().ReportError(logs.TOOL, "Timeout", err, runCtx.SessionID)
-					} else if errors.Is(err, actionscat.ErrDisabled) {
-						toolResult = e.Log().ReportError(logs.TOOL, "工具调用失败：ActionsCat 已被管理员禁用", err, runCtx.SessionID)
-					} else {
-						toolResult = e.Log().ReportError(logs.TOOL, "工具执行失败", fmt.Errorf("tool=%s: %w", tc.Function.Name, err), runCtx.SessionID)
-					}
+					toolResult = e.reportToolExecutionError(tc.Function.Name, err, runCtx.SessionID)
 				} else {
 					toolSucceeded = true
 					toolResult = execution.Content
@@ -1581,11 +1556,10 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					}
 				}
 			} else {
-				toolResult = e.Log().ReportError(logs.TOOL, "工具调用失败：工具未找到", fmt.Errorf("tool=%s", tc.Function.Name), runCtx.SessionID)
+				toolResult = e.reportMissingTool(tc.Function.Name, runCtx.SessionID)
 			}
 
 			// 单条工具结果过大保护
-			fullToolResult := toolResult
 			if len(toolResult) > MaxToolOutputBytes {
 				largeOutputLog := fmt.Sprintf("工具 [%s] 输出过大 (%d 字节)，已截断至 %d 字节", tc.Function.Name, len(toolResult), MaxToolOutputBytes)
 				e.Log().WarnWithConsoleSummary(logs.TOOL, largeOutputLog, "工具输出过大，已截断")
@@ -1597,23 +1571,11 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 
 			historyRestricted := false
-			// 报错原文会随历史记录（ForModel / read_tool_history）整段回到模型
-			// 面前，安全审查必须覆盖完整报错文本；截断只决定模型当场看到的窗口。
-			// 超出审查输入上限的尾部无法检查，历史保持受限，完整原文仅留在
-			// 运营侧档案（record.Error / 日志）里。
-			inspectBase := toolResult
-			if toolErrored && fullToolResult != toolResult {
-				if len(fullToolResult) <= security.MaxInspectionSize {
-					inspectBase = fullToolResult
-				} else {
-					historyRestricted = true
-				}
-			}
-			securityContent := inspectBase
-			if execution.MessagePayload != "" && execution.MessagePayload != inspectBase && len(execution.MessagePayload) <= MaxToolOutputBytes {
+			securityContent := toolResult
+			if execution.MessagePayload != "" && execution.MessagePayload != toolResult && len(execution.MessagePayload) <= MaxToolOutputBytes {
 				securityContent += "\n" + execution.MessagePayload
 			}
-			if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != inspectBase && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
+			if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != toolResult && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
 				securityContent += "\n" + execution.PlatformActionPayload
 			}
 			if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
@@ -1644,13 +1606,15 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 						continue
 					}
 				}
-				var delivered, deliveryText bool
-				toolResult, delivered, deliveryText = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
+				var delivered bool
+				var deliveryStatus toolDeliveryStatus
+				toolResult, delivered, deliveryStatus = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
 				if delivered && hasRunCtx && runCtx.Proactive && tc.Function.Name == "send_message" {
 					specificReplyDelivered = true
 					specificReplyEchoes.Record(execution.MessagePayload)
 				}
-				if deliveryText {
+				if deliveryStatus != deliveryUnchanged {
+					historyRestricted = historyRestricted || deliveryStatus == deliveryFailed
 					// 投递返回的文本（错误诊断，或适配器以 nil error 返回的结构化结果）
 					// 产生于结果审查之后：先收敛到模型可见窗口，再过一遍结果安全审查，
 					// 通过后才允许进入模型上下文与历史记录；被拦下时记录保持受限。
