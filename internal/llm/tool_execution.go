@@ -20,12 +20,15 @@ type contextualToolExecutor interface {
 // Builtin tools implement StructuredToolExecutor and bypass text inference.
 func executeToolResult(ctx context.Context, tool ToolExecutor, call ToolCall) (core.ToolExecutionResult, error) {
 	var raw string
+	var historyRestricted bool
 	ctx = core.WithRawToolResultReceiver(ctx, func(value string) { raw = value })
+	ctx = core.WithToolHistoryRestrictionReceiver(ctx, func() { historyRestricted = true })
 	if structured, ok := tool.(core.StructuredToolExecutor); ok {
 		result, err := structured.ExecuteResult(ctx, call.Function.Arguments)
 		if raw != "" {
 			result.RawResult = raw
 		}
+		result.HistoryRestricted = result.HistoryRestricted || historyRestricted
 		return result, err
 	}
 	var content string
@@ -35,7 +38,7 @@ func executeToolResult(ctx context.Context, tool ToolExecutor, call ToolCall) (c
 	} else {
 		content, err = tool.Execute(call.Function.Arguments)
 	}
-	result := core.ToolExecutionResult{Content: content, RawResult: raw}
+	result := core.ToolExecutionResult{Content: content, RawResult: raw, HistoryRestricted: historyRestricted}
 	if err == nil {
 		result.MemoryWritten = isMemoryWriteAction(call, content)
 		if looksLikeMessagePayload(content) {

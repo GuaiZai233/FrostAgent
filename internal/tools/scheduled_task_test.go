@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 )
 
 func TestScheduledTaskToolUsesTrustedCurrentConversation(t *testing.T) {
@@ -54,6 +55,20 @@ func TestScheduledTaskToolUsesTrustedCurrentConversation(t *testing.T) {
 	trustedCtx := llm.WithRunContext(ctx, trusted)
 	if out, err := tool.ExecuteContext(trustedCtx, input); !tool.IsEnabledForContext(trustedCtx) || err != nil || !strings.Contains(out, "已保存未启用") {
 		t.Fatalf("trusted creation: %q %v", out, err)
+	}
+	engine := &llm.Engine{Scope: scope, ToolHistory: toolhistory.NewStore(db, instance), ToolRegistry: map[string]llm.ToolExecutor{tool.Name(): tool}}
+	for _, tc := range []struct{ name, args, hint string }{
+		{"invalid JSON values", `{"run_at":"fixture-private-task-input"}`, "一次性时间需要 RFC3339 格式"},
+		{"rejected task", `{"kind":"fixture-private-task-input"}`, "无法创建定时任务（参数无效："},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archived := archiveFixtureCall(t, engine, trusted, tool.Name(), tc.args)
+			read := readFixtureRecord(t, engine, trusted, archived.RefID)
+			if !archived.Restricted || !read.Restricted || read.ArgumentsRaw != "" || read.ResultRaw != "" || read.MCPResultRaw != "" || read.Error != "" ||
+				read.ModelResultRaw != archived.ModelResultRaw || !strings.Contains(read.ModelResultRaw, tc.hint) || strings.Contains(read.ModelResultRaw, "fixture-private-task-input") {
+				t.Fatalf("scheduled task failure escaped quarantine or lost its hint: %+v", read)
+			}
+		})
 	}
 	tasks, err := service.List(ctx)
 	if err != nil || len(tasks) != 1 || tasks[0].TargetID != "4321" || tasks[0].MessageType != "group" || tasks[0].Enabled {

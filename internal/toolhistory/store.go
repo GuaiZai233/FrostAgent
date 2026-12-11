@@ -139,14 +139,16 @@ func (s *Store) modelRecord(ctx context.Context, record Record, remaining int) R
 		if json.Unmarshal([]byte(record.ArgumentsRaw), &args) == nil && ValidRef(args.Ref) {
 			if target, err := s.Read(ctx, record.Scope, args.Ref); err == nil {
 				projected := s.modelRecord(ctx, target, remaining-1)
-				if projected.ModelResultRaw == target.ModelResultRaw && projected.Restricted == target.Restricted {
+				if projected == target {
 					return visible
 				}
-				// The same record can have stale and safe snapshots. Compare
-				// the original page with the current projection, not its date.
-				expected, err := args.EncodePage(projected)
-				if err == nil && visible.ResultRaw == expected &&
-					visible.ModelResultRaw == expected+"\n(ref_id: "+record.RefID+")" {
+				// When the source needs filtering, verify the archived output
+				// and its model-facing copy against an exact safe page.
+				decoder := json.NewDecoder(strings.NewReader(record.ArgumentsRaw))
+				decoder.DisallowUnknownFields()
+				if visible.MCPResultRaw == "" && visible.Error == "" &&
+					visible.ModelResultRaw == visible.ResultRaw+"\n(ref_id: "+record.RefID+")" &&
+					decoder.Decode(new(ReadArgs)) == nil && args.matchesProjection(projected, visible.ResultRaw) {
 					return visible
 				}
 			}

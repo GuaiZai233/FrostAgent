@@ -3,6 +3,7 @@ package toolhistory
 import (
 	"encoding/json"
 	"errors"
+	"time"
 )
 
 const maxReadChars = 8000
@@ -58,4 +59,32 @@ func (a ReadArgs) EncodePage(record Record) (string, error) {
 	}{record.RefID, a.Offset, next, len(text), string(text[a.Offset:end])}
 	data, err = json.Marshal(page)
 	return string(data), err
+}
+
+func (a ReadArgs) matchesProjection(projected Record, body string) bool {
+	matches := func(candidate Record) bool {
+		page, err := a.EncodePage(candidate)
+		return err == nil && page == body
+	}
+	if matches(projected) {
+		return true
+	}
+	if projected.State == "running" || projected.CompletedAt.IsZero() {
+		return false
+	}
+
+	// Before completion the archive exposes no tool data or model result.
+	// An executed record already has the execution timestamp retained at completion.
+	earlier := projected
+	earlier.Restricted = true
+	earlier.ModelResultRaw = ""
+	if projected.State == "complete" {
+		earlier.State = "executed"
+		if matches(earlier.ForModel()) {
+			return true
+		}
+	}
+	earlier.State = "running"
+	earlier.CompletedAt = time.Time{}
+	return matches(earlier.ForModel())
 }

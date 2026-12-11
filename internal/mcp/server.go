@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -665,7 +667,13 @@ func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, r
 
 	result, err := session.CallTool(ctx, callParams)
 	if err != nil {
-		return fail("MCP 工具执行失败", core.ToolUnknownOutcome, "服务器调用失败，请先确认操作是否已生效", fmt.Errorf("server=%s tool=%s: %w", serverID, remoteName, err))
+		kind := core.ToolUnknownOutcome
+		var transportErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+			(errors.As(err, &transportErr) && transportErr.Timeout()) {
+			kind = core.ToolTimeout
+		}
+		return fail("MCP 工具执行失败", kind, "服务器调用失败，请先确认操作是否已生效，再决定是否重试", fmt.Errorf("server=%s tool=%s: %w", serverID, remoteName, err))
 	}
 	if readOnly && (result == nil || result.IsError) {
 		return "", errors.New("MCP 工具返回错误或空响应")
@@ -681,6 +689,7 @@ func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, r
 }
 
 func reportToolError(ctx context.Context, summary string, err error) string {
+	core.RestrictToolHistory(ctx)
 	return runtimescope.FromContext(ctx).Log().ReportToolError(logs.TOOL, summary, err)
 }
 
