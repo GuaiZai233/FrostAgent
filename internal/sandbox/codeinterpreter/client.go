@@ -108,6 +108,42 @@ func New(cfg sandbox.Config, opts ...Option) *Client {
 	return c
 }
 
+// doGatewayRequest guards only destination-bound requests. Apply the check at
+// RoundTrip so redirects pass admission too and the shared HTTP client stays
+// unchanged. A request that has already entered the transport can finish.
+func (c *Client) doGatewayRequest(req *http.Request) (*http.Response, error) {
+	check := sandbox.GatewayRequestGuard(req.Context())
+	if check == nil {
+		return c.httpClient.Do(req)
+	}
+	client := *c.httpClient
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	client.Transport = guardedGatewayTransport{transport: transport, check: check}
+	return client.Do(req)
+}
+
+type guardedGatewayTransport struct {
+	transport http.RoundTripper
+	check     func() error
+}
+
+func (t guardedGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	err := t.check()
+	if err == nil {
+		err = req.Context().Err()
+	}
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	return t.transport.RoundTrip(req)
+}
+
 // SessionIDToUUID derives a deterministic RFC4122 v5 UUID from the FrostAgent session ID
 // and configured session namespace.
 func (c *Client) SessionIDToUUID(sessionID string) string {
@@ -147,7 +183,7 @@ func (c *Client) Health(ctx context.Context) error {
 	}
 	req.Header.Set("X-Auth-Token", c.authToken)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doGatewayRequest(req)
 	if err != nil {
 		return fmt.Errorf("sandbox gateway health check failed: %w", err)
 	}
@@ -186,7 +222,7 @@ func (c *Client) Release(ctx context.Context, sessionID string) error {
 	}
 	req.Header.Set("X-Auth-Token", c.authToken)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doGatewayRequest(req)
 	if err != nil {
 		return fmt.Errorf("sandbox gateway release request failed: %w", err)
 	}
@@ -334,7 +370,7 @@ func (c *Client) postSession(ctx context.Context, userUUID, mode string, _ *sess
 	httpReq.Header.Set("X-Auth-Token", c.authToken)
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(httpReq)
+	resp, err := c.doGatewayRequest(httpReq)
 	if err != nil {
 		return fmt.Errorf("sandbox session request failed: %w", err)
 	}
@@ -365,7 +401,7 @@ func (c *Client) requirePublicNetworkAllowed(ctx context.Context) error {
 		return fmt.Errorf("failed to build network policy request: %w", err)
 	}
 	req.Header.Set("X-Auth-Token", c.authToken)
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doGatewayRequest(req)
 	if err != nil {
 		return fmt.Errorf("sandbox network policy check failed: %w", err)
 	}
@@ -513,7 +549,7 @@ func (c *Client) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.Exe
 	}
 	startTime := time.Now()
 
-	resp, err := c.httpClient.Do(httpReq)
+	resp, err := c.doGatewayRequest(httpReq)
 	if err != nil {
 		c.log().Warn(logs.SYSTEM, fmt.Sprintf(
 			"沙箱命令执行网络失败 [session: %s, cmd_len: %d, cmd_hash: %s]: %v",
@@ -683,7 +719,7 @@ except Exception as e:
 	httpReq.Header.Set("X-Auth-Token", c.authToken)
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(httpReq)
+	resp, err := c.doGatewayRequest(httpReq)
 	if err != nil {
 		c.log().Warn(logs.SYSTEM, fmt.Sprintf(
 			"沙箱 Python 执行网络失败 [session: %s, cmd_len: %d]: %v",

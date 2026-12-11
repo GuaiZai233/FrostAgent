@@ -18,18 +18,19 @@ type sandboxSessions struct {
 
 type sandboxSession struct {
 	users        int
+	destination  *sandbox.DestinationBackend
 	idleFor      time.Duration
 	timer        *time.Timer
 	timerVersion uint64
-	stopOnCancel func() bool
 	releasing    chan struct{}
 }
 
 // SandboxSessionUse keeps the sandbox alive across a turn or detached task.
 // A zero value is safe to wait on and finish.
 type SandboxSessionUse struct {
-	ready <-chan struct{}
-	done  func()
+	ready   <-chan struct{}
+	runtime context.Context
+	done    func()
 }
 
 func (u SandboxSessionUse) Wait(ctx context.Context) bool {
@@ -38,9 +39,11 @@ func (u SandboxSessionUse) Wait(ctx context.Context) bool {
 		case <-u.ready:
 		case <-ctx.Done():
 			return false
+		case <-u.runtime.Done():
+			return false
 		}
 	}
-	return ctx.Err() == nil
+	return ctx.Err() == nil && (u.runtime == nil || u.runtime.Err() == nil)
 }
 
 func (u SandboxSessionUse) Done() {
@@ -55,24 +58,28 @@ func (e *Engine) ReserveSandboxSession(id string) SandboxSessionUse {
 	if e == nil || e.SandboxBackend == nil || id == "" {
 		return SandboxSessionUse{}
 	}
+	ctx := e.Context()
 	s := &e.sandboxSessions
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return SandboxSessionUse{runtime: ctx}
+	}
+	if s.sessions == nil {
+		s.sessions = make(map[string]*sandboxSession)
+		context.AfterFunc(ctx, s.cancelReleases)
+	}
 	entry := s.sessions[id]
 	if entry == nil {
-		if s.sessions == nil {
-			s.sessions = make(map[string]*sandboxSession)
-		}
 		entry = &sandboxSession{}
 		s.sessions[id] = entry
 	}
 	if entry.timer != nil {
 		entry.timer.Stop()
-		entry.stopOnCancel()
 		entry.timer = nil
 	}
 	entry.users++
-	return SandboxSessionUse{ready: entry.releasing, done: func() {
+	return SandboxSessionUse{ready: entry.releasing, runtime: ctx, done: func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		entry.users--
@@ -89,27 +96,39 @@ func (e *Engine) reserveRunSandbox(run RunContext) SandboxSessionUse {
 	return e.ReserveSandboxSession(run.SessionID)
 }
 
-// TrackSandboxImport opts an already reserved session into idle release.
-func (e *Engine) TrackSandboxImport(id string, idleFor time.Duration) {
+// TrackSandboxImport opts an already reserved session into idle release on the
+// destination where the attachment was verified or written.
+func (e *Engine) TrackSandboxImport(id string, destination *sandbox.DestinationBackend, idleFor time.Duration) {
 	s := &e.sandboxSessions
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if entry := s.sessions[id]; entry != nil {
+	// An upload finishing on a retired gateway must not overwrite a record
+	// for an import that already completed on the replacement gateway.
+	if entry := s.sessions[id]; entry != nil && destination != nil && destination.MatchesCurrentDestination() {
+		entry.destination = destination
 		entry.idleFor = idleFor
 	}
 }
 
+func (s *sandboxSessions) cancelReleases() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, entry := range s.sessions {
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+	}
+	clear(s.sessions)
+}
+
 func (e *Engine) scheduleSandboxReleaseLocked(id string, entry *sandboxSession) {
-	ctx := e.Context()
-	if entry.idleFor == 0 || ctx.Err() != nil {
+	if entry.destination == nil || e.Context().Err() != nil {
 		delete(e.sandboxSessions.sessions, id)
 		return
 	}
 	entry.timerVersion++
 	version := entry.timerVersion
-	timer := time.AfterFunc(entry.idleFor, func() { e.releaseIdleSandbox(id, entry, version) })
-	entry.timer = timer
-	entry.stopOnCancel = context.AfterFunc(ctx, func() { timer.Stop() })
+	entry.timer = time.AfterFunc(entry.idleFor, func() { e.releaseIdleSandbox(id, entry, version) })
 }
 
 func (e *Engine) releaseIdleSandbox(id string, entry *sandboxSession, version uint64) {
@@ -117,23 +136,28 @@ func (e *Engine) releaseIdleSandbox(id string, entry *sandboxSession, version ui
 	s.mu.Lock()
 	// Stop can race a timer callback. Verify this callback still owns the
 	// current idle window after taking the same lock as reservations.
-	if entry.timer == nil || entry.timerVersion != version {
+	if s.sessions[id] != entry || entry.timer == nil || entry.timerVersion != version {
 		s.mu.Unlock()
 		return
 	}
-	entry.stopOnCancel()
 	entry.timer = nil
 	entry.releasing = make(chan struct{})
+	destination := entry.destination
 	s.mu.Unlock()
 
+	runtime := e.Context()
+	var needsRelease bool
 	done, ok := e.Enter()
 	if ok {
 		defer done()
-		ctx, cancel := context.WithTimeout(e.Context(), sandbox.DefaultExecutionTimeout)
-		err := e.SandboxBackend.Release(ctx, id)
-		cancel()
-		if err != nil && !errors.Is(err, sandbox.ErrSandboxDisabled) && e.Context().Err() == nil {
-			e.Log().Warn(logs.SYSTEM, fmt.Sprintf("释放空闲沙箱会话 %s 失败: %v", id, err))
+		if runtime.Err() == nil {
+			ctx, cancel := context.WithTimeout(runtime, sandbox.DefaultExecutionTimeout)
+			err := destination.Release(ctx, id)
+			cancel()
+			needsRelease = err != nil && !errors.Is(err, sandbox.ErrSandboxDestinationChanged)
+			if needsRelease && !errors.Is(err, sandbox.ErrSandboxDisabled) && runtime.Err() == nil {
+				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("释放空闲沙箱会话 %s 失败: %v", id, err))
+			}
 		}
 	}
 
@@ -141,8 +165,12 @@ func (e *Engine) releaseIdleSandbox(id string, entry *sandboxSession, version ui
 	defer s.mu.Unlock()
 	close(entry.releasing)
 	entry.releasing = nil
-	entry.idleFor = 0
-	if entry.users == 0 {
-		delete(s.sessions, id)
+	if !needsRelease || runtime.Err() != nil {
+		entry.destination = nil
+		if entry.users == 0 {
+			delete(s.sessions, id)
+		}
 	}
+	// An unconfirmed release leaves the session eligible, but only a later
+	// use finishing can start a new idle window. Do not retry on a timer here.
 }

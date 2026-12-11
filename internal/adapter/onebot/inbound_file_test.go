@@ -372,12 +372,94 @@ func TestInboundSandboxIdleReleaseAndReimport(t *testing.T) {
 	})
 }
 
+func TestInboundSandboxReleaseRespectsDestination(t *testing.T) {
+	for _, change := range []struct {
+		name string
+		edit func(*sandbox.Config)
+	}{
+		{"gateway", func(c *sandbox.Config) { c.BaseURL = "https://gateway-b.invalid" }},
+		{"namespace", func(c *sandbox.Config) { c.SessionNamespace = "fixture-b" }},
+		{"owner", func(c *sandbox.Config) { c.PolicyOwner = "fixture-owner-b" }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				data := []byte("fixture")
+				var downloads atomic.Int32
+				scope := runtimescope.New(nil, nil, nil)
+				defer func() { scope.Cancel(); scope.Wait() }()
+				original, replacement := newInboundBackend(), newInboundBackend()
+				first := sandbox.Config{Enabled: true, BaseURL: "https://gateway-a.invalid", SessionNamespace: "fixture-a", AuthToken: "fixture-token"}
+				second := first
+				change.edit(&second)
+				manager := sandbox.NewConfigManager(first)
+				backend := sandbox.NewDynamicBackend(manager.Get, func(cfg sandbox.Config) sandbox.Backend {
+					if cfg == first {
+						return original
+					}
+					return replacement
+				})
+				engine := &llm.Engine{Scope: scope, SandboxBackend: backend, SessionManager: llm.NewSessionManager(scope)}
+				c := newWSConnection(nil, scope)
+				c.engine, c.fileHTTPClient = engine, inboundFixtureClient(data, &downloads)
+				defer c.cancel()
+
+				ctx := c.Context()
+				event := fileEvent(101, 11, "notes.docx", int64(len(data)))
+				id := c.historyKey(event)
+				session := c.engine.SessionManager.GetOrCreate(id)
+				c.rememberInboundFiles(event)
+				turn, infos := listTurn(t, c, event, session)
+				imported := turn.importFile(ctx, infos[0].Ref)
+				if imported.Status != "ready" {
+					t.Fatalf("initial import: %+v", imported)
+				}
+
+				manager.ApplySnapshot(second)
+				use := c.engine.ReserveSandboxSession(id)
+				reportPath := "/sandbox/report.txt"
+				if !use.Wait(ctx) {
+					t.Fatal("ordinary turn canceled")
+				}
+				if err := sandbox.WriteFile(ctx, backend, id, reportPath, data); err != nil {
+					t.Fatal(err)
+				}
+				use.Done()
+				time.Sleep(inboundFileLifetime)
+				synctest.Wait()
+				if len(replacement.released) != 0 || !bytes.Equal(replacement.files[id+":"+reportPath], data) {
+					t.Fatalf("replacement sandbox report was released: %v", replacement.released)
+				}
+				if len(original.released) != 0 || !bytes.Equal(original.files[id+":"+imported.Path], data) {
+					t.Fatalf("retired sandbox was contacted for release: %v", original.released)
+				}
+
+				// Observing a mismatch consumes old eligibility, even if the
+				// destination is subsequently configured again.
+				manager.ApplySnapshot(first)
+				use = c.engine.ReserveSandboxSession(id)
+				use.Done()
+				time.Sleep(inboundFileLifetime)
+				synctest.Wait()
+				if len(original.released) != 0 {
+					t.Fatalf("invalidated eligibility was reused: %v", original.released)
+				}
+			})
+		})
+	}
+}
+
 func TestInboundSandboxReleaseFailureAllowsMessage(t *testing.T) {
 	for _, releaseErr := range []error{errors.New("synthetic release failure"), sandbox.ErrSandboxDisabled} {
 		t.Run(releaseErr.Error(), func(t *testing.T) {
-			released := make(chan struct{})
+			released := make(chan struct{}, 2)
 			backend := newInboundBackend()
-			backend.releaseErr, backend.onRelease = releaseErr, func() { close(released) }
+			backend.releaseErr = releaseErr
+			backend.onRelease = func() {
+				select {
+				case released <- struct{}{}:
+				default:
+				}
+			}
 			var downloads atomic.Int32
 			engine := newFileToolEngine(fileToolProvider(t, nil, nil), backend)
 			server, address := startInboundServer(t, engine, inboundFixtureClient([]byte("fixture"), &downloads))
@@ -390,14 +472,20 @@ func TestInboundSandboxReleaseFailureAllowsMessage(t *testing.T) {
 
 			event := fileEvent(101, 11, "notes.docx", 7)
 			id := historyKey(event)
+			key := id + ":/sandbox/received/fixture/notes.docx"
+			backend.files[key] = []byte("fixture")
 			use := engine.ReserveSandboxSession(id)
-			engine.TrackSandboxImport(id, time.Nanosecond)
+			engine.TrackSandboxImport(id, sandbox.BindDestination(backend), time.Nanosecond)
 			use.Done()
 			select {
 			case <-released:
 			case <-time.After(5 * time.Second):
 				t.Fatal("no release attempt")
 			}
+			backend.mu.Lock()
+			backend.releaseErr = nil
+			backend.mu.Unlock()
+			event.Message = json.RawMessage(`[{"type":"text","data":{"text":"hello"}}]`)
 			if err := ws.WriteJSON(event); err != nil {
 				t.Fatal(err)
 			}
@@ -406,13 +494,23 @@ func TestInboundSandboxReleaseFailureAllowsMessage(t *testing.T) {
 			if err := ws.ReadJSON(&action); err != nil {
 				t.Fatal(err)
 			}
-			if action.Action != "send_private_msg" || downloads.Load() != 1 {
-				t.Fatalf("message after release failure: %+v, downloads=%d", action, downloads.Load())
+			if action.Action != "send_private_msg" || downloads.Load() != 0 {
+				t.Fatalf("ordinary message after release failure: %+v, downloads=%d", action, downloads.Load())
 			}
 			if err := ws.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo, "data": map[string]any{"message_id": 102}}); err != nil {
 				t.Fatal(err)
 			}
 			waitTurnEnd(t, engine.SessionManager.GetOrCreate(id), event.UserID)
+			select {
+			case <-released:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ordinary turn did not re-arm idle release")
+			}
+			backend.mu.Lock()
+			defer backend.mu.Unlock()
+			if len(backend.released) != 2 || backend.files[key] != nil {
+				t.Fatalf("recovered sandbox not released: %v", backend.released)
+			}
 		})
 	}
 }
