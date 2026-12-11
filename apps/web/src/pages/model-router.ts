@@ -7,9 +7,9 @@ import {
   ModelRouterConfigurationSchema,
   ModelTargetSchema,
   ModelWorkload,
-  type ModelBinding,
   type ModelEndpoint,
   type ModelRouterConfiguration,
+  type ModelTarget,
 } from '@frostagent/proto';
 import { createModelRouterEditorAPI, ModelRouterEditorError } from '../api/model-router-editor';
 import { confirmDialog } from '../components/confirm';
@@ -28,6 +28,14 @@ const apiKeyStorageWindowsCredentialManager = ModelAPIKeyStorage.MODEL_API_KEY_S
 
 // Capability boxes stay locked this long while models.dev metadata is requested.
 const capabilityLockMs = 2000;
+
+const dialogueWorkloads = new Set<ModelWorkload>([
+  ModelWorkload.DIALOGUE, ModelWorkload.SUBAGENT, ModelWorkload.VISION, ModelWorkload.MEDIA,
+]);
+const abilitySections = [
+  { title: '对话与多模态', items: workloads.filter(({ value }) => dialogueWorkloads.has(value)) },
+  { title: '后台处理与检索', items: workloads.filter(({ value }) => !dialogueWorkloads.has(value)) },
+];
 
 function newId(prefix: string): string {
   return `${prefix}_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
@@ -86,8 +94,8 @@ function disableDialogControls(dialog: HTMLElement): () => void {
   return () => controls.forEach(({ control, disabled }) => { control.disabled = disabled; });
 }
 
-function globalBindingDisabled(bindings: ModelBinding[], workload: ModelWorkload): boolean {
-  const binding = bindingFor(bindings, workload);
+function globalBindingStatus(config: ModelRouterConfiguration, workload: ModelWorkload): 'disabled' | 'unavailable' | 'configured' {
+  let binding = bindingFor(config.globalBindings, workload);
   if (
     workload !== ModelWorkload.DIALOGUE
     && (
@@ -95,16 +103,19 @@ function globalBindingDisabled(bindings: ModelBinding[], workload: ModelWorkload
       || (workload === ModelWorkload.REFLECTION && (!binding || binding.mode === ModelBindingMode.INHERIT))
     )
   ) {
-    return bindingFor(bindings, ModelWorkload.DIALOGUE)?.mode !== ModelBindingMode.MODEL;
+    binding = bindingFor(config.globalBindings, ModelWorkload.DIALOGUE);
   }
-  return binding?.mode !== ModelBindingMode.MODEL;
+  if (binding?.mode !== ModelBindingMode.MODEL) return 'disabled';
+  const model = config.models.find(({ id }) => id === binding.modelId);
+  return model?.enabled && config.endpoints.some(({ id, enabled }) => id === model.endpointId && enabled)
+    ? 'configured' : 'unavailable';
 }
 
 export function mountModelRouterPage(container: HTMLElement, api = createModelRouterEditorAPI()): () => void {
   let unmounted = false;
   let loading = true;
   let busy = false;
-  let tab: 'endpoints' | 'models' | 'global' | 'groups' = 'endpoints';
+  let tab: 'catalog' | 'global' | 'groups' = 'catalog';
   let activeConfiguration = create(ModelRouterConfigurationSchema, { version: 1 });
   let draft = cloneConfiguration(activeConfiguration);
   let loadError = '';
@@ -149,6 +160,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
       return true;
     } catch (err) {
       toast.error('同步配置失败: ' + errorText(err));
+      if (!updatePage && api.hasCatalogDraftToReconcile) render();
       return false;
     } finally {
       if (updatePage) {
@@ -159,7 +171,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
   }
 
   async function publish() {
-    if (!(await saveDraft())) return;
+    if (busy || !(await saveDraft())) return;
     busy = true;
     render();
     try {
@@ -224,7 +236,8 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
       return;
     }
 
-    const dirty = hasDraftSecretChanges || configurationFingerprint(draft) !== configurationFingerprint(activeConfiguration);
+    const dirty = hasDraftSecretChanges || api.hasCatalogDraftToReconcile
+      || configurationFingerprint(draft) !== configurationFingerprint(activeConfiguration);
 
     container.innerHTML = `
       <div class="page-container fade-in">
@@ -252,10 +265,9 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         }
 
         <div class="tabs" role="tablist">
-          ${tabButton('endpoints', 'Endpoints')}
-          ${tabButton('models', 'Models')}
-          ${tabButton('global', '实例默认路由')}
-          ${tabButton('groups', '群覆盖')}
+          ${tabButton('catalog', 'Endpoints/Models')}
+          ${tabButton('global', '模型能力')}
+          ${tabButton('groups', '群级配置')}
         </div>
 
         <section id="router-tab-content">${renderTab()}</section>
@@ -272,92 +284,120 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
 
   function renderTab(): string {
     switch (tab) {
-      case 'models':
-        return renderModels();
       case 'global':
         return renderGlobalBindings();
       case 'groups':
         return renderGroups();
-      case 'endpoints':
-      default:
-        return renderEndpoints();
+      case 'catalog':
+        return renderCatalog();
     }
   }
 
-  function renderEndpoints(): string {
+  function renderCatalog(): string {
+    const modelsByEndpoint = new Map<string, ModelTarget[]>(draft.endpoints.map(({ id }) => [id, []]));
+    const unassigned: ModelTarget[] = [];
+    for (const model of draft.models) {
+      (modelsByEndpoint.get(model.endpointId) ?? unassigned).push(model);
+    }
+
     return `
-      <div class="flex items-center justify-between gap-3 mb-3">
-        <div><p class="text-xs text-muted">模型提供商所有实例共享</p></div>
-        <button class="btn btn-primary btn-sm" id="add-endpoint">${icon('plus', 'w-3.5 h-3.5')} 新增 Endpoint</button>
+      <div class="flex items-center justify-between flex-wrap gap-3 mb-3">
+        <p class="text-xs text-muted">上游与模型由所有实例共享</p>
+        <button class="btn btn-primary btn-sm" id="add-endpoint" ${busy ? 'disabled' : ''}>${icon('plus', 'w-3.5 h-3.5')} 新增 Endpoint</button>
       </div>
-      <div class="card table-card overflow-hidden">
-        <div class="table-container"><table class="table">
-          <thead><tr><th>名称</th><th>Base URL</th><th>API Key</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
-          <tbody>
-            ${
-              draft.endpoints.length
-                ? draft.endpoints.map((endpoint) => {
-                    return `<tr>
-                      <td class="font-medium">${escapeHtml(endpoint.displayName)}</td>
-                      <td class="font-mono text-xs">${escapeHtml(endpoint.baseUrl)}</td>
-                      <td class="font-mono text-xs">${escapeHtml(endpointCredentialText(endpoint))}</td>
-                      <td><span class="badge ${endpoint.enabled ? 'badge-success' : 'badge-outline'}">${endpoint.enabled ? '启用' : '停用'}</span></td>
-                      <td style="text-align:right"><div class="flex justify-end gap-1">
-                        <button class="btn btn-ghost btn-icon-sm" data-action="edit-endpoint" data-id="${escapeHtml(endpoint.id)}" title="编辑">${icon('edit')}</button>
-                        <button class="btn btn-ghost btn-icon-sm text-destructive" data-action="delete-endpoint" data-id="${escapeHtml(endpoint.id)}" title="删除">${icon('trash')}</button>
-                      </div></td>
-                    </tr>`;
-                  }).join('')
-                : `<tr><td colspan="5" class="text-center text-muted" style="padding:2.5rem">尚未配置 Endpoint。</td></tr>`
-            }
-          </tbody>
-        </table></div>
+      <div class="card router-catalog">
+        ${draft.endpoints.map((endpoint) => renderEndpointGroup(endpoint, modelsByEndpoint.get(endpoint.id) ?? [])).join('')}
+        ${unassigned.length ? renderEndpointGroup(undefined, unassigned) : ''}
+        ${draft.endpoints.length || unassigned.length ? '' : '<p class="text-sm text-muted text-center p-8">新增上游后即可添加模型。</p>'}
       </div>`;
   }
 
-  function renderModels(): string {
+  function renderEndpointGroup(endpoint: ModelEndpoint | undefined, models: ModelTarget[]): string {
+    const name = escapeHtml(endpoint?.displayName || (endpoint ? '未命名上游' : '缺失的 Endpoint'));
+    const disabled = busy ? 'disabled' : '';
+    const id = escapeHtml(endpoint?.id ?? '');
     return `
-      <div class="flex items-center justify-end gap-3 mb-3">
-        <button class="btn btn-primary btn-sm" id="add-model" ${draft.endpoints.length ? '' : 'disabled'}>${icon('plus', 'w-3.5 h-3.5')} 新增 Model</button>
-      </div>
-      <div class="card table-card overflow-hidden"><div class="table-container"><table class="table">
-        <thead><tr><th>显示名称</th><th>Endpoint</th><th>Endpoint 模型</th><th>能力标签</th><th style="text-align:right">操作</th></tr></thead>
-        <tbody>${
-          draft.models.length
-            ? draft.models.map((model) => {
-              const testing = testingModelId === model.id;
-              return `<tr>
-                <td class="font-medium">${escapeHtml(model.displayName)}</td>
-                <td>${escapeHtml(draft.endpoints.find((item) => item.id === model.endpointId)?.displayName || '缺失')}</td>
-                <td class="font-mono text-xs">${escapeHtml(model.upstreamModel)}</td>
-                <td>${model.capabilities.length ? model.capabilities.map((cap) => `<span class="badge badge-outline mr-1">${escapeHtml(cap)}</span>`).join('') : '<span class="text-muted text-xs">未标记</span>'}</td>
-                <td style="text-align:right"><div class="flex justify-end gap-1">
-                  <button class="btn btn-ghost btn-sm" data-action="test-model" data-id="${escapeHtml(model.id)}" ${testingModelId ? 'disabled' : ''} aria-busy="${testing}">${testing ? '<span class="spinner inline-block" style="width:0.875rem;height:0.875rem"></span> 测试中...' : `${icon('play', 'w-3.5 h-3.5')} 测试`}</button>
-                  <button class="btn btn-ghost btn-icon-sm" data-action="edit-model" data-id="${escapeHtml(model.id)}">${icon('edit')}</button>
-                  <button class="btn btn-ghost btn-icon-sm text-destructive" data-action="delete-model" data-id="${escapeHtml(model.id)}">${icon('trash')}</button>
-                </div></td>
-              </tr>`;
-            }).join('')
-            : `<tr><td colspan="5" class="text-center text-muted" style="padding:2.5rem">尚未配置 Model。</td></tr>`
-        }</tbody>
-      </table></div></div>`;
+      <article class="router-endpoint-group">
+        <div class="router-endpoint-details">
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <p class="text-xs text-muted">上游名称</p>
+              <h2 class="router-endpoint-name font-semibold">${name}</h2>
+            </div>
+            ${endpoint ? `<div class="flex items-center gap-1 shrink-0">
+              <button class="btn btn-ghost btn-icon-sm" data-action="edit-endpoint" data-id="${id}" title="编辑上游" aria-label="编辑上游 ${name}" ${disabled}>${icon('edit')}</button>
+              <button class="btn btn-ghost btn-icon-sm text-destructive" data-action="delete-endpoint" data-id="${id}" title="删除上游" aria-label="删除上游 ${name}" ${disabled}>${icon('trash')}</button>
+              <label class="toggle-switch ml-1" title="启用上游"><input type="checkbox" role="switch" data-endpoint-toggle="${id}" aria-label="启用上游 ${name}" ${endpoint.enabled ? 'checked' : ''} ${busy || loadError ? 'disabled' : ''}><span aria-hidden="true"></span></label>
+            </div>` : ''}
+          </div>
+          ${endpoint ? `
+            <dl>
+              <dt class="text-xs text-muted">${endpoint.apiFormat === 'custom' ? '完整 URL' : 'Base URL'}</dt>
+              <dd class="router-endpoint-url font-mono text-sm" title="${escapeHtml(endpoint.baseUrl)}">${escapeHtml(endpoint.baseUrl)}</dd>
+            </dl>
+            <p class="text-xs text-muted break-all">API Key · ${escapeHtml(endpointCredentialText(endpoint))}</p>
+            <div><button class="btn btn-outline btn-sm" data-action="add-model" data-id="${id}" aria-label="为 ${name} 新增模型" ${disabled}>${icon('plus', 'w-3.5 h-3.5')} 新增模型</button></div>
+          ` : '<p class="text-xs text-muted">请编辑模型并重新选择上游。</p>'}
+        </div>
+        ${renderEndpointModels(name, models)}
+      </article>`;
+  }
+
+  function renderEndpointModels(name: string, models: ModelTarget[]): string {
+    if (!models.length) return '<p class="self-center p-4 text-sm text-muted">该上游还没有模型。</p>';
+
+    return `<div class="table-container"><table class="table router-endpoint-models" aria-label="${name} 的模型">
+      <thead><tr><th scope="col">显示名称</th><th scope="col">上游模型名称</th><th scope="col">能力标签</th><th scope="col">操作</th></tr></thead>
+      <tbody>${models.map((model) => {
+        const testing = testingModelId === model.id;
+        const id = escapeHtml(model.id);
+        const name = escapeHtml(model.displayName);
+        return `<tr>
+          <td class="font-medium">${name}</td>
+          <td class="font-mono text-xs">${escapeHtml(model.upstreamModel)}</td>
+          <td><div class="flex flex-wrap gap-1">${model.capabilities.length ? model.capabilities.map((cap) => `<span class="badge badge-outline">${escapeHtml(cap)}</span>`).join('') : '<span class="text-muted text-xs">未标记</span>'}</div></td>
+          <td><div class="flex flex-wrap justify-end gap-1">
+            <button class="btn btn-ghost btn-sm" data-action="test-model" data-id="${id}" ${busy || testingModelId ? 'disabled' : ''} aria-busy="${testing}">${modelTestButtonContent(testing)}</button>
+            <button class="btn btn-ghost btn-icon-sm" data-action="edit-model" data-id="${id}" title="编辑模型" aria-label="编辑模型 ${name}" ${busy ? 'disabled' : ''}>${icon('edit')}</button>
+            <button class="btn btn-ghost btn-icon-sm text-destructive" data-action="delete-model" data-id="${id}" title="删除模型" aria-label="删除模型 ${name}" ${busy ? 'disabled' : ''}>${icon('trash')}</button>
+          </div></td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>`;
+  }
+
+  function modelTestButtonContent(testing: boolean): string {
+    return testing
+      ? '<span class="spinner inline-block" style="width:0.875rem;height:0.875rem"></span> 测试中...'
+      : `${icon('play', 'w-3.5 h-3.5')} 测试`;
   }
 
   function renderGlobalBindings(): string {
+    const badges = {
+      disabled: '<span class="badge badge-outline">已禁用</span>',
+      unavailable: '<span class="badge badge-destructive">模型不可用</span>',
+      configured: '<span class="badge badge-success">已配置</span>',
+    };
     return `
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(19rem,1fr));gap:.75rem">
-        ${workloads.map((workload) => {
-          const binding = bindingFor(draft.globalBindings, workload.value);
-          const disabled = globalBindingDisabled(draft.globalBindings, workload.value);
-          return `<div class="card p-4">
-            <div class="flex items-center justify-between gap-2 mb-3">
-              <strong class="text-sm">${workload.label}</strong>
-              ${disabled ? '<span class="badge badge-destructive">已禁用</span>' : '<span class="badge badge-success">运行时生效</span>'}
-            </div>
-            <select class="select" data-global-workload="${workload.value}">${bindingOptions(draft, binding, false, '继承实例默认', workload.value !== ModelWorkload.REFLECTION, workload.value !== ModelWorkload.DIALOGUE && workload.value !== ModelWorkload.EMBEDDING)}</select>
-            ${workloadHint(workload.value)}
-          </div>`;
-        }).join('')}
+      <div class="flex flex-col gap-5">
+        <p class="text-xs text-muted">配置当前实例各项能力默认使用的模型。</p>
+        ${abilitySections.map(({ title, items }, index) => `<section aria-labelledby="router-ability-heading-${index}">
+          <h2 class="text-sm font-semibold mb-2" id="router-ability-heading-${index}">${title}</h2>
+          <div class="router-ability-grid">
+            ${items.map((workload) => {
+              const binding = bindingFor(draft.globalBindings, workload.value);
+              const status = globalBindingStatus(draft, workload.value);
+              return `<div class="card p-4">
+                <div class="flex items-center justify-between gap-2 mb-3">
+                  <strong class="text-sm" id="router-workload-${workload.value}">${workload.label}</strong>
+                  ${badges[status]}
+                </div>
+                <select class="select" aria-labelledby="router-workload-${workload.value}" data-global-workload="${workload.value}" ${busy ? 'disabled' : ''}>${bindingOptions(draft, binding, false, '继承实例默认', workload.value !== ModelWorkload.REFLECTION, workload.value !== ModelWorkload.DIALOGUE && workload.value !== ModelWorkload.EMBEDDING)}</select>
+                ${workloadHint(workload.value)}
+              </div>`;
+            }).join('')}
+          </div>
+        </section>`).join('')}
       </div>`;
   }
 
@@ -372,9 +412,10 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
   }
 
   function renderGroups(): string {
+    const disabled = busy ? 'disabled' : '';
     return `
       <div class="flex items-center justify-end gap-3 mb-3">
-        <button class="btn btn-primary btn-sm" id="add-group">${icon('plus', 'w-3.5 h-3.5')} 手动添加</button>
+        <button class="btn btn-primary btn-sm" id="add-group" ${disabled}>${icon('plus', 'w-3.5 h-3.5')} 手动添加</button>
       </div>
       <div class="card table-card overflow-hidden"><div class="table-container"><table class="table">
         <thead><tr><th>平台</th><th>群 ID</th><th>覆盖槽位</th><th style="text-align:right">操作</th></tr></thead>
@@ -385,8 +426,8 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
                 <td class="font-mono text-xs">${escapeHtml(group.groupId)}</td>
                 <td>${group.bindings.length} 个 diff</td>
                 <td style="text-align:right"><div class="flex justify-end gap-1">
-                  <button class="btn btn-ghost btn-sm" data-action="edit-group" data-platform="${escapeHtml(group.platform)}" data-group-id="${escapeHtml(group.groupId)}">${icon('sliders', 'w-3.5 h-3.5')} 配置</button>
-                  <button class="btn btn-ghost btn-icon-sm text-destructive" data-action="delete-group" data-platform="${escapeHtml(group.platform)}" data-group-id="${escapeHtml(group.groupId)}">${icon('trash')}</button>
+                  <button class="btn btn-ghost btn-sm" data-action="edit-group" data-platform="${escapeHtml(group.platform)}" data-group-id="${escapeHtml(group.groupId)}" ${disabled}>${icon('sliders', 'w-3.5 h-3.5')} 配置</button>
+                  <button class="btn btn-ghost btn-icon-sm text-destructive" data-action="delete-group" data-platform="${escapeHtml(group.platform)}" data-group-id="${escapeHtml(group.groupId)}" ${disabled}>${icon('trash')}</button>
                 </div></td>
               </tr>`).join('')
             : `<tr><td colspan="4" class="text-center text-muted" style="padding:2.5rem">尚无群级覆盖。</td></tr>`
@@ -404,8 +445,19 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
     container.querySelector('#router-publish')?.addEventListener('click', () => void publish());
     container.querySelector('#router-discard')?.addEventListener('click', () => void discardChanges());
     container.querySelector('#add-endpoint')?.addEventListener('click', () => editEndpoint());
-    container.querySelector('#add-model')?.addEventListener('click', () => editModel());
     container.querySelector('#add-group')?.addEventListener('click', () => editGroup());
+
+    const toggleSelector = '[data-endpoint-toggle]';
+    container.querySelectorAll<HTMLInputElement>(toggleSelector).forEach((input, index) => {
+      input.addEventListener('change', () => {
+        const endpoint = draft.endpoints.find(({ id }) => id === input.dataset.endpointToggle);
+        if (busy || loadError || !endpoint) return;
+        const hadFocus = input === document.activeElement;
+        endpoint.enabled = input.checked;
+        render();
+        if (hadFocus) container.querySelectorAll<HTMLInputElement>(toggleSelector)[index]?.focus();
+      });
+    });
 
     container.querySelectorAll<HTMLSelectElement>('[data-global-workload]').forEach((select) => {
       select.addEventListener('change', () => {
@@ -421,9 +473,12 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
   }
 
   function handleAction(element: HTMLElement) {
+    if (busy) return;
     const action = element.dataset.action;
     const id = element.dataset.id || '';
-    if (action === 'edit-endpoint') {
+    if (action === 'add-model') {
+      editModel('', id);
+    } else if (action === 'edit-endpoint') {
       editEndpoint(id);
     } else if (action === 'delete-endpoint') {
       if (draft.models.some((model) => model.endpointId === id)) {
@@ -615,17 +670,18 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
     });
   }
 
-  function editModel(id = '') {
+  function editModel(id = '', endpointId = '') {
     const existing = draft.models.find((item) => item.id === id);
     const model = existing
       ? structuredClone(existing)
-      : create(ModelTargetSchema, { id: newId('model'), enabled: true, endpointId: draft.endpoints[0]?.id || '' });
+      : create(ModelTargetSchema, { id: newId('model'), enabled: true, endpointId });
     let savingModel = false;
+    let syncingModelList = false;
     let fetchingModels = false;
     void openDialog({
       title: existing ? '编辑 Model' : '新增 Model',
       maxWidth: '36rem',
-      canDismiss: () => !savingModel,
+      canDismiss: () => !savingModel && !syncingModelList,
       bodyHtml: `
         <div class="form-group"><label class="form-label">Endpoint</label><select class="select" id="model-endpoint">${draft.endpoints.map((endpoint) => `<option value="${escapeHtml(endpoint.id)}" ${endpoint.id === model.endpointId ? 'selected' : ''}>${escapeHtml(endpoint.displayName)}</option>`).join('')}</select></div>
         <div class="form-group"><label class="form-label">Endpoint 模型名称</label><div class="flex gap-2"><input class="input font-mono" id="model-upstream" value="${escapeHtml(model.upstreamModel)}" style="min-width:0;flex:1"><button type="button" class="btn btn-outline btn-icon-sm" id="upstream-model-picker" style="display:none" title="选择获取到的模型" aria-label="选择获取到的模型" aria-haspopup="listbox" aria-expanded="false">${icon('chevron_down', 'w-3.5 h-3.5')}</button><div class="router-model-options" id="upstream-model-options" popover="auto" role="listbox" aria-label="获取到的模型"></div><button type="button" class="btn btn-outline btn-sm" id="fetch-models">获取名称</button></div></div>
@@ -784,6 +840,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         fetchButton.addEventListener('click', async () => {
           if (fetchButton.disabled || savingModel) return;
           fetchingModels = true;
+          syncingModelList = true;
           const endpointId = endpointSelect.value;
           const confirmButton = dialog.querySelector<HTMLButtonElement>('#model-confirm')!;
           confirmButton.disabled = true;
@@ -791,8 +848,10 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
           fetchButton.setAttribute('aria-busy', 'true');
           fetchButton.innerHTML = '<span class="spinner inline-block" style="width:0.875rem;height:0.875rem"></span> 获取中...';
           try {
-            if (!(await saveDraft(false))) return;
+            if (!(await saveDraft(false)) || unmounted) return;
+            syncingModelList = false;
             const response = await api.listUpstreamModels(endpointId);
+            if (!dialog.isConnected || endpointId !== endpointSelect.value || unmounted) return;
             if (response.error) {
               toast.error(response.error);
               return;
@@ -803,8 +862,9 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
             upstreamPicker.style.display = fetchedModels.length ? 'inline-flex' : 'none';
             toast.success(`已获取 ${response.models.length} 个模型`);
           } catch (err) {
-            toast.error('获取模型列表失败: ' + errorText(err));
+            if (dialog.isConnected && !unmounted) toast.error('获取模型列表失败: ' + errorText(err));
           } finally {
+            syncingModelList = false;
             fetchingModels = false;
             updateFetchAvailability();
             confirmButton.disabled = false;
@@ -892,12 +952,21 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
   }
 
   async function testModel(modelId: string) {
-    if (testingModelId) return;
+    if (busy || testingModelId) return;
     testingModelId = modelId;
-    updateModelTestButtons();
+    busy = true;
+    render();
+    const saved = await saveDraft(false);
+    busy = false;
+    if (!saved || unmounted) {
+      testingModelId = '';
+      render();
+      return;
+    }
+    render();
     try {
-      if (!(await saveDraft(false))) return;
       const response = await api.testModel(modelId);
+      if (unmounted) return;
       if (!response.success) {
         toast.error(response.error || '测试失败');
         return;
@@ -919,11 +988,9 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
   function updateModelTestButtons() {
     container.querySelectorAll<HTMLButtonElement>('[data-action="test-model"]').forEach((button) => {
       const testing = testingModelId === button.dataset.id;
-      button.disabled = testingModelId !== '';
+      button.disabled = busy || testingModelId !== '';
       button.setAttribute('aria-busy', String(testing));
-      button.innerHTML = testing
-        ? '<span class="spinner inline-block" style="width:0.875rem;height:0.875rem"></span> 测试中...'
-        : `${icon('play', 'w-3.5 h-3.5')} 测试`;
+      button.innerHTML = modelTestButtonContent(testing);
     });
   }
 
