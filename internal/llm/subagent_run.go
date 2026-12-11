@@ -1237,13 +1237,7 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	}
 	var content string
 	if err != nil {
-		if IsToolErrorVisible(name) {
-			// Model-safe tool diagnostics reach the model verbatim so it can
-			// fix its input and retry (see IsToolErrorVisible).
-			content = e.Log().ReportErrorVisible(logs.TOOL, "工具执行失败", err, runCtx.SessionID)
-		} else {
-			content = e.Log().ReportError(logs.TOOL, "工具执行失败", fmt.Errorf("tool=%s: %w", name, err), runCtx.SessionID)
-		}
+		content = e.reportToolExecutionError(name, err, runCtx.SessionID)
 		step.Error = content
 	} else {
 		content = execution.Content
@@ -1252,23 +1246,11 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 			step.OK, step.ExitCode = commandSucceeded(content)
 		}
 	}
-	fullContent := content
 	if len(content) > MaxToolOutputBytes {
 		content = truncateUTF8(content, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
 	}
-	restricted := err != nil && !IsToolErrorVisible(name)
-	// 报错原文会整段进入模型可见历史（ForModel / read_tool_history），安全
-	// 审查必须覆盖完整报错文本；截断只决定当场看到的窗口。超出审查输入
-	// 上限的尾部无法检查，历史保持受限，完整原文仅留在运营侧档案里。
-	inspectContent := content
-	if err != nil && fullContent != content {
-		if len(fullContent) <= security.MaxInspectionSize {
-			inspectContent = fullContent
-		} else {
-			restricted = true
-		}
-	}
-	if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, inspectContent, name); blocked || decision.Action == security.WatchdogFilter {
+	restricted := false
+	if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, content, name); blocked || decision.Action == security.WatchdogFilter {
 		step.OK = false
 		step.Error = "result isolated by security review"
 		restricted = true

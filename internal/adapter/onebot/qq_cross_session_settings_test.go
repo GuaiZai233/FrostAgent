@@ -174,7 +174,7 @@ func TestQQCrossSessionUnconfirmedSettingsRejectQueuedWrite(t *testing.T) {
 	if sendErr != nil || result.MessagesSent != 0 || len(actions) != 0 {
 		t.Fatalf("queued result=%+v err=%v writes=%d", result, sendErr, len(actions))
 	}
-	if item := qqItems(t, result.Content)[0]; item.Status != "rejected" || !strings.Contains(item.Error, instanceconfig.ErrStateUnavailable.Error()) {
+	if item := qqItems(t, result.Content)[0]; item.Status != "rejected" || !strings.Contains(item.Error, "暂时无法确认跨会话发送权限") {
 		t.Fatal(result.Content)
 	}
 }
@@ -202,7 +202,7 @@ func TestQQCrossSessionUnconfirmedSettingsStopSplitSend(t *testing.T) {
 		t.Fatalf("split result=%+v err=%v", result, err)
 	}
 	items := qqItems(t, result.Content)
-	if items[0].Status != "confirmed" || items[1].Status != "rejected" || !strings.Contains(items[1].Error, instanceconfig.ErrStateUnavailable.Error()) || items[2].Status != "not_sent" {
+	if items[0].Status != "confirmed" || items[1].Status != "rejected" || !strings.Contains(items[1].Error, "暂时无法确认跨会话发送权限") || items[2].Status != "not_sent" {
 		t.Fatal(result.Content)
 	}
 }

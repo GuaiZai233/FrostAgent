@@ -3,10 +3,12 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
@@ -38,9 +40,9 @@ func ScheduleTaskTool(service *scheduledtasks.Service, scope *runtimescope.Scope
 			},
 			"required": []string{"name", "kind", "timezone", "content"},
 		},
-		executeContext: func(ctx context.Context, args string) (string, error) {
+		executeResult: func(ctx context.Context, args string) (core.ToolExecutionResult, error) {
 			if !allowed(ctx) {
-				return "只能由 QQ 管理员在真实、普通对话中创建定时任务。", nil
+				return core.ToolExecutionResult{Content: "只能由 QQ 管理员在真实、普通对话中创建定时任务。", HistoryRestricted: true}, nil
 			}
 			var input struct {
 				Name     string     `json:"name"`
@@ -52,7 +54,7 @@ func ScheduleTaskTool(service *scheduledtasks.Service, scope *runtimescope.Scope
 				Enabled  *bool      `json:"enabled"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return "定时任务参数格式无效；一次性时间需要 RFC3339 格式。", nil
+				return core.ToolExecutionResult{Content: "定时任务参数格式无效；一次性时间需要 RFC3339 格式。", HistoryRestricted: true}, nil
 			}
 			run, _ := llm.RunContextFromContext(ctx)
 			target, kind := run.ActorUserID, "private"
@@ -65,18 +67,21 @@ func ScheduleTaskTool(service *scheduledtasks.Service, scope *runtimescope.Scope
 				Platform: "qq", AdapterID: "onebot", TargetID: target, MessageType: kind,
 			})
 			if err != nil {
-				return reportToolFailure(ctx, "无法创建定时任务", err), nil
+				if errors.Is(err, scheduledtasks.ErrInvalid) {
+					err = invalidToolArguments("请检查任务名称、类型、内容和时区，并提供 cron 或未来的 run_at", err)
+				}
+				return core.ToolExecutionResult{Content: reportToolFailure(ctx, "无法创建定时任务", err), HistoryRestricted: true}, nil
 			}
 			if task.NextRunAt == nil {
-				return fmt.Sprintf("已保存未启用的定时任务（%s），目标会话：%s %s。请在定时任务面板复核配置后启用。", task.ID, kind, target), nil
+				return textResult(fmt.Sprintf("已保存未启用的定时任务（%s），目标会话：%s %s。请在定时任务面板复核配置后启用。", task.ID, kind, target)), nil
 			}
 			location, err := time.LoadLocation(task.Timezone)
 			if err != nil {
 				location = time.UTC
 			}
 			next := task.NextRunAt.In(location).Format(time.RFC3339)
-			return fmt.Sprintf("已创建定时任务（%s）。下次执行：%s（配置时区：%s）；目标会话：%s %s。",
-				task.ID, next, task.Timezone, kind, target), nil
+			return textResult(fmt.Sprintf("已创建定时任务（%s）。下次执行：%s（配置时区：%s）；目标会话：%s %s。",
+				task.ID, next, task.Timezone, kind, target)), nil
 		},
 	}
 }

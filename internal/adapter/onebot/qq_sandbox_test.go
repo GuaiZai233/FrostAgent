@@ -316,7 +316,7 @@ func TestQQSandboxAndLocalFallbackShareWholeSendBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := qqItems(t, result.Content)
-	if calls != 2 || result.MessagesSent != 1 || len(items) != 2 || items[0].Status != "confirmed" || items[1].Status != "rejected" || !strings.Contains(items[1].Error, "inline fallback") {
+	if calls != 2 || result.MessagesSent != 1 || len(items) != 2 || items[0].Status != "confirmed" || items[1].Status != "rejected" || !strings.Contains(items[1].Error, "内联总量不超过 30 MiB") {
 		t.Fatalf("fallback exceeded whole-send budget: calls=%d result=%+v", calls, result)
 	}
 }

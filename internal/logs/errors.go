@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/google/uuid"
 )
 
@@ -44,16 +45,8 @@ func (s *Store) ReportError(category Category, summary string, err error, traceI
 	return fmt.Sprintf("[FrostAgent 错误] %s (Ref_ID: %s)", summary, id)
 }
 
-// ReportErrorVisible retains the same diagnostics as ReportError but returns
-// the complete summary and error text to the caller instead of a masked
-// reference. Use it only when the error text is authored to be model-safe and
-// actionable, e.g. send_rich_image render and validation diagnostics that the
-// model must read to fix its input and retry.
-func (s *Store) ReportErrorVisible(category Category, summary string, err error, traceID ...string) string {
-	content := summary
-	if err != nil {
-		content += fmt.Sprintf("：%v", err)
-	}
-	s.Error(category, content, traceID...)
-	return content
+// ReportToolError retains the cause and returns a model-facing diagnosis with
+// the same lookup reference as other system errors.
+func (s *Store) ReportToolError(category Category, summary string, err error, traceID ...string) string {
+	return s.ReportError(category, core.ToolFailureSummary(summary, err), err, traceID...)
 }

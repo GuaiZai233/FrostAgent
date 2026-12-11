@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -67,7 +68,7 @@ func SendRichImageTool(getenv func(string) string) Tool {
 		executeResult: func(ctx context.Context, args string) (core.ToolExecutionResult, error) {
 			run, _ := llm.RunContextFromContext(ctx)
 			if run.Proactive || run.Mock || run.PlatformActionHook == nil {
-				return textResult(""), fmt.Errorf("send_rich_image 需要当前活动的 OneBot 会话")
+				return textResult(""), core.NewToolFailure(core.ToolUnavailable, "send_rich_image 需要当前活动的 OneBot 会话，请改用文本", nil)
 			}
 			var input struct {
 				Format  string     `json:"format"`
@@ -78,7 +79,7 @@ func SendRichImageTool(getenv func(string) string) Tool {
 			decoder := json.NewDecoder(strings.NewReader(args))
 			decoder.DisallowUnknownFields()
 			if err := decoder.Decode(&input); err != nil {
-				return textResult(""), fmt.Errorf("send_rich_image 参数不合法: %w", err)
+				return textResult(""), invalidToolArguments("请检查 format、content、theme 和 width 的格式", fmt.Errorf("send_rich_image 参数不合法: %w", err))
 			}
 			// An invalid stored value cannot pass validation on save, so it can only
 			// come from a hand-edited environment; fall back to the model default.
@@ -100,6 +101,9 @@ func SendRichImageTool(getenv func(string) string) Tool {
 				FontDir:  strings.TrimSpace(os.Getenv(richimage.FontDirEnvKey)),
 			})
 			if err != nil {
+				if errors.Is(err, richimage.ErrNoCJKFont) {
+					err = core.NewToolFailure(core.ToolUnavailable, "缺少可用的中日韩字体，请改用文本或等待管理员修复字体配置", err)
+				}
 				return textResult(""), fmt.Errorf("渲染失败: %w", err)
 			}
 			if err := ctx.Err(); err != nil {
@@ -107,7 +111,7 @@ func SendRichImageTool(getenv func(string) string) Tool {
 			}
 			path, err := writeRichImage(data)
 			if err != nil {
-				return textResult(""), err
+				return textResult(""), core.NewToolFailure(core.ToolUnavailable, "无法保存渲染图片，请改用文本或等待管理员修复存储", err)
 			}
 			messages := []Msg{{Type: "image", Path: path, Transfer: "inline"}}
 			if err := ValidateQQMessages(messages, false); err != nil {

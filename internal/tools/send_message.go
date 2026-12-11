@@ -112,10 +112,10 @@ func SendMsgTool() Tool {
 		executeResult: func(ctx context.Context, args string) (core.ToolExecutionResult, error) {
 			run, _ := llm.RunContextFromContext(ctx)
 			if run.Proactive && !run.Awareness && !proactive.IsSpecificReply(args) {
-				return textResult(""), fmt.Errorf("主动回复只允许 mention_specific 加 plain，且不能指定其他会话")
+				return textResult(""), invalidToolArguments("主动回复只允许 mention_specific 加 plain，且不能指定其他会话", nil)
 			}
 			if run.Awareness && !proactive.AwarenessSendAllowed(args) {
-				return textResult(""), fmt.Errorf("主动感知仅允许当前会话的文本和艾特")
+				return textResult(""), invalidToolArguments("主动感知仅允许当前会话的文本和艾特", nil)
 			}
 			var payload struct {
 				Messages                  []Msg  `json:"messages"`
@@ -126,16 +126,16 @@ func SendMsgTool() Tool {
 			}
 
 			if err := json.Unmarshal([]byte(args), &payload); err != nil {
-				return textResult(""), fmt.Errorf("send_message 参数不是合法 JSON: %w", err)
+				return textResult(""), invalidToolArguments("请按 send_message 的参数定义提供有效的 JSON 对象", fmt.Errorf("send_message 参数不是合法 JSON: %w", err))
 			}
 			if len(payload.Messages) == 0 {
-				return textResult(""), fmt.Errorf("send_message 至少需要一条 messages")
+				return textResult(""), invalidToolArguments("send_message 至少需要一条 messages", nil)
 			}
 			if payload.Session != "" {
-				return textResult(""), fmt.Errorf("send_message 仅发送到当前会话；发送到白名单群请使用 qq_extend_messages 的 target_group_id")
+				return textResult(""), invalidToolArguments("send_message 仅发送到当前会话；发送到白名单群请使用 qq_extend_messages 的 target_group_id", nil)
 			}
 			if payload.ForcefullyAvoidSeparation && (run.Proactive || run.Awareness) {
-				return textResult(""), fmt.Errorf("主动回复和主动感知不支持 forcefully_avoid_separation")
+				return textResult(""), invalidToolArguments("主动回复和主动感知不支持 forcefully_avoid_separation", nil)
 			}
 			if err := validateBasicMessageFields(args); err != nil {
 				return textResult(""), err
@@ -154,43 +154,43 @@ func SendMsgTool() Tool {
 						payload.Messages[i].Text = msg.Text
 					}
 					if strings.TrimSpace(msg.Text) == "" {
-						return textResult(""), fmt.Errorf("messages[%d].text 不能为空", i)
+						return textResult(""), invalidToolArguments(fmt.Sprintf("messages[%d].text 不能为空", i), nil)
 					}
 				case "mention_user":
 					if strings.TrimSpace(msg.MentionUserID) == "" {
-						return textResult(""), fmt.Errorf("messages[%d].mention_user_id 不能为空", i)
+						return textResult(""), invalidToolArguments(fmt.Sprintf("messages[%d].mention_user_id 不能为空", i), nil)
 					}
 				case "quote":
 					if payload.SuppressAutoMention {
-						return textResult(""), fmt.Errorf("mention_specific 不能与其他引用混用")
+						return textResult(""), invalidToolArguments("mention_specific 不能与其他引用混用", nil)
 					}
 					if strings.TrimSpace(msg.MessageID) == "" {
-						return textResult(""), fmt.Errorf("messages[%d].message_id 不能为空", i)
+						return textResult(""), invalidToolArguments(fmt.Sprintf("messages[%d].message_id 不能为空", i), nil)
 					}
 				case "mention_specific":
 					messageID := strings.TrimSpace(msg.MessageID)
 					if i != 0 || len(payload.Messages) < 2 || payload.Session != "" {
-						return textResult(""), fmt.Errorf("mention_specific 必须位于消息链开头并附带回复内容，且不能指定 session")
+						return textResult(""), invalidToolArguments("mention_specific 必须位于消息链开头并附带回复内容，且不能指定 session", nil)
 					}
 					if messageID == "" || run.SessionID == "" || run.CanReplyToMessage == nil || !run.CanReplyToMessage(messageID) {
-						return textResult(""), fmt.Errorf("mention_specific 的 message_id 不在当前会话的可信消息上下文中")
+						return textResult(""), invalidToolArguments("mention_specific 的 message_id 不在当前会话的可信消息上下文中", nil)
 					}
 					payload.Messages[i] = Msg{Type: "quote", MessageID: messageID}
 					payload.SuppressAutoMention = true
 				case "image", "record", "video", "file":
 					if strings.TrimSpace(msg.Path) == "" && strings.TrimSpace(msg.URL) == "" {
-						return textResult(""), fmt.Errorf("messages[%d] 需要 path 或 url", i)
+						return textResult(""), invalidToolArguments(fmt.Sprintf("messages[%d] 需要 path 或 url", i), nil)
 					}
 				default:
-					return textResult(""), fmt.Errorf("send_message 不支持 messages[%d].type=%s；QQ 扩展组件请使用 qq_extend_messages", i, msg.Type)
+					return textResult(""), invalidToolArguments(fmt.Sprintf("messages[%d].type 不受支持，请按工具参数定义选择；QQ 扩展组件请使用 qq_extend_messages", i), fmt.Errorf("send_message 不支持 messages[%d].type=%s；QQ 扩展组件请使用 qq_extend_messages", i, msg.Type))
 				}
 			}
 			if run.PlatformActionHook != nil && hasQQMedia(payload.Messages) {
 				if run.Proactive || run.Mock || run.PlatformActionHook == nil || payload.Session != "" {
-					return textResult(""), fmt.Errorf("QQ 富消息需要当前活动 OneBot 会话")
+					return textResult(""), core.NewToolFailure(core.ToolUnavailable, "QQ 富消息需要当前活动 OneBot 会话", nil)
 				}
 				if err := ValidateQQMessages(payload.Messages, false); err != nil {
-					return textResult(""), err
+					return textResult(""), invalidToolArguments("请检查媒体类型和消息参数", err)
 				}
 				request, _ := json.Marshal(QQRequest{Action: "send", Arguments: QQArguments{Messages: payload.Messages}, SuppressAutoMention: payload.SuppressAutoMention, UseFrostAgentDecoration: payload.UseFrostAgentDecoration})
 				return core.ToolExecutionResult{Content: string(request), PlatformActionPayload: string(request)}, nil
@@ -216,17 +216,17 @@ func validateBasicMessageFields(raw string) error {
 		return err
 	}
 	if input.TargetGroupID != nil {
-		return fmt.Errorf("target_group_id 请通过 qq_extend_messages 指定")
+		return invalidToolArguments("target_group_id 请通过 qq_extend_messages 指定", nil)
 	}
 	if input.TargetUserID != nil {
-		return fmt.Errorf("target_user_id 请通过 qq_extend_messages 指定")
+		return invalidToolArguments("target_user_id 请通过 qq_extend_messages 指定", nil)
 	}
 	for i, message := range input.Messages {
 		for field := range message {
 			switch field {
 			case "type", "text", "mention_user_id", "message_id", "path", "url", "is_sticker":
 			default:
-				return fmt.Errorf("send_message 不支持 messages[%d].%s；QQ 扩展字段请使用 qq_extend_messages", i, field)
+				return invalidToolArguments(fmt.Sprintf("messages[%d] 含不受支持的字段，请按工具参数定义修正", i), fmt.Errorf("send_message 不支持 messages[%d].%s；QQ 扩展字段请使用 qq_extend_messages", i, field))
 			}
 		}
 	}
