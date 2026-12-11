@@ -21,7 +21,7 @@ import { escapeHtml } from '../utils/formatters';
 import { icon } from '../components/icons';
 import { toast } from '../components/toast';
 import { openDialog } from '../components/dialog';
-import { renderBackendSettingsForm } from './backend-settings-form';
+import { renderBackendSettingsForm, sandboxNetworkEnabled } from './backend-settings-form';
 import { SettingsDraft } from './settings-draft';
 import { dedicatedSettingKeys, settingFields } from './backend-setting-fields';
 import {
@@ -786,7 +786,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
     }
     const changes = draft.pending();
     if (changes.some(({ key }) => key === 'SANDBOX_ALLOW_NETWORK' || key === 'SANDBOX_SESSION_NAMESPACE')) {
-      const allowNetwork = ['1', 't', 'true', 'yes', 'on'].includes(draft.get('SANDBOX_ALLOW_NETWORK').trim().toLowerCase());
+      const allowNetwork = sandboxNetworkEnabled(draft.get('SANDBOX_ALLOW_NETWORK'));
       const namespace = draft.get('SANDBOX_SESSION_NAMESPACE').trim();
       if (allowNetwork && (!namespace || namespace === 'frostagent')) {
         toast.error('开启「允许沙箱联网」前，请将「沙箱会话命名空间」设为本部署独有的名称（例如 my-frostagent），默认名称 frostagent 不可用于联网');

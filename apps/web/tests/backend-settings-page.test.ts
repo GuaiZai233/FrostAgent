@@ -623,6 +623,43 @@ try {
   assert.equal(el('settings-draft-banner').hidden, true);
   cleanup();
 
+  values = [
+    { key: 'SANDBOX_ALLOW_NETWORK', value: 'yes', isSecret: false },
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: 'synthetic-installation', isSecret: false },
+  ];
+  cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
+  await settle();
+  assert.equal(networkSwitch().checked, true, 'the switch renders stored sandbox boolean aliases as enabled');
+  const beforeAliasSave = writes.length;
+  namespaceInput().value = '';
+  emit(namespaceInput(), 'input');
+  networkSwitch().checked = false;
+  emit(networkSwitch(), 'change');
+  el('settings-draft-save').click();
+  await settle();
+  assert.equal(writes.length, beforeAliasSave + 1, 'disabling a stored alias writes the draft exactly once');
+  assert.deepEqual(writes.at(-1)?.map(({ key, value }) => ({ key, value })), [
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: null },
+    { key: 'SANDBOX_ALLOW_NETWORK', value: 'false' },
+  ]);
+  assert.equal(el('settings-draft-banner').hidden, true);
+  cleanup();
+
+  values = [
+    { key: 'SANDBOX_ALLOW_NETWORK', value: String.fromCodePoint(0xfeff) + 'true', isSecret: false },
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: 'synthetic-installation', isSecret: false },
+  ];
+  cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
+  await settle();
+  assert.equal(networkSwitch().checked, false, 'Go does not trim a leading BOM');
+  const beforeBOMSave = writes.length;
+  namespaceInput().value = '';
+  emit(namespaceInput(), 'input');
+  el('settings-draft-save').click();
+  await settle();
+  assert.equal(writes.length, beforeBOMSave + 1, 'clearing the namespace must not be blocked when Go parses networking as disabled');
+  cleanup();
+
   const draft = new SettingsDraft([{ key: 'BOT_NAME', value: 'old', isSecret: false }], [{ key: 'EMPTY', value: '' }]);
   values = [
     { key: 'CHAT_HISTORY_PRIVATE_ENABLED', value: '', isSecret: false },

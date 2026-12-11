@@ -818,6 +818,9 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 	}
 	if settingsWrite {
 		globalBefore = m.global.Snapshot()
+		if settingsDraft {
+			req = req.WithContext(settingssvc.WithManagedGlobalApply(req.Context(), globalBefore))
+		}
 	}
 	response := w
 	var buffered *httptest.ResponseRecorder
@@ -837,6 +840,14 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 		after := i.config.Snapshot()
 		globalAfter := m.global.Snapshot()
 		instanceReload := !readOnly && !equalSettings(before, after) && !onlyHotInstanceChanges(before, after)
+		if settingsDraft && instanceReload && !equalSettings(globalBefore, globalAfter) {
+			if err := m.restrictSandboxBeforeReload(globalBefore, globalAfter); err != nil {
+				opUnlock()
+				opUnlock = nil
+				writeSettingsError(errors.Join(err, m.rollbackSettingsDraft(i, before, after, globalBefore, globalAfter, wasRunning, false)))
+				return
+			}
+		}
 		if instanceReload {
 			if err := m.reloadSQLRuntimeLocked(i, wasRunning, before); err != nil {
 				i.logger.Error(logs.SYSTEM, fmt.Sprintf("应用数据库设置失败: %v", err))

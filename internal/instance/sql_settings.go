@@ -75,6 +75,39 @@ func (m *Manager) rollbackSettingsDraft(i *managed, before, after, globalBefore,
 	return err
 }
 
+// restrictSandboxBeforeReload applies restrictions before a mixed settings draft
+// can spend time rebuilding an instance. Grants still wait for normal global apply.
+func (m *Manager) restrictSandboxBeforeReload(before, after map[string]string) error {
+	previous := sandbox.LoadConfigFromMap(before)
+	next := sandbox.LoadConfigFromMap(after)
+	if previous.AllowNetwork && !next.AllowNetwork {
+		next.Enabled = previous.Enabled && next.Enabled
+		return m.applySandboxPolicy(next)
+	}
+	if previous.Enabled && !next.Enabled {
+		m.sandbox.SetEnabled(false)
+	}
+	return nil
+}
+
+type sandboxPolicyApplyError struct{ cause error }
+
+// The cause may contain credentials embedded in a gateway URL or response.
+func (e sandboxPolicyApplyError) Error() string {
+	return "sandbox network policy not applied; check the sandbox gateway configuration and availability"
+}
+func (e sandboxPolicyApplyError) Unwrap() error { return e.cause }
+
+func (m *Manager) applySandboxPolicy(cfg sandbox.Config) error {
+	m.sandbox.ApplySnapshot(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := m.sandbox.SyncNetworkPolicy(ctx); err != nil {
+		return sandboxPolicyApplyError{cause: err}
+	}
+	return nil
+}
+
 // ApplyGlobalSettings refreshes control-plane dependencies and every instance
 // runtime after a committed global setting change. Pending deletions stay paused.
 func (m *Manager) ApplyGlobalSettings() error {
@@ -98,14 +131,10 @@ func (m *Manager) ApplyGlobalSettings() error {
 		baseURL = billing.DefaultAlcyoneBaseURL
 	}
 	m.billing.Store(billing.NewClient(baseURL, billingCfg.ServiceToken, billingCfg.Timeout))
-	m.sandbox.ApplySnapshot(sandboxCfg)
-	// Settings imports reach this path too, so a switch turned off (or absent) there
-	// must revoke existing public workers like a direct update does.
-	syncCtx, cancelSync := context.WithTimeout(context.Background(), 15*time.Second)
-	syncErr := m.sandbox.SyncNetworkPolicy(syncCtx)
-	cancelSync()
-	if syncErr != nil {
-		return fmt.Errorf("sandbox network policy not applied: %w", syncErr)
+	// Settings imports reach this path too: turning off the network switch must
+	// revoke existing public workers, not just disable networking for new ones.
+	if err := m.applySandboxPolicy(sandboxCfg); err != nil {
+		return err
 	}
 	rawTimeout := strings.TrimSpace(m.global.Get("SECURITY_GATEWAY_TIMEOUT"))
 	if rawTimeout == "" {

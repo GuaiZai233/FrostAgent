@@ -1,14 +1,19 @@
 package instance
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
-	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
-	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
+	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
+	"github.com/GuaiZai233/FrostAgent/internal/proactive"
+	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 )
 
 func applySettingsDraft(m *Manager, id, body string) *httptest.ResponseRecorder {
@@ -17,6 +22,141 @@ func applySettingsDraft(m *Manager, id, body string) *httptest.ResponseRecorder 
 	response := httptest.NewRecorder()
 	m.ServeHTTP(response, request)
 	return response
+}
+
+func TestSQLSettingsDraftSandboxCandidate(t *testing.T) {
+	m := testManager(t)
+	type policy struct {
+		owner string
+		allow bool
+	}
+	var policies []policy
+	denyErr := errors.New("synthetic policy sync failure")
+	failSync := true
+	m.sandbox.SetNetworkPolicyApplier(func(_ context.Context, cfg sandbox.Config, allow bool) error {
+		policies = append(policies, policy{cfg.Owner(), allow})
+		if failSync {
+			return denyErr
+		}
+		return nil
+	})
+	const previousURL = "https://sandbox.example.invalid"
+	for key, value := range map[string]string{
+		"SANDBOX_ENABLED": "true", "SANDBOX_BASE_URL": previousURL, "SANDBOX_AUTH_TOKEN": "synthetic-token",
+		"SANDBOX_ALLOW_NETWORK": "false",
+	} {
+		if err := m.global.Update(key, value, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.ApplyGlobalSettings(); !errors.Is(err, denyErr) {
+		t.Fatalf("initial apply did not leave a policy to retry: %v", err)
+	}
+	failSync = false
+	info := create(t, m, "Sandbox settings draft")
+	if err := m.Enable(info.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	policies = nil
+
+	t.Run("retry policy synchronization on an unchanged setting", func(t *testing.T) {
+		response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"SANDBOX_ALLOW_NETWORK","value":"false"}]}`)
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) {
+			t.Fatalf("retry failed: %d %s", response.Code, response.Body)
+		}
+		if len(policies) != 1 || policies[0] != (policy{sandbox.DefaultSessionNamespace, false}) {
+			t.Fatalf("wrong network policy on retry: %v", policies)
+		}
+	})
+	policies = nil
+
+	t.Run("reject invalid gateway before writing", func(t *testing.T) {
+		const invalidURL = "ftp://synthetic-user:synthetic-password@gateway.example.invalid"
+		response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"SANDBOX_BASE_URL","value":"`+invalidURL+`"}]}`)
+		body := response.Body.String()
+		if strings.Contains(body, "synthetic-user") || strings.Contains(body, "synthetic-password") || strings.Contains(body, "gateway.example.invalid") {
+			t.Fatalf("validation response exposes the configured gateway URL: %s", body)
+		}
+		var result v1.UpdateEnvVarsResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != http.StatusOK || result.Success || result.State != "failed" || len(result.Errors) != 1 || !strings.Contains(result.Errors[0].Message, "「沙箱网关地址」") {
+			t.Fatalf("missing localized validation detail: %d %s", response.Code, body)
+		}
+		store, err := instanceconfig.OpenDatabase(m.db, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if store.Get("SANDBOX_BASE_URL") != previousURL || m.sandbox.Get().BaseURL != previousURL || len(policies) != 0 {
+			t.Fatal("an invalid draft changed the stored settings or live gateway policy")
+		}
+	})
+
+	t.Run("sync finished namespace and network switch on first save", func(t *testing.T) {
+		response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"SANDBOX_ALLOW_NETWORK","value":"true"},{"key":"SANDBOX_SESSION_NAMESPACE","value":"synthetic-installation"}]}`)
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) {
+			t.Fatalf("valid draft failed on first save: %d %s", response.Code, response.Body)
+		}
+		if len(policies) != 1 || policies[0] != (policy{"synthetic-installation", true}) || !m.sandbox.Get().AllowNetwork {
+			t.Fatalf("wrong network policy after save: %v", policies)
+		}
+	})
+}
+
+func TestSQLSettingsDraftSandboxRevocation(t *testing.T) {
+	for _, loseDenyReply := range []bool{false, true} {
+		name := "revoke before rebuilding"
+		if loseDenyReply {
+			name = "restore policy after a lost deny reply"
+		}
+		t.Run(name, func(t *testing.T) {
+			m := testManager(t)
+			var gatewayAllows bool
+			m.sandbox.SetNetworkPolicyApplier(func(_ context.Context, _ sandbox.Config, allow bool) error {
+				gatewayAllows = allow
+				if !allow && loseDenyReply {
+					return errors.New("synthetic gateway reply lost after applying deny")
+				}
+				return nil
+			})
+			for key, value := range map[string]string{
+				"SANDBOX_ENABLED": "true", "SANDBOX_BASE_URL": "https://sandbox.example.invalid", "SANDBOX_AUTH_TOKEN": "synthetic-token",
+				"SANDBOX_SESSION_NAMESPACE": "synthetic-installation", "SANDBOX_ALLOW_NETWORK": "true",
+			} {
+				if err := m.global.Update(key, value, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.ApplyGlobalSettings(); err != nil || !gatewayAllows {
+				t.Fatalf("fixture did not establish the allow policy: %v", err)
+			}
+			info := create(t, m, "Sandbox policy draft")
+			builder := m.buildRuntime
+			rebuilt := false
+			m.buildRuntime = func(manager *Manager, item *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
+				if !loseDenyReply && config.Get("AGENT_MAX_ITERATIONS") == "42" {
+					rebuilt = true
+					if manager.sandbox.Get().AllowNetwork || gatewayAllows {
+						t.Error("sandbox networking was still allowed at the start of the rebuild")
+					}
+				}
+				return builder(manager, item, config, enabled)
+			}
+			body := `{"updates":[{"key":"SANDBOX_ALLOW_NETWORK","value":"false"},{"key":"AGENT_MAX_ITERATIONS","value":"42"}]}`
+			if loseDenyReply {
+				body = `{"updates":[{"key":"SANDBOX_ALLOW_NETWORK","value":"false"}]}`
+			}
+			response := applySettingsDraft(m, info.ID, body)
+			if loseDenyReply {
+				if response.Code == http.StatusOK || m.global.Get("SANDBOX_ALLOW_NETWORK") != "true" || !m.sandbox.Get().AllowNetwork || !gatewayAllows {
+					t.Fatalf("rollback did not restore networking in storage, runtime and gateway: %d %s; gateway allows=%v", response.Code, response.Body, gatewayAllows)
+				}
+			} else if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) || !rebuilt || gatewayAllows {
+				t.Fatalf("mixed draft did not complete after revocation: %d %s", response.Code, response.Body)
+			}
+		})
+	}
 }
 
 func TestSQLGroupProbabilityDraftPersistenceIsolationAndHotApply(t *testing.T) {

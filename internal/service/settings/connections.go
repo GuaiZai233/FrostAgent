@@ -90,7 +90,7 @@ func (s *Service) validateSandboxNetworkChange(changes map[string]*string) error
 	return nil
 }
 
-func (s *Service) validateScopedCandidate(changes map[string]*string) error {
+func (s *Service) validateSandboxCandidate(changes map[string]*string) error {
 	affectedSandbox := false
 	for key := range changes {
 		affectedSandbox = affectedSandbox || strings.HasPrefix(key, "SANDBOX_")
@@ -103,6 +103,10 @@ func (s *Service) validateScopedCandidate(changes map[string]*string) error {
 				}
 				return *value
 			}
+			// Match SQL runtime apply, including its handling of legacy aliases.
+			if s.global != nil && s.global.IsDatabase() {
+				return s.global.Get(key)
+			}
 			if store := s.store(key); store != nil {
 				return store.Get(key)
 			}
@@ -111,6 +115,17 @@ func (s *Service) validateScopedCandidate(changes map[string]*string) error {
 		cfg := sandbox.LoadConfig(get)
 		if err := cfg.Validate(); err != nil {
 			return sandboxConfigError(err)
+		}
+		if !cfg.Enabled {
+			// Execution can be disabled while the manager still reconciles policy.
+			if cfg.AllowNetwork && cfg.SharedOwner() {
+				return sandboxConfigError(sandbox.ErrSharedOwner)
+			}
+			if cfg.AuthToken != "" {
+				if err := cfg.ValidateGatewayURL(); err != nil {
+					return sandboxConfigError(err)
+				}
+			}
 		}
 	}
 
