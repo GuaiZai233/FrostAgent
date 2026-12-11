@@ -266,7 +266,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
 
         <div class="tabs" role="tablist">
           ${tabButton('catalog', 'Endpoints/Models')}
-          ${tabButton('global', 'Abilities')}
+          ${tabButton('global', '模型能力')}
           ${tabButton('groups', '群级配置')}
         </div>
 

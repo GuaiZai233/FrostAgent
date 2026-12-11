@@ -63,7 +63,7 @@ try {
   await settle();
   assert.equal(saved.endpoints[0].apiFormat, '', 'saving old endpoints must retain their URL behavior');
   assert.equal(saved.endpoints[0].baseUrl, 'https://relay.invalid/v1');
-  assert.deepEqual(Array.from(root.querySelectorAll('[data-router-tab]'), (tab) => tab.textContent), ['Endpoints/Models', 'Abilities', '群级配置']);
+  assert.deepEqual(Array.from(root.querySelectorAll('[data-router-tab]'), (tab) => tab.textContent), ['Endpoints/Models', '模型能力', '群级配置']);
   const customGroup = root.querySelector(`[data-endpoint-toggle="${saved.endpoints[1].id}"]`)!.closest('.router-endpoint-group')!;
   assert.match(customGroup.textContent ?? '', /该上游还没有模型/);
   click(customGroup, '[data-action="add-model"]');
