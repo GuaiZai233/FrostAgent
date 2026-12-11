@@ -110,35 +110,84 @@ func Listen(path string) (net.Listener, error) {
 	}
 	return &pipeListener{Listener: pipe}, nil
 }
-func Dial(ctx context.Context, path string) (net.Conn, error) {
+func validatePipeClient(path string) error {
 	if !localPipe(path) {
-		return nil, newDialError("remote named pipes are forbidden")
+		return newDialError("remote named pipes are forbidden")
 	}
 	if !administrator(windows.GetCurrentProcessToken()) {
-		return nil, newDialError("local management requires an elevated administrator terminal")
+		return newDialError("local management requires an elevated administrator terminal")
+	}
+	return nil
+}
+
+// Preflight checks the local endpoint without waiting for a free pipe instance.
+func Preflight(ctx context.Context, path string) error {
+	if err := validatePipeClient(path); err != nil {
+		return err
+	}
+	return probePipe(ctx, path)
+}
+
+func probePipe(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return systemDialError(err)
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return systemDialError(err)
+	}
+	// Match Go-winio's access and anonymous impersonation level in a single open.
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS, 0)
+	if err == windows.ERROR_PIPE_BUSY {
+		// The write will wait for a slot and verify the peer on its own connection.
+		return systemDialError(ctx.Err())
+	}
+	if err != nil {
+		return systemDialError(err)
+	}
+	defer windows.CloseHandle(handle)
+	var flags uint32
+	if err := windows.GetNamedPipeInfo(handle, &flags, nil, nil, nil); err != nil {
+		return systemDialError(err)
+	}
+	return verifyPipeServer(handle)
+}
+
+func Dial(ctx context.Context, path string) (net.Conn, error) {
+	if err := validatePipeClient(path); err != nil {
+		return nil, err
 	}
 	conn, err := winio.DialPipeContext(ctx, path)
 	if err != nil {
 		return nil, systemDialError(err)
 	}
 	handle, ok := conn.(interface{ Fd() uintptr })
-	var pid uint32
-	if !ok || windows.GetNamedPipeServerProcessId(windows.Handle(handle.Fd()), &pid) != nil {
+	if !ok {
 		conn.Close()
 		return nil, newDialError("cannot verify local management server identity")
 	}
-	token, err := processToken(pid)
-	if err != nil {
+	if err := verifyPipeServer(windows.Handle(handle.Fd())); err != nil {
 		conn.Close()
-		return nil, newDialError("cannot read local management server identity")
-	}
-	trusted := serviceIdentity(token, pid)
-	token.Close()
-	if !trusted {
-		conn.Close()
-		return nil, newDialError("untrusted local management server")
+		return nil, err
 	}
 	return conn, nil
+}
+
+func verifyPipeServer(handle windows.Handle) error {
+	var pid uint32
+	if err := windows.GetNamedPipeServerProcessId(handle, &pid); err != nil {
+		return newDialError("cannot verify local management server identity")
+	}
+	token, err := processToken(pid)
+	if err != nil {
+		return newDialError("cannot read local management server identity")
+	}
+	defer token.Close()
+	if !serviceIdentity(token, pid) {
+		return newDialError("untrusted local management server")
+	}
+	return nil
 }
 
 func administrator(token windows.Token) bool {

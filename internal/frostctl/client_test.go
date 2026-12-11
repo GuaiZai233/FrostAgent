@@ -1,6 +1,7 @@
 package frostctl
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -14,7 +15,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -190,6 +193,98 @@ type unreadSecret struct{ t *testing.T }
 func (r unreadSecret) Read([]byte) (int, error) {
 	r.t.Fatal("stdin was read before the failing local preflight")
 	return 0, io.EOF
+}
+
+type delayedSecretInput struct {
+	*strings.Reader
+	delay    time.Duration
+	complete atomic.Bool
+}
+
+func (r *delayedSecretInput) Read(p []byte) (int, error) {
+	time.Sleep(r.delay)
+	r.delay = 0
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		r.complete.Store(true)
+	}
+	return n, err
+}
+
+func TestLocalSecretWritesWithBusyPipe(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		path string
+	}{
+		{[]string{"config", "secret", "set", "SYNTHETIC_KEY"}, "/frostagent.v1.SettingsService/UpdateEnvVars"},
+		{[]string{"model", "endpoint", "secret", "set", "synthetic-endpoint"}, "/frostagent.v1.ModelRouterService/SetEndpointSecret"},
+	} {
+		t.Run(tc.args[0], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const secret = "synthetic-secret"
+				in := &delayedSecretInput{Reader: strings.NewReader(secret + "\n"), delay: 300 * time.Millisecond}
+				pipeReadyAt := time.Now().Add(800 * time.Millisecond)
+				var dials, requests atomic.Int32
+				probes := 0
+				previous := openClient
+				defer func() { openClient = previous }()
+				openClient = func(ctx context.Context, inv Invocation) (*client, error) {
+					c, err := newClient(ctx, inv)
+					if err != nil {
+						return nil, err
+					}
+					c.probeLocal = func(context.Context) error {
+						probes++
+						if in.Len() == 0 || !time.Now().Before(pipeReadyAt) {
+							t.Error("probe must see a busy pipe before stdin is read")
+						}
+						return nil // The probe confirmed the pipe was busy and could not check its peer.
+					}
+					c.dialLocal = func(ctx context.Context) (net.Conn, error) {
+						dials.Add(1)
+						if !in.complete.Load() {
+							t.Error("write dial started before stdin reached EOF")
+						}
+						timer := time.NewTimer(time.Until(pipeReadyAt))
+						defer timer.Stop()
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-timer.C:
+						}
+						conn, peer := net.Pipe()
+						go func() {
+							defer peer.Close()
+							req, err := http.ReadRequest(bufio.NewReader(peer))
+							if errors.Is(err, io.EOF) {
+								return
+							}
+							if err != nil {
+								t.Error(err)
+								return
+							}
+							requests.Add(1)
+							defer req.Body.Close()
+							body, err := io.ReadAll(req.Body)
+							if err != nil || req.Method != "POST" || req.URL.Path != tc.path || !bytes.Contains(body, []byte(secret)) {
+								t.Errorf("expected a secret write to %s, got %s %s (body read error %v)", tc.path, req.Method, req.URL.Path, err)
+							}
+							io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+						}()
+						return conn, nil
+					}
+					return c, nil
+				}
+
+				args := append(tc.args, "--scope", "global", "--stdin", "--timeout", "1s", "--output", "json")
+				var stdout, diagnostics bytes.Buffer
+				code := Run(context.Background(), args, in, &stdout, &diagnostics)
+				if code != 0 || probes != 1 || dials.Load() != 1 || requests.Load() != 1 {
+					t.Fatalf("exit = %d, probes = %d, dials = %d, requests = %d, output = %s, diagnostics = %s", code, probes, dials.Load(), requests.Load(), &stdout, &diagnostics)
+				}
+			})
+		})
+	}
 }
 
 func TestLocalSecretWritesPreflightBeforeStdin(t *testing.T) {

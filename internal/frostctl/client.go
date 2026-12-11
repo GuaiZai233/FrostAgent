@@ -21,6 +21,7 @@ type client struct {
 	verification        []string
 	http                *http.Client
 	dialLocal           func(context.Context) (net.Conn, error)
+	probeLocal          func(context.Context) error
 	base, origin, token string
 }
 type commandError struct {
@@ -58,6 +59,7 @@ func newClient(ctx context.Context, inv Invocation) (*client, error) {
 	} else {
 		endpoint := managementipc.Endpoint()
 		c.dialLocal = func(ctx context.Context) (net.Conn, error) { return managementipc.Dial(ctx, endpoint) }
+		c.probeLocal = func(ctx context.Context) error { return managementipc.Preflight(ctx, endpoint) }
 		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { return c.dialLocal(ctx) }
 	}
 	c.http = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirects are forbidden") }}
@@ -77,14 +79,12 @@ func (c *client) transportFailure(err error, status, path string) *commandError 
 }
 
 func (c *client) preflightLocal(ctx context.Context, path string) error {
-	if c.dialLocal == nil {
+	if c.probeLocal == nil {
 		return nil
 	}
-	conn, err := c.dialLocal(ctx)
-	if err != nil {
+	if err := c.probeLocal(ctx); err != nil {
 		return c.transportFailure(err, "failed", path)
 	}
-	conn.Close()
 	return nil
 }
 
