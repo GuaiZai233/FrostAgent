@@ -58,7 +58,10 @@ func (e *Engine) deliverStickerPair(ctx context.Context, run *RunContext, textCa
 		reply := e.Log().ReportError(logs.TOOL, "配对消息发送失败：消息无效", err, run.SessionID)
 		return finish(reply, reply)
 	}
-	result, _, _ := e.deliverToolResult(ctx, textCall.Function.Name, core.ToolExecutionResult{MessagePayload: payload}, payload)
+	result, _, status := e.deliverToolResult(ctx, textCall.Function.Name, core.ToolExecutionResult{MessagePayload: payload}, payload)
+	if status == deliveryFailed {
+		textOutput.HistoryRestricted, stickerOutput.HistoryRestricted = true, true
+	}
 	return finish(result, result)
 }
 
@@ -76,7 +79,7 @@ func (e *Engine) prepareStickerPairTool(ctx context.Context, run *RunContext, ca
 	}
 	tool, exists := e.findToolExecutor(call.Function.Name)
 	if !exists {
-		return core.ToolExecutionResult{}, e.Log().ReportError(logs.TOOL, "工具调用失败：工具未找到", fmt.Errorf("tool=%s", call.Function.Name), run.SessionID), nil
+		return core.ToolExecutionResult{}, e.reportMissingTool(call.Function.Name, run.SessionID), nil
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, formatToolCallLog(call.Function.Name, call.Function.Arguments), "【智能体调用工具】"+call.Function.Name, run.SessionID)
 	output, err := e.executeRecordedTool(ctx, tool, call)
@@ -87,7 +90,7 @@ func (e *Engine) prepareStickerPairTool(ctx context.Context, run *RunContext, ca
 		return output, "消息发送取消：执行已被打断", nil
 	}
 	if err != nil {
-		return output, e.Log().ReportError(logs.TOOL, "工具执行失败", fmt.Errorf("tool=%s: %w", call.Function.Name, err), run.SessionID), nil
+		return output, e.reportToolExecutionError(call.Function.Name, err, run.SessionID), nil
 	}
 	if len(output.Content) > MaxToolOutputBytes || len(output.MessagePayload) > MaxToolOutputBytes {
 		// This early return skips result inspection; archived originals stay quarantined.

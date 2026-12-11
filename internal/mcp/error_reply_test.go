@@ -23,8 +23,8 @@ func TestMCPFailuresUseOwningInstanceErrorReferences(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Stop(); scope.Cancel() })
 	for _, tc := range []struct{ args, summary, diagnostic string }{
-		{"{", "MCP 工具调用失败：参数 JSON 解析失败", "unexpected end"},
-		{"{}", "MCP 工具执行失败", raw},
+		{"{", "MCP 工具调用失败：参数 JSON 解析失败（参数无效：请按工具参数定义提供有效的 JSON 对象）", "unexpected end"},
+		{"{}", "MCP 工具执行失败（执行结果未确认：服务器报告操作失败，请核对参数及操作状态后再决定是否重试）", raw},
 	} {
 		t.Run(tc.summary, func(t *testing.T) {
 			reply, err := srv.CallTool(ctx, "fail", tc.args)

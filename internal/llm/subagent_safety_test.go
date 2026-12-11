@@ -160,7 +160,7 @@ func TestRunSubagentRecordsToolHistory(t *testing.T) {
 func TestRunSubagentHidesToolErrorDetails(t *testing.T) {
 	tool := newToggleTool(subagent.ToolExecuteCommand)
 	tool.run = func(context.Context) (string, error) {
-		return "", errSecretInfra
+		return "", core.NewToolFailure(core.ToolInvalidArguments, "请修正 cwd", errSecretInfra)
 	}
 	provider := &scriptedSubagentProvider{reply: func(_ context.Context, call int, _ core.ChatRequest) (*core.ChatResponse, error) {
 		if call == 0 {
@@ -178,8 +178,8 @@ func TestRunSubagentHidesToolErrorDetails(t *testing.T) {
 	if strings.Contains(content, "10.0.0.9") || strings.Contains(report.Steps[0].Error, "10.0.0.9") {
 		t.Fatalf("infrastructure detail leaked: %q / %q", content, report.Steps[0].Error)
 	}
-	if !strings.Contains(content, "Ref_ID") {
-		t.Fatalf("error reference missing: %q", content)
+	if !strings.Contains(content, "Ref_ID") || !strings.Contains(content, "参数无效：请修正 cwd") || !strings.Contains(report.Steps[0].Error, "请修正 cwd") {
+		t.Fatalf("error reference or repair guidance missing: %q", content)
 	}
 }
 

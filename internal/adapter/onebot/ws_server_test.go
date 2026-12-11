@@ -3566,7 +3566,7 @@ func TestWS_SendMessage_ACKFailure_Muted(t *testing.T) {
 			if contentStr == "消息已发送" {
 				t.Fatalf("平台 ACK 失败时，严禁向 LLM 返回 '消息已发送'")
 			}
-			if strings.HasPrefix(contentStr, "[FrostAgent 错误] 消息发送失败 (Ref_ID: ") {
+			if strings.HasPrefix(contentStr, "[FrostAgent 错误] 消息发送失败（操作被拒绝：请核对参数和目标平台的权限，避免原样重试） (Ref_ID: ") {
 				assertFailureReference(t, engine.Log(), contentStr, "禁言")
 				foundFailResult = true
 			}
@@ -3672,7 +3672,7 @@ func TestWS_SendMessage_ACKTimeout(t *testing.T) {
 			if contentStr == "消息已发送" {
 				t.Fatalf("超时情况下严禁返回 '消息已发送'")
 			}
-			if strings.HasPrefix(contentStr, "[FrostAgent 错误] 消息发送失败 (Ref_ID: ") {
+			if strings.HasPrefix(contentStr, "[FrostAgent 错误] 消息发送失败（执行超时：先确认操作是否已生效，再决定是否重试） (Ref_ID: ") {
 				assertFailureReference(t, engine.Log(), contentStr, "timeout")
 				foundTimeoutResult = true
 			}

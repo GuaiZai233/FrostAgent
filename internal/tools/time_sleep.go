@@ -3,10 +3,10 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 )
 
@@ -33,14 +33,14 @@ func TimeSleepTool(getenv func(string) string) Tool {
 				Seconds *float64 `json:"seconds"`
 			}
 			if err := json.Unmarshal([]byte(args), &params); err != nil {
-				return "", fmt.Errorf("参数解析失败: %w", err)
+				return "", invalidToolArguments("请提供数字类型的 seconds 参数", fmt.Errorf("参数解析失败: %w", err))
 			}
 			if params.Seconds == nil {
-				return "", errors.New("seconds 参数不能为空")
+				return "", invalidToolArguments("seconds 参数不能为空", nil)
 			}
 			duration, err := timesleep.Duration(*params.Seconds)
 			if err != nil {
-				return "", err
+				return "", invalidToolArguments("seconds 必须为大于 0 的有限数值，且在可表示的时长范围内", err)
 			}
 			var raw string
 			if getenv != nil {
@@ -48,7 +48,7 @@ func TimeSleepTool(getenv func(string) string) Tool {
 			}
 			limit, err := timesleep.Timeout(raw)
 			if err != nil {
-				return "", err
+				return "", core.NewToolFailure(core.ToolUnavailable, "等待功能配置无效，请继续当前对话", err)
 			}
 			if err := ctx.Err(); err != nil {
 				return "", err

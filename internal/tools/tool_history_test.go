@@ -3,22 +3,29 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/service/botstatus"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
-	"connectrpc.com/connect"
-	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	officialmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func toolHistoryFixture(t *testing.T) (*llm.Engine, llm.RunContext) {
@@ -33,6 +40,152 @@ func toolHistoryFixture(t *testing.T) (*llm.Engine, llm.RunContext) {
 		t.Fatal(err)
 	}
 	return &llm.Engine{ToolHistory: toolhistory.NewStore(db, "fixture-instance"), ChatHistory: chathistory.NewRecorder(chathistory.NewStore(db, "fixture-instance"), nil, nil), SessionManager: llm.NewSessionManager()}, llm.RunContext{SessionID: "group:fixture-group", ActorUserID: "fixture-actor", ActorPlatform: "onebot", RouteScope: modelrouter.Scope{Platform: "qq", GroupID: "fixture-group"}, MemorySource: memory.GroupMessage{MessageID: "fixture-message"}}
+}
+
+func archiveFixtureCall(t *testing.T, engine *llm.Engine, run llm.RunContext, name, args string) toolhistory.Record {
+	t.Helper()
+	run.MemorySource.MessageID = t.Name()
+	var reply string
+	calls := 0
+	engine.Provider = specificReplyProvider{chat: func(req core.ChatRequest) core.ChatMessage {
+		calls++
+		if calls == 1 {
+			return core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{
+				ID: "fixture-call", Type: "function", Function: core.ToolCallFunction{Name: name, Arguments: args},
+			}}}
+		}
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == core.RoleTool {
+			reply, _ = last.Content.(string)
+		}
+		return core.ChatMessage{Role: core.RoleAssistant, Content: "fixture-final"}
+	}}
+	if result := engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "fixture-input"}}, run); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	ctx := context.Background()
+	scope, _ := llm.ToolHistoryScope(run)
+	refs, err := engine.ToolHistory.References(ctx, scope, run.MemorySource.MessageID)
+	if err != nil || len(refs) != 1 {
+		t.Fatalf("expected one archived call: %v, %v", refs, err)
+	}
+	record, err := engine.ToolHistory.Read(ctx, scope, refs[0])
+	if err != nil || record.State != "complete" || record.Tool != name || record.ArgumentsRaw != args || record.ModelResultRaw != reply || reply == "" {
+		t.Fatalf("archive does not match the tool call and reply: %+v, %q, %v", record, reply, err)
+	}
+	return record
+}
+
+func readFixtureRecord(t *testing.T, engine *llm.Engine, run llm.RunContext, ref string) toolhistory.Record {
+	t.Helper()
+	ctx := llm.WithRunContext(context.Background(), run)
+	body, err := NewToolHistoryTool(engine).ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, ref))
+	var record toolhistory.Record
+	if err != nil || json.Unmarshal([]byte(body), &record) != nil || record.RefID != ref {
+		t.Fatalf("failed to read archived call %s: %s, %v", ref, body, err)
+	}
+	return record
+}
+
+type toolFailureTransport struct {
+	officialmcp.Transport
+	cause error
+}
+
+func (t toolFailureTransport) Connect(ctx context.Context) (officialmcp.Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return toolFailureConnection{Connection: conn, cause: t.cause}, nil
+}
+
+type toolFailureConnection struct {
+	officialmcp.Connection
+	cause error
+}
+
+func (c toolFailureConnection) Write(ctx context.Context, msg jsonrpc.Message) error {
+	if req, ok := msg.(*jsonrpc.Request); ok && req.Method == "tools/call" && c.cause != nil {
+		return c.cause
+	}
+	return c.Connection.Write(ctx, msg)
+}
+
+type fixtureTransportTimeout struct{ error }
+
+func (fixtureTransportTimeout) Timeout() bool   { return true }
+func (fixtureTransportTimeout) Temporary() bool { return false }
+
+func TestToolHistoryMCPFailedCallsPreserveOnlySafeReplies(t *testing.T) {
+	const privateCause = "fixture-private-transport-cause"
+	const validArgs = `{"value":"fixture-private-argument"}`
+	for _, tc := range []struct {
+		name, args, diagnosis, logged string
+		cause                         error
+	}{
+		{name: "validation", args: strings.TrimSuffix(validArgs, "}"), diagnosis: "参数无效", logged: "unexpected end"},
+		{name: "transport", args: validArgs, diagnosis: "执行结果未确认", logged: privateCause, cause: errors.New(privateCause)},
+		{name: "deadline", args: validArgs, diagnosis: "执行超时", logged: privateCause, cause: fmt.Errorf("%s: %w", privateCause, context.DeadlineExceeded)},
+		{name: "os-deadline", args: validArgs, diagnosis: "执行超时", logged: privateCause, cause: &os.PathError{Op: "write", Path: privateCause, Err: os.ErrDeadlineExceeded}},
+		{name: "network-timeout", args: validArgs, diagnosis: "执行超时", logged: privateCause, cause: fmt.Errorf("fixture wrapper: %w", fixtureTransportTimeout{errors.New(privateCause)})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, run := toolHistoryFixture(t)
+			logStore := logs.New("fixture-mcp-logs", "test", 50)
+			engine.Scope = runtimescope.New(nil, nil, logStore)
+			t.Cleanup(engine.Scope.Cancel)
+			engine.MCPManager = mcp.NewManagerWithFactory(nil, nil, func(mcp.TransportConfig) (officialmcp.Transport, error) {
+				server := officialmcp.NewServer(&officialmcp.Implementation{Name: "fixture-server", Version: "1"}, nil)
+				server.AddTool(&officialmcp.Tool{Name: "fixture_tool", InputSchema: map[string]any{"type": "object"}},
+					func(context.Context, *officialmcp.CallToolRequest) (*officialmcp.CallToolResult, error) {
+						return &officialmcp.CallToolResult{Content: []officialmcp.Content{&officialmcp.TextContent{Text: "unexpected success"}}}, nil
+					})
+				serverTransport, clientTransport := officialmcp.NewInMemoryTransports()
+				if _, err := server.Connect(engine.Scope.Context(), serverTransport, nil); err != nil {
+					return nil, err
+				}
+				return toolFailureTransport{Transport: clientTransport, cause: tc.cause}, nil
+			})
+			t.Cleanup(func() { engine.MCPManager.Close() })
+			ctx, cancel := context.WithTimeout(engine.Scope.Context(), 3*time.Second)
+			defer cancel()
+			const serverID = "fixture"
+			if err := engine.MCPManager.AddServer(ctx, mcp.ServerConfig{
+				ID: serverID, Enabled: true, Transport: mcp.TransportConfig{Type: mcp.TransportStdio, Command: "fixture-unused"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			server, ok := engine.MCPManager.GetServer(serverID)
+			if !ok {
+				t.Fatal("fixture MCP server was not registered")
+			}
+			for !server.IsAvailable() && ctx.Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+			if !server.IsAvailable() {
+				t.Fatalf("fixture MCP server did not connect: %s", server.LastError())
+			}
+
+			archived := archiveFixtureCall(t, engine, run, mcp.SanitizeExposedToolName(serverID, "fixture_tool"), tc.args)
+			visible := readFixtureRecord(t, engine, run, archived.RefID)
+			if !archived.Restricted || !visible.Restricted || visible.ArgumentsRaw != "" || visible.ResultRaw != "" || visible.MCPResultRaw != "" || visible.Error != "" || visible.ModelResultRaw != archived.ModelResultRaw {
+				t.Fatalf("MCP failure escaped quarantine: %+v", visible)
+			}
+			if !strings.Contains(visible.ModelResultRaw, "（"+tc.diagnosis+"：") || strings.Contains(visible.ModelResultRaw, privateCause) || strings.Contains(visible.ModelResultRaw, "fixture-private-argument") {
+				t.Fatalf("incorrect or unsafe MCP diagnosis: %q", visible.ModelResultRaw)
+			}
+			if tc.cause != nil && !strings.Contains(visible.ModelResultRaw, "先确认操作是否已生效，再决定是否重试") {
+				t.Fatalf("MCP failure lost side-effect guidance: %q", visible.ModelResultRaw)
+			}
+			_, suffix, found := strings.Cut(visible.ModelResultRaw, " (Ref_ID: ")
+			ref, _, _ := strings.Cut(suffix, ")")
+			entry, logged := logStore.FindError(ref)
+			if !found || !logged || !strings.Contains(entry.Content, tc.logged) {
+				t.Fatalf("missing instance log for MCP failure: %+v", entry)
+			}
+		})
+	}
 }
 
 func TestToolHistoryCrossTurnAndReadOfRead(t *testing.T) {
@@ -322,5 +475,129 @@ func TestToolHistoryPanelInspectionDoesNotRelaxModelQuarantine(t *testing.T) {
 	}
 	if !read.Restricted || read.ArgumentsRaw != "" || read.ResultRaw != "" || read.MCPResultRaw != "" || read.Error != "" || read.ModelResultRaw != record.ModelResultRaw {
 		t.Fatalf("model read_tool_history bypassed quarantine: %+v", read)
+	}
+}
+
+func TestToolHistoryPreservesRestrictedPagesAfterSourceCompletes(t *testing.T) {
+	for _, state := range []string{"running", "executed"} {
+		t.Run(state, func(t *testing.T) {
+			engine, run := toolHistoryFixture(t)
+			reader := NewToolHistoryTool(engine)
+			engine.ToolRegistry = map[string]llm.ToolExecutor{reader.Name(): reader}
+			ctx := context.Background()
+			scope, _ := llm.ToolHistoryScope(run)
+			const private = "fixture-private-result"
+			source := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+				Tool: "fixture_tool", ArgumentsRaw: `{"fixture":"fixture-private-argument"}`, State: state, Restricted: true, OccurredAt: time.Now().UTC()}
+			if state == "executed" {
+				source.ResultRaw = private
+				source.CompletedAt = time.Now().UTC()
+			}
+			if err := engine.ToolHistory.Save(ctx, source); err != nil {
+				t.Fatal(err)
+			}
+			// The nonzero Unicode offset returns a page even though the source is short.
+			const offset, limit = 9, 700
+			args := fmt.Sprintf(`{"read_target_ref_id":%q,"offset":%d,"limit":%d}`, source.RefID, offset, limit)
+			safePage := archiveFixtureCall(t, engine, run, reader.Name(), args)
+			if !strings.Contains(safePage.ResultRaw, `\"state\":\"`+state+`\"`) || strings.Contains(safePage.ResultRaw, "fixture-private-") {
+				t.Fatalf("expected a projected page of a %s source: %s", state, safePage.ResultRaw)
+			}
+			unsafeSource := source.ForModel()
+			unsafeSource.ResultRaw = private
+			if source.CompletedAt.IsZero() {
+				source.CompletedAt = time.Now().UTC()
+			}
+			source.State = "complete"
+			source.ResultRaw = private
+			source.ModelResultRaw = "fixture-safe-final (" + source.RefID + ")"
+			if err := engine.ToolHistory.Save(ctx, source); err != nil {
+				t.Fatal(err)
+			}
+			visible := readFixtureRecord(t, engine, run, safePage.RefID)
+			if visible.Restricted || visible.ResultRaw != safePage.ResultRaw || visible.ModelResultRaw != safePage.ModelResultRaw {
+				t.Fatalf("earlier restricted page was lost after the source completed: %+v", visible)
+			}
+
+			pageLimit := limit
+			unsafeBody, err := (toolhistory.ReadArgs{Ref: source.RefID, Offset: offset, Limit: &pageLimit}).EncodePage(unsafeSource)
+			if err != nil || !strings.Contains(unsafeBody, private) {
+				t.Fatalf("invalid private-page fixture: %s, %v", unsafeBody, err)
+			}
+			unsafePage := safePage
+			unsafePage.RefID = toolhistory.NewRef()
+			unsafePage.ResultRaw = unsafeBody
+			unsafePage.ModelResultRaw = unsafePage.ResultRaw + "\n(ref_id: " + unsafePage.RefID + ")"
+			if err := engine.ToolHistory.Save(ctx, unsafePage); err != nil {
+				t.Fatal(err)
+			}
+			visible = readFixtureRecord(t, engine, run, unsafePage.RefID)
+			if !visible.Restricted || visible.ResultRaw != "" || strings.Contains(visible.ModelResultRaw, private) {
+				t.Fatalf("unverified copy of the earlier page escaped quarantine: %+v", visible)
+			}
+		})
+	}
+}
+
+func TestToolHistoryHidesLegacyDiagnosticsAndPagedCopies(t *testing.T) {
+	engine, run := toolHistoryFixture(t)
+	scope, _ := llm.ToolHistoryScope(run)
+	ctx := llm.WithRunContext(context.Background(), run)
+	reader := NewToolHistoryTool(engine)
+	const private = "fixture-private-host-path"
+	for _, tc := range []struct {
+		tool, result, rawError string
+	}{
+		{"send_rich_image", "工具执行失败：" + private, private},
+		{"send_rich_image", "QQ 操作失败：" + private, ""},
+		{"send_message", `{"ok":false,"results":[{"index":0,"status":"unknown","error":"` + private + `"}],"retry_unknown":false}`, ""},
+	} {
+		original := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+			Tool: tc.tool, ArgumentsRaw: `{}`, ResultRaw: tc.result, ModelResultRaw: tc.result, Error: tc.rawError,
+			State: "complete", OccurredAt: time.Now().UTC()}
+		original.ModelResultRaw += "\n(ref_id: " + original.RefID + ")"
+		if err := engine.ToolHistory.Save(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+		args := fmt.Sprintf(`{"read_target_ref_id":%q}`, original.RefID)
+		read, err := reader.ExecuteContext(ctx, args)
+		if err != nil || strings.Contains(read, private) || !strings.Contains(read, "先确认操作是否已生效") || !strings.Contains(read, "(ref_id: "+original.RefID+")") {
+			t.Fatalf("unsafe legacy result: %q %v", read, err)
+		}
+		if tc.tool == "send_message" && (!strings.Contains(read, "unknown") || !strings.Contains(read, "retry_unknown")) {
+			t.Fatalf("lost QQ receipt status: %s", read)
+		}
+		previousRead := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+			Tool: reader.Name(), ArgumentsRaw: args, ResultRaw: fmt.Sprintf(`{"ref_id":%q,"record_json":%q}`, original.RefID, private),
+			State: "complete", OccurredAt: time.Now().UTC()}
+		previousRead.ModelResultRaw = previousRead.ResultRaw + "\n(ref_id: " + previousRead.RefID + ")"
+		if err := engine.ToolHistory.Save(ctx, previousRead); err != nil {
+			t.Fatal(err)
+		}
+		read, err = reader.ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, previousRead.RefID))
+		if err != nil || strings.Contains(read, private) || !strings.Contains(read, "原工具引用") {
+			t.Fatalf("unsafe archived read result: %q %v", read, err)
+		}
+		for _, freshArgs := range []string{args, fmt.Sprintf(`{"read_target_ref_id":%q,"offset":10,"limit":160}`, original.RefID)} {
+			safe, err := reader.ExecuteContext(ctx, freshArgs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh := previousRead
+			fresh.RefID, fresh.ArgumentsRaw, fresh.ResultRaw = toolhistory.NewRef(), freshArgs, safe
+			fresh.ModelResultRaw = safe + "\n(ref_id: " + fresh.RefID + ")"
+			if err := engine.ToolHistory.Save(ctx, fresh); err != nil {
+				t.Fatal(err)
+			}
+			nested, err := reader.ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, fresh.RefID))
+			var archivedRead toolhistory.Record
+			if err != nil || json.Unmarshal([]byte(nested), &archivedRead) != nil || archivedRead.Restricted || archivedRead.ResultRaw != safe {
+				t.Fatalf("safe archived read did not round trip: %q %v", nested, err)
+			}
+		}
+		archived, err := engine.ToolHistory.Read(ctx, scope, original.RefID)
+		if err != nil || archived.ModelResultRaw != original.ModelResultRaw {
+			t.Fatal("legacy projection changed the archived original", err)
+		}
 	}
 }

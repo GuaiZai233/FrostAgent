@@ -90,9 +90,9 @@ func TestToolErrorsRetainDiagnosticsInOwningStore(t *testing.T) {
 				return nil, errors.New("missing tool result")
 			}}
 			result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, RunContext{SessionID: "tool-session"})
-			summary := "工具执行失败"
+			summary := "工具执行失败（执行结果未确认：先确认操作是否已生效，再决定是否重试）"
 			if missing {
-				summary = "工具调用失败：工具未找到"
+				summary = "工具调用失败：工具未找到（工具不可用：请从当前提供的工具中选择）"
 			}
 			entry := assertReferencedError(t, store, result.Content, summary)
 			if strings.Contains(result.Content, "endpoint.invalid") || strings.Contains(result.Content, "synthetic-secret") || entry.TraceID != "tool-session" {
@@ -108,63 +108,19 @@ func TestToolErrorsRetainDiagnosticsInOwningStore(t *testing.T) {
 	}
 }
 
-func TestSendRichImageToolErrorsReachTheModelUnmasked(t *testing.T) {
-	const raw = "渲染失败: fixture-render-detail"
-	store := logs.New("visible-instance", "test", 100)
-	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, err: errors.New(raw)}
-	engine := &Engine{Scope: runtimescope.New(nil, nil, store), ToolRegistry: map[string]ToolExecutor{tool.Name(): tool}, MaxIterations: 2}
-	calls := 0
-	engine.Provider = &mockMultiStepProvider{chatFunc: func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
-		calls++
-		if calls == 1 {
-			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: "{}"}}}}}, nil
-		}
-		for _, message := range req.Messages {
-			if message.Role == core.RoleTool {
-				return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: message.Content}}, nil
-			}
-		}
-		return nil, errors.New("missing tool result")
-	}}
-	result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, RunContext{SessionID: "visible-session"})
-	if result.Error != nil {
-		t.Fatal(result.Error)
-	}
-	if !strings.Contains(result.Content, raw) || strings.Contains(result.Content, "Ref_ID") || strings.Contains(result.Content, "[FrostAgent 错误]") {
-		t.Fatalf("send_rich_image error must reach the model verbatim: %q", result.Content)
-	}
-	found := false
-	for _, entry := range store.Snapshot() {
-		if entry.Level == logs.ERROR && strings.Contains(entry.Content, raw) {
-			found = true
-			if entry.TraceID != "visible-session" {
-				t.Fatalf("misplaced diagnostics: %+v", entry)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("visible tool error lost its diagnostics")
-	}
-}
-
 func TestDeliveryErrorRetainsDiagnosticsInOwningStore(t *testing.T) {
 	store := logs.New("delivery-instance", "test", 10)
 	engine := &Engine{Scope: runtimescope.New(nil, nil, store)}
 	raw := errors.New("Post https://endpoint.invalid/private: synthetic-secret")
 	ctx := WithRunContext(engine.Context(), RunContext{SessionID: "delivery-session", SendHook: func(string) error { return raw }})
 	reply, delivered, _ := engine.deliverToolResult(ctx, "send_message", core.ToolExecutionResult{MessagePayload: "payload"}, "prepared")
-	entry := assertReferencedError(t, store, reply, "消息发送失败")
+	entry := assertReferencedError(t, store, reply, "消息发送失败（执行结果未确认：先确认操作是否已生效，再决定是否重试）")
 	if delivered || !strings.Contains(entry.Content, raw.Error()) || strings.Contains(reply, "endpoint.invalid") {
 		t.Fatalf("unsafe delivery failure: %s", reply)
 	}
 }
 
-// TestRichImageDeliveryErrorsReachTheModelUnmasked pins that a failing
-// PlatformActionHook after a successful render follows the tool's error
-// visibility policy: send_rich_image delivery errors reach the model verbatim
-// (Maintainer decision B), while the existing result-security boundary still
-// isolates blocked results before delivery can happen.
-func TestRichImageDeliveryErrorsReachTheModelUnmasked(t *testing.T) {
+func TestRichImageDeliveryErrorsKeepAdapterDiagnosticsPrivate(t *testing.T) {
 	const raw = `open C:\synthetic-account\Temp\frostagent-rich-image\rich-1.png: The system cannot find the path specified`
 	for _, tc := range []struct {
 		name    string
@@ -228,11 +184,11 @@ func TestRichImageDeliveryErrorsReachTheModelUnmasked(t *testing.T) {
 				}
 				return
 			}
-			if deliveries != 1 || !strings.Contains(result.Content, raw) || strings.Contains(result.Content, "Ref_ID") || strings.Contains(result.Content, "[FrostAgent 错误]") {
-				t.Fatalf("delivery error must reach the model verbatim: deliveries=%d content=%q", deliveries, result.Content)
+			if deliveries != 1 || strings.Contains(result.Content, "synthetic-account") || !strings.Contains(result.Content, "先确认操作是否已生效") || !strings.Contains(result.Content, "Ref_ID") {
+				t.Fatalf("unexpected delivery diagnosis: deliveries=%d content=%q", deliveries, result.Content)
 			}
-			if r.Restricted || !strings.Contains(r.ModelResultRaw, raw) || !strings.Contains(r.ForModel().ModelResultRaw, raw) {
-				t.Fatalf("delivery error lost from history: %+v", r)
+			if visible := r.ForModel(); !r.Restricted || visible.ResultRaw != "" || visible.ModelResultRaw != result.Content {
+				t.Fatalf("unexpected delivery history: %+v", r)
 			}
 			found := false
 			for _, entry := range store.Snapshot() {
@@ -326,17 +282,17 @@ func structuredDeliveryReceipt(t *testing.T, errText string) string {
 func TestDeliveryTextIsInspectedBeforeRelease(t *testing.T) {
 	const marker = "synthetic-delivery-diagnostic"
 	const raw = marker + `: open C:\synthetic-account\Temp\frostagent-rich-image\rich-1.png: The system cannot find the path specified`
-	structured := structuredDeliveryReceipt(t, raw)
+	structured := structuredDeliveryReceipt(t, marker)
 	for _, tc := range []struct {
 		name   string
 		hook   func() (core.PlatformActionResult, error)
 		logged bool
 	}{
 		{name: "hook error", logged: true, hook: func() (core.PlatformActionResult, error) {
-			return core.PlatformActionResult{}, errors.New(raw)
+			return core.PlatformActionResult{}, core.NewToolFailure(core.ToolUnknownOutcome, marker, errors.New(raw))
 		}},
 		{name: "structured content with nil error", hook: func() (core.PlatformActionResult, error) {
-			return core.PlatformActionResult{Content: structured}, nil
+			return core.PlatformActionResult{Content: structured, Failed: true}, nil
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -397,11 +353,8 @@ func TestLongDeliveryTextStaysBounded(t *testing.T) {
 		name string
 		hook func() (core.PlatformActionResult, error)
 	}{
-		{name: "hook error", hook: func() (core.PlatformActionResult, error) {
-			return core.PlatformActionResult{}, errors.New(raw)
-		}},
 		{name: "structured content with nil error", hook: func() (core.PlatformActionResult, error) {
-			return core.PlatformActionResult{Content: structured}, nil
+			return core.PlatformActionResult{Content: structured, Failed: true}, nil
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -428,7 +381,7 @@ func TestLongDeliveryTextStaysBounded(t *testing.T) {
 			if !ok || deliveryText != body {
 				t.Fatalf("security check must see exactly the released body: inspected=%d body=%d", len(deliveryText), len(body))
 			}
-			if r.Restricted || !strings.Contains(r.ModelResultRaw, "已截断") || strings.Contains(r.ModelResultRaw, tail) || strings.Contains(r.ForModel().ModelResultRaw, tail) {
+			if !r.Restricted || !strings.Contains(r.ModelResultRaw, "已截断") || strings.Contains(r.ModelResultRaw, tail) || strings.Contains(r.ForModel().ModelResultRaw, tail) {
 				t.Fatalf("long delivery text tail leaked into history: %+v", r)
 			}
 		})
@@ -732,8 +685,8 @@ func TestStickerPairFailuresNeverDeliverAndKeepReferences(t *testing.T) {
 		stage                     security.WatchdogStage
 		policy                    bool
 	}{
-		{name: "missing", summary: "工具调用失败：工具未找到", diagnostic: "send_message"},
-		{name: "execution", summary: "工具执行失败", diagnostic: raw},
+		{name: "missing", summary: "工具调用失败：工具未找到（工具不可用：请从当前提供的工具中选择）", diagnostic: "send_message"},
+		{name: "execution", summary: "工具执行失败（执行结果未确认：先确认操作是否已生效，再决定是否重试）", diagnostic: raw},
 		{name: "oversize", summary: "工具执行失败：工具结果过大，配对消息未发送"},
 		{name: "invalid pair", summary: "配对消息发送失败：消息无效", diagnostic: "文字消息无效"},
 		{name: "argument failure", summary: "安全审查失败：服务暂时不可用，该工具调用已被阻止", stage: security.StageToolArgument, diagnostic: "eval_id="},

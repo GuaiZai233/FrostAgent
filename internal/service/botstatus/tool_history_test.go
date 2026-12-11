@@ -2,6 +2,7 @@ package botstatus
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -180,6 +181,50 @@ func TestToolHistoryParameterInspectionIsInstanceBoundAndQuarantined(t *testing.
 }
 
 // This actual RPC response is also consumed by the frontend projection test.
+func TestToolHistoryInspectorShowsLegacyQQReceipt(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateInstance(ctx, storage.InstanceRecord{ID: "fixture-instance", Name: "Fixture", CreatedAt: time.Now()}, 2); err != nil {
+		t.Fatal(err)
+	}
+	store := toolhistory.NewStore(db, "fixture-instance")
+	const detail = "fixture-private-adapter-detail"
+	record := toolhistory.Record{
+		Scope: chathistory.Scope{Platform: "qq", MessageType: "private", TargetID: "fixture-user"},
+		RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: "fixture-user", Tool: "send_rich_image",
+		State: "complete", OccurredAt: time.Now().UTC(), ResultRaw: `{"action":"send"}`,
+		ModelResultRaw: `{"ok":false,"results":[{"index":0,"status":"unknown","error":"` + detail + `"}],"retry_unknown":false}`,
+	}
+	if err := store.Save(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	if visible := record.ForModel(); !visible.Restricted || strings.Contains(visible.ModelResultRaw, detail) {
+		t.Fatalf("legacy diagnostic reached model projection: %+v", visible)
+	}
+	service := New(&llm.Engine{ToolHistory: store}, "test", "")
+	result, err := service.GetToolHistoryEntry(ctx, connect.NewRequest(&v1.GetToolHistoryEntryRequest{RefId: record.RefID, IncludeResult: true}))
+	if err != nil || !result.Msg.Restricted || result.Msg.ModelResultRaw != record.ModelResultRaw || result.Msg.ResultRaw != record.ResultRaw {
+		t.Fatalf("authenticated inspector lost archived diagnostic: %+v %v", result, err)
+	}
+
+	archivedRead := record
+	archivedRead.RefID, archivedRead.Tool = toolhistory.NewRef(), "read_tool_history"
+	archivedRead.ArgumentsRaw = fmt.Sprintf(`{"read_target_ref_id":%q}`, record.RefID)
+	archivedRead.ResultRaw = fmt.Sprintf(`{"record_json":%q}`, record.ModelResultRaw)
+	archivedRead.ModelResultRaw = archivedRead.ResultRaw + "\n(ref_id: " + archivedRead.RefID + ")"
+	if err := store.Save(ctx, archivedRead); err != nil {
+		t.Fatal(err)
+	}
+	result, err = service.GetToolHistoryEntry(ctx, connect.NewRequest(&v1.GetToolHistoryEntryRequest{RefId: archivedRead.RefID, IncludeResult: true}))
+	if err != nil || !result.Msg.Restricted || result.Msg.ResultRaw != archivedRead.ResultRaw {
+		t.Fatalf("inspector must label stale snapshots as restricted without redacting the archive: %+v %v", result, err)
+	}
+}
+
 func TestGroupToolHistoryContextWireFixture(t *testing.T) {
 	manager := llm.NewSessionManager()
 	session := manager.GetOrCreate("group:fixture-group")

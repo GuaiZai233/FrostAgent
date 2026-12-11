@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 )
@@ -71,7 +72,7 @@ func ExecuteCommandTool(backend sandbox.Backend) Tool {
 
 			runCtx, ok := llm.RunContextFromContext(ctx)
 			if !ok || strings.TrimSpace(runCtx.SessionID) == "" {
-				return "", errors.New("execute_command requires an active request-local SessionID; host execution is strictly forbidden")
+				return "", core.NewToolFailure(core.ToolUnavailable, "execute_command 需要活动的沙箱会话", errors.New("execute_command requires an active request-local SessionID; host execution is strictly forbidden"))
 			}
 
 			var params struct {
@@ -80,15 +81,15 @@ func ExecuteCommandTool(backend sandbox.Backend) Tool {
 				Timeout *float64 `json:"timeout"`
 			}
 			if err := json.Unmarshal([]byte(args), &params); err != nil {
-				return "", fmt.Errorf("参数解析失败: %w", err)
+				return "", invalidToolArguments("请提供包含 command 的 JSON 对象；cwd 为字符串，timeout 为数字", fmt.Errorf("参数解析失败: %w", err))
 			}
 
 			if strings.TrimSpace(params.Command) == "" {
-				return "", errors.New("command 参数不能为空")
+				return "", invalidToolArguments("command 参数不能为空", nil)
 			}
 			command := params.Command
 			if utf8.RuneCountInString(command) > sandbox.MaxCommandLength {
-				return "", fmt.Errorf("command 长度超出最大限制 (%d 字符)", sandbox.MaxCommandLength)
+				return "", invalidToolArguments(fmt.Sprintf("command 长度超出最大限制 (%d 字符)", sandbox.MaxCommandLength), nil)
 			}
 
 			cwd := params.Cwd
@@ -96,7 +97,7 @@ func ExecuteCommandTool(backend sandbox.Backend) Tool {
 				cwd = "/sandbox"
 			}
 			if utf8.RuneCountInString(cwd) > sandbox.MaxCwdLength {
-				return "", fmt.Errorf("cwd 长度超出最大限制 (%d 字符)", sandbox.MaxCwdLength)
+				return "", invalidToolArguments(fmt.Sprintf("cwd 长度超出最大限制 (%d 字符)", sandbox.MaxCwdLength), nil)
 			}
 
 			timeoutSec := 30.0
@@ -105,10 +106,10 @@ func ExecuteCommandTool(backend sandbox.Backend) Tool {
 			}
 
 			if timeoutSec <= 0 {
-				return "", errors.New("timeout 必须大于 0 秒")
+				return "", invalidToolArguments("timeout 必须大于 0 秒", nil)
 			}
 			if timeoutSec > 120 {
-				return "", errors.New("timeout 不能超过 120 秒")
+				return "", invalidToolArguments("timeout 不能超过 120 秒", nil)
 			}
 
 			timeout := time.Duration(timeoutSec * float64(time.Second))

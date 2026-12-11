@@ -1234,17 +1234,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if err != nil {
 				engine.Log().Error(logs.WEBSOCKET, fmt.Sprintf("SendHook: 消息发送未送达: action=%s retcode=%d err=%v", action, ackResp.RetCode, err))
-				reason := strings.TrimSpace(ackResp.Wording)
-				if reason == "" {
-					reason = strings.TrimSpace(ackResp.Message)
-				}
-				if reason == "" && ackResp.RetCode != 0 {
-					reason = fmt.Sprintf("retcode %d", ackResp.RetCode)
-				}
-				if reason == "" {
-					reason = err.Error()
-				}
-				return fmt.Errorf("%s", reason)
+				return err
 			}
 			conn.rememberActionMessageSession(ackResp, conn.historyKey(event))
 			conn.recordBotMessageRef(conn.historyKey(event), botAction, ackResp, true)

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 	"github.com/gorilla/websocket"
@@ -99,6 +100,35 @@ func TestQQNoFallbackOnUncertainOrPermissionFailures(t *testing.T) {
 			}
 			if calls != 1 || qqItems(t, result.Content)[0].Status != tc.status {
 				t.Fatalf("calls=%d result=%s", calls, result.Content)
+			}
+		})
+	}
+}
+
+func TestActionFailureGuidanceMatchesQQReceipt(t *testing.T) {
+	const raw = "fixture-private-ack-wording"
+	for _, tc := range []struct {
+		name, status, itemStatus, hint string
+		retCode                        int
+	}{
+		{"async", "async", "unknown", "先确认操作是否已生效", 1},
+		{"ambiguous", "", "unknown", "先确认操作是否已生效", 100},
+		{"malformed failure", "failed", "unknown", "先确认操作是否已生效", 0},
+		{"rejected", "failed", "rejected", "请核对参数和目标平台的权限", 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &wsConnection{}
+			echo, responses := conn.registerActionRequest("send_private_msg", "")
+			responses <- oneBotAPIResponse{Status: tc.status, RetCode: tc.retCode, Wording: raw}
+			response, err := conn.waitActionACK("send_private_msg", echo, responses, time.Second, context.Background())
+			if err == nil || !strings.Contains(err.Error(), raw) {
+				t.Fatalf("unconfirmed action lost private diagnostic: %v", err)
+			}
+			plain := core.ToolFailureSummary("消息发送失败", err)
+			item := (qqSender{}).result(response, "send_private_msg", "", err)
+			if item.Status != tc.itemStatus || !strings.Contains(item.Error, tc.hint) || !strings.Contains(plain, tc.hint) ||
+				strings.Contains(item.Error, raw) || strings.Contains(plain, raw) {
+				t.Fatalf("misclassified acknowledgement: plain=%q receipt=%+v", plain, item)
 			}
 		})
 	}
@@ -240,7 +270,7 @@ func TestQQInlineTransferBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(result.Content, "30 MiB") {
+	if !result.Failed || !strings.Contains(result.Content, "30 MiB") || strings.Contains(result.Content, "sparse.bin") || strings.Contains(result.Content, "file not found") {
 		t.Fatal(result.Content)
 	}
 }
