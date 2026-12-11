@@ -116,6 +116,8 @@ message GetOverviewResponse {
   string ws_listen_addr = 9;
   TokenUsageOverview token_usage = 10;
   StorageUsageOverview storage_usage = 11;
+  // Display name from the model catalog, or the upstream name if unresolved.
+  string current_model_display_name = 12;
 }
 
 message GetSessionsRequest {
@@ -167,6 +169,8 @@ message SessionChatRecord {
   string model = 10;
   // Vision model transcription of the message images, when one was produced.
   string image_description = 11;
+  // Current catalog display name for model, or model itself if unresolved.
+  string model_display_name = 12;
 }
 
 message GetSessionHistoryResponse {
@@ -292,6 +296,8 @@ message GetSessionContextResponse {
   // Latest provider-neutral request with inline media; diagnostic only, never replayed.
   string actual_request_json = 12;
   string request_at = 13;
+  // Current catalog display name for model, or model itself if unresolved.
+  string model_display_name = 14;
 }
 
 // Known provider values are retained alongside calls whose value was omitted.

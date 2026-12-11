@@ -147,6 +147,15 @@ type Target struct {
 	Capabilities        []string
 }
 
+// DisplayNameOrUpstream returns the label of the selected model, not a lookup
+// by upstream name (which can be shared by several catalog entries).
+func (t Target) DisplayNameOrUpstream() string {
+	if t.ModelDisplayName != "" {
+		return t.ModelDisplayName
+	}
+	return t.UpstreamModel
+}
+
 // HasCapability reports whether the resolved model advertises a capability.
 // Capability labels are administrator metadata, so matching ignores case and
 // surrounding whitespace.

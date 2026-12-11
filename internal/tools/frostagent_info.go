@@ -48,9 +48,9 @@ type FrostAgentInfoSource struct {
 	StartedAt func() time.Time
 	// Platforms returns the adapters with at least one live connection.
 	Platforms func() []string
-	// DialogueModel returns only the upstream model name of the dialogue workload.
+	// DialogueModel returns the upstream and display names of the dialogue workload.
 	// Errors are reported to the model as a generic unavailable state.
-	DialogueModel func(ctx context.Context) (string, error)
+	DialogueModel func(ctx context.Context) (upstreamModel, displayName string, err error)
 	// Features reports availability keyed by the Feature* constants.
 	Features func() map[string]bool
 	// HideIdentity reports whether the current run must not learn the bot's name
@@ -67,7 +67,7 @@ type FrostAgentInfoSource struct {
 func FrostAgentInfoTool(source FrostAgentInfoSource) Tool {
 	return Tool{
 		name:        FrostAgentInfoToolName,
-		description: "查询 FrostAgent 自身的只读运行信息。section 可选：overview（Bot 名称、别名、FrostAgent 版本、运行时长、当前接入平台）、model（当前主对话模型的 Endpoint 模型名称）、features（记忆、向量检索、Sandbox、MCP、ActionsCat、表情包等功能是否可用）。",
+		description: "查询 FrostAgent 自身的只读运行信息。section 可选：overview（Bot 名称、别名、FrostAgent 版本、运行时长、当前接入平台）、model（当前主对话模型的上游名称和显示名称）、features（记忆、向量检索、Sandbox、MCP、ActionsCat、表情包等功能是否可用）。",
 		parameter: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -200,6 +200,7 @@ func formatFrostInfoUptime(elapsed time.Duration) string {
 type frostInfoModelResult struct {
 	Available     bool   `json:"available"`
 	UpstreamModel string `json:"upstream_model,omitempty"`
+	DisplayName   string `json:"display_name,omitempty"`
 	Reason        string `json:"reason,omitempty"`
 }
 
@@ -207,12 +208,12 @@ func frostInfoModel(ctx context.Context, source FrostAgentInfoSource) frostInfoM
 	if source.DialogueModel == nil {
 		return frostInfoModelResult{Available: false, Reason: "主对话模型未配置"}
 	}
-	name, err := source.DialogueModel(ctx)
-	name = strings.TrimSpace(name)
-	if err != nil || name == "" {
+	upstreamModel, displayName, err := source.DialogueModel(ctx)
+	upstreamModel = strings.TrimSpace(upstreamModel)
+	if err != nil || upstreamModel == "" {
 		return frostInfoModelResult{Available: false, Reason: "主对话模型未配置或已禁用"}
 	}
-	return frostInfoModelResult{Available: true, UpstreamModel: name}
+	return frostInfoModelResult{Available: true, UpstreamModel: upstreamModel, DisplayName: displayName}
 }
 
 type frostInfoFeatureEntry struct {
