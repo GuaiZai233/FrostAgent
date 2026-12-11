@@ -45,7 +45,7 @@ func (s *Service) GetToolHistoryEntry(ctx context.Context, req *connect.Request[
 	available := record.State == "complete" || record.State == "executed"
 	// Use the current disclosure policy for the indicator, but serve the
 	// immutable original to the authenticated inspector.
-	restricted := record.ForModel().Restricted || record.State != "complete"
+	restricted := s.engine.ToolHistory.ModelRecord(readCtx, record).Restricted || record.State != "complete"
 	response := &v1.GetToolHistoryEntryResponse{
 		RefId:              record.RefID,
 		Tool:               record.Tool,

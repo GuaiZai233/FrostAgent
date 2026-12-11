@@ -2,6 +2,7 @@ package botstatus
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -208,6 +209,19 @@ func TestToolHistoryInspectorShowsLegacyQQReceipt(t *testing.T) {
 	result, err := service.GetToolHistoryEntry(ctx, connect.NewRequest(&v1.GetToolHistoryEntryRequest{RefId: record.RefID, IncludeResult: true}))
 	if err != nil || !result.Msg.Restricted || result.Msg.ModelResultRaw != record.ModelResultRaw || result.Msg.ResultRaw != record.ResultRaw {
 		t.Fatalf("authenticated inspector lost archived diagnostic: %+v %v", result, err)
+	}
+
+	archivedRead := record
+	archivedRead.RefID, archivedRead.Tool = toolhistory.NewRef(), "read_tool_history"
+	archivedRead.ArgumentsRaw = fmt.Sprintf(`{"read_target_ref_id":%q}`, record.RefID)
+	archivedRead.ResultRaw = fmt.Sprintf(`{"record_json":%q}`, record.ModelResultRaw)
+	archivedRead.ModelResultRaw = archivedRead.ResultRaw + "\n(ref_id: " + archivedRead.RefID + ")"
+	if err := store.Save(ctx, archivedRead); err != nil {
+		t.Fatal(err)
+	}
+	result, err = service.GetToolHistoryEntry(ctx, connect.NewRequest(&v1.GetToolHistoryEntryRequest{RefId: archivedRead.RefID, IncludeResult: true}))
+	if err != nil || !result.Msg.Restricted || result.Msg.ResultRaw != archivedRead.ResultRaw {
+		t.Fatalf("inspector must label stale snapshots as restricted without redacting the archive: %+v %v", result, err)
 	}
 }
 
