@@ -322,7 +322,9 @@ func TestRunSubagentTruncatedPartialCallLeavesNoNativeToolBlock(t *testing.T) {
 func TestRunSubagentClippedReportWithOversizedCheckpointIsNotResumable(t *testing.T) {
 	big := strings.Repeat("x", 60<<10)
 	provider := &scriptedSubagentProvider{reply: func(_ context.Context, call int, _ core.ChatRequest) (*core.ChatResponse, error) {
-		if call < 10 {
+		// The final request fits the token budget. Its reply pushes the
+		// saved transcript over the checkpoint's byte limit.
+		if call < 8 {
 			return toolCallResponse("c"+string(rune('a'+call)), subagent.ToolExecuteCommand, `{"command":"cat big"}`), nil
 		}
 		return textResponse(strings.Repeat("代码", SubagentReportLimit)), nil
@@ -333,6 +335,9 @@ func TestRunSubagentClippedReportWithOversizedCheckpointIsNotResumable(t *testin
 	report, err := engine.RunSubagent(subagentCtx("s1", "u1"), subagent.Coder, SubagentTask{Task: "x"})
 	if err != nil || report.Resumable || report.Status != SubagentStatusPartial || strings.Contains(report.Report, "resume_run_id") {
 		t.Fatalf("resumable = %t status = %s tail = %q err = %v", report.Resumable, report.Status, report.Report[max(0, len(report.Report)-160):], err)
+	}
+	if provider.calls() != 9 {
+		t.Fatalf("calls = %d, want nine including the final report", provider.calls())
 	}
 }
 

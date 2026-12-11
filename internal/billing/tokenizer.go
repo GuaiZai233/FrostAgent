@@ -1,9 +1,11 @@
 package billing
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"unicode"
 	"unicode/utf8"
@@ -24,6 +26,8 @@ const (
 	DefaultImageTokens    = 1000 // Standard token estimate for image content
 	DefaultAudioTokens    = 1000 // Rough estimate for a short voice message (~30 s)
 	DefaultVideoTokens    = 5000 // Rough estimate for a short video clip
+
+	chatCompletionsStateFormat = "openai_chat_completions"
 )
 
 // EstimateTextTokens provides a local, fast token count estimation
@@ -127,7 +131,7 @@ func EstimateMessageTokens(msg core.ChatMessage) (int, error) {
 	// from visible content. Estimation precedes routing, so conservatively count
 	// stored reasoning even if a later route change prevents its replay. Other
 	// protocols store structured items that can duplicate visible text/tool calls.
-	if s := msg.ProviderState; msg.Role == core.RoleAssistant && s != nil && s.Format == "openai_chat_completions" {
+	if s := msg.ProviderState; msg.Role == core.RoleAssistant && s != nil && s.Format == chatCompletionsStateFormat {
 		var reasoning string
 		if err := json.Unmarshal(s.Content, &reasoning); err == nil {
 			total += EstimateTextTokens(reasoning)
@@ -139,10 +143,100 @@ func EstimateMessageTokens(msg core.ChatMessage) (int, error) {
 
 // EstimateMessagesTokens calculates estimated prompt tokens for a slice of messages and tool definitions.
 func EstimateMessagesTokens(msgs []core.ChatMessage, tools []core.Tool) (int, error) {
+	return estimateMessagesTokens(msgs, tools, EstimateMessageTokens)
+}
+
+// EstimateTranscriptTokens estimates the input budget before routing, including
+// tool pairing IDs and any native provider state that may be replayed.
+func EstimateTranscriptTokens(msgs []core.ChatMessage, tools []core.Tool) (int, error) {
+	return estimateMessagesTokens(msgs, tools, estimateTranscriptMessageTokens)
+}
+
+func estimateTranscriptMessageTokens(msg core.ChatMessage) (int, error) {
+	var multipartTokens int
+	if parts, ok := msg.Content.([]any); ok && msg.Role == core.RoleAssistant {
+		// Chat Completions can replay multipart replies in their decoded JSON shape.
+		raw, err := json.Marshal(parts)
+		if err != nil {
+			return 0, fmt.Errorf("encode multipart assistant content: %w", err)
+		}
+		multipartTokens, err = estimateJSONPartsTokens(raw)
+		if err != nil {
+			return 0, fmt.Errorf("estimate multipart assistant content: %w", err)
+		}
+		msg.Content = nil
+	}
+
+	total, err := EstimateMessageTokens(msg)
+	if err != nil {
+		return 0, err
+	}
+
+	total += multipartTokens + EstimateTextTokens(msg.ToolCallID)
+	for _, call := range msg.ToolCalls {
+		total += EstimateTextTokens(call.ID)
+	}
+
+	state := msg.ProviderState
+	if msg.Role == core.RoleAssistant && state != nil && state.Format != chatCompletionsStateFormat {
+		replayTokens, err := estimateJSONPartsTokens(state.Content)
+		if err != nil {
+			return 0, fmt.Errorf("estimate native provider state: %w", err)
+		}
+		// Structured native state replaces the assistant message on a matching
+		// route. Count the larger representation once, since both can contain
+		// the same text, arguments and call IDs.
+		total = max(total, MessageOverheadTokens+replayTokens)
+	}
+	return total, nil
+}
+
+func estimateJSONPartsTokens(raw []byte) (int, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var parts []any
+	if err := decoder.Decode(&parts); err != nil {
+		return 0, err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return 0, errors.New("unexpected data after JSON parts")
+	}
+	return estimateJSONValueTokens(parts), nil
+}
+
+// Estimate each decoded field separately so that punctuation in one field
+// cannot mask the byte-length floor of a long word in another field.
+func estimateJSONValueTokens(value any) int {
+	switch value := value.(type) {
+	case []any:
+		total := 2 + max(0, len(value)-1) // brackets and commas
+		for _, part := range value {
+			total += estimateJSONValueTokens(part)
+		}
+		return total
+	case map[string]any:
+		total := 2 + max(0, len(value)-1) // braces and commas
+		for key, field := range value {
+			total += 3 + EstimateTextTokens(key) + estimateJSONValueTokens(field) // quotes and colon
+		}
+		return total
+	case string:
+		return 2 + EstimateTextTokens(value) // quotes
+	case json.Number:
+		return EstimateTextTokens(string(value))
+	case bool:
+		if !value {
+			return 2 // byte-length floor for false
+		}
+	}
+	return 1 // true or null
+}
+
+func estimateMessagesTokens(msgs []core.ChatMessage, tools []core.Tool, estimate func(core.ChatMessage) (int, error)) (int, error) {
 	total := PrimingOverheadTokens
 
 	for i, msg := range msgs {
-		count, err := EstimateMessageTokens(msg)
+		count, err := estimate(msg)
 		if err != nil {
 			return 0, fmt.Errorf("message %d: %w", i, err)
 		}

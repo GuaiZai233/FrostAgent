@@ -663,6 +663,22 @@ loop:
 			reqMsgs = flattenToolHistory(reqMsgs)
 		}
 
+		contextTokens, estimateErr := billing.EstimateTranscriptTokens(reqMsgs, reqTools)
+		if estimateErr != nil || contextTokens > MaxContextTokens {
+			report.Status = SubagentStatusPartial
+			if estimateErr != nil {
+				report.Report = "无法估算子Agent上下文 token 用量，已停止。"
+			} else {
+				report.Report = fmt.Sprintf("子Agent已用完上下文 token 预算（估算 %d，上限 %d）。", contextTokens, MaxContextTokens)
+			}
+			report.Report += "如 resumable 为 true，可用 resume_run_id 尝试继续。若无法继续或再次停止，请根据已有进展发起新任务。"
+			if lastText != "" {
+				report.Report += "\n\n此前的进展：\n" + lastText
+			}
+			finished = true
+			break
+		}
+
 		var reservationID string
 		holdDone := func() {}
 		if billingActive {
