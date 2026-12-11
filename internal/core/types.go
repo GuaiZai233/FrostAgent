@@ -64,11 +64,13 @@ type ChatMessage struct {
 	// SyntheticToolCall marks an adapter-created call pairing a runtime event
 	// with tool output. Never infer it from model-generated IDs or arguments.
 	SyntheticToolCall bool `json:"-"`
-	Role              MessageRole
-	Content           any // string | []ContentPart
-	ToolCalls         []ToolCall
-	ToolCallID        string
-	ProviderState     *ProviderState `json:"provider_state,omitempty"`
+	// SystemTrigger marks a transient system message that initiates generation.
+	SystemTrigger bool `json:"-"`
+	Role          MessageRole
+	Content       any // string | []ContentPart
+	ToolCalls     []ToolCall
+	ToolCallID    string
+	ProviderState *ProviderState `json:"provider_state,omitempty"`
 }
 
 // ProviderState preserves opaque reasoning/signature items for tool continuations.

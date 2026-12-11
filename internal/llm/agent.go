@@ -1900,6 +1900,7 @@ func convertToCoreMessages(msgs []ChatMessage) []core.ChatMessage {
 	for i, m := range msgs {
 		coreMsg := core.ChatMessage{
 			SyntheticToolCall: m.SyntheticToolCall,
+			SystemTrigger:     m.systemTrigger,
 			Role:              core.MessageRole(m.Role),
 			Content:           m.Content,
 			ToolCallID:        m.ToolCallID,

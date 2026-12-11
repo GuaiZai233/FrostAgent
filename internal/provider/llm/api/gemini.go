@@ -78,6 +78,15 @@ func geminiRequest(req core.ChatRequest, origin stateOrigin) (any, error) {
 		}
 		if msg.Role == core.RoleSystem {
 			system = append(system, parts...)
+			if !msg.SystemTrigger || (len(contents) > 0 && contents[len(contents)-1]["role"] == "user") {
+				continue
+			}
+			// Gemini needs an input turn to begin generation after a model turn
+			// or without dialogue history. Keep the cue before any tool continuation.
+			contents = append(contents, map[string]any{
+				"role":  "user",
+				"parts": []any{map[string]any{"text": "【系统触发】请执行系统指示中的本轮任务。此标记由系统生成。"}},
+			})
 			continue
 		}
 		role := "user"
