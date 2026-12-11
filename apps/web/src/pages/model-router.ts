@@ -678,10 +678,12 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
     let savingModel = false;
     let syncingModelList = false;
     let fetchingModels = false;
+    const pickerEvents = new window.AbortController();
     void openDialog({
       title: existing ? '编辑 Model' : '新增 Model',
       maxWidth: '36rem',
       canDismiss: () => !savingModel && !syncingModelList,
+      onClose: () => pickerEvents.abort(),
       bodyHtml: `
         <div class="form-group"><label class="form-label">Endpoint</label><select class="select" id="model-endpoint">${draft.endpoints.map((endpoint) => `<option value="${escapeHtml(endpoint.id)}" ${endpoint.id === model.endpointId ? 'selected' : ''}>${escapeHtml(endpoint.displayName)}</option>`).join('')}</select></div>
         <div class="form-group"><label class="form-label">Endpoint 模型名称</label><div class="flex gap-2"><input class="input font-mono" id="model-upstream" value="${escapeHtml(model.upstreamModel)}" style="min-width:0;flex:1"><button type="button" class="btn btn-outline btn-icon-sm" id="upstream-model-picker" style="display:none" title="选择获取到的模型" aria-label="选择获取到的模型" aria-haspopup="listbox" aria-expanded="false">${icon('chevron_down', 'w-3.5 h-3.5')}</button><div class="router-model-options" id="upstream-model-options" popover="auto" role="listbox" aria-label="获取到的模型"></div><button type="button" class="btn btn-outline btn-sm" id="fetch-models">获取名称</button></div></div>
@@ -696,6 +698,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         const upstreamInput = dialog.querySelector<HTMLInputElement>('#model-upstream')!;
         const upstreamPicker = dialog.querySelector<HTMLButtonElement>('#upstream-model-picker')!;
         const upstreamOptions = dialog.querySelector<HTMLElement>('#upstream-model-options')!;
+        const dialogBody = dialog.querySelector<HTMLElement>('.dialog-body')!;
         const fetchButton = dialog.querySelector<HTMLButtonElement>('#fetch-models')!;
         let fetchedModels: string[] = [];
         const updateFetchAvailability = () => {
@@ -782,38 +785,59 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         const closeUpstreamOptions = () => {
           if (upstreamOptions.matches(':popover-open')) upstreamOptions.hidePopover();
         };
-        const positionUpstreamOptions = () => {
-          const inputRect = upstreamInput.getBoundingClientRect();
+        const visiblePickerRect = () => {
           const pickerRect = upstreamPicker.getBoundingClientRect();
+          const bodyRect = dialogBody.getBoundingClientRect();
+          return pickerRect.bottom > Math.max(0, bodyRect.top) &&
+            pickerRect.top < Math.min(window.innerHeight, bodyRect.bottom) ? pickerRect : null;
+        };
+        const positionUpstreamOptions = (pickerRect: DOMRect) => {
+          const inputRect = upstreamInput.getBoundingClientRect();
           const viewportPadding = 8;
           const gap = 4;
-          const desiredHeight = Math.min(320, fetchedModels.length * 34 + 8);
+          const maxHeight = 320;
+          const desiredHeight = Math.min(maxHeight, fetchedModels.length * 34 + 8);
           const spaceBelow = window.innerHeight - pickerRect.bottom - gap - viewportPadding;
           const spaceAbove = pickerRect.top - gap - viewportPadding;
           const openBelow = spaceBelow >= Math.min(desiredHeight, 192) || spaceBelow >= spaceAbove;
-          const availableHeight = Math.max(96, openBelow ? spaceBelow : spaceAbove);
-          const menuHeight = Math.min(desiredHeight, availableHeight);
+          const menuHeight = Math.max(0, Math.min(maxHeight, openBelow ? spaceBelow : spaceAbove));
           const menuWidth = Math.min(
-            Math.max(240, inputRect.width + pickerRect.width + gap),
+            Math.max(240, pickerRect.right - inputRect.left),
             window.innerWidth - viewportPadding * 2,
           );
           const left = Math.min(
             Math.max(viewportPadding, inputRect.left),
             window.innerWidth - menuWidth - viewportPadding,
           );
-          upstreamOptions.style.left = `${left}px`;
-          upstreamOptions.style.top = `${openBelow ? pickerRect.bottom + gap : pickerRect.top - menuHeight - gap}px`;
-          upstreamOptions.style.width = `${menuWidth}px`;
-          upstreamOptions.style.maxHeight = `${availableHeight}px`;
+          // The rectangles are in viewport pixels, while the fixed popover's CSS lengths are zoomed.
+          const zoom = Number(window.getComputedStyle(document.documentElement).zoom) || 1;
+          upstreamOptions.style.left = `${left / zoom}px`;
+          upstreamOptions.style.top = openBelow ? `${(pickerRect.bottom + gap) / zoom}px` : 'auto';
+          upstreamOptions.style.bottom = openBelow ? 'auto' : `${(window.innerHeight - pickerRect.top + gap) / zoom}px`;
+          upstreamOptions.style.width = `${menuWidth / zoom}px`;
+          upstreamOptions.style.maxHeight = `${menuHeight / zoom}px`;
         };
         upstreamPicker.addEventListener('click', () => {
           if (upstreamOptions.matches(':popover-open')) {
             closeUpstreamOptions();
             return;
           }
-          positionUpstreamOptions();
+          const pickerRect = visiblePickerRect();
+          if (!pickerRect) return;
+          positionUpstreamOptions(pickerRect);
           upstreamOptions.showPopover();
         });
+        const repositionUpstreamOptions = () => {
+          if (!upstreamOptions.matches(':popover-open')) return;
+          const pickerRect = visiblePickerRect();
+          if (!pickerRect) {
+            closeUpstreamOptions();
+            return;
+          }
+          positionUpstreamOptions(pickerRect);
+        };
+        window.addEventListener('resize', repositionUpstreamOptions, { signal: pickerEvents.signal });
+        dialogBody.addEventListener('scroll', repositionUpstreamOptions);
         upstreamOptions.addEventListener('toggle', () => {
           upstreamPicker.setAttribute('aria-expanded', String(upstreamOptions.matches(':popover-open')));
         });
