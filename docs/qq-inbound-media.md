@@ -52,4 +52,7 @@
 - OpenAI Chat Completions：音频使用 `input_audio`，视频使用 `video_url`（Base64 data URL）。
 - Gemini generateContent：音视频均使用 `inlineData`。
 - Anthropic Messages 与 OpenAI Responses 不支持音视频输入。跟随主对话时会保留占位符并提示路由不可用。若专用转述模型使用这些格式，转述会失败并按无法读取处理。
-- 需要流式输出的模型（如 DashScope 上的 Qwen-Omni）暂不支持。
+- 使用 DashScope 上的 Qwen-Omni 等需要流式输出的模型时，请在模型路由中勾选 `stream` 能力标签，并使用 Chat Completions 兼容端点。
+  客户端会聚合完整响应后再处理结果，QQ 仍然一次性收到回复。流式请求发往 DashScope 共享端点或[官方工作空间端点](https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions)
+  （例如 `https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1`）上的 Qwen-Omni 系列模型时，
+  `input_audio.data` 会加上 `data:;base64,` 前缀。其他 Chat Completions 请求继续发送裸 Base64。

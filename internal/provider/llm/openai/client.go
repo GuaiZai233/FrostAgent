@@ -22,7 +22,9 @@ type chatRequest struct {
 	Tools     []any         `json:"tools,omitempty"`
 	MaxTokens int           `json:"max_tokens,omitempty"`
 	// ToolChoice is sent only when the caller sets one.
-	ToolChoice any `json:"tool_choice,omitempty"`
+	ToolChoice    any            `json:"tool_choice,omitempty"`
+	Stream        bool           `json:"stream,omitempty"`
+	StreamOptions *streamOptions `json:"stream_options,omitempty"`
 }
 
 type chatMessage struct {
@@ -42,15 +44,19 @@ type toolCall struct {
 	} `json:"function"`
 }
 
+type chatChoice struct {
+	Message      chatMessage `json:"message"`
+	FinishReason string      `json:"finish_reason"`
+}
+
+type chatError struct {
+	Message string `json:"message"`
+}
+
 type chatResponse struct {
-	Choices []struct {
-		Message      chatMessage `json:"message"`
-		FinishReason string      `json:"finish_reason"`
-	} `json:"choices"`
-	Usage *apiUsage `json:"usage,omitempty"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error,omitempty"`
+	Choices []chatChoice `json:"choices"`
+	Usage   *apiUsage    `json:"usage,omitempty"`
+	Error   *chatError   `json:"error,omitempty"`
 }
 
 // Client implements the core.LLMProvider interface for OpenAI-compatible APIs.
@@ -62,12 +68,13 @@ type Client struct {
 	BaseURL      string
 	APIKey       string
 	HTTPClient   *http.Client
-	// ObserveUsage is called once for each decoded successful API response,
-	// even if its content cannot be used by the caller.
+	Stream       bool
 	// LegacyTokenLimit is kept for compatibility with callers that configure
 	// the client directly; Chat Completions uses max_tokens for all routes.
 	LegacyTokenLimit bool
-	ObserveUsage     func(*core.Usage)
+	// ObserveUsage is called once for each decoded successful API response,
+	// even if its content cannot be used by the caller.
+	ObserveUsage func(*core.Usage)
 }
 
 // HTTPError preserves the upstream response body for administrator diagnostics.
@@ -131,6 +138,11 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	openAIReq := chatRequest{
 		Model: req.Model,
 	}
+	if c.Stream {
+		openAIReq.Stream = true
+		openAIReq.StreamOptions = &streamOptions{IncludeUsage: true}
+	}
+	dashScopeAudio := c.Stream && isDashScopeOmni(fullURL, req.Model)
 	if req.BoundedOutput && req.MaxTokens > 0 {
 		openAIReq.MaxTokens = req.MaxTokens
 	}
@@ -159,6 +171,9 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 			Role:       string(msg.Role),
 			Content:    msg.Content,
 			ToolCallID: msg.ToolCallID,
+		}
+		if dashScopeAudio {
+			cm.Content = dashScopeAudioContent(cm.Content)
 		}
 		if msg.Role == core.RoleAssistant {
 			if state.Matches(msg, reasoningStateFormat, req.Model, origin) {
@@ -218,6 +233,9 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
+	if c.Stream {
+		httpReq.Header.Set("Accept", "text/event-stream")
+	}
 	if c.APIKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
@@ -235,19 +253,28 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 		return nil, &HTTPError{Status: resp.Status, StatusCode: resp.StatusCode, Body: string(body)}
 	}
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		c.log().Error(logs.HTTP, fmt.Sprintf("failed to read response body: %v", err), req.TraceID)
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	}
-
 	var openAIResp chatResponse
-	if err := json.Unmarshal(respBody, &openAIResp); err != nil {
-		c.log().LLMResponse(fmt.Sprintf("[malformed response body: len=%d]", len(respBody)), req.TraceID)
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	if c.Stream {
+		openAIResp, err = decodeChatStream(resp.Body)
+		if err != nil {
+			c.log().Error(logs.LLM_RESPONSE, err.Error(), req.TraceID)
+			return nil, err
+		}
+		if aggregated, err := json.Marshal(openAIResp); err == nil {
+			c.log().LLMResponse(string(aggregated), req.TraceID)
+		}
+	} else {
+		respBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			c.log().Error(logs.HTTP, fmt.Sprintf("failed to read response body: %v", err), req.TraceID)
+			return nil, fmt.Errorf("failed to read response: %w", err)
+		}
+		if err := json.Unmarshal(respBody, &openAIResp); err != nil {
+			c.log().LLMResponse(fmt.Sprintf("[malformed response body: len=%d]", len(respBody)), req.TraceID)
+			return nil, fmt.Errorf("failed to decode response: %w", err)
+		}
+		c.log().LLMResponse(string(respBody), req.TraceID)
 	}
-
-	c.log().LLMResponse(string(respBody), req.TraceID)
 
 	if openAIResp.Error != nil {
 		c.log().Error(logs.LLM_RESPONSE, fmt.Sprintf("API returned error: %s", openAIResp.Error.Message), req.TraceID)

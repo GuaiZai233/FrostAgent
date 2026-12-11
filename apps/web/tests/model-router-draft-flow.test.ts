@@ -26,8 +26,11 @@ const click = (root: ParentNode, selector: string) => {
   button.click();
 };
 
-function fixture(upstreamModels = ['synthetic-model']) {
-  let active = create(ModelRouterConfigurationSchema, { version: 1 });
+function fixture(
+  initial = create(ModelRouterConfigurationSchema, { version: 1 }),
+  upstreamModels = ['synthetic-model'],
+) {
+  let active = structuredClone(initial);
   let draft = structuredClone(active);
   const storedKeys = new Map<string, string>();
   const draftKeys = new Map<string, string>();
@@ -121,8 +124,28 @@ function fillEndpoint(root: HTMLElement) {
 
 try {
   {
+    const f = fixture(create(ModelRouterConfigurationSchema, {
+      version: 1,
+      endpoints: [{ id: 'fixture-endpoint', displayName: 'Fixture provider', enabled: true, apiFormat: 'openai_chat_completions', baseUrl: 'https://provider.invalid/v1' }],
+      models: [{ id: 'fixture-model', endpointId: 'fixture-endpoint', upstreamModel: 'qwen3.5-omni-plus', enabled: true, capabilities: [' STREAM '] }],
+    }));
+    await settle();
+    click(f.root, '[data-action="edit-model"]');
+    const dialog = document.querySelector<HTMLDialogElement>('dialog')!;
+    await settle();
+    assert.equal(dialog.querySelector<HTMLInputElement>('.model-cap[value="stream"]')?.checked, true);
+    dialog.querySelector<HTMLInputElement>('#model-name')!.value = 'Renamed fixture';
+    click(dialog, '#model-confirm');
+    await settle();
+    assert.equal(dialog.isConnected, false);
+    assert.equal(f.draft.models[0].displayName, 'Renamed fixture');
+    assert.deepEqual(f.draft.models[0].capabilities, ['stream'], 'a display-name edit must keep the manual streaming opt-in');
+    f.dispose();
+  }
+
+  {
     const upstreamModels = Array.from({ length: 15 }, (_, index) => `synthetic-model-${index + 1}`);
-    const f = fixture(upstreamModels);
+    const f = fixture(undefined, upstreamModels);
     await settle();
     const endpointDialog = fillEndpoint(f.root);
     click(endpointDialog, '#endpoint-confirm');
