@@ -162,14 +162,21 @@ func (m *Manager) ListUpstreamModelsForOwner(endpointID, owner string) ([]Upstre
 }
 
 // Ignore optional metadata in unexpected formats so it cannot break ID discovery.
+// Keep an explicitly supplied name equal to the ID as a fallback.
 func upstreamDisplayName(id string, candidates ...any) string {
+	var fallback string
 	for _, candidate := range candidates {
 		name, _ := candidate.(string)
-		if name = strings.TrimSpace(name); name != "" && name != id {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if name != id {
 			return name
 		}
+		fallback = name
 	}
-	return ""
+	return fallback
 }
 
 func (m *Manager) TestModel(modelID string) (string, time.Duration, error) {

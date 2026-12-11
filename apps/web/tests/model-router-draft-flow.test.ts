@@ -26,6 +26,11 @@ const click = (root: ParentNode, selector: string) => {
   button.click();
 };
 
+const upstreamDisplayNames = new Map([
+  ['synthetic-model', 'Upstream <Label>'],
+  ['same-name-model', 'same-name-model'],
+]);
+
 function fixture(
   initial = create(ModelRouterConfigurationSchema, { version: 1 }),
   upstreamModels = ['synthetic-model', 'unlabeled-model'],
@@ -72,7 +77,7 @@ function fixture(
         models: upstreamModels,
         modelDetails: upstreamModels.map((id) => ({
           id,
-          displayName: id === 'synthetic-model' ? 'Upstream <Label>' : '',
+          displayName: upstreamDisplayNames.get(id) ?? '',
         })),
         error: '',
       };
@@ -154,7 +159,8 @@ try {
     const upstreamModels = [
       'synthetic-model',
       'unlabeled-model',
-      ...Array.from({ length: 13 }, (_, index) => `synthetic-model-${index + 3}`),
+      'same-name-model',
+      ...Array.from({ length: 12 }, (_, index) => `synthetic-model-${index + 3}`),
     ];
     const f = fixture(undefined, upstreamModels);
     await settle();
@@ -186,6 +192,7 @@ try {
     f.releaseSave();
     await settle();
     assert.equal(modelDialog.querySelector<HTMLButtonElement>('#model-confirm')!.disabled, true, 'model saving must wait for model-list draft synchronization');
+    f.holdList = false;
     f.releaseList();
     await settle();
     assert.equal(modelDialog.querySelector<HTMLButtonElement>('#model-confirm')!.disabled, false);
@@ -261,6 +268,24 @@ try {
     assert.equal(f.draft.models[0].upstreamModel, 'synthetic-model');
     assert.equal(f.draft.models[0].displayName, 'Upstream <Label>');
     assert.equal(f.publishes, 0, 'configuration was published before the explicit publish action');
+
+    click(f.root, '[data-action="edit-model"]');
+    const savedModelDialog = document.querySelector<HTMLDialogElement>('dialog')!;
+    click(savedModelDialog, '#fetch-models');
+    await settle();
+    const sameNameOption = '[data-model-index="2"]';
+    const savedDisplayInput = savedModelDialog.querySelector<HTMLInputElement>('#model-name')!;
+    click(savedModelDialog, sameNameOption);
+    assert.equal(savedDisplayInput.value, 'Upstream <Label>', 'selecting a model must not overwrite a saved label');
+    savedDisplayInput.value = '';
+    savedDisplayInput.dispatchEvent(new dom.window.Event('input'));
+    click(savedModelDialog, sameNameOption);
+    assert.equal(savedDisplayInput.value, 'same-name-model');
+    click(savedModelDialog, '#model-confirm');
+    await settle();
+    assert.equal(savedModelDialog.isConnected, false);
+    assert.equal(f.draft.models[0].upstreamModel, 'same-name-model');
+    assert.equal(f.draft.models[0].displayName, 'same-name-model');
 
     f.remount();
     await settle();
