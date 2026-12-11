@@ -100,13 +100,8 @@ func (c Config) Validate() error {
 		return nil
 	}
 
-	if c.BaseURL == "" {
-		return errors.New("SANDBOX_BASE_URL cannot be empty when SANDBOX_ENABLED is true")
-	}
-
-	parsed, err := url.Parse(c.BaseURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("SANDBOX_BASE_URL %q is not a valid HTTP or HTTPS URL", c.BaseURL)
+	if err := c.ValidateGatewayURL(); err != nil {
+		return err
 	}
 
 	if c.AuthToken == "" {
@@ -120,6 +115,19 @@ func (c Config) Validate() error {
 		return ErrSharedOwner
 	}
 
+	return nil
+}
+
+// ValidateGatewayURL checks the address independently of execution enablement;
+// network policy synchronization also uses it when execution is disabled.
+func (c Config) ValidateGatewayURL() error {
+	if c.BaseURL == "" {
+		return errors.New("SANDBOX_BASE_URL cannot be empty when SANDBOX_ENABLED is true")
+	}
+	parsed, err := url.Parse(c.BaseURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+		return errors.New("SANDBOX_BASE_URL is not a valid HTTP or HTTPS URL")
+	}
 	return nil
 }
 

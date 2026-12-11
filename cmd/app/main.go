@@ -123,13 +123,13 @@ func runWithContext(ctx context.Context, dataDir string, listenLocal func(string
 		}
 		return listeners.Apply(handlers)
 	}
-	gateway.apply = func(next *instance.Manager) error {
+	gateway.apply = func(next *instance.Manager, applyRuntime func() error) error {
 		if err := applyListeners(next.GlobalConfig()); err != nil {
 			return err
 		}
-		return next.ApplyGlobalSettings()
+		return applyRuntime()
 	}
-	manager.SetGlobalApplyHook(func() error { return gateway.apply(manager) })
+	manager.SetGlobalApplyHook(func(applyRuntime func() error) error { return gateway.apply(manager, applyRuntime) })
 	if err := applyListeners(global); err != nil {
 		return err
 	}
@@ -169,7 +169,7 @@ func runWithContext(ctx context.Context, dataDir string, listenLocal func(string
 						err = applyListeners(global)
 					}
 					if err == nil {
-						err = manager.ApplyGlobalSettings()
+						err = manager.ApplyRestoredGlobalSettings()
 					}
 				}
 			}

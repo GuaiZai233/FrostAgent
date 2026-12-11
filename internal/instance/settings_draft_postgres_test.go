@@ -73,12 +73,12 @@ func TestPostgresSettingsDraftCommitAndRollback(t *testing.T) {
 		t.Fatalf("SQL failure left a partial batch: %s", response.Body.String())
 	}
 	calls := 0
-	m.SetGlobalApplyHook(func() error {
+	m.SetGlobalApplyHook(func(applyRuntime func() error) error {
 		calls++
 		if calls == 1 {
 			return errors.New("synthetic apply failure")
 		}
-		return m.ApplyGlobalSettings()
+		return applyRuntime()
 	})
 	response = applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"partial"},{"key":"CONTROL_TOKEN","value":"synthetic-new"}]}`)
 	if response.Code == http.StatusOK || m.instances[info.ID].config.Get("BOT_NAME") != "saved" || m.global.Get("CONTROL_TOKEN") != "synthetic-saved" || calls != 2 {

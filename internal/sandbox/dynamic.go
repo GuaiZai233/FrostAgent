@@ -120,6 +120,8 @@ func (m *ConfigManager) SyncNetworkPolicy(ctx context.Context) error {
 		}
 		old := cfg
 		old.BaseURL, old.AuthToken, old.PolicyOwner = key.baseURL, state.authToken, key.owner
+		state.confirmed = false
+		m.applied[key] = state
 		if err := apply(ctx, old, false); err != nil {
 			errs = append(errs, fmt.Errorf("revoke on previous gateway %s: %w", key.baseURL, err))
 			continue
@@ -133,6 +135,11 @@ func (m *ConfigManager) SyncNetworkPolicy(ctx context.Context) error {
 	if state, ok := m.applied[current]; !ok || !state.confirmed || state.allow != cfg.AllowNetwork || state.authToken != cfg.AuthToken {
 		if cfg.AllowNetwork {
 			m.applied[current] = appliedPolicy{authToken: cfg.AuthToken, allow: true}
+		} else if ok {
+			// A lost deny reply can mean the gateway already blocked networking.
+			// Keep tracking any possible allow, but never skip a subsequent restore.
+			state.confirmed = false
+			m.applied[current] = state
 		}
 		if err := apply(ctx, cfg, cfg.AllowNetwork); err != nil {
 			errs = append(errs, err)

@@ -2,6 +2,11 @@ import type { SettingValue } from './settings-draft';
 import { escapeHtml } from '../utils/formatters';
 import { backendSettingGroups, dedicatedSettingKeys, settingFields } from './backend-setting-fields';
 
+// Match the sandbox server's ParseBool default-off semantics.
+export function sandboxNetworkEnabled(value: string): boolean {
+  return ['1', 't', 'true', 'yes', 'on'].includes(value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '').toLowerCase());
+}
+
 export function renderBackendSettingsForm(
   root: HTMLElement,
   values: SettingValue[],
@@ -30,11 +35,14 @@ export function renderBackendSettingsForm(
             const global = isGlobal(item.key);
             const status = field.hot ? '仅更改此项时保留实例运行时' : global ? '保存时重载各实例' : '保存时重载实例';
             const kind = field.type ?? 'text';
-            const enabled = item.key === 'ACTIONSCAT_ENABLED'
-              ? !['false', '0', 'no', 'off'].includes(item.value.trim().toLowerCase())
-              : item.key === 'CHAT_HISTORY_PRIVATE_ENABLED'
-                ? item.value.trim() !== 'false'
-              : item.value === 'true';
+            let enabled = item.value === 'true';
+            if (item.key === 'ACTIONSCAT_ENABLED') {
+              enabled = !['false', '0', 'no', 'off'].includes(item.value.trim().toLowerCase());
+            } else if (item.key === 'CHAT_HISTORY_PRIVATE_ENABLED') {
+              enabled = item.value.trim() !== 'false';
+            } else if (item.key === 'SANDBOX_ALLOW_NETWORK') {
+              enabled = sandboxNetworkEnabled(item.value);
+            }
             const input = kind === 'switch'
               ? `<label class="toggle-switch" title="${label}"><input id="setting-${key}" type="checkbox" role="switch" aria-label="${label}" data-setting-switch="${key}" ${enabled ? 'checked' : ''} /><span aria-hidden="true"></span></label>`
               : kind === 'select'
