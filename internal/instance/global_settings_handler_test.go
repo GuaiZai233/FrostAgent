@@ -22,7 +22,7 @@ func TestSettingsCommitLossAppliesReadbackBeforeResponse(t *testing.T) {
 	info := create(t, m, "Synthetic commit loss")
 	previous := m.instances[info.ID].runtime
 	applied := false
-	m.SetGlobalApplyHook(func() error {
+	m.SetGlobalApplyHook(func(func() error) error {
 		applied = m.global.Get("HTTP_ALLOWED_ORIGINS") == "https://synthetic.invalid"
 		return nil
 	})
@@ -43,7 +43,7 @@ func TestSettingsCompensationPreservesUnknown(t *testing.T) {
 				m := testManager(t)
 				info := create(t, m, "Synthetic compensation")
 				calls := 0
-				m.SetGlobalApplyHook(func() error {
+				m.SetGlobalApplyHook(func(func() error) error {
 					calls++
 					if calls == 1 {
 						return errors.New("synthetic runtime application failure")
@@ -171,7 +171,7 @@ func TestGlobalSettingsApplyFailureRollsBackBeforeRPCSuccess(t *testing.T) {
 	m := testManager(t)
 	before := m.global.Get("HTTP_ALLOWED_ORIGINS")
 	calls := 0
-	m.SetGlobalApplyHook(func() error {
+	m.SetGlobalApplyHook(func(func() error) error {
 		calls++
 		if calls == 1 {
 			return errors.New("synthetic listener failure")

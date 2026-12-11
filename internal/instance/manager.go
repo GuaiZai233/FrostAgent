@@ -82,8 +82,8 @@ type Manager struct {
 	billing         atomic.Pointer[billing.Client]
 	globalApplyMu   sync.Mutex
 	settingsWriteMu settingsWriteLock
-	appliedGlobal   map[string]string
-	globalApplyHook func() error
+	runtimeGlobal   map[string]string // nil after an incomplete global rebuild
+	globalApplyHook func(func() error) error
 	mcpGetenv       func(string) string
 	sandbox         *sandbox.ConfigManager
 	security        *security.Controller
@@ -141,7 +141,7 @@ func newManager(root string, global *instanceconfig.Store, db *storage.DB, build
 	}
 	shutdown, shutdownCancel := context.WithCancel(context.Background())
 	m := &Manager{root: abs, global: global, instances: map[string]*managed{}, registry: registry{Version: 1, NextNumber: 1, Instances: []Info{}}, shutdown: shutdown, shutdownCancel: shutdownCancel, db: db, buildRuntime: builder}
-	m.appliedGlobal = global.Snapshot()
+	m.runtimeGlobal = global.Snapshot()
 	m.security = security.NewControllerSQL(db)
 	if global != nil {
 		rawTimeout := strings.TrimSpace(global.Get("SECURITY_GATEWAY_TIMEOUT"))
@@ -333,13 +333,14 @@ func (m *Manager) SecurityController() *security.Controller { return m.security 
 // GlobalConfig returns the global configuration store.
 func (m *Manager) GlobalConfig() *instanceconfig.Store { return m.global }
 
-func (m *Manager) SetGlobalApplyHook(hook func() error) { m.globalApplyHook = hook }
+// SetGlobalApplyHook wraps runtime apply so listeners can be configured first.
+func (m *Manager) SetGlobalApplyHook(hook func(func() error) error) { m.globalApplyHook = hook }
 
-func (m *Manager) applyGlobalSettings() error {
+func (m *Manager) applyGlobalSettings(apply func() error) error {
 	if m.globalApplyHook != nil {
-		return m.globalApplyHook()
+		return m.globalApplyHook(apply)
 	}
-	return m.ApplyGlobalSettings()
+	return apply()
 }
 
 // ControlPlaneGetenv returns the configuration getter used for control plane authorization.
@@ -841,7 +842,7 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 		globalAfter := m.global.Snapshot()
 		instanceReload := !readOnly && !equalSettings(before, after) && !onlyHotInstanceChanges(before, after)
 		if settingsDraft && instanceReload && !equalSettings(globalBefore, globalAfter) {
-			if err := m.restrictSandboxBeforeReload(globalBefore, globalAfter); err != nil {
+			if err := m.restrictSandboxBeforeReload(globalBefore, sandbox.LoadConfigFromMap(globalAfter), false); err != nil {
 				opUnlock()
 				opUnlock = nil
 				writeSettingsError(errors.Join(err, m.rollbackSettingsDraft(i, before, after, globalBefore, globalAfter, wasRunning, false)))
@@ -866,14 +867,14 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 			if !equalSettings(globalBefore, m.global.Snapshot()) {
 				opUnlock()
 				opUnlock = nil
-				if err := m.applyGlobalSettings(); err != nil {
+				if err := m.applyGlobalSettings(m.ApplyGlobalSettings); err != nil {
 					if settingsDraft {
 						writeSettingsError(errors.Join(err, m.rollbackSettingsDraft(i, before, after, globalBefore, globalAfter, wasRunning, instanceReload)))
 						return
 					}
 					rollbackErr := m.restoreGlobalSnapshot(globalBefore)
 					if rollbackErr == nil {
-						rollbackErr = m.applyGlobalSettings()
+						rollbackErr = m.applyGlobalSettings(m.ApplyRestoredGlobalSettings)
 					}
 					writeSettingsError(errors.Join(err, rollbackErr))
 					return
@@ -1187,7 +1188,7 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err := m.applyGlobalSettings(); err != nil {
+		if err := m.applyGlobalSettings(m.ApplyGlobalSettings); err != nil {
 			rollbackErr := m.restoreGlobalSnapshot(before)
 			if data.ExtraEnv != nil {
 				rollbackCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1195,7 +1196,7 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 				cancel()
 			}
 			if rollbackErr == nil {
-				rollbackErr = m.applyGlobalSettings()
+				rollbackErr = m.applyGlobalSettings(m.ApplyRestoredGlobalSettings)
 			}
 			writeError(w, errors.Join(err, rollbackErr))
 			return

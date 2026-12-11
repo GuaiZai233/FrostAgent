@@ -70,21 +70,26 @@ func (m *Manager) rollbackSettingsDraft(i *managed, before, after, globalBefore,
 	}
 	i.op.Unlock()
 	if err == nil {
-		err = m.applyGlobalSettings()
+		err = m.applyGlobalSettings(m.ApplyRestoredGlobalSettings)
 	}
 	return err
 }
 
-// restrictSandboxBeforeReload applies restrictions before a mixed settings draft
-// can spend time rebuilding an instance. Grants still wait for normal global apply.
-func (m *Manager) restrictSandboxBeforeReload(before, after map[string]string) error {
+// restrictSandboxBeforeReload restricts the active sandbox while runtime builds
+// are pending. The candidate gateway and any grants wait for global apply.
+func (m *Manager) restrictSandboxBeforeReload(before map[string]string, next sandbox.Config, revokeOnGatewayChange bool) error {
 	previous := sandbox.LoadConfigFromMap(before)
-	next := sandbox.LoadConfigFromMap(after)
-	if previous.AllowNetwork && !next.AllowNetwork {
-		next.Enabled = previous.Enabled && next.Enabled
-		return m.applySandboxPolicy(next)
+	active := m.sandbox.Get()
+	revoke := !next.AllowNetwork
+	if revokeOnGatewayChange {
+		revoke = revoke || active.BaseURL != next.BaseURL || active.Owner() != next.Owner() || next.AuthToken == ""
 	}
-	if previous.Enabled && !next.Enabled {
+	if revoke && (previous.AllowNetwork || active.AllowNetwork) {
+		active.Enabled = active.Enabled && next.Enabled
+		active.AllowNetwork = false
+		return m.applySandboxPolicy(active)
+	}
+	if active.Enabled && !next.Enabled {
 		m.sandbox.SetEnabled(false)
 	}
 	return nil
@@ -111,6 +116,16 @@ func (m *Manager) applySandboxPolicy(cfg sandbox.Config) error {
 // ApplyGlobalSettings refreshes control-plane dependencies and every instance
 // runtime after a committed global setting change. Pending deletions stay paused.
 func (m *Manager) ApplyGlobalSettings() error {
+	return m.applySQLGlobalSettings(false)
+}
+
+// ApplyRestoredGlobalSettings reapplies the previous settings after SQL rollback has
+// succeeded. Local restoration continues if a gateway policy cannot be confirmed.
+func (m *Manager) ApplyRestoredGlobalSettings() error {
+	return m.applySQLGlobalSettings(true)
+}
+
+func (m *Manager) applySQLGlobalSettings(restoring bool) error {
 	if m.db == nil {
 		return fmt.Errorf("global hot apply requires SQL storage")
 	}
@@ -119,7 +134,8 @@ func (m *Manager) ApplyGlobalSettings() error {
 	if m.shutdown.Err() != nil {
 		return ErrClosing
 	}
-	sandboxCfg := sandbox.LoadConfig(m.global.Get)
+	currentGlobal := m.global.Snapshot()
+	sandboxCfg := sandbox.LoadConfigFromMap(currentGlobal)
 	if sandboxCfg.Enabled {
 		if err := sandboxCfg.Validate(); err != nil {
 			return err
@@ -131,9 +147,16 @@ func (m *Manager) ApplyGlobalSettings() error {
 		baseURL = billing.DefaultAlcyoneBaseURL
 	}
 	m.billing.Store(billing.NewClient(baseURL, billingCfg.ServiceToken, billingCfg.Timeout))
-	// Settings imports reach this path too: turning off the network switch must
-	// revoke existing public workers, not just disable networking for new ones.
-	if err := m.applySandboxPolicy(sandboxCfg); err != nil {
+	reload := m.runtimeGlobal == nil || needsGlobalRuntimeReload(m.runtimeGlobal, currentGlobal)
+	var policyErr error
+	if restoring || !reload {
+		// During rollback, an unacknowledged revoke remains tracked and does not
+		// prevent the runtimes from returning to the restored SQL settings.
+		policyErr = m.applySandboxPolicy(sandboxCfg)
+		if policyErr != nil && !restoring {
+			return policyErr
+		}
+	} else if err := m.restrictSandboxBeforeReload(m.runtimeGlobal, sandboxCfg, true); err != nil {
 		return err
 	}
 	rawTimeout := strings.TrimSpace(m.global.Get("SECURITY_GATEWAY_TIMEOUT"))
@@ -142,12 +165,22 @@ func (m *Manager) ApplyGlobalSettings() error {
 	}
 	m.security.SetClassifierTimeout(security.ValidateClassifierTimeout(rawTimeout, security.DefaultClassifierTimeout))
 	m.security.SetMode(security.ParseControlMode(m.global.Get("SECURITY_CONTROL_MODE")))
-	currentGlobal := m.global.Snapshot()
-	if !needsGlobalRuntimeReload(m.appliedGlobal, currentGlobal) {
-		m.appliedGlobal = currentGlobal
-		return nil
+	if reload {
+		// A failed rebuild may leave some instances on the candidate settings.
+		// The next apply must rebuild even if SQL has its prior values again.
+		m.runtimeGlobal = nil
+		if err := m.reloadGlobalRuntimes(); err != nil {
+			return errors.Join(policyErr, err)
+		}
 	}
+	m.runtimeGlobal = currentGlobal
+	if reload && !restoring {
+		return m.applySandboxPolicy(sandboxCfg)
+	}
+	return policyErr
+}
 
+func (m *Manager) reloadGlobalRuntimes() error {
 	items, _ := m.List()
 	var applyErr error
 	for _, info := range items {
@@ -172,9 +205,6 @@ func (m *Manager) ApplyGlobalSettings() error {
 			applyErr = errors.Join(applyErr, err)
 		}
 		i.op.Unlock()
-	}
-	if applyErr == nil {
-		m.appliedGlobal = currentGlobal
 	}
 	return applyErr
 }

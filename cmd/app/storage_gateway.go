@@ -26,7 +26,7 @@ type storageGateway struct {
 	config     storage.Config
 	generation uint64
 	prepare    func(*instance.Manager) error
-	apply      func(*instance.Manager) error
+	apply      func(*instance.Manager, func() error) error
 }
 
 func loadStorageSelection(ctx context.Context, root string, recoverHotJournal bool) (storage.Config, error) {
@@ -225,10 +225,8 @@ func (g *storageGateway) switchToLocked(ctx context.Context, requested storage.C
 		err = g.prepare(manager)
 	}
 	if err == nil && g.apply != nil {
-		manager.SetGlobalApplyHook(func() error { return g.apply(manager) })
-	}
-	if err == nil && g.apply != nil {
-		err = g.apply(manager)
+		manager.SetGlobalApplyHook(func(applyRuntime func() error) error { return g.apply(manager, applyRuntime) })
+		err = g.apply(manager, manager.ApplyGlobalSettings)
 	}
 	if err == nil {
 		err = switchLease.Save(ctx, requested)
@@ -242,10 +240,8 @@ func (g *storageGateway) switchToLocked(ctx context.Context, requested storage.C
 		}
 		recovered, recoveryErr := openSelectedManager(context.Background(), g.root, previous, false)
 		if recoveryErr == nil && g.apply != nil {
-			recovered.SetGlobalApplyHook(func() error { return g.apply(recovered) })
-		}
-		if recoveryErr == nil && g.apply != nil {
-			recoveryErr = g.apply(recovered)
+			recovered.SetGlobalApplyHook(func(applyRuntime func() error) error { return g.apply(recovered, applyRuntime) })
+			recoveryErr = g.apply(recovered, recovered.ApplyGlobalSettings)
 		}
 		if recoveryErr == nil {
 			g.mu.Lock()

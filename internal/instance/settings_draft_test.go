@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 func applySettingsDraft(m *Manager, id, body string) *httptest.ResponseRecorder {
@@ -159,6 +162,297 @@ func TestSQLSettingsDraftSandboxRevocation(t *testing.T) {
 	}
 }
 
+func TestSQLSettingsDraftSandboxGatewayChangeWaitsForRebuild(t *testing.T) {
+	for _, failRebuild := range []bool{true, false} {
+		name := "successful rebuild"
+		if failRebuild {
+			name = "failed rebuild"
+		}
+		t.Run(name, func(t *testing.T) {
+			m := testManager(t)
+			type policyCall struct {
+				url, owner, token string
+				allow             bool
+			}
+			var calls []policyCall
+			m.sandbox.SetNetworkPolicyApplier(func(_ context.Context, cfg sandbox.Config, allow bool) error {
+				calls = append(calls, policyCall{cfg.BaseURL, cfg.Owner(), cfg.AuthToken, allow})
+				return nil
+			})
+			const activeURL = "https://active.example.invalid"
+			const candidateURL = "https://candidate.example.invalid"
+			const activeOwner = "synthetic-active-owner"
+			const candidateOwner = "synthetic-candidate-owner"
+			const token = "synthetic-active-token"
+			for key, value := range map[string]string{
+				"SANDBOX_ENABLED": "true", "SANDBOX_ALLOW_NETWORK": "true", "SANDBOX_AUTH_TOKEN": token,
+				"SANDBOX_BASE_URL": activeURL, "SANDBOX_SESSION_NAMESPACE": activeOwner,
+			} {
+				if err := m.global.Update(key, value, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.ApplyGlobalSettings(); err != nil {
+				t.Fatal(err)
+			}
+			initialAllow := policyCall{activeURL, activeOwner, token, true}
+			if !slices.Equal(calls, []policyCall{initialAllow}) {
+				t.Fatalf("fixture did not establish the active allow policy: %+v", calls)
+			}
+			calls = nil
+			info := create(t, m, "Sandbox gateway draft")
+			originalConfig := m.sandbox.Get()
+			originalGlobal := m.global.Snapshot()
+			originalInstance := m.instances[info.ID].config.Snapshot()
+			activeDeny := policyCall{activeURL, activeOwner, token, false}
+			restricted := originalConfig
+			restricted.Enabled, restricted.AllowNetwork = false, false
+			builder := m.buildRuntime
+			rebuildAttempted := false
+			m.buildRuntime = func(manager *Manager, item *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
+				if config.Get("AGENT_MAX_ITERATIONS") == "42" {
+					rebuildAttempted = true
+					if !slices.Equal(calls, []policyCall{activeDeny}) {
+						t.Errorf("expected only active gateway revocation before the rebuild, got %+v", calls)
+					}
+					if got := manager.sandbox.Get(); got != restricted {
+						t.Errorf("rebuild did not see the restricted active sandbox configuration: %+v", got)
+					}
+					if failRebuild {
+						return nil, errors.New("synthetic runtime build failure")
+					}
+				}
+				return builder(manager, item, config, enabled)
+			}
+			response := applySettingsDraft(m, info.ID, `{"updates":[
+				{"key":"SANDBOX_ENABLED","value":"false"},
+				{"key":"SANDBOX_ALLOW_NETWORK","value":"false"},
+				{"key":"SANDBOX_BASE_URL","value":"`+candidateURL+`"},
+				{"key":"SANDBOX_SESSION_NAMESPACE","value":"`+candidateOwner+`"},
+				{"key":"AGENT_MAX_ITERATIONS","value":"42"}
+			]}`)
+			if !rebuildAttempted {
+				t.Fatalf("draft did not reach the runtime rebuild: %d %s", response.Code, response.Body)
+			}
+			if !failRebuild {
+				if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) {
+					t.Fatalf("draft did not succeed after rebuilding: %d %s", response.Code, response.Body)
+				}
+				candidateDeny := policyCall{candidateURL, candidateOwner, token, false}
+				if !slices.Equal(calls, []policyCall{activeDeny, candidateDeny}) {
+					t.Errorf("expected candidate policy after the rebuild, got %+v", calls)
+				}
+				want := restricted
+				want.BaseURL, want.SessionNamespace = candidateURL, candidateOwner
+				if got := m.sandbox.Get(); got != want {
+					t.Errorf("successful draft did not apply the candidate sandbox configuration: %+v", got)
+				}
+				return
+			}
+
+			if response.Code == http.StatusOK {
+				t.Errorf("failed rebuild reported success: %s", response.Body)
+			}
+			if !slices.Equal(calls, []policyCall{activeDeny, initialAllow}) {
+				t.Errorf("expected active gateway revoke and restore only, got %+v", calls)
+			}
+			if got := m.sandbox.Get(); got != originalConfig {
+				t.Errorf("failed rebuild did not restore the live sandbox configuration: %+v", got)
+			}
+			for _, scope := range []struct {
+				id   string
+				want map[string]string
+			}{{"", originalGlobal}, {info.ID, originalInstance}} {
+				store, err := instanceconfig.OpenDatabase(m.db, scope.id, scope.id == "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !maps.Equal(store.Snapshot(), scope.want) {
+					t.Errorf("failed rebuild did not restore SQL settings for scope %q", scope.id)
+				}
+			}
+			listed := rpc(t, m, info.ID, "SettingsService/ListEnvVars", `{"redactSecrets":true}`, false)
+			var settings v1.ListEnvVarsResponse
+			if err := protojson.Unmarshal(listed.Body.Bytes(), &settings); listed.Code != http.StatusOK || err != nil {
+				t.Fatalf("could not read settings after rollback: %d %s (%v)", listed.Code, listed.Body, err)
+			}
+			values := map[string]string{}
+			for _, setting := range settings.EnvVars {
+				values[setting.Key] = setting.Value
+			}
+			for _, key := range []string{"SANDBOX_ENABLED", "SANDBOX_ALLOW_NETWORK", "SANDBOX_BASE_URL", "SANDBOX_SESSION_NAMESPACE"} {
+				if values[key] != originalGlobal[key] {
+					t.Errorf("settings RPC returned %s=%q after rollback, want %q", key, values[key], originalGlobal[key])
+				}
+			}
+			if got, want := values["AGENT_MAX_ITERATIONS"], originalInstance["AGENT_MAX_ITERATIONS"]; got != want {
+				t.Errorf("settings RPC returned AGENT_MAX_ITERATIONS=%q after rollback, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestSQLSettingsDraftSandboxPolicyWaitsForGlobalRebuilds(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                      string
+		mixed, allowCandidate, failBuild, failDenyReply, failSync bool
+	}{
+		{name: "root rebuild failure", failBuild: true},
+		{name: "root success"},
+		{name: "mixed draft rebuild failure", mixed: true, failBuild: true},
+		{name: "mixed draft success", mixed: true},
+		{name: "gateway migration keeps networking enabled", allowCandidate: true},
+		{name: "lost active deny acknowledgement", failDenyReply: true},
+		{name: "candidate policy failure", failSync: true},
+		{name: "candidate grant and rollback revoke fail", allowCandidate: true, failSync: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testManager(t)
+			const activeURL = "https://active.example.invalid"
+			const candidateURL = "https://candidate.example.invalid"
+			const activeOwner = "synthetic-active-owner"
+			const candidateOwner = "synthetic-candidate-owner"
+			const activeToken = "synthetic-active-token"
+			const candidateToken = "synthetic-candidate-token"
+			const candidateTimeout = "8s"
+			type policyCall struct {
+				url, owner, token string
+				allow             bool
+			}
+			activeDeny := policyCall{activeURL, activeOwner, activeToken, false}
+			activeAllow := policyCall{activeURL, activeOwner, activeToken, true}
+			candidatePolicy := policyCall{candidateURL, candidateOwner, candidateToken, tc.allowCandidate}
+			candidateDeny := policyCall{candidateURL, candidateOwner, candidateToken, false}
+			failCandidate := tc.failSync
+			var calls []policyCall
+			m.sandbox.SetNetworkPolicyApplier(func(_ context.Context, cfg sandbox.Config, allow bool) error {
+				call := policyCall{cfg.BaseURL, cfg.Owner(), cfg.AuthToken, allow}
+				calls = append(calls, call)
+				if tc.failDenyReply && call == activeDeny {
+					return errors.New("synthetic acknowledgement lost after active deny")
+				}
+				if failCandidate && cfg.BaseURL == candidateURL {
+					return errors.New("synthetic candidate acknowledgement failure")
+				}
+				return nil
+			})
+			for key, value := range map[string]string{
+				"SANDBOX_ENABLED": "true", "SANDBOX_ALLOW_NETWORK": "true", "SANDBOX_AUTH_TOKEN": activeToken,
+				"SANDBOX_BASE_URL": activeURL, "SANDBOX_SESSION_NAMESPACE": activeOwner,
+			} {
+				if err := m.global.Update(key, value, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.ApplyGlobalSettings(); err != nil || !slices.Equal(calls, []policyCall{activeAllow}) {
+				t.Fatalf("fixture did not establish the active allow policy: %v %+v", err, calls)
+			}
+			m.SetGlobalApplyHook(func(applyRuntime func() error) error { return applyRuntime() })
+			calls = nil
+			first := create(t, m, "First instance")
+			second := create(t, m, "Second instance")
+			beforeGlobal := m.global.Snapshot()
+			beforeInstance := m.instances[first.ID].config.Snapshot()
+			beforeSandbox := m.sandbox.Get()
+			restricted := beforeSandbox
+			restricted.AllowNetwork = false
+			var candidateBuilds, rollbackBuilds []string
+			builder := m.buildRuntime
+			m.buildRuntime = func(manager *Manager, item *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
+				if manager.global.Get("ALCYONE_TIMEOUT") != candidateTimeout {
+					if manager.sandbox.Get() != beforeSandbox {
+						t.Error("rollback rebuild did not see the restored sandbox configuration")
+					}
+					rollbackBuilds = append(rollbackBuilds, item.id)
+					return builder(manager, item, config, enabled)
+				}
+				if !slices.Equal(calls, []policyCall{activeDeny}) || manager.sandbox.Get() != restricted {
+					t.Errorf("rebuild must use the restricted active sandbox and follow only its deny call: %+v", calls)
+				}
+				candidateBuilds = append(candidateBuilds, item.id)
+				if tc.failBuild && item.id == second.ID && len(candidateBuilds) == 2 {
+					return nil, errors.New("synthetic second runtime build failure")
+				}
+				return builder(manager, item, config, enabled)
+			}
+			updates := `{"key":"SANDBOX_BASE_URL","value":"` + candidateURL + `"},
+				{"key":"SANDBOX_SESSION_NAMESPACE","value":"` + candidateOwner + `"},
+				{"key":"SANDBOX_AUTH_TOKEN","value":"` + candidateToken + `"},
+				{"key":"ALCYONE_TIMEOUT","value":"` + candidateTimeout + `"}`
+			if !tc.allowCandidate {
+				updates += `,{"key":"SANDBOX_ALLOW_NETWORK","value":"false"}`
+			}
+			path := "/frostagent.v1.SettingsService/UpdateEnvVars"
+			if tc.mixed {
+				path = "/instances/" + first.ID + path
+				updates += `,{"key":"BOT_NAME","value":"Synthetic hot setting"}`
+			}
+			request := localSettingsRequest(http.MethodPost, path, strings.NewReader(`{"updates":[`+updates+`]}`))
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			m.ServeHTTP(response, request)
+
+			both := []string{first.ID, second.ID}
+			wantBuilds := both
+			if tc.failBuild {
+				wantBuilds = []string{first.ID, second.ID, second.ID}
+			}
+			if tc.failDenyReply {
+				wantBuilds = nil
+			}
+			if !slices.Equal(candidateBuilds, wantBuilds) {
+				t.Fatalf("unexpected runtime rebuild sequence (%v): %d %s", candidateBuilds, response.Code, response.Body)
+			}
+			if !tc.failBuild && !tc.failSync && !tc.failDenyReply {
+				if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) {
+					t.Fatalf("draft failed after successful rebuilds: %d %s", response.Code, response.Body)
+				}
+				if !slices.Equal(calls, []policyCall{activeDeny, candidatePolicy}) || len(rollbackBuilds) != 0 {
+					t.Errorf("candidate policy did not follow completed rebuilds: %+v; rollback builds: %v", calls, rollbackBuilds)
+				}
+				want := restricted
+				want.BaseURL, want.SessionNamespace, want.AuthToken = candidateURL, candidateOwner, candidateToken
+				want.AllowNetwork = tc.allowCandidate
+				if m.sandbox.Get() != want {
+					t.Error("successful draft did not publish the candidate sandbox snapshot")
+				}
+				return
+			}
+			if response.Code == http.StatusOK {
+				t.Errorf("failed draft reported success: %s", response.Body)
+			}
+			wantCalls := []policyCall{activeDeny, activeAllow}
+			if tc.failSync {
+				wantCalls = []policyCall{activeDeny, candidatePolicy, activeAllow}
+				if tc.allowCandidate {
+					wantCalls = []policyCall{activeDeny, candidatePolicy, candidateDeny, activeAllow}
+					if response.Code != http.StatusInternalServerError || !strings.Contains(response.Body.String(), "sandbox network policy not applied") {
+						t.Errorf("rollback did not report the unacknowledged revoke: %d %s", response.Code, response.Body)
+					}
+				}
+			}
+			wantRollback := both
+			if tc.failDenyReply {
+				wantRollback = nil
+			}
+			if !slices.Equal(calls, wantCalls) || !slices.Equal(rollbackBuilds, wantRollback) {
+				t.Errorf("unexpected policy or runtime rollback sequence: %+v; builds: %v", calls, rollbackBuilds)
+			}
+			if m.sandbox.Get() != beforeSandbox || !maps.Equal(m.global.Snapshot(), beforeGlobal) ||
+				!maps.Equal(m.instances[first.ID].config.Snapshot(), beforeInstance) {
+				t.Error("failed draft did not restore the active sandbox and both settings scopes")
+			}
+			if tc.failSync && tc.allowCandidate {
+				failCandidate = false
+				calls = nil
+				if err := m.ApplyGlobalSettings(); err != nil || !slices.Equal(calls, []policyCall{candidateDeny}) {
+					t.Errorf("later apply did not retry only the pending candidate revoke: %v; calls: %+v", err, calls)
+				}
+			}
+		})
+	}
+}
+
 func TestSQLGroupProbabilityDraftPersistenceIsolationAndHotApply(t *testing.T) {
 	m, err := NewDatabase(t.TempDir())
 	if err != nil {
@@ -270,7 +564,7 @@ func TestSQLSettingsDraftAppliesOnceWithoutRebuildingHotRuntime(t *testing.T) {
 	}
 	runtime := m.instances[info.ID].runtime
 	applyCount := 0
-	m.SetGlobalApplyHook(func() error { applyCount++; return m.ApplyGlobalSettings() })
+	m.SetGlobalApplyHook(func(applyRuntime func() error) error { applyCount++; return applyRuntime() })
 	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"BOT_NAME","value":"Draft Bot"},{"key":"BOT_ALIASES","value":"Draft,Fox"},{"key":"CONTROL_TOKEN","value":"synthetic-control-token"}],"clearKeys":["MAX_CONTEXT_MESSAGES"]}`)
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"success":true`) {
 		t.Fatalf("save failed: %d %s", response.Code, response.Body.String())
@@ -336,12 +630,12 @@ func TestSQLSettingsDraftApplyFailureRestoresBothScopes(t *testing.T) {
 			beforeName := m.instances[info.ID].config.Get("BOT_NAME")
 			beforeIterations := m.instances[info.ID].config.Get("AGENT_MAX_ITERATIONS")
 			applyCount := 0
-			m.SetGlobalApplyHook(func() error {
+			m.SetGlobalApplyHook(func(applyRuntime func() error) error {
 				applyCount++
 				if applyCount == 1 {
 					return errors.New("synthetic listener failure")
 				}
-				return m.ApplyGlobalSettings()
+				return applyRuntime()
 			})
 			body := `{"updates":[{"key":"BOT_NAME","value":"changed"},{"key":"CONTROL_TOKEN","value":"synthetic-token"}]}`
 			if reload {
@@ -404,14 +698,14 @@ func TestSQLSettingsDraftRollbackCannotOverwriteAnotherInstanceSave(t *testing.T
 		}
 	}()
 	calls := 0
-	m.SetGlobalApplyHook(func() error {
+	m.SetGlobalApplyHook(func(applyRuntime func() error) error {
 		calls++
 		if calls == 1 {
 			close(applying)
 			<-release
 			return errors.New("synthetic listener failure")
 		}
-		return m.ApplyGlobalSettings()
+		return applyRuntime()
 	})
 	first := make(chan *httptest.ResponseRecorder, 1)
 	second := make(chan *httptest.ResponseRecorder, 1)

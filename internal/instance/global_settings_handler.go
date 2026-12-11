@@ -25,10 +25,10 @@ func (m *Manager) globalSettingsInterceptor() connect.Interceptor {
 			before := m.global.Snapshot()
 			response, err := next(settingssvc.WithManagedGlobalApply(ctx, before), request)
 			if !equalSettings(before, m.global.Snapshot()) {
-				if applyErr := m.applyGlobalSettings(); applyErr != nil {
+				if applyErr := m.applyGlobalSettings(m.ApplyGlobalSettings); applyErr != nil {
 					rollback := m.restoreGlobalSnapshot(before)
 					if rollback == nil {
-						rollback = m.applyGlobalSettings()
+						rollback = m.applyGlobalSettings(m.ApplyRestoredGlobalSettings)
 					}
 					code := connect.CodeAborted
 					if rollback != nil || err != nil || response != nil && response.Header().Get(settingssvc.WriteStateHeader) == "unknown" {
