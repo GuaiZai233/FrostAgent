@@ -698,6 +698,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         const upstreamInput = dialog.querySelector<HTMLInputElement>('#model-upstream')!;
         const upstreamPicker = dialog.querySelector<HTMLButtonElement>('#upstream-model-picker')!;
         const upstreamOptions = dialog.querySelector<HTMLElement>('#upstream-model-options')!;
+        const dialogBody = dialog.querySelector<HTMLElement>('.dialog-body')!;
         const fetchButton = dialog.querySelector<HTMLButtonElement>('#fetch-models')!;
         let fetchedModels: string[] = [];
         const updateFetchAvailability = () => {
@@ -784,9 +785,8 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         const closeUpstreamOptions = () => {
           if (upstreamOptions.matches(':popover-open')) upstreamOptions.hidePopover();
         };
-        const positionUpstreamOptions = () => {
+        const positionUpstreamOptions = (pickerRect = upstreamPicker.getBoundingClientRect()) => {
           const inputRect = upstreamInput.getBoundingClientRect();
-          const pickerRect = upstreamPicker.getBoundingClientRect();
           const viewportPadding = 8;
           const gap = 4;
           const maxHeight = 320;
@@ -820,10 +820,18 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
           upstreamOptions.showPopover();
         });
         const repositionUpstreamOptions = () => {
-          if (upstreamOptions.matches(':popover-open')) positionUpstreamOptions();
+          if (!upstreamOptions.matches(':popover-open')) return;
+          const pickerRect = upstreamPicker.getBoundingClientRect();
+          const bodyRect = dialogBody.getBoundingClientRect();
+          if (pickerRect.bottom <= Math.max(0, bodyRect.top) ||
+              pickerRect.top >= Math.min(window.innerHeight, bodyRect.bottom)) {
+            closeUpstreamOptions();
+            return;
+          }
+          positionUpstreamOptions(pickerRect);
         };
         window.addEventListener('resize', repositionUpstreamOptions, { signal: pickerEvents.signal });
-        dialog.querySelector('.dialog-body')?.addEventListener('scroll', repositionUpstreamOptions);
+        dialogBody.addEventListener('scroll', repositionUpstreamOptions);
         upstreamOptions.addEventListener('toggle', () => {
           upstreamPicker.setAttribute('aria-expanded', String(upstreamOptions.matches(':popover-open')));
         });

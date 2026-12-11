@@ -160,6 +160,7 @@ try {
     const upstream = modelDialog.querySelector<HTMLInputElement>('#model-upstream')!;
     const picker = modelDialog.querySelector<HTMLButtonElement>('#upstream-model-picker')!;
     const options = modelDialog.querySelector<HTMLElement>('#upstream-model-options')!;
+    const dialogBody = modelDialog.querySelector<HTMLElement>('.dialog-body')!;
     const zoom = 1.1;
     const { innerWidth, innerHeight } = dom.window;
     let pickerTop = 360;
@@ -168,6 +169,7 @@ try {
     dom.window.innerHeight = 920;
     upstream.getBoundingClientRect = () => new dom.window.DOMRect(650, pickerTop, 420, 40);
     picker.getBoundingClientRect = () => new dom.window.DOMRect(1086, pickerTop, 34, 40);
+    dialogBody.getBoundingClientRect = () => new dom.window.DOMRect(620, 80, 600, dom.window.innerHeight - 120);
     options.matches = (selector) => selector === ':popover-open' && options.hasAttribute('data-test-open');
     options.showPopover = () => options.setAttribute('data-test-open', '');
     options.hidePopover = () => options.removeAttribute('data-test-open');
@@ -184,6 +186,11 @@ try {
     assert.equal(options.style.top, 'auto');
     assert.equal(viewportLength(options.style.bottom), 161, 'the menu should move above the picker when space below is tight');
     assert.equal(viewportLength(options.style.maxHeight), 156, 'the menu should fit above the picker');
+    pickerTop = 24;
+    dialogBody.dispatchEvent(new dom.window.Event('scroll'));
+    assert.equal(options.matches(':popover-open'), false, 'scrolling the picker out of the dialog body must dismiss the menu');
+    pickerTop = 168;
+    picker.click();
     click(options, `[data-model-index="${upstreamModels.length - 1}"]`);
     assert.equal(upstream.value, upstreamModels.at(-1));
     assert.equal(options.matches(':popover-open'), false);
