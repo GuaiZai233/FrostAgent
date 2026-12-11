@@ -2,8 +2,11 @@ package modelrouter
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -13,6 +16,34 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestListUpstreamModelsIncludesDisplayNamesWithoutChangingIDs(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"slot-b","display_name":"Friendly name"},{"id":"slot-a"}]}`)
+	}))
+	defer upstream.Close()
+	manager := router.New(filepath.Join(t.TempDir(), "model_router.json"))
+	cfg := manager.Draft()
+	cfg.Endpoints = []router.Endpoint{{ID: "fixture", DisplayName: "Fixture", BaseURL: upstream.URL}}
+	if err := manager.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, handler := frostagentv1connect.NewModelRouterServiceHandler(New(manager))
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client := frostagentv1connect.NewModelRouterServiceClient(server.Client(), server.URL)
+	response, err := client.ListUpstreamModels(context.Background(), connect.NewRequest(&v1.ListUpstreamModelsRequest{EndpointId: "fixture"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := response.Msg.GetModels()
+	details := response.Msg.GetModelDetails()
+	if response.Msg.GetError() != "" || !slices.Equal(models, []string{"slot-a", "slot-b"}) || len(details) != 2 ||
+		details[0].GetId() != "slot-a" || details[0].GetDisplayName() != "" ||
+		details[1].GetId() != "slot-b" || details[1].GetDisplayName() != "Friendly name" {
+		t.Fatalf("unexpected listing: %v", response.Msg)
+	}
+}
 
 func TestPublishRejectsReplacedRouteDraftOverRPC(t *testing.T) {
 	for _, backend := range []string{"file", "sqlite"} {

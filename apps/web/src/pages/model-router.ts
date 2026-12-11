@@ -687,7 +687,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
       bodyHtml: `
         <div class="form-group"><label class="form-label">Endpoint</label><select class="select" id="model-endpoint">${draft.endpoints.map((endpoint) => `<option value="${escapeHtml(endpoint.id)}" ${endpoint.id === model.endpointId ? 'selected' : ''}>${escapeHtml(endpoint.displayName)}</option>`).join('')}</select></div>
         <div class="form-group"><label class="form-label">Endpoint 模型名称</label><div class="flex gap-2"><input class="input font-mono" id="model-upstream" value="${escapeHtml(model.upstreamModel)}" style="min-width:0;flex:1"><button type="button" class="btn btn-outline btn-icon-sm" id="upstream-model-picker" style="display:none" title="选择获取到的模型" aria-label="选择获取到的模型" aria-haspopup="listbox" aria-expanded="false">${icon('chevron_down', 'w-3.5 h-3.5')}</button><div class="router-model-options" id="upstream-model-options" popover="auto" role="listbox" aria-label="获取到的模型"></div><button type="button" class="btn btn-outline btn-sm" id="fetch-models">获取名称</button></div></div>
-        <div class="form-group"><label class="form-label">显示名称（留空自动生成）</label><input class="input" id="model-name" value="${escapeHtml(model.displayName)}"></div>
+        <div class="form-group"><label class="form-label" for="model-name">显示名称</label><input class="input" id="model-name" value="${escapeHtml(model.displayName)}" placeholder="可从上游获取，或手动填写"></div>
         <div class="form-group"><label class="form-label" for="model-max-input">最大输入 Tokens（可选）</label><input class="input" id="model-max-input" type="number" min="0" step="1" value="${model.maxInputTokens || ''}" placeholder="未配置时，超限输入将跳过处理"></div>
         <div class="form-group"><label class="form-label">能力标签</label><div class="flex gap-4 flex-wrap">${['text', 'tools', 'vision', 'audio', 'video', 'embedding', 'stream'].map((capability) => `<label class="flex items-center gap-2 text-sm"><input type="checkbox" class="checkbox model-cap" value="${capability}" ${model.capabilities.some((value) => value.trim().toLowerCase() === capability) ? 'checked' : ''} ${model.upstreamModel.trim() ? 'disabled' : ''}>${capability}</label>`).join('')}</div><p class="form-hint text-muted" id="model-capability-status" style="display:${model.upstreamModel.trim() ? 'block' : 'none'}">正在获取元数据...</p></div>
         <p class="form-hint" id="model-capability-hint" style="display:none">根据 models.dev 的列表自动获取并勾选了元数据，可能存在偏差，请以实际表现为准。</p>
@@ -700,7 +700,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         const upstreamOptions = dialog.querySelector<HTMLElement>('#upstream-model-options')!;
         const dialogBody = dialog.querySelector<HTMLElement>('.dialog-body')!;
         const fetchButton = dialog.querySelector<HTMLButtonElement>('#fetch-models')!;
-        let fetchedModels: string[] = [];
+        let fetchedModels: { id: string; displayName: string }[] = [];
         const updateFetchAvailability = () => {
           const custom = draft.endpoints.find((endpoint) => endpoint.id === endpointSelect.value)?.apiFormat === 'custom';
           fetchButton.disabled = custom || fetchingModels;
@@ -710,19 +710,17 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         const displayInput = dialog.querySelector<HTMLInputElement>('#model-name')!;
         const capabilityHint = dialog.querySelector<HTMLElement>('#model-capability-hint')!;
         const capabilityStatus = dialog.querySelector<HTMLElement>('#model-capability-status')!;
-        // The display name last filled in from the upstream model; undefined
-        // while the user has typed their own name.
-        let autoDisplayName: string | undefined;
+        // An upstream suggestion may be updated, but a saved or typed label may not.
+        let autoDisplayName = '';
+        displayInput.addEventListener('input', () => { autoDisplayName = ''; });
         let inferSeq = 0;
         let capabilityPending = false;
-        const syncDisplayName = () => {
-          const upstream = upstreamInput.value.trim();
-          if (!upstream) return;
+        const syncDisplayName = (upstreamLabel?: string) => {
           const current = displayInput.value.trim();
-          if (current === '' || (autoDisplayName !== undefined && current === autoDisplayName)) {
-            displayInput.value = upstream;
-            autoDisplayName = upstream;
-          }
+          if (current !== '' && current !== autoDisplayName) return;
+          const id = upstreamInput.value.trim();
+          autoDisplayName = upstreamLabel ?? fetchedModels.find((model) => model.id === id)?.displayName ?? '';
+          displayInput.value = autoDisplayName;
         };
         // While a lookup is pending the capability boxes stay locked and the
         // status line shows. After capabilityLockMs the boxes unlock no matter
@@ -778,8 +776,8 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
             capabilityHint.style.display = 'none';
           }
         };
-        const commitUpstream = () => {
-          syncDisplayName();
+        const commitUpstream = (upstreamLabel?: string) => {
+          syncDisplayName(upstreamLabel);
           void inferCapabilities();
         };
         const closeUpstreamOptions = () => {
@@ -844,6 +842,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         endpointSelect.addEventListener('change', () => {
           updateFetchAvailability();
           fetchedModels = [];
+          syncDisplayName();
           closeUpstreamOptions();
           upstreamPicker.style.display = 'none';
           upstreamOptions.innerHTML = '';
@@ -853,12 +852,12 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
           if (!option) return;
           const selected = fetchedModels[Number(option.dataset.modelIndex)];
           if (selected !== undefined) {
-            upstreamInput.value = selected;
-            commitUpstream();
+            upstreamInput.value = selected.id;
+            commitUpstream(selected.displayName);
           }
           closeUpstreamOptions();
         });
-        upstreamInput.addEventListener('change', commitUpstream);
+        upstreamInput.addEventListener('change', () => commitUpstream());
         // Opening an existing model looks up its metadata within the same lock window.
         if (upstreamInput.value.trim()) void inferCapabilities();
         fetchButton.addEventListener('click', async () => {
@@ -880,11 +879,17 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
               toast.error(response.error);
               return;
             }
-            fetchedModels = [...response.models];
-            upstreamOptions.innerHTML = fetchedModels.map((name, index) => `<button type="button" class="dropdown-item font-mono" role="option" data-model-index="${index}">${escapeHtml(name)}</button>`).join('');
+            fetchedModels = response.modelDetails?.length
+              ? response.modelDetails
+              : response.models.map((id) => ({ id, displayName: '' }));
+            upstreamOptions.innerHTML = fetchedModels.map(({ id, displayName }, index) => {
+              const label = displayName ? `${displayName} (${id})` : id;
+              return `<button type="button" class="dropdown-item font-mono" role="option" data-model-index="${index}">${escapeHtml(label)}</button>`;
+            }).join('');
+            syncDisplayName();
             closeUpstreamOptions();
             upstreamPicker.style.display = fetchedModels.length ? 'inline-flex' : 'none';
-            toast.success(`已获取 ${response.models.length} 个模型`);
+            toast.success(`已获取 ${fetchedModels.length} 个模型`);
           } catch (err) {
             if (dialog.isConnected && !unmounted) toast.error('获取模型列表失败: ' + errorText(err));
           } finally {
@@ -903,7 +908,13 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
             toast.error('请填写 Endpoint 模型名称');
             return;
           }
-          model.displayName = displayInput.value.trim() || upstreamModel;
+          const displayName = displayInput.value.trim();
+          if (!displayName) {
+            toast.error('请填写显示名称');
+            displayInput.focus();
+            return;
+          }
+          model.displayName = displayName;
           model.endpointId = endpointSelect.value;
           model.upstreamModel = upstreamModel;
           model.enabled = dialog.querySelector<HTMLInputElement>('#model-enabled')!.checked;

@@ -26,9 +26,14 @@ const click = (root: ParentNode, selector: string) => {
   button.click();
 };
 
+const upstreamDisplayNames = new Map([
+  ['synthetic-model', 'Upstream <Label>'],
+  ['same-name-model', 'same-name-model'],
+]);
+
 function fixture(
   initial = create(ModelRouterConfigurationSchema, { version: 1 }),
-  upstreamModels = ['synthetic-model'],
+  upstreamModels = ['synthetic-model', 'unlabeled-model'],
 ) {
   let active = structuredClone(initial);
   let draft = structuredClone(active);
@@ -68,7 +73,14 @@ function fixture(
       if (holdList) await new Promise<void>((resolve) => { releaseList = resolve; });
       assert.equal(draftKeys.get(endpointId), 'synthetic-draft-key');
       assert.equal(draft.endpoints.find((endpoint) => endpoint.id === endpointId)?.baseUrl, 'https://provider.invalid/v1');
-      return { models: upstreamModels, error: '' };
+      return {
+        models: upstreamModels,
+        modelDetails: upstreamModels.map((id) => ({
+          id,
+          displayName: upstreamDisplayNames.get(id) ?? '',
+        })),
+        error: '',
+      };
     },
     async inferModelCapabilities() { return { found: false, capabilities: [] }; },
     async testModel(modelId: string) {
@@ -144,7 +156,12 @@ try {
   }
 
   {
-    const upstreamModels = Array.from({ length: 15 }, (_, index) => `synthetic-model-${index + 1}`);
+    const upstreamModels = [
+      'synthetic-model',
+      'unlabeled-model',
+      'same-name-model',
+      ...Array.from({ length: 12 }, (_, index) => `synthetic-model-${index + 3}`),
+    ];
     const f = fixture(undefined, upstreamModels);
     await settle();
     const endpointDialog = fillEndpoint(f.root);
@@ -175,12 +192,13 @@ try {
     f.releaseSave();
     await settle();
     assert.equal(modelDialog.querySelector<HTMLButtonElement>('#model-confirm')!.disabled, true, 'model saving must wait for model-list draft synchronization');
+    f.holdList = false;
     f.releaseList();
     await settle();
     assert.equal(modelDialog.querySelector<HTMLButtonElement>('#model-confirm')!.disabled, false);
+    const upstreamInput = modelDialog.querySelector<HTMLInputElement>('#model-upstream')!;
 
     // jsdom has no layout or native popovers. Supply viewport geometry and check the applied CSS lengths.
-    const upstream = modelDialog.querySelector<HTMLInputElement>('#model-upstream')!;
     const picker = modelDialog.querySelector<HTMLButtonElement>('#upstream-model-picker')!;
     const options = modelDialog.querySelector<HTMLElement>('#upstream-model-options')!;
     const dialogBody = modelDialog.querySelector<HTMLElement>('.dialog-body')!;
@@ -190,7 +208,7 @@ try {
     document.documentElement.style.zoom = String(zoom);
     dom.window.innerWidth = 1920;
     dom.window.innerHeight = 920;
-    upstream.getBoundingClientRect = () => new dom.window.DOMRect(650, pickerTop, 420, 40);
+    upstreamInput.getBoundingClientRect = () => new dom.window.DOMRect(650, pickerTop, 420, 40);
     picker.getBoundingClientRect = () => new dom.window.DOMRect(1086, pickerTop, 34, 40);
     dialogBody.getBoundingClientRect = () => new dom.window.DOMRect(620, 80, 600, dom.window.innerHeight - 120);
     options.matches = (selector) => selector === ':popover-open' && options.hasAttribute('data-test-open');
@@ -218,17 +236,56 @@ try {
     pickerTop = 168;
     picker.click();
     click(options, `[data-model-index="${upstreamModels.length - 1}"]`);
-    assert.equal(upstream.value, upstreamModels.at(-1));
+    assert.equal(upstreamInput.value, upstreamModels.at(-1));
     assert.equal(options.matches(':popover-open'), false);
     document.documentElement.style.removeProperty('zoom');
     dom.window.innerWidth = innerWidth;
     dom.window.innerHeight = innerHeight;
 
+    const displayInput = modelDialog.querySelector<HTMLInputElement>('#model-name')!;
+    const namedOption = '[data-model-index="0"]';
+    assert.equal(modelDialog.querySelector(namedOption)?.textContent, 'Upstream <Label> (synthetic-model)');
+    click(modelDialog, namedOption);
+    assert.equal(upstreamInput.value, 'synthetic-model');
+    assert.equal(displayInput.value, 'Upstream <Label>');
+    click(modelDialog, '[data-model-index="1"]');
+    assert.equal(upstreamInput.value, 'unlabeled-model');
+    assert.equal(displayInput.value, '', 'an unlabeled model clears the automatic suggestion instead of copying its ID');
+    click(modelDialog, '#model-confirm');
+    assert.match(errors.at(-1) ?? '', /请填写显示名称/);
+    assert.equal(f.draft.models.length, 0);
+
+    displayInput.value = 'My model label';
+    displayInput.dispatchEvent(new dom.window.Event('input'));
+    click(modelDialog, namedOption);
+    assert.equal(displayInput.value, 'My model label', 'selecting a model must not overwrite a hand-written label');
+    displayInput.value = '';
+    click(modelDialog, namedOption);
     click(modelDialog, '#model-confirm');
     await settle();
     assert.equal(modelDialog.isConnected, false);
     assert.equal(f.draft.models.length, 1, 'Model Save must retain the model with its unpublished endpoint and key');
+    assert.equal(f.draft.models[0].upstreamModel, 'synthetic-model');
+    assert.equal(f.draft.models[0].displayName, 'Upstream <Label>');
     assert.equal(f.publishes, 0, 'configuration was published before the explicit publish action');
+
+    click(f.root, '[data-action="edit-model"]');
+    const savedModelDialog = document.querySelector<HTMLDialogElement>('dialog')!;
+    click(savedModelDialog, '#fetch-models');
+    await settle();
+    const sameNameOption = '[data-model-index="2"]';
+    const savedDisplayInput = savedModelDialog.querySelector<HTMLInputElement>('#model-name')!;
+    click(savedModelDialog, sameNameOption);
+    assert.equal(savedDisplayInput.value, 'Upstream <Label>', 'selecting a model must not overwrite a saved label');
+    savedDisplayInput.value = '';
+    savedDisplayInput.dispatchEvent(new dom.window.Event('input'));
+    click(savedModelDialog, sameNameOption);
+    assert.equal(savedDisplayInput.value, 'same-name-model');
+    click(savedModelDialog, '#model-confirm');
+    await settle();
+    assert.equal(savedModelDialog.isConnected, false);
+    assert.equal(f.draft.models[0].upstreamModel, 'same-name-model');
+    assert.equal(f.draft.models[0].displayName, 'same-name-model');
 
     f.remount();
     await settle();
@@ -332,6 +389,7 @@ try {
     click(f.root, '[data-action="add-model"]');
     const dialog = document.querySelector<HTMLDialogElement>('dialog')!;
     dialog.querySelector<HTMLInputElement>('#model-upstream')!.value = 'synthetic-model';
+    dialog.querySelector<HTMLInputElement>('#model-name')!.value = 'Synthetic';
     f.holdSave = true;
     click(dialog, '#model-confirm');
     await settle();
@@ -368,6 +426,7 @@ try {
     click(f.root, '[data-action="add-model"]');
     const modelDialog = document.querySelector<HTMLDialogElement>('dialog')!;
     modelDialog.querySelector<HTMLInputElement>('#model-upstream')!.value = 'synthetic-model';
+    modelDialog.querySelector<HTMLInputElement>('#model-name')!.value = 'Synthetic';
     f.failSave = true;
     click(modelDialog, '#model-confirm');
     await settle();

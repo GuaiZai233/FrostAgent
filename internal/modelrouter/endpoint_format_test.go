@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -137,9 +138,19 @@ func TestEndpointModelsProtocol(t *testing.T) {
 					t.Errorf("model listing path = %s", r.URL.Path)
 				}
 				if format == api.Gemini {
-					fmt.Fprint(w, `{"models":[{"name":"models/z-model"},{"name":"models/a-model"}]}`)
+					fmt.Fprint(w, `{"models":[
+						{"name":"models/z-model","displayName":"  Gemini Display  "},
+						{"name":"models/a-model"},
+						{"name":"models/m-model","displayName":"m-model"}
+					]}`)
 				} else {
-					fmt.Fprint(w, `{"data":[{"id":"z-model"},{"id":"a-model"}]}`)
+					fmt.Fprint(w, `{"data":[
+						{"id":"z-model","display_name":"  Gateway Display  ","name":"Ignored"},
+						{"id":"a-model"},
+						{"id":"b-model","display_name":{"unsupported":"shape"},"name":"  "},
+						{"id":"m-model","display_name":"m-model","name":"Alternate Display"},
+						{"id":"n-model","name":"  n-model  "}
+					]}`)
 				}
 			}))
 			defer server.Close()
@@ -149,9 +160,23 @@ func TestEndpointModelsProtocol(t *testing.T) {
 			if err := manager.SaveDraft(cfg); err != nil {
 				t.Fatal(err)
 			}
+			want := []UpstreamModelInfo{
+				{ID: "a-model"},
+				{ID: "b-model"},
+				{ID: "m-model", DisplayName: "Alternate Display"},
+				{ID: "n-model", DisplayName: "n-model"},
+				{ID: "z-model", DisplayName: "Gateway Display"},
+			}
+			if format == api.Gemini {
+				want = []UpstreamModelInfo{
+					{ID: "a-model"},
+					{ID: "m-model", DisplayName: "m-model"},
+					{ID: "z-model", DisplayName: "Gemini Display"},
+				}
+			}
 			models, err := manager.ListUpstreamModels("fixture")
-			if err != nil || strings.Join(models, ",") != "a-model,z-model" {
-				t.Fatalf("models = %v %v", models, err)
+			if err != nil || !slices.Equal(models, want) {
+				t.Fatalf("models = %v, err = %v; want %v", models, err, want)
 			}
 		})
 	}
