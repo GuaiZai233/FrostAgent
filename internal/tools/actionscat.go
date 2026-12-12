@@ -11,7 +11,10 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+const actionsCatNotConfigured = "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。"
 
 // ActionsCatTool exposes the ActionsCat lifecycle through on-demand discovery.
 // Subtools retain their own authorization, mock-session and client checks.
@@ -42,9 +45,15 @@ func ActionsCatTool(client *actionscat.Client, scopes ...*runtimescope.Scope) To
 			"capability": map[string]any{"type": "string", "description": "Capability to inspect when action=discover; omit to list capabilities."},
 			"arguments":  map[string]any{"type": "object", "description": "Parameters returned by discover for the selected action."},
 		}, "required": []string{"action"}, "additionalProperties": false},
-		enabled:        client.IsEnabled,
-		configured:     client.IsConfigured,
-		disabledError:  actionscat.ErrDisabled,
+		enabled:       client.IsEnabled,
+		configured:    client.IsConfigured,
+		disabledError: actionscat.ErrDisabled,
+		unavailableReason: func(context.Context) error {
+			if !client.IsConfigured() {
+				return toolruntime.BuiltinDiagnostic(actionsCatNotConfigured)
+			}
+			return nil
+		},
 		legacySettings: legacySettings,
 		executeContext: func(ctx context.Context, raw string) (string, error) {
 			var input struct {

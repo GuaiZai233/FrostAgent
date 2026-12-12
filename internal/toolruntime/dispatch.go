@@ -14,6 +14,14 @@ import (
 
 var ErrUnavailable = errors.New("tool unavailable for this request")
 
+// BuiltinDiagnostic lets a native availability check preserve a legacy text
+// result for an already advertised call. It grants neither execution nor
+// delivery, and is not a rejection message for unadvertised calls.
+type BuiltinDiagnostic string
+
+func (d BuiltinDiagnostic) Error() string { return string(d) }
+func (d BuiltinDiagnostic) Unwrap() error { return ErrUnavailable }
+
 // Policy applies request-specific restrictions in addition to the mandatory
 // registration checks. A later grant cannot add a tool to an existing snapshot.
 type Policy func(ctx context.Context, name string) bool
@@ -118,8 +126,11 @@ func (i *Invocation) check(ctx context.Context) error {
 	if s.allow != nil && !s.allow(ctx, e.name) {
 		return ErrUnavailable
 	}
-	if err := e.check(ctx); err != nil {
-		return err
+	checkErr := e.check(ctx)
+	// Preserve failures as-is. A native diagnosis may become a text result,
+	// so it still needs a current registration and an uncanceled request.
+	if _, diagnostic := checkErr.(BuiltinDiagnostic); checkErr != nil && !diagnostic {
+		return checkErr
 	}
 	// Check identity last: policy callbacks may block or even revoke the handle.
 	// Pointer equality pins the registration ID, owner and generation together.
@@ -132,7 +143,10 @@ func (i *Invocation) check(ctx context.Context) error {
 	if err := s.requestErr(); err != nil {
 		return err
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return checkErr
 }
 
 // Execute is the dispatcher. Call inside the execution worker, after any
@@ -147,6 +161,9 @@ func (i *Invocation) ExecuteWhen(ctx context.Context, start func() error) (core.
 		return core.ToolExecutionResult{}, ErrUnavailable
 	}
 	if err := i.check(ctx); err != nil {
+		if message, ok := err.(BuiltinDiagnostic); ok && i.entry.owner.Source == Builtin && start == nil {
+			return core.ToolExecutionResult{Content: string(message)}, nil
+		}
 		return core.ToolExecutionResult{}, err
 	}
 	if start != nil {

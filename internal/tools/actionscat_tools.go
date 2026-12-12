@@ -115,7 +115,7 @@ func ActionsCatListActionsTool(client *actionscat.Client) Tool {
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -197,7 +197,7 @@ func ActionsCatRunActionTool(client *actionscat.Client) Tool {
 				return "模拟会话模式下禁用 ActionsCat 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -284,7 +284,7 @@ func ActionsCatGetRunTool(client *actionscat.Client) Tool {
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -359,7 +359,7 @@ func ActionsCatCreateActionTool(client *actionscat.Client, scopes ...*runtimesco
 				return "权限不足: actionscat action=create_action 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -649,7 +649,7 @@ func ActionsCatCreateVersionTool(client *actionscat.Client, scopes ...*runtimesc
 				return "权限不足: actionscat action=create_version 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input createVersionInput
@@ -724,7 +724,7 @@ func ActionsCatBuildVersionTool(client *actionscat.Client, scopes ...*runtimesco
 				return "权限不足: actionscat action=build_version 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -803,7 +803,7 @@ func ActionsCatGetBuildTool(client *actionscat.Client) Tool {
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -867,7 +867,7 @@ func ActionsCatListBuildsTool(client *actionscat.Client) Tool {
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -951,7 +951,7 @@ func ActionsCatActivateBuildTool(client *actionscat.Client, scopes ...*runtimesc
 				return "权限不足: actionscat action=activate_build 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -1111,7 +1111,7 @@ func ActionsCatDeployActionTool(client *actionscat.Client, scopes ...*runtimesco
 				return "权限不足: actionscat action=deploy_action 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input createVersionInput
@@ -1240,7 +1240,7 @@ func ActionsCatCreateScheduleTool(client *actionscat.Client, scopes ...*runtimes
 				return "权限不足: actionscat action=create_schedule 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -1337,7 +1337,7 @@ func ActionsCatListSchedulesTool(client *actionscat.Client) Tool {
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -1403,7 +1403,7 @@ func ActionsCatDeleteScheduleTool(client *actionscat.Client, scopes ...*runtimes
 				return "权限不足: actionscat action=delete_schedule 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -1491,7 +1491,7 @@ func ActionsCatCreateMatcherTool(client *actionscat.Client, scopes ...*runtimesc
 				return "权限不足: actionscat action=create_matcher 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -1601,7 +1601,7 @@ func ActionsCatListMatchersTool(client *actionscat.Client) Tool {
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {
@@ -1667,7 +1667,7 @@ func ActionsCatDeleteMatcherTool(client *actionscat.Client, scopes ...*runtimesc
 				return "权限不足: actionscat action=delete_matcher 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
-				return "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。", nil
+				return actionsCatNotConfigured, nil
 			}
 
 			var input struct {

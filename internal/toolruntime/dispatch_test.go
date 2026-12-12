@@ -147,6 +147,44 @@ func TestSingleUseAndExternalResults(t *testing.T) {
 	}
 }
 
+func TestBuiltinDiagnosticRequiresCurrentNativeBinding(t *testing.T) {
+	for _, source := range []Source{Builtin, MCP, Plugin} {
+		var r Registry
+		name := "native"
+		if source != Builtin {
+			name = string(source) + "__host__read"
+		}
+		reg := fixture(name)
+		reg.Owner.Source = source
+		var reason error
+		reg.Check = func(context.Context) error { return reason }
+		reg.Tool.Execute = func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+			t.Fatal("diagnosis executed the tool")
+			return core.ToolExecutionResult{}, nil
+		}
+		h := mustRegister(t, &r, reg)
+		ctx, view := r.Snapshot(t.Context(), nil)
+		reason = BuiltinDiagnostic("configure endpoint")
+		_, hidden := r.Snapshot(t.Context(), nil)
+		if hidden.Has(name) || hidden.Rejection(name) != nil || view.Available(ctx, name) {
+			t.Fatal("diagnostic granted visibility or execution")
+		}
+		i := bind(t, view, name)
+		got, err := i.Execute(ctx)
+		if source == Builtin {
+			if err != nil || got != (core.ToolExecutionResult{Content: reason.Error()}) || i.AdmitDelivery(ctx) == nil {
+				t.Fatalf("native diagnostic: %+v, %v", got, err)
+			}
+		} else if !errors.Is(err, ErrUnavailable) || got.Content != "" {
+			t.Fatalf("external diagnostic accepted: %+v, %v", got, err)
+		}
+		h.Dispose()
+		if got, err := bind(t, view, name).Execute(ctx); !errors.Is(err, ErrUnavailable) || got.Content != "" {
+			t.Fatalf("revoked diagnostic: %+v, %v", got, err)
+		}
+	}
+}
+
 func TestConcurrentRegistryViews(t *testing.T) {
 	var r Registry
 	var calls atomic.Int32
