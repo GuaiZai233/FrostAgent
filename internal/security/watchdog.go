@@ -143,9 +143,9 @@ func (s *AuditStore) Append(event AuditEvent) error {
 	return s.AppendContext(context.Background(), event)
 }
 
-// AppendContext records an event and abandons the write when ctx is cancelled:
-// a cancelled evaluation must not keep waiting for the store lock or the single
-// database connection.
+// AppendContext records an event. Cancellation interrupts waits for the store
+// semaphore, the file lock or a database connection. Once the file lock is
+// acquired, the filesystem operations are not interruptible.
 func (s *AuditStore) AppendContext(ctx context.Context, event AuditEvent) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -170,7 +170,7 @@ func (s *AuditStore) AppendContext(ctx context.Context, event AuditEvent) error 
 	if err := ensureParent(s.path); err != nil {
 		return err
 	}
-	lock, err := acquireFileLock(s.path + ".lock")
+	lock, err := acquireFileLockContext(ctx, s.path+".lock")
 	if err != nil {
 		return err
 	}
