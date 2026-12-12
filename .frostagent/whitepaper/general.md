@@ -11,6 +11,12 @@
 
 数据库迁移版本、最低兼容版本及跨版本读写边界见 [storage-compatibility.md](storage-compatibility.md)。
 
+### 插件系统目标架构（规划中）
+
+[解耦与插件系统总体设计](../refactor_plugin_system_handover/general_desgin.md) 将 FrostAgent 分为三层。Go Host 保留 Agent 主循环、会话、模型路由、计费、存储、平台连接和安全审查。随程序分发的 Core Plugin 承担表情包选择、记忆提取等业务策略，Community Plugin 提供按需安装的社区扩展。
+
+两类 TypeScript 插件都通过 Cordis Root Context 中的 `frostagent_core` 调用宿主。受限 Host Bridge 交换版本化 DTO，Go 负责最终授权、操作确认与资源回收。JS Runtime 不可用时，Host 仍能管理实例和处理基础对话，依赖插件的功能会标为不可用。各业务的现行实现仍以对应章节为准。
+
 ### 当前服务端设置界面与生效边界
 
 当前 SQL 版本把常规设置保存在数据库 `settings` 表中，管理界面使用中文名称和按类型选择的输入框、数值框、圆形开关。群聊回复、主动回复、机器人名称、上下文消息数、记忆提取阈值、ActionsCat 连接参数，以及大部分全局安全与沙箱设置直接更新现有运行对象，不停止实例或断开已有连接。需要在构造时装配的适配器、计费和部分压缩参数保存后由实例管理器自动重载；界面逐项标明这一点。

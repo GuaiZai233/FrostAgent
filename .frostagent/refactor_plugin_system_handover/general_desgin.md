@@ -5,15 +5,15 @@
 > 对应工作分支：`refactor/plugin_system`  
 > 对应 PR：[#442](https://github.com/GuaiZai233/FrostAgent/pull/442)  
 > 文档性质：施工总设计，不代表所有技术选型已经冻结。  
-> 最后更新：2026-12-07
+> 最后更新：2026-12-12
 
 ---
 
 ## 0. 文档目的与边界
 
-本文定义 FrostAgent 后续大规模解耦重构的总体目标、模块边界、核心契约、运行时装配方式、迁移顺序和验收标准。它是后续 Coder、Reviewer 与 Maintainer 共同使用的施工基线。
+FrostAgent 分为 **Host、Core Plugin、Community Plugin** 三层。Go Host 负责让一次对话安全地跑完。随程序分发的 Core Plugin 实现官方业务，Community Plugin 提供社区扩展。两类插件都用 TypeScript 编写，通过同一套 `frostagent_core` SDK 调用 Go。
 
-本次工作的目标不只是“增加一个 JS 插件系统”，而是先把 FrostAgent 内部的业务耦合拆开，使插件系统成为建立在稳定 Go Host 能力之上的扩展机制。
+以表情包为例。插件决定什么时候推荐哪张图，Host 检查当前会话能否发图、调用平台并等待确认。停用插件后，模型看不到它的工具，Agent 不再催促模型发表情包，普通文字对话照常进行。以后改选图规则，只需更新插件。§2 说明职责划分，§11 的 P8 规定怎样把现有业务迁出去并验证结果。
 
 ### 0.1 核心目标
 
@@ -23,9 +23,12 @@
 4. **能力通过受控接口提供**：插件只能调用 Go Host 明确开放的 Capability，不能取得宿主内部对象。
 5. **生命周期可管理**：模块、工具注册、事件订阅、任务和插件实例具有明确的 owner、状态、取消和释放语义。
 6. **兼容既有行为**：重构不得悄悄改变消息交付、安全门禁、记忆隔离、计费、历史提交、静默、封禁、沙箱失败关闭等既有语义。
-7. **分阶段可回滚**：每一阶段都能独立验证，Go 版本在 JS Runtime 不可用时仍能完整运行。
+7. **分阶段可回滚**：每项业务独立迁移和验证。JS Runtime 不可用时，Host 仍能启动、管理实例并处理基础对话，明确标出不可用的插件功能（§2.1）。
+8. **交付官方业务插件**：将选定的现有业务迁入随程序分发的 TypeScript Core Plugin，移除 Engine 中对应的业务分支。
 
-```
+图中 SDK、Cordis 和 Bridge 是两类插件共用的调用路径。社区插件可以直接使用 SDK，无需安装某个官方业务插件。
+
+```text
 ┌──────────────────────────────────────────────────────┐
 │                 Community Plugin                     │
 │                                                      │
@@ -128,43 +131,37 @@ Scope、事件订阅、定时任务、后台 goroutine、工具注册、外部�
 
 ## 2. 目标架构与依赖规则
 
-### 2.1 分层结构
+### 2.1 三层各自负责什么
 
-目标采用模块化单体，按依赖方向划分为四个逻辑层：
+**Host** 的实现随 Go 主程序编译。实例启停与配置、Agent Engine 主循环、会话与取消、模型路由与计费、存储、平台连接、安全审查与审计都留在 Host。Host 还负责 Plugin Manager、权限校验、工具注册表、事件分发和受限 Host Bridge。插件可以请求执行操作，最终授权、执行和确认由 Host 负责。
 
-```text
-                 Control Plane
-       Instance / Config / Plugin Manager
-                       |
-                       v
-+------------------------------------------------+
-|                    Go Host                     |
-|                                                |
-|  Runtime Builder / Lifecycle / Authorization  |
-|  Host Bridge / Capability Services / Audit     |
-+-------------------------+----------------------+
-                          |
-                          v
-+------------------------------------------------+
-|                     Core                       |
-|                                                |
-|  Agent Engine / Tool Contract / Event Contract |
-|  Run Context / Control Decision / DTO          |
-+-------------------------+----------------------+
-                          |
-              explicit contracts only
-                          |
-          +---------------+----------------+
-          |               |                |
-          v               v                v
-     Adapters         Built-in Modules   Extensions
-  OneBot / LLM / SQL   Memory / Skills   MCP / JS
-  Sandbox / HTTP       Sticker / etc.    Cordis
-```
+**Core Plugin** 由官方维护，随程序分发。把可独立变更的业务策略写成 TypeScript 插件。每个插件声明自己的依赖、权限和配置，由 Plugin Manager 管理启停和版本。随程序分发不授予额外权限。
 
-这张图表达的是依赖方向，不要求每个逻辑层必须成为独立 Go module 或独立进程。
+**Community Plugin** 由社区开发，按需安装。它与 Core Plugin 共用 SDK、Cordis 依赖管理、工具注册、事件订阅、权限检查和资源回收机制。只有显式依赖某个插件提供的 Service 时，才需要该插件先就绪。
+
+[插件发现](plugin_discover.md) 还区分核心插件、官方单独发布的扩展和社区来源。官方单独发布的扩展也走通用插件安装流程。维护者、下载地址和插件自报的名称都不能代替 Host 授权。
+
+#### 现有业务怎么拆
+
+| 业务 | 编译进 Go Host 的能力和约束 | 迁入 Core Plugin 的业务策略 |
+|---|---|---|
+| 表情包 | 图片存储、平台能力检查、发送和确认、主动回复限制 | 收集、选图、提示频率和 `send_sticker` 工具实现 |
+| 记忆与反思 | 按实例和会话隔离数据、校验读写权限、持久化、模型调用和计费 | 何时提取记忆、如何检索和组织片段、何时反思 |
+| Skills | 沙箱隔离、资源限制、取消、沙箱不可用时拒绝执行 | 选择技能、组织提示和编排执行步骤 |
+| 主动感知 | 调度任务、会话状态、发言限制和出站审查 | 判断何时发起对话、提供本轮上下文 |
+| 内置工具 | 统一注册与调度、权限门禁、静默与封禁等控制决策 | 搜索、查询等普通业务工具的参数处理和业务逻辑 |
+
+以表情包为例，插件用 `agent.plugin_context.modify` 提供自己的提示，用 `agent.tools.register` 注册工具。注册工具不会自动获得发图权限。实际发送还需 `messages.send` 授权，由 Host 按 §5 执行批次检查和交付确认。停用插件后，工具、提示和订阅一起撤销。如果 Engine 仍在统计发图次数、决定何时催促发图，这项迁移就没有完成。
+
+#### 停用、替换与故障
+
+- 管理员可以停用业务插件。Host 显示受影响的功能和依赖，缺少必需 Service 的插件暂停运行，无关插件继续工作。卸载代码与删除数据分开处理。
+- 替换实现时，管理员先停用原提供方，再选择提供兼容 Service 的插件并单独授权。新插件不继承旧插件的权限、私有数据或保留工具名。名称冲突按 §4 拒绝注册。
+- JS Runtime 不可用时，Host 仍能管理实例、处理基础文本对话、取消会话、结算和审计。管理端标明缺失的插件功能，模型看不到失效工具。不可跳过安全检查、误报成功或自动切回已停用的 Go 实现。
 
 ### 2.2 依赖规则
+
+下文的 **Core** 或 **Agent Core** 指 Host 内部的 Go 引擎和契约。**Core Plugin** 指随程序分发的 TypeScript 业务插件。**`frostagent_core`** 是两类插件访问 Host 的公共入口。三者分别负责执行对话、实现业务和提供 API。
 
 1. Core 不导入具体 Platform Adapter、Provider Adapter、MCP、Sandbox、JS Runtime 或 SQL 实现包。
 2. Adapter 可以依赖 Core 契约，并将外部协议转换为 Core 类型。
@@ -236,7 +233,9 @@ internal/
     runtime.go         # 最终只保留实例 Runtime 外观及兼容入口
 ```
 
-现有 `internal/llm`、`internal/tools`、`internal/memory` 等包不要求一次性迁移。可先建立新契约，再通过 Adapter 将旧实现接入。
+以上目录只描述 Go Host。`internal/plugin` 负责管理和加载插件，业务代码随各自的插件包发布。两类插件沿用[插件结构](plugin_sturcture.md)中的 `metadata.yml`、`permissions.yml` 和入口约定，TypeScript 编译后的默认入口为 `main.js`。
+
+现有 `internal/llm`、`internal/tools`、`internal/memory` 等包逐步迁移。先用 Adapter 接入旧实现，再按 §2.1 拆出业务策略。
 
 ---
 
@@ -590,7 +589,7 @@ ToolRuntimeModule
   +-- PluginToolsModule
 ```
 
-这是示意依赖图。正式依赖以实际构造关系为准，避免把所有模块都强制依赖一个全局 Runtime Context。
+上图只说明 P3 过渡期的 Go 装配关系。迁移后，MemoryModule 保留受控的记忆存取，提取和反思策略由 Core Plugin 提供。Builder 构造 Plugin Manager 和 Runtime Adapter，具体插件及其 Service 依赖交给 §9 的加载流程处理。增加业务插件无需修改 Builder。
 
 ### 6.3 Lifecycle 与资源归属
 
@@ -778,8 +777,13 @@ Go Host
               +-- Cordis Root Context
                     |
                     +-- frostagent_core
-                    +-- Third-party Plugins
+                    +-- Core Plugins
+                    +-- Community Plugins
 ```
+
+Plugin Manager 校验插件包、版本和授权后，由 Runtime Adapter 在 Cordis Root Context 中提供 `frostagent_core`。Cordis 按 `inject` 依赖装配插件的 Service，管理 Fiber 和 Effect。两类插件通过 `frostagent_core` 发起调用，Runtime Adapter 与 Go Host Bridge 双向交换版本化 DTO。Go 根据实际调用方校验权限并返回结果（§8.2）。
+
+停用时 Go 按 §6.3 阻止新调用、取消或排空在途调用并撤销注册。Cordis 释放插件的 Effect 和 Service，Go 完成宿主资源回收。即使 JS Runtime 已崩溃，Go 也必须使旧调用失效。
 
 ### 9.2 MoeJS 选型验证
 
@@ -812,7 +816,7 @@ Go Host 仍是最终生命周期和权限权威。Cordis Effect 的释放不能�
 
 ### 9.4 SDK 稳定性
 
-第三方只依赖公开的 `frostagent_core` TypeScript SDK。SDK 只暴露 FrostAgent 自己的 DTO 和能力，不暴露 MoeJS API、Cordis 内部类型或 Go 运行时细节。
+Core Plugin 和 Community Plugin 都通过公开的 `frostagent_core` TypeScript SDK 访问 Host。SDK 只公开 FrostAgent 自己的类型和能力，隐藏 MoeJS API、Cordis 内部类型和 Go 运行时细节。官方业务需要新能力时，先定义公开接口、权限和失败行为，再接入插件。禁止为官方插件保留绕过 Bridge 的私有调用路径。
 
 未来更换 JS Runtime 时，只需替换 Runtime Adapter 和 SDK 兼容层，不应要求插件开发者重写业务代码。
 
@@ -869,13 +873,13 @@ MCP 工具不能绕过 Tool Registry 的名称冲突、参数校验、权限和�
 
 ## 11. 迁移策略与阶段交付
 
-迁移采取 Strangler Pattern：旧实现继续运行，新边界逐步接管，避免一次性推翻主干。
+P0–P5 先从 Go 代码里分离基础能力和业务策略，P6–P7 打通两类插件共用的调用和管理流程，P8 逐项迁移真实业务。P9 的热重载和其他语言运行时单独评估。每次切换都保留可验证的回滚步骤。
 
 ### P0：现状审计与行为基线
 
 交付：
 
-- 当前模块依赖图；
+- 当前模块依赖图和 §2.1 的逐项迁移清单，标记留在 Host 的能力、迁入 Core Plugin 的策略、所需权限、旧配置和数据归属；
 - Runtime 初始化顺序和资源所有权清单；
 - Agent Run 关键路径图；
 - 工具清单、Schema 和特殊语义清单，包括 §4.4 中需保留结果识别的旧注册；
@@ -1007,11 +1011,32 @@ MCP 工具不能绕过 Tool Registry 的名称冲突、参数校验、权限和�
 - 新增权限必须重新授权；
 - 插件卸载后旧调用、任务和注册失效；
 - 插件数据保留/删除策略明确；
-- 安装来源和代码完整性检查完成。
+- 安装来源和代码完整性检查完成；
+- 随程序分发和单独安装的插件使用相同的 SDK 和加载流程。对同一项未授权的操作，两类插件都被 Host 拒绝。
 
-### P8：热重载与扩展运行时
+### P8：把现有业务迁入 Core Plugin
 
-仅在 P0-P7 稳定后评估：
+建议先迁移表情包，再按 P0 清单逐项迁移记忆与反思、Skills、主动感知和普通业务工具。每项业务独立交付，低风险示例插件只能用于验证 P6。
+
+1. **记录旧行为。** 对照 P0 清单，列出工具名、配置、数据、提示、订阅、定时任务和失败行为。确定旧版本可读取哪些数据，必要时先备份再迁移。
+2. **拆出业务。** 在公开 SDK 上补齐缺少的受控能力。将策略、工具和订阅放入随程序分发的 TypeScript 插件包，保留 Host 的强制检查。删除 Engine 中对应的专用分支。
+3. **切换并验证。** 用相同输入比较新旧实现。切换前停止旧实现并撤销注册，同一实例内只允许一个实现处理该业务。回滚时先停用新插件，再按已验证的步骤恢复旧版本及兼容数据，避免重复发送或写入。
+
+以表情包为例，前三项检查使用同一份 Go 可执行文件，随后验证替换和版本回滚。
+
+| 操作 | 预期结果 |
+|---|---|
+| 启用随程序分发的插件 | 旧配置和图片仍可用，工具只注册一次，发送、确认和历史符合 §5.2 |
+| 停用插件 | 下一次模型请求不含该工具和提示，旧回调不能发图，普通对话正常 |
+| 更换选图策略后重新加载插件 | 新策略生效，无需修改 Engine 或重新编译 Go，可通过重启实例完成加载 |
+| 加载未获发送权限的替代插件 | Host 拒绝发图，原插件的授权不会转移 |
+| 恢复旧版本 | 原配置和数据可读，每次调用只由一个实现处理 |
+
+P8 按清单逐项验收。每个已迁移插件都要覆盖启停、权限撤销、依赖缺失、数据兼容和回滚。仅完成 Go 模块拆分或成功运行一个演示插件，不能视为完成业务迁移。
+
+### P9：热重载与扩展运行时
+
+P0–P7 稳定后可独立评估以下能力，P8 不依赖它们：
 
 - generation 原子切换；
 - HMR；
@@ -1053,7 +1078,9 @@ MCP 工具不能绕过 Tool Registry 的名称冲突、参数校验、权限和�
 
 重构完成后应满足：
 
-- JS Runtime 未启用时 Go Core 可完整启动和运行；
+- JS Runtime 未启用或启动失败时，Host 能独立管理实例并完成基础对话、取消、计费和审计，插件功能明确显示为不可用；
+- P0 清单中确定迁移的业务已交付为随程序分发的 TypeScript Core Plugin，逐项通过 P8 验收；
+- 两类插件通过同一套 `frostagent_core` SDK 和版本化 Bridge 调用 Go，停用某个业务插件不会中断无关业务；
 - Engine 不依赖具体平台和插件运行时；
 - 工具来源统一且有明确 owner；
 - Runtime Module 可独立初始化和释放；
@@ -1072,6 +1099,7 @@ MCP 工具不能绕过 Tool Registry 的名称冲突、参数校验、权限和�
 
 | 议题 | 需要决定的内容 | 当前建议 |
 |---|---|---|
+| Core Plugin 分发 | 各插件的默认启用状态、能否单独卸载、升级和替换的兼容范围 | 随程序提供默认版本，逐插件记录，新增权限必须重新授权 |
 | Core 包迁移 | 继续复用 `internal/core`，还是逐步拆分子包 | 先复用，避免无意义搬迁 |
 | Agent Engine | 保留 `internal/llm` 作为兼容 Facade 多久 | 迁移期间保留，稳定后再决定 |
 | Tool 命名 | 内置工具和第三方工具命名空间 | 内置保留名；第三方使用稳定 plugin namespace |
