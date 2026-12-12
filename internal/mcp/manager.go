@@ -496,27 +496,32 @@ func (m *Manager) CallTool(ctx context.Context, serverID, remoteName string, arg
 // updateToolMappingsLocked ensures bidirectional mappings between exposed sanitized names
 // and internal (serverID, remoteName) targets are stably registered for all catalog items across all servers.
 func (m *Manager) updateToolMappingsLocked() {
+	for _, srv := range m.servers {
+		serverID := srv.ID()
+		for _, item := range srv.Catalog().List() {
+			m.exposedNameLocked(ToolTarget{ServerID: serverID, RemoteName: item.RemoteName})
+		}
+	}
+}
+
+func (m *Manager) exposedNameLocked(target ToolTarget) (string, bool) {
+	name := SanitizeExposedToolName(target.ServerID, target.RemoteName)
+	if _, reserved := m.builtinNames[name]; reserved {
+		return "", false
+	}
+	// Delimiter ambiguity and hash collisions must never overwrite a learned target.
+	if old, exists := m.exposedToTarget[name]; exists && old != target {
+		return "", false
+	}
 	if m.exposedToTarget == nil {
 		m.exposedToTarget = make(map[string]ToolTarget)
 	}
 	if m.targetToExposed == nil {
 		m.targetToExposed = make(map[ToolTarget]string)
 	}
-
-	for _, srv := range m.servers {
-		serverID := srv.ID()
-		for _, item := range srv.Catalog().List() {
-			target := ToolTarget{ServerID: serverID, RemoteName: item.RemoteName}
-			if _, exists := m.targetToExposed[target]; !exists {
-				fullName := SanitizeExposedToolName(serverID, item.RemoteName)
-				if _, isBuiltin := m.builtinNames[fullName]; isBuiltin {
-					continue
-				}
-				m.exposedToTarget[fullName] = target
-				m.targetToExposed[target] = fullName
-			}
-		}
-	}
+	m.exposedToTarget[name] = target
+	m.targetToExposed[target] = name
+	return name, true
 }
 
 // EffectiveTools computes the current list of tools that are eligible to be passed to LLM.
@@ -536,14 +541,9 @@ func (m *Manager) EffectiveTools() []core.Tool {
 		serverID := srv.ID()
 		for _, item := range srv.Catalog().EffectiveItems() {
 			target := ToolTarget{ServerID: serverID, RemoteName: item.RemoteName}
-			fullName, ok := m.targetToExposed[target]
+			fullName, ok := m.exposedNameLocked(target)
 			if !ok {
-				fullName = SanitizeExposedToolName(serverID, item.RemoteName)
-				if _, isBuiltin := m.builtinNames[fullName]; isBuiltin {
-					continue
-				}
-				m.exposedToTarget[fullName] = target
-				m.targetToExposed[target] = fullName
+				continue
 			}
 
 			result = append(result, core.Tool{
@@ -572,14 +572,9 @@ func (m *Manager) AllAdapters() map[string]*ToolAdapter {
 		serverID := srv.ID()
 		for _, item := range srv.Catalog().List() {
 			target := ToolTarget{ServerID: serverID, RemoteName: item.RemoteName}
-			fullName, ok := m.targetToExposed[target]
+			fullName, ok := m.exposedNameLocked(target)
 			if !ok {
-				fullName = SanitizeExposedToolName(serverID, item.RemoteName)
-				if _, isBuiltin := m.builtinNames[fullName]; isBuiltin {
-					continue
-				}
-				m.exposedToTarget[fullName] = target
-				m.targetToExposed[target] = fullName
+				continue
 			}
 
 			adapters[fullName] = NewToolAdapterWithFullName(serverID, item.RemoteName, fullName, item.Description, item.Parameters, m)

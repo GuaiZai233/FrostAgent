@@ -611,6 +611,48 @@ func (s *ServerRuntime) CallTool(ctx context.Context, remoteName string, args st
 }
 
 func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, readOnly bool) (string, error) {
+	return s.callBoundTool(ctx, remoteName, args, readOnly, nil)
+}
+
+// admitTool is the last admission point before the RPC. Never resolve the
+// name to another server, session or catalog entry on behalf of an old call.
+func (s *ServerRuntime) admitTool(remoteName string, readOnly bool, binding *runtimeBinding) (*officialmcp.ClientSession, string, string, string) {
+	if binding != nil {
+		m := binding.manager
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		if m.closed || !m.active || m.servers[binding.target.ServerID] != s {
+			return nil, binding.target.ServerID, "MCP 工具调用失败：服务器已禁用或已替换", "请从当前提供的工具中选择"
+		}
+		if _, reserved := m.builtinNames[binding.name]; reserved || m.exposedToTarget[binding.name] != binding.target {
+			return nil, binding.target.ServerID, "MCP 工具调用失败：工具已替换", "请从当前提供的工具中选择"
+		}
+	}
+	// Admit the call against the live policy and catalog for the session it will use.
+	s.mu.RLock()
+	serverID, session := s.cfg.ID, s.session
+	item, exists := s.catalog.Get(remoteName)
+	policy, configured := s.cfg.Tools[remoteName]
+	var rejection, detail string
+	switch {
+	case s.retired || !s.cfg.Enabled:
+		rejection, detail = "MCP 工具调用失败：服务器已禁用", "请改用其他工具，或等待管理员启用服务器"
+	case !exists:
+		rejection, detail = "MCP 工具调用失败：工具未找到", "请从当前提供的工具中选择"
+	case !item.Enabled || (configured && !policy.Enabled):
+		rejection, detail = "MCP 工具调用失败：工具已禁用", "请改用其他工具，或等待管理员启用该工具"
+	case binding != nil && (binding.generation != s.generation || binding.revision != item.revision):
+		rejection, detail = "MCP 工具调用失败：工具已更新", "请从当前提供的工具中选择"
+	case readOnly && !item.ReadOnly:
+		rejection = "MCP 工具已撤销只读能力"
+	case s.status != StatusConnected || session == nil:
+		rejection, detail = "MCP 工具调用失败：服务器未连接", "请改用其他工具，或等待服务器恢复连接"
+	}
+	s.mu.RUnlock()
+	return session, serverID, rejection, detail
+}
+
+func (s *ServerRuntime) callBoundTool(ctx context.Context, remoteName, args string, readOnly bool, binding *runtimeBinding) (string, error) {
 	fail := func(summary string, kind core.ToolFailureKind, detail string, err error) (string, error) {
 		if readOnly {
 			// Failures in background tasks have their own run status. Do not
@@ -639,25 +681,7 @@ func (s *ServerRuntime) callTool(ctx context.Context, remoteName, args string, r
 		Arguments: argMap,
 	}
 
-	// Admit the call against the live policy and catalog for the session it will use.
-	s.mu.RLock()
-	serverID, session := s.cfg.ID, s.session
-	item, exists := s.catalog.Get(remoteName)
-	policy, configured := s.cfg.Tools[remoteName]
-	var rejection, detail string
-	switch {
-	case s.retired || !s.cfg.Enabled:
-		rejection, detail = "MCP 工具调用失败：服务器已禁用", "请改用其他工具，或等待管理员启用服务器"
-	case !exists:
-		rejection, detail = "MCP 工具调用失败：工具未找到", "请从当前提供的工具中选择"
-	case !item.Enabled || (configured && !policy.Enabled):
-		rejection, detail = "MCP 工具调用失败：工具已禁用", "请改用其他工具，或等待管理员启用该工具"
-	case readOnly && !item.ReadOnly:
-		rejection = "MCP 工具已撤销只读能力"
-	case s.status != StatusConnected || session == nil:
-		rejection, detail = "MCP 工具调用失败：服务器未连接", "请改用其他工具，或等待服务器恢复连接"
-	}
-	s.mu.RUnlock()
+	session, serverID, rejection, detail := s.admitTool(remoteName, readOnly, binding)
 	if rejection != "" {
 		return fail(rejection, core.ToolUnavailable, detail, fmt.Errorf("server=%s tool=%s", serverID, remoteName))
 	}

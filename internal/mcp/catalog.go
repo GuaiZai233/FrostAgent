@@ -9,6 +9,7 @@ import (
 )
 
 type CatalogItem struct {
+	revision    uint64         // catalog-local identity; never supplied by the remote
 	RemoteName  string         `json:"remote_name"`
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
@@ -20,6 +21,7 @@ type ToolCatalog struct {
 	mu           sync.RWMutex
 	items        map[string]CatalogItem
 	lastSyncedAt time.Time
+	revision     uint64
 }
 
 func NewToolCatalog() *ToolCatalog {
@@ -39,6 +41,9 @@ func (c *ToolCatalog) UpdateRemote(tools []*officialmcp.Tool, policies map[strin
 		if t == nil {
 			continue
 		}
+		if _, duplicate := newItems[t.Name]; duplicate {
+			continue
+		}
 		enabled := true
 		if p, ok := policies[t.Name]; ok {
 			enabled = p.Enabled
@@ -46,7 +51,11 @@ func (c *ToolCatalog) UpdateRemote(tools []*officialmcp.Tool, policies map[strin
 
 		params := NormalizeSchema(t.InputSchema)
 
+		// Even identical metadata cannot prove that the remote implementation
+		// survived a tools/list refresh. Do not transfer in-flight calls.
+		c.revision++
 		newItems[t.Name] = CatalogItem{
+			revision:    c.revision,
 			RemoteName:  t.Name,
 			Description: t.Description,
 			Parameters:  params,
@@ -67,6 +76,10 @@ func (c *ToolCatalog) SetPolicy(remoteName string, enabled bool) bool {
 	item, exists := c.items[remoteName]
 	if !exists {
 		return false
+	}
+	if item.Enabled != enabled {
+		c.revision++
+		item.revision = c.revision
 	}
 	item.Enabled = enabled
 	c.items[remoteName] = item
