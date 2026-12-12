@@ -167,8 +167,8 @@ func TestRunSubagentMarksCallStartedWhenToolRuns(t *testing.T) {
 	e.SubagentTools = map[string]ToolExecutor{subagent.ToolExecuteCommand: tool}
 	run := mustRun(ctx)
 	var started atomic.Int32
-	_, step, err := e.runSubagentTool(WithRunContext(ctx, run), run,
-		func() ([]core.Tool, map[string]ToolExecutor) { return nil, e.SubagentTools },
+	request, _ := e.childTools(WithRunContext(ctx, run), e.registryFor(true), []string{subagent.ToolExecuteCommand}, true)
+	_, step, err := e.runSubagentTool(request, run,
 		"", core.ToolCall{ID: "c1", Type: "function", Function: core.ToolCallFunction{Name: subagent.ToolExecuteCommand, Arguments: `{"command":"true"}`}},
 		func() bool { started.Add(1); return true }, func(string) {})
 	if err != nil || !step.OK || started.Load() != 1 || tool.runs.Load() != 1 {

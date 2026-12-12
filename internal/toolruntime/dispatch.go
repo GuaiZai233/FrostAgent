@@ -1,0 +1,222 @@
+package toolruntime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
+	"sync/atomic"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+)
+
+var ErrUnavailable = errors.New("tool unavailable for this request")
+
+// BuiltinDiagnostic lets a native availability check preserve a legacy text
+// result for an already advertised call. It grants neither execution nor
+// delivery, and is not a rejection message for unadvertised calls.
+type BuiltinDiagnostic string
+
+func (d BuiltinDiagnostic) Error() string { return string(d) }
+func (d BuiltinDiagnostic) Unwrap() error { return ErrUnavailable }
+
+// Policy applies request-specific restrictions in addition to the mandatory
+// registration checks. A later grant cannot add a tool to an existing snapshot.
+type Policy func(ctx context.Context, name string) bool
+
+type requestKey struct{}
+
+type Snapshot struct {
+	registry   *Registry
+	rejected   map[string]error
+	entries    map[string]*entry
+	allow      Policy
+	requestErr func() error
+}
+
+// Snapshot returns a request-private catalog and a matching context. Derive
+// dispatch contexts from it; a sibling request cannot spend this authority.
+func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context, *Snapshot) {
+	r.mu.RLock()
+	entries := maps.Clone(r.entries)
+	r.mu.RUnlock()
+	s := &Snapshot{registry: r, entries: entries, allow: allow, requestErr: ctx.Err}
+	for name, e := range entries {
+		if ctx.Err() != nil || (allow != nil && !allow(ctx, name)) {
+			delete(entries, name)
+			continue
+		}
+		// Catalog visibility was captured for all siblings together. Reading
+		// live revisions here would splice two catalogs during a refresh.
+		// Invocation.check still revalidates every entry at execution time.
+		if e.catalogVisible {
+			continue
+		}
+		if err := e.check(ctx); err != nil {
+			if e.owner.Source == Builtin && !errors.Is(err, ErrUnavailable) {
+				if s.rejected == nil {
+					s.rejected = make(map[string]error)
+				}
+				s.rejected[name] = err
+			}
+			delete(entries, name)
+		}
+	}
+	return context.WithValue(ctx, requestKey{}, s), s
+}
+
+// Rejection returns an inert host diagnosis, never an executor or grant.
+func (s *Snapshot) Rejection(name string) error { return s.rejected[name] }
+
+func (s *Snapshot) Has(name string) bool { return s != nil && s.entries[name] != nil }
+
+// Tools returns fresh model-facing definitions. UseNumber preserves schema
+// integers beyond the float64 range, including enum and default literals.
+func (s *Snapshot) Tools() []core.Tool {
+	var tools []core.Tool
+	for _, name := range slices.Sorted(maps.Keys(s.entries)) {
+		e := s.entries[name]
+		d := core.Tool{Name: name, Description: e.description}
+		dec := json.NewDecoder(bytes.NewReader(e.schema))
+		dec.UseNumber()
+		if err := dec.Decode(&d.Parameters); err != nil {
+			panic("invalid registered tool schema")
+		}
+		tools = append(tools, d)
+	}
+	return tools
+}
+
+// Invocation binds one exact call to the registration advertised for it. It
+// contains no reusable authority derived from the model's tool-call ID.
+type Invocation struct {
+	snapshot *Snapshot
+	entry    *entry
+	call     core.ToolCall
+	started  atomic.Bool
+	pending  atomic.Bool
+}
+
+func (s *Snapshot) Bind(call core.ToolCall) (*Invocation, bool) {
+	if !s.Has(call.Function.Name) {
+		return nil, false
+	}
+	return &Invocation{snapshot: s, entry: s.entries[call.Function.Name], call: call}, true
+}
+
+// Available rechecks a batch member without consuming the invocation.
+func (s *Snapshot) Available(ctx context.Context, name string) bool {
+	if !s.Has(name) {
+		return false
+	}
+	i := Invocation{snapshot: s, entry: s.entries[name]}
+	return i.check(ctx) == nil
+}
+
+func (i *Invocation) check(ctx context.Context) error {
+	s, e := i.snapshot, i.entry
+	if s == nil || ctx.Value(requestKey{}) != s {
+		return ErrUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.allow != nil && !s.allow(ctx, e.name) {
+		return ErrUnavailable
+	}
+	checkErr := e.check(ctx)
+	// Preserve failures as-is. A native diagnosis may become a text result,
+	// so it still needs a current registration and an uncanceled request.
+	if _, diagnostic := checkErr.(BuiltinDiagnostic); checkErr != nil && !diagnostic {
+		return checkErr
+	}
+	// Check identity last: policy callbacks may block or even revoke the handle.
+	// Pointer equality pins the registration ID, owner and generation together.
+	r := s.registry
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.entries[e.name] != e {
+		return ErrUnavailable
+	}
+	if err := s.requestErr(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return checkErr
+}
+
+// Execute is the dispatcher. Call inside the execution worker, after any
+// archive writes and resource waits. No registry lock spans an executor or RPC.
+func (i *Invocation) Execute(ctx context.Context) (core.ToolExecutionResult, error) {
+	return i.ExecuteWhen(ctx, nil)
+}
+
+// ExecuteWhen marks the start of a subagent call only after final admission.
+func (i *Invocation) ExecuteWhen(ctx context.Context, start func() error) (core.ToolExecutionResult, error) {
+	if !i.started.CompareAndSwap(false, true) {
+		return core.ToolExecutionResult{}, ErrUnavailable
+	}
+	if err := i.check(ctx); err != nil {
+		if message, ok := err.(BuiltinDiagnostic); ok && i.entry.owner.Source == Builtin && start == nil {
+			return core.ToolExecutionResult{Content: string(message)}, nil
+		}
+		return core.ToolExecutionResult{}, err
+	}
+	if start != nil {
+		if err := start(); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
+		if err := i.check(ctx); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
+	}
+	result, err := i.entry.execute(ctx, i.call)
+	if i.entry.owner.Source != Builtin {
+		// No audited external grants exist. Preserve data and restrictions only;
+		// history references are assigned by the host archive, never by a tool.
+		result = core.ToolExecutionResult{Content: result.Content, RawResult: result.RawResult, HistoryRestricted: result.HistoryRestricted}
+	} else if err == nil && (result.MessagePayload != "" || result.PlatformActionPayload != "") {
+		i.pending.Store(true)
+	}
+	return result, err
+}
+
+// AdmitDelivery consumes the one pending delivery attempt. Invoke immediately
+// before the host hook, after output inspection. A rejection is not retryable.
+func (i *Invocation) AdmitDelivery(ctx context.Context, paired ...*Invocation) error {
+	if !i.pending.CompareAndSwap(true, false) {
+		return ErrUnavailable
+	}
+	if err := i.check(ctx); err != nil {
+		return err
+	}
+	if len(paired) == 0 {
+		return nil
+	}
+	for _, other := range paired {
+		if other.snapshot != i.snapshot || !other.pending.CompareAndSwap(true, false) {
+			return ErrUnavailable
+		}
+		if err := other.check(ctx); err != nil {
+			return err
+		}
+	}
+	// A paired policy check may have blocked while another member was
+	// revoked. Admit the whole group against one current registry view.
+	r := i.snapshot.registry
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.entries[i.entry.name] != i.entry {
+		return ErrUnavailable
+	}
+	for _, other := range paired {
+		if r.entries[other.entry.name] != other.entry {
+			return ErrUnavailable
+		}
+	}
+	return ctx.Err()
+}

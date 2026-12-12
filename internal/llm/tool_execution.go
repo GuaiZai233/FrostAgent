@@ -10,6 +10,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 type contextualToolExecutor interface {
@@ -19,6 +20,10 @@ type contextualToolExecutor interface {
 // executeToolResult adapts legacy executors at one compatibility boundary.
 // Builtin tools implement StructuredToolExecutor and bypass text inference.
 func executeToolResult(ctx context.Context, tool ToolExecutor, call ToolCall) (core.ToolExecutionResult, error) {
+	return executeGoTool(ctx, tool, call, false)
+}
+
+func executeGoTool(ctx context.Context, tool ToolExecutor, call ToolCall, legacyEffects bool) (core.ToolExecutionResult, error) {
 	var raw string
 	var historyRestricted bool
 	ctx = core.WithRawToolResultReceiver(ctx, func(value string) { raw = value })
@@ -39,9 +44,9 @@ func executeToolResult(ctx context.Context, tool ToolExecutor, call ToolCall) (c
 		content, err = tool.Execute(call.Function.Arguments)
 	}
 	result := core.ToolExecutionResult{Content: content, RawResult: raw, HistoryRestricted: historyRestricted}
-	if err == nil {
+	if err == nil && legacyEffects {
 		result.MemoryWritten = isMemoryWriteAction(call, content)
-		if looksLikeMessagePayload(content) {
+		if (call.Function.Name == "send_message" || call.Function.Name == "send_sticker") && looksLikeMessagePayload(content) {
 			result.MessagePayload = content
 		}
 	}
@@ -74,6 +79,8 @@ func looksLikeMessagePayload(content string) bool {
 func (e *Engine) reportToolExecutionError(name string, err error, sessionID string) string {
 	summary := "工具执行失败"
 	switch {
+	case err == toolruntime.ErrUnavailable:
+		return e.reportMissingTool(name, sessionID)
 	case errors.Is(err, timesleep.ErrTimeout):
 		summary = "Timeout"
 		err = core.NewToolFailure(core.ToolTimeout, "等待已结束，请根据刷新后的对话继续", err)
@@ -101,7 +108,16 @@ const (
 // Call only after tool-result security inspection permits delivery. The third
 // return value describes fresh adapter text and whether delivery failed, in
 // which case the prepared payload must stay private in tool history.
-func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string) (string, bool, toolDeliveryStatus) {
+func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string, pending ...*toolruntime.Invocation) (string, bool, toolDeliveryStatus) {
+	admit := func() error {
+		if len(pending) == 0 && e.toolRegistry != nil {
+			return toolruntime.ErrUnavailable
+		}
+		if len(pending) > 0 {
+			return pending[0].AdmitDelivery(ctx, pending[1:]...)
+		}
+		return nil
+	}
 	run, ok := RunContextFromContext(ctx)
 	if ok && result.PlatformActionPayload != "" {
 		if run.Proactive || run.Mock || run.PlatformActionHook == nil || len(result.PlatformActionPayload) > MaxToolOutputBytes {
@@ -119,6 +135,9 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		}
 		var delivery core.PlatformActionResult
 		err := awaitDelivery(ctx, func() error {
+			if err := admit(); err != nil {
+				return err
+			}
 			var err error
 			delivery, err = run.PlatformActionHook(ctx, result.PlatformActionPayload)
 			for i := 0; i < delivery.MessagesSent; i++ {
@@ -158,6 +177,9 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		}
 	}
 	if err := awaitDelivery(ctx, func() error {
+		if err := admit(); err != nil {
+			return err
+		}
 		err := run.SendHook(result.MessagePayload)
 		if err == nil && !run.Mock {
 			e.RecordBotMessage(hasStickerImage(result.MessagePayload))

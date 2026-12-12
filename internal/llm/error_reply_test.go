@@ -835,7 +835,8 @@ func TestStickerPairFailuresNeverDeliverAndKeepReferences(t *testing.T) {
 			deliveries := 0
 			run := RunContext{SessionID: "pair-session", ActorPlatform: "test", ActorUserID: "synthetic-actor", SendHook: func(string) error { deliveries++; return nil }}
 			call := func(name string) ToolCall { return ToolCall{Function: ToolCallFunction{Name: name, Arguments: "{}"}} }
-			textResult, _, err := engine.deliverStickerPair(WithRunContext(engine.Context(), run), &run, call("send_message"), call("send_sticker"))
+			request, _ := engine.dialogueTools(WithRunContext(engine.Context(), run), engine.requestRegistry())
+			textResult, _, err := engine.deliverStickerPair(request, &run, call("send_message"), call("send_sticker"))
 			if err != nil {
 				t.Fatal(err)
 			}

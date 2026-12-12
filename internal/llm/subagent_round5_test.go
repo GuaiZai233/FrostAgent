@@ -361,8 +361,8 @@ func TestRunSubagentPrincipalLockedAfterArgumentReviewBlocksStart(t *testing.T) 
 		return passResult()
 	})
 	started := false
-	content, step, err := e.runSubagentTool(WithRunContext(ctx, run), run,
-		func() ([]core.Tool, map[string]ToolExecutor) { return nil, e.SubagentTools },
+	request, _ := e.childTools(WithRunContext(ctx, run), e.registryFor(true), []string{subagent.ToolExecuteCommand}, true)
+	content, step, err := e.runSubagentTool(request, run,
 		"", core.ToolCall{ID: "c1", Type: "function", Function: core.ToolCallFunction{Name: subagent.ToolExecuteCommand, Arguments: `{"command":"true"}`}},
 		func() bool { started = true; return true }, func(string) {})
 	if err != nil || tool.runs.Load() != 0 || started || step.OK || content == "" {

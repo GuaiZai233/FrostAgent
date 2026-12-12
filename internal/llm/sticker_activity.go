@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
@@ -121,14 +122,11 @@ func (e *Engine) grantStickerGrace() {
 }
 
 func (e *Engine) stickerToolAvailable() bool {
-	tool, ok := e.findToolExecutor("send_sticker")
-	if !ok {
+	if e == nil {
 		return false
 	}
-	if availability, ok := tool.(interface{ IsEnabled() bool }); ok {
-		return availability.IsEnabled()
-	}
-	return true
+	_, view := e.builtinRegistry(false).Snapshot(context.Background(), func(_ context.Context, name string) bool { return name == "send_sticker" })
+	return view.Has("send_sticker")
 }
 
 func (e *Engine) stickerActivityPrompt() string {

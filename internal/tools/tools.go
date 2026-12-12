@@ -7,14 +7,15 @@ import (
 )
 
 type Tool struct {
-	name           string
-	description    string
-	parameter      any //用于大模型生成json schema
-	execute        func(args string) (string, error)
-	executeContext func(ctx context.Context, args string) (string, error)
-	executeResult  func(ctx context.Context, args string) (core.ToolExecutionResult, error)
-	enabled        func() bool
-	disabledError  error
+	name              string
+	description       string
+	parameter         any //用于大模型生成json schema
+	execute           func(args string) (string, error)
+	executeContext    func(ctx context.Context, args string) (string, error)
+	executeResult     func(ctx context.Context, args string) (core.ToolExecutionResult, error)
+	enabled           func() bool
+	disabledError     error
+	unavailableReason func(context.Context) error
 	// configured and configuredForContext gate model discovery; stale calls
 	// retain executor-specific feedback.
 	configured           func() bool
@@ -35,6 +36,18 @@ func (t Tool) IsEnabled() bool {
 func (t Tool) IsEnabledForContext(ctx context.Context) bool {
 	return (t.enabled == nil || t.enabled()) && (t.configured == nil || t.configured()) &&
 		(t.configuredForContext == nil || t.configuredForContext(ctx))
+}
+
+// UnavailableReason retains a tool-specific diagnosis without running a
+// hidden or disabled executor. A nil reason uses the generic rejection.
+func (t Tool) UnavailableReason(ctx context.Context) error {
+	if t.enabled != nil && !t.enabled() {
+		return t.disabledError
+	}
+	if t.unavailableReason != nil {
+		return t.unavailableReason(ctx)
+	}
+	return nil
 }
 
 // IsProactiveAllowed reports whether the tool is safe to call during an

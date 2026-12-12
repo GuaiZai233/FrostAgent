@@ -3,14 +3,16 @@ package llm
 import (
 	"context"
 	"encoding/json"
-	"github.com/GuaiZai233/FrostAgent/internal/billing"
-	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/billing"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
 
 type mockBillingLLMProvider struct {
@@ -179,4 +181,52 @@ func TestAgent_BillingReservationAndCommit(t *testing.T) {
 		t.Errorf("expected commit to be called for fixture session")
 	}
 	mu.Unlock()
+}
+
+func TestAgent_BillingCommitFailurePreventsToolBatch(t *testing.T) {
+	const toolName = "fixture_tool"
+	var commits, calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/billing/llm/reservations":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{
+				ReservationID: "fixture-reservation", Decision: billing.DecisionReserved, Status: billing.StatusReserved,
+			}})
+		case "/v1/billing/llm/reservations/fixture-reservation/commit":
+			commits.Add(1)
+			http.Error(w, "fixture settlement rejected", http.StatusBadRequest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	engine, ctx, db := historyEngine(t)
+	engine.MaxIterations = 2
+	engine.ModelName = "fixture-model"
+	engine.BillingClient = billing.NewClient(server.URL, "test-token", time.Second)
+	engine.BillingConfig = billing.Config{Enabled: true, Timeout: time.Second, MaxOutputTokens: 1024, SafetyMultiplier: 1.2}
+	engine.ToolRegistry = map[string]ToolExecutor{
+		toolName: injectionTool{name: toolName, execute: func() (string, error) { calls.Add(1); return "unexpected effect", nil }},
+	}
+	engine.Provider = &scriptedLLMProvider{responses: []*core.ChatResponse{{
+		Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{
+			ID: "fixture-call", Type: "function", Function: core.ToolCallFunction{Name: toolName, Arguments: `{}`},
+		}}},
+		Usage: &core.Usage{PromptTokens: 120, CompletionTokens: 30, TotalTokens: 150},
+	}}}
+	run := mustRun(ctx)
+	run.Billing = &BillingRunState{Platform: "fixture", ExternalID: "fixture-actor", TaskID: "fixture-task", BillingActive: true}
+	result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run fixture"}}, run)
+	if result.Error == nil || !strings.Contains(result.Content, "计费结算失败") || commits.Load() != 1 {
+		t.Fatalf("expected one failed settlement, got %d commits and result %+v", commits.Load(), result)
+	}
+	var archived int
+	if err := db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_history`).Scan(&archived); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 0 || archived != 0 {
+		t.Errorf("failed settlement started %d executions and created %d archive rows", calls.Load(), archived)
+	}
 }

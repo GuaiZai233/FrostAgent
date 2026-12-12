@@ -178,12 +178,13 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 }
 
 type subagentLifetime struct {
+	engine     context.Context
 	connection context.Context
 	epoch      context.Context
 }
 
 func (l subagentLifetime) canceled() bool {
-	return subagentScopeCanceled(l.connection) || subagentScopeCanceled(l.epoch)
+	return subagentScopeCanceled(l.engine) || subagentScopeCanceled(l.connection) || subagentScopeCanceled(l.epoch)
 }
 
 func subagentScopeCanceled(ctx context.Context) bool {
@@ -230,6 +231,9 @@ func detachedSubagentContext(run RunContext, taskID string) RunContext {
 }
 
 func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}, child RunContext, job subagentJob, complete func(context.Context, SubagentTicket, SubagentReport, *BillingRunState)) {
+	// A sibling can release its worker before parent cancellation has reached
+	// this job. Check the original lifetime at all runCanceled gates too.
+	child.subagentLifetime.engine = engineCtx
 	ctx, cancel := context.WithCancel(engineCtx)
 	defer cancel()
 	for _, lifetime := range []context.Context{child.subagentLifetime.connection, child.subagentLifetime.epoch} {

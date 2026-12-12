@@ -33,6 +33,9 @@ type BillingRunState struct {
 // RunContext contains request-local state that tools must not read from the
 // shared Engine, otherwise concurrent sessions can cross-send or mix owners.
 type RunContext struct {
+	// Each host attachment establishes a fresh authority, even within one
+	// session. No replacement context can inherit a pending tool invocation.
+	authority        *byte
 	ToolHistoryRunID string
 	Turn             *SessionTurn // Sender-local execution authority; SessionID remains the shared sandbox key.
 	SkillState       *SessionContext
@@ -150,6 +153,7 @@ type PromptRefresh struct {
 type runContextKey struct{}
 
 func withRunContext(ctx context.Context, runContext RunContext) context.Context {
+	runContext.authority = new(byte)
 	runContext.OwnerType = memory.NormalizeOwnerType(runContext.OwnerType)
 	if runContext.ImageInspectionQuota == nil {
 		runContext.ImageInspectionQuota = new(atomic.Int32)

@@ -9,6 +9,7 @@ import (
 )
 
 type CatalogItem struct {
+	revision    uint64         // catalog-local identity; never supplied by the remote
 	RemoteName  string         `json:"remote_name"`
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
@@ -20,6 +21,7 @@ type ToolCatalog struct {
 	mu           sync.RWMutex
 	items        map[string]CatalogItem
 	lastSyncedAt time.Time
+	revision     uint64
 }
 
 func NewToolCatalog() *ToolCatalog {
@@ -34,9 +36,20 @@ func (c *ToolCatalog) UpdateRemote(tools []*officialmcp.Tool, policies map[strin
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Ambiguous remote names have no reliable schema or read-only grant.
+	// Reject every occurrence, independent of order or the number of repeats.
+	counts := make(map[string]int, len(tools))
+	for _, t := range tools {
+		if t != nil {
+			counts[t.Name]++
+		}
+	}
 	newItems := make(map[string]CatalogItem, len(tools))
 	for _, t := range tools {
 		if t == nil {
+			continue
+		}
+		if counts[t.Name] != 1 {
 			continue
 		}
 		enabled := true
@@ -46,7 +59,11 @@ func (c *ToolCatalog) UpdateRemote(tools []*officialmcp.Tool, policies map[strin
 
 		params := NormalizeSchema(t.InputSchema)
 
+		// Even identical metadata cannot prove that the remote implementation
+		// survived a tools/list refresh. Do not transfer in-flight calls.
+		c.revision++
 		newItems[t.Name] = CatalogItem{
+			revision:    c.revision,
 			RemoteName:  t.Name,
 			Description: t.Description,
 			Parameters:  params,
@@ -67,6 +84,10 @@ func (c *ToolCatalog) SetPolicy(remoteName string, enabled bool) bool {
 	item, exists := c.items[remoteName]
 	if !exists {
 		return false
+	}
+	if item.Enabled != enabled {
+		c.revision++
+		item.revision = c.revision
 	}
 	item.Enabled = enabled
 	c.items[remoteName] = item

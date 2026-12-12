@@ -86,19 +86,34 @@ func (t *historySlowTool) ExecuteResult(context.Context, string) (core.ToolExecu
 func TestToolHistoryInterruptedExecutionRetainsLateOriginal(t *testing.T) {
 	e, ctx, _ := historyEngine(t)
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	tool := &historySlowTool{staticTool: staticTool{name: "fixture-slow"}, entered: make(chan struct{}), release: make(chan struct{})}
 	done := make(chan core.ToolExecutionResult, 1)
 	go func() {
 		output, _ := e.executeRecordedTool(ctx, tool, ToolCall{Function: ToolCallFunction{Name: tool.Name(), Arguments: `{}`}})
 		done <- output
 	}()
-	<-tool.entered
+	select {
+	case <-tool.entered:
+	case <-done:
+		t.Fatal("tool finished without starting its executor")
+	case <-time.After(3 * time.Second):
+		cancel()
+		close(tool.release)
+		t.Fatal("tool did not reach its executor")
+	}
+	// The executor is blocked inside its first call. Its initial record must
+	// already be readable and restricted while the execution is in flight.
+	records, err := e.ToolHistory.Export(ctx)
+	if err != nil || len(records) != 1 || records[0].Tool != tool.Name() || records[0].State != "running" || !records[0].Restricted {
+		t.Errorf("started tool without one restricted running record: %+v (err=%v)", records, err)
+	}
 	cancel()
 	output := <-done
+	close(tool.release)
 	if !toolhistory.ValidRef(output.HistoryRefID) {
 		t.Fatal("interrupted execution lost reference")
 	}
-	close(tool.release)
 	scope, _ := ToolHistoryScope(mustRun(ctx))
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -254,7 +269,10 @@ func TestToolHistoryStickerPairReferencesAndStorageFailures(t *testing.T) {
 				}
 				return core.ToolExecutionResult{Content: "fixture-prepared", MessagePayload: payload}, nil
 			}}
-			e.ToolRegistry = map[string]ToolExecutor{"send_message": tool, "send_sticker": tool}
+			textTool, stickerTool := tool, tool
+			textTool.ToolExecutor = &staticTool{name: "send_message"}
+			stickerTool.ToolExecutor = &staticTool{name: "send_sticker"}
+			e.ToolRegistry = map[string]ToolExecutor{"send_message": textTool, "send_sticker": stickerTool}
 			run.SendHook = func(string) error {
 				sends++
 				if stage == "after delivery" {
@@ -269,7 +287,8 @@ func TestToolHistoryStickerPairReferencesAndStorageFailures(t *testing.T) {
 			call := func(name string) ToolCall {
 				return ToolCall{ID: name + "-fixture", Function: ToolCallFunction{Name: name, Arguments: `{}`}}
 			}
-			text, sticker, err := e.deliverStickerPair(ctx, &run, call("send_message"), call("send_sticker"))
+			request, _ := e.dialogueTools(ctx, e.requestRegistry())
+			text, sticker, err := e.deliverStickerPair(request, &run, call("send_message"), call("send_sticker"))
 			switch stage {
 			case "success":
 				if err != nil || calls != 2 || sends != 1 || !toolhistory.ValidRef(text.ToolHistoryRefID) || !toolhistory.ValidRef(sticker.ToolHistoryRefID) || text.ToolHistoryRefID == sticker.ToolHistoryRefID {
