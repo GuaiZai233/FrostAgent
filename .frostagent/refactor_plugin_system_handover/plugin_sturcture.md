@@ -1,7 +1,18 @@
 # 插件结构
 
-- 存在 `settings.schema.json`（或 `settings_schema.yml`）→ 提供官方配置页，并在后端校验配置。如果没有，就不存在配置页。
-- 不存在 → 插件没有官方配置页，仍可提供 Panel。
+### 管理页面
+
+FrostAgent 按插件根目录下的固定路径识别页面，不读取 `metadata.yml` 的 `panels` 字段。两个入口均可选，插件内部的子页面由插件自行导航。
+
+- `dash/general/index.html`：插件主页，例如人数管理、历史统计。
+- `dash/settings/index.html`：自定义设置页，例如按机厅分别设置重置时间。
+
+只有插件声明并获授 `ui.panel` 后，宿主才显示和加载对应的自定义页面。没有可用的自定义主页就隐藏主页入口。
+
+设置页只显示一个。优先使用已获授权的自定义设置页；否则，若存在 `settings.schema.json` 或 `settings_schema.yml`，由宿主根据 Schema 生成表单；两者都没有则隐藏设置入口。只要提供了 Schema，后端就按它校验配置，无论使用哪种页面。
+
+### 插件入口与目录
+
 - 默认加载 `main.js`，无需声明。
 - 入口在其他位置时，通过可选的 `"main": "dist/main.js"` 覆盖。
 
@@ -13,7 +24,7 @@ maimai-counter/
 ├── assets/
 ├── settings_schema.yml (optional)
 └── dash/
-    ├── dashboard/
+    ├── general/
     │   └── index.html
     └── settings/
         └── index.html
@@ -64,11 +75,6 @@ permissions:
 
   - name: ui.panel
     reason: 提供人数管理页面。
-
-panels:
-  - id: counter
-    title: 人数管理
-    entry: dist/panel/index.html
 ```
 
 ---
