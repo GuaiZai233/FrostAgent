@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -73,6 +76,77 @@ func TestParseRejectsEmptyList(t *testing.T) {
 	if _, err := parse([]byte(`not json`)); err == nil {
 		t.Fatal("invalid json must be rejected")
 	}
+}
+
+type catalogRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f catalogRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type gatedCatalogBody struct {
+	*strings.Reader
+	read, release chan struct{}
+}
+
+func (b gatedCatalogBody) Close() error {
+	close(b.read)
+	<-b.release
+	return nil
+}
+
+func TestStoppedCatalogDoesNotRecreateCacheDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	previous := active.Load()
+	t.Cleanup(func() { active.Store(previous) })
+
+	synctest.Test(t, func(t *testing.T) {
+		bodyRead, release := make(chan struct{}), make(chan struct{})
+		releaseBody := sync.OnceFunc(func() { close(release) })
+		c := New("http://catalog.invalid", filepath.Join(dir, "models_dev_cache.json"), time.Hour)
+		c.client.Transport = catalogRoundTripper(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body: gatedCatalogBody{
+					Reader: strings.NewReader(sampleList), read: bodyRead, release: release,
+				},
+			}, nil
+		})
+		stop := Start(t.Context(), c)
+		defer func() {
+			releaseBody()
+			stop()
+		}()
+
+		// The response has been read successfully, but fetch cannot return until
+		// the body closes. Stop and remove the data directory before letting it go.
+		synctest.Wait()
+		select {
+		case <-bodyRead:
+		default:
+			t.Fatal("refresh did not reach response body close")
+		}
+		stopped := make(chan struct{})
+		go func() { stop(); close(stopped) }()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("stopping the catalog waited for the HTTP response to close")
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		releaseBody()
+		synctest.Wait()
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("cache directory after shutdown = %v, want not-exist", err)
+		}
+		if c.current.Load() != nil {
+			t.Fatal("stopped refresh published a snapshot")
+		}
+	})
 }
 
 func TestRefreshFailureKeepsPreviousSnapshotAndCache(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -64,6 +65,7 @@ type Catalog struct {
 	interval  time.Duration
 	client    *http.Client
 	current   atomic.Pointer[index]
+	publishMu sync.Mutex // guards the final cancellation check and cache publication
 }
 
 // New creates a catalog that caches the raw list at cachePath.
@@ -80,8 +82,11 @@ var active atomic.Pointer[Catalog]
 
 // Start installs c as the process-wide catalog, loads the cache synchronously,
 // and then refreshes in the background: once immediately and then every interval
-// until ctx is done.
-func Start(ctx context.Context, c *Catalog) {
+// until cancellation. Call the returned function before disposing of the cache
+// directory; it cancels refreshes and waits for any in-progress cache publication,
+// without waiting for a fetch or parse to finish.
+func Start(ctx context.Context, c *Catalog) func() {
+	ctx, cancel := context.WithCancel(ctx)
 	active.Store(c)
 	if err := c.loadCache(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(os.Stderr, "models.dev cache ignored: %v\n", err)
@@ -99,6 +104,12 @@ func Start(ctx context.Context, c *Catalog) {
 			}
 		}
 	}()
+	return func() {
+		// Serialize cancellation with the final cancellation check and write.
+		c.publishMu.Lock()
+		defer c.publishMu.Unlock()
+		cancel()
+	}
 }
 
 // Infer returns the capabilities that every models.dev entry matching name
@@ -161,17 +172,30 @@ func (idx *index) lookup(name string) ([]string, bool) {
 func (c *Catalog) refresh(ctx context.Context) {
 	raw, err := c.fetch(ctx)
 	if err == nil {
+		if ctx.Err() != nil {
+			return
+		}
 		var idx *index
 		idx, err = parse(raw)
 		if err == nil {
-			if writeErr := writeFileAtomic(c.cachePath, raw); writeErr != nil {
+			if writeErr := c.publish(ctx, raw, idx); writeErr != nil {
 				fmt.Fprintf(os.Stderr, "models.dev cache write failed: %v\n", writeErr)
 			}
-			c.current.Store(idx)
 			return
 		}
 	}
 	fmt.Fprintf(os.Stderr, "models.dev refresh failed, keeping previous data: %v\n", err)
+}
+
+func (c *Catalog) publish(ctx context.Context, raw []byte, idx *index) error {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
+	err := writeFileAtomic(c.cachePath, raw)
+	c.current.Store(idx)
+	return err
 }
 
 func (c *Catalog) loadCache() error {
