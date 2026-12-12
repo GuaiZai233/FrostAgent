@@ -70,11 +70,7 @@ type toolRequest struct {
 
 func (e *Engine) validToolRun(ctx context.Context, run RunContext) bool {
 	current, _ := RunContextFromContext(ctx)
-	return current.InstanceID == run.InstanceID && current.SessionID == run.SessionID && current.Epoch == run.Epoch &&
-		current.Turn == run.Turn && current.ActorPlatform == run.ActorPlatform && current.ActorUserID == run.ActorUserID &&
-		current.Owner == run.Owner && current.OwnerType == run.OwnerType && current.Mock == run.Mock &&
-		current.Proactive == run.Proactive && current.Awareness == run.Awareness && current.TempChat == run.TempChat &&
-		!runCanceled(ctx) && !e.subagentEpochStale(run)
+	return current.authority == run.authority && !runCanceled(ctx) && !e.subagentEpochStale(run)
 }
 
 func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (toolRequest, []core.Tool) {

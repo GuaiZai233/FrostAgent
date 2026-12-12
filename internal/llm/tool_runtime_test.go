@@ -100,3 +100,40 @@ func TestToolRequestRunPolicies(t *testing.T) {
 		}
 	}
 }
+
+func TestToolRequestRejectsReplacementAuthority(t *testing.T) {
+	var e Engine
+	var r toolruntime.Registry
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_message"}, output: core.ToolExecutionResult{MessagePayload: "ready"}}
+	if _, err := e.registerGoTool(&r, tool, false, true); err != nil {
+		t.Fatal(err)
+	}
+	run := RunContext{SessionID: "shared", AdapterID: "adapter", ObservationScope: "connection", ToolHistoryRunID: "child"}
+	run.RouteScope.GroupID = "group"
+	q, _ := e.dialogueTools(WithRunContext(t.Context(), run), &r)
+	call := ToolCall{Function: ToolCallFunction{Name: tool.Name()}}
+	for name, change := range map[string]func(*RunContext){
+		"route":        func(r *RunContext) { r.RouteScope.GroupID = "other" },
+		"subtask":      func(r *RunContext) { r.ToolHistoryRunID = "other" },
+		"adapter":      func(r *RunContext) { r.AdapterID = "other" },
+		"observations": func(r *RunContext) { r.ObservationScope = "other" },
+		"hook":         func(r *RunContext) { r.SendHook = func(string) error { return nil } },
+	} {
+		t.Run(name, func(t *testing.T) {
+			other := mustRun(q.ctx)
+			change(&other)
+			ctx := WithRunContext(q.ctx, other)
+			i, _ := q.bind(call)
+			if _, err := i.Execute(ctx); !errors.Is(err, toolruntime.ErrUnavailable) {
+				t.Fatalf("changed authority executed: %v", err)
+			}
+			i, _ = q.bind(call)
+			if _, err := i.Execute(q.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(i.AdmitDelivery(ctx), toolruntime.ErrUnavailable) {
+				t.Fatal("changed authority committed")
+			}
+		})
+	}
+}

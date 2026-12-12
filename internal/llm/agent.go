@@ -1922,7 +1922,8 @@ func withCurrentSecurityNotice(ctx context.Context, tool string, current RunCont
 		return ctx
 	}
 	carried.SecurityNotice = current.SecurityNotice
-	return withRunContext(ctx, carried)
+	// This trusted overlay changes only the notice, not request authority.
+	return context.WithValue(ctx, runContextKey{}, carried)
 }
 
 func mergeSecurityNotice(runCtx *RunContext, notice string) {
