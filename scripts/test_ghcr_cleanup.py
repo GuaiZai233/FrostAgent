@@ -44,6 +44,8 @@ def index(*children):
 
 
 class Registry:
+    registry = gc.REPOSITORY.lower()
+
     def __init__(self):
         self.items = [
             version(1, 'main', 'latest', 'sha-aaaaaaa', created_at='2026-01-07T00:00:00Z'),
@@ -130,6 +132,33 @@ class RetentionTests(unittest.TestCase):
 
         self.assertEqual(set(self.client.deleted), {6, 7, 100, 101, 999})
         self.assertTrue(set(range(102, 112)).isdisjoint(self.client.deleted))
+
+    def test_native_indexes_keep_current_plus_ten_compact_commits_and_releases(self):
+        self.client.registry = gc.BINARY_REGISTRY
+        self.client.items[0] = version(1, 'main', 'latest')
+        self.client.manifests[digest(1)]['annotations'] = {'org.opencontainers.image.revision': 'a' * 40}
+        self.client.items.append(version(8, 'sha-' + 'a' * 40))
+        self.client.manifests[digest(8)] = index(4, 5)
+        # An old full index loses its extra platforms, but the compact root
+        # still needs both amd64 children and the release still needs 4.
+        self.client.items.extend([version(9), version(10), version(11), version(12)])
+        self.client.manifests[digest(9)] = index(10, 11, 12)
+        for n in (10, 11, 12):
+            self.client.manifests[digest(n)] = leaf()
+        for n in range(100, 111):
+            self.client.items.append(version(n, f'sha-{n:040x}', created_at=f'2026-03-{n-99:02d}T00:00:00Z'))
+            self.client.manifests[digest(n)] = index(10, 11)
+        self.run_cleanup(apply=True)
+        self.assertEqual(set(self.client.deleted), {6, 7, 9, 12, 100})
+
+    def test_native_cleanup_before_first_main_or_missing_compact_tag_never_deletes(self):
+        self.client.registry = gc.BINARY_REGISTRY
+        self.client.manifests[digest(1)]['annotations'] = {'org.opencontainers.image.revision': 'b' * 40}
+        with self.assertRaisesRegex(gc.CleanupError, 'binary main revision'):
+            self.run_cleanup(apply=True)
+        self.client.items.pop(0)
+        self.assertEqual(self.run_cleanup(apply=True), [])
+        self.assertEqual(self.client.deleted, [])
 
     def test_same_tag_set_with_expired_sha_mapping_mismatch_stops_all_deletion(self):
         for apply in (False, True):
@@ -370,6 +399,21 @@ class ClientTests(unittest.TestCase):
                 token_call = request.call_args_list[1]
                 self.assertIn('repository%3Aguaizai233%2Ffrostagent%3Apull', token_call.args[0])
                 self.assertTrue(token_call.kwargs['headers']['Authorization'].startswith('Basic '))
+
+    def test_binary_package_isolated_for_registry_and_deletion(self):
+        with patch.object(gc, 'request_json') as request:
+            request.side_effect = [({'owner': {'type': 'User'}}, {}), ({'token': 'synthetic'}, {}),
+                                   ({'name': gc.BINARY_REGISTRY, 'tags': []}, {}),
+                                   (leaf(), {'Docker-Content-Digest': digest(1)}), (None, {})]
+            client = gc.GHCR('token', 'actor', binaries=True)
+            client.registry_tags()
+            client.manifest('main')
+            client.delete(42)
+            urls = [call.args[0] for call in request.call_args_list]
+            self.assertIn('repository%3Aguaizai233%2Ffrostagent-binaries%3Apull', urls[1])
+            self.assertIn('/frostagent-binaries/tags/list?', urls[2])
+            self.assertIn('/frostagent-binaries/manifests/main', urls[3])
+            self.assertTrue(urls[4].endswith('/packages/container/frostagent-binaries/versions/42'))
 
     def test_missing_credentials_fail_before_network(self):
         with patch.object(gc, 'request_json') as request:
