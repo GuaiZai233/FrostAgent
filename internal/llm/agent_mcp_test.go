@@ -2,13 +2,15 @@ package llm
 
 import (
 	"context"
-	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/mcp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	officialmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -97,22 +99,8 @@ func TestAgentLoopMCPIntegration_NormalCall(t *testing.T) {
 		t.Fatalf("add server failed: %v", err)
 	}
 
-	// AddServer returns once configuration is registered/durable; startup is async.
-	// Wait for the test runtime before asserting that round 1 receives its tools.
-	srv, ok := mgr.GetServer("github")
-	if !ok {
-		t.Fatal("github MCP runtime was not registered")
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if srv.Status() == mcp.StatusConnected {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if srv.Status() != mcp.StatusConnected {
-		t.Fatalf("github MCP runtime did not connect: status=%s lastError=%q", srv.Status(), srv.LastError())
-	}
+	t.Cleanup(func() { _ = mgr.Close() })
+	waitForMCPConnection(t, mgr, "github")
 
 	provider := &scriptedLLMProvider{
 		responses: []*core.ChatResponse{
@@ -173,18 +161,36 @@ func TestAgentLoopMCPIntegration_NormalCall(t *testing.T) {
 	}
 }
 
+func waitForMCPConnection(t *testing.T, mgr *mcp.Manager, id string) {
+	t.Helper()
+	srv, ok := mgr.GetServer(id)
+	if !ok {
+		t.Fatalf("MCP runtime %q was not registered", id)
+	}
+	// Registration returns before asynchronous startup completes.
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.Status() != mcp.StatusConnected {
+		if time.Now().After(deadline) {
+			t.Fatalf("MCP runtime %q did not connect: status=%s lastError=%q", id, srv.Status(), srv.LastError())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestAgentLoopMCPIntegration_ServerHotDisableAndDoubleCheck(t *testing.T) {
-	tools := map[string]func(args string) (string, error){
-		"get_issue": func(args string) (string, error) {
+	const toolName = "mcp__github__get_issue"
+	const callID = "call_1"
+	const finalAnswer = "GitHub server is currently disabled, so I cannot fetch the issue."
+	var executions atomic.Int32
+	factory := createTestMCPFactory("mock-gh", map[string]func(string) (string, error){
+		"get_issue": func(string) (string, error) {
+			executions.Add(1)
 			return "issue #123 is open", nil
 		},
-	}
-	factory := createTestMCPFactory("mock-gh", tools)
-
+	})
 	mgr := mcp.NewManagerWithFactory(nil, []string{"memory"}, factory)
-
-	ctx := context.Background()
-	err := mgr.AddServer(ctx, mcp.ServerConfig{
+	t.Cleanup(func() { _ = mgr.Close() })
+	if err := mgr.AddServer(context.Background(), mcp.ServerConfig{
 		ID:      "github",
 		Name:    "GitHub",
 		Enabled: true,
@@ -192,38 +198,48 @@ func TestAgentLoopMCPIntegration_ServerHotDisableAndDoubleCheck(t *testing.T) {
 			Type:    mcp.TransportStdio,
 			Command: "github-server",
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("add server failed: %v", err)
 	}
+	waitForMCPConnection(t, mgr, "github")
 
-	provider := &scriptedLLMProvider{}
-	provider.responses = []*core.ChatResponse{
-		// Round 1: returns tool call, but in this round user disables the server
-		{
-			Message: core.ChatMessage{
+	rounds := 0
+	provider := injectionProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		rounds++
+		hasTool := slices.ContainsFunc(req.Tools, func(tool core.Tool) bool { return tool.Name == toolName })
+		switch rounds {
+		case 1:
+			if !hasTool {
+				t.Fatalf("first request did not advertise %s", toolName)
+			}
+			// The request is already in the provider; the response still refers
+			// to the tool it saw before the server was disabled.
+			if err := mgr.SetServerEnabled(ctx, "github", false); err != nil {
+				t.Fatalf("disable server during first request: %v", err)
+			}
+			return &core.ChatResponse{Message: core.ChatMessage{
 				Role: core.RoleAssistant,
-				ToolCalls: []core.ToolCall{
-					{
-						ID:   "call_1",
-						Type: "function",
-						Function: core.ToolCallFunction{
-							Name:      "mcp__github__get_issue",
-							Arguments: `{}`,
-						},
-					},
-				},
-			},
-		},
-		// Round 2: LLM receives the disabled notice and tells the user
-		{
-			Message: core.ChatMessage{
-				Role:    core.RoleAssistant,
-				Content: "GitHub server is currently disabled, so I cannot fetch the issue.",
-			},
-		},
-	}
-
+				ToolCalls: []core.ToolCall{{
+					ID: callID, Type: "function",
+					Function: core.ToolCallFunction{Name: toolName, Arguments: `{}`},
+				}},
+			}}, nil
+		case 2:
+			if hasTool {
+				t.Errorf("second request still advertised %s", toolName)
+			}
+			if !slices.ContainsFunc(req.Messages, func(message core.ChatMessage) bool {
+				content, _ := message.Content.(string)
+				return message.Role == core.RoleTool && message.ToolCallID == callID && strings.Contains(content, "服务器已禁用")
+			}) {
+				t.Errorf("second request did not carry the disabled result for %s: %+v", callID, req.Messages)
+			}
+			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: finalAnswer}}, nil
+		default:
+			t.Fatalf("unexpected model request %d", rounds)
+			return nil, nil
+		}
+	})
 	engine := &Engine{
 		MaxIterations:  5,
 		Provider:       provider,
@@ -232,21 +248,13 @@ func TestAgentLoopMCPIntegration_ServerHotDisableAndDoubleCheck(t *testing.T) {
 		SessionManager: NewSessionManager(),
 	}
 
-	// Disable the server right before execution (simulating race)
-	_ = mgr.SetServerEnabled(ctx, "github", false)
-
-	res := engine.Run("check issue")
-	if !strings.Contains(res, "disabled") {
-		t.Fatalf("unexpected engine response: %q", res)
+	if result := engine.Run("check issue"); result != finalAnswer {
+		t.Errorf("unexpected engine response: %q", result)
 	}
-
-	// In Round 2, tools must NOT contain mcp__github__get_issue because server was disabled!
-	if len(provider.reqTools) >= 2 {
-		round2Tools := provider.reqTools[1]
-		for _, tool := range round2Tools {
-			if tool.Name == "mcp__github__get_issue" {
-				t.Fatalf("disabled mcp tool still present in round 2 tools: %s", tool.Name)
-			}
-		}
+	if rounds != 2 {
+		t.Errorf("expected exactly two requests in one Run, got %d", rounds)
+	}
+	if got := executions.Load(); got != 0 {
+		t.Errorf("disabled MCP server executed %d remote calls", got)
 	}
 }

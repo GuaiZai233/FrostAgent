@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/gorilla/websocket"
@@ -157,6 +159,87 @@ func TestOneBotHistoryACKAndFailure(t *testing.T) {
 			if accepted && (len(records) != 1 || records[0].DeliveryStatus != "delivered" || records[0].MessageID != "7" || records[0].Content != "sent original[image]") {
 				t.Fatalf("ACK archive: %#v", records)
 			}
+		})
+	}
+}
+
+func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
+	const userID int64 = 42
+	const sessionKey = "private:42"
+	const platformMessageID = "9000" // assigned by runScriptedTurn to its first send
+	const text = "fixture tool delivery"
+	for _, tc := range []struct {
+		name string
+		ack  map[string]any
+		want int
+	}{
+		{name: "success", ack: okACK, want: 1},
+		{name: "rejected", ack: map[string]any{"status": "failed", "retcode": 1400}},
+		{name: "timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var engine *llm.Engine
+			assertDelivery := func(want int) {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				if err := engine.ChatHistory.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				records, err := engine.ChatHistory.Store.Export(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				archives := 0
+				for _, record := range records {
+					if record.Role == "assistant" {
+						archives++
+						if record.Content != text || record.DeliveryStatus != "delivered" || record.MessageID != platformMessageID {
+							t.Errorf("unexpected assistant archive: %+v", record)
+						}
+					}
+				}
+				refs := 0
+				for _, entry := range engine.Log().Snapshot() {
+					if entry.TraceID == sessionKey && entry.MessageRefID != "" {
+						refs++
+						var ref logs.MessageRef
+						if err := json.Unmarshal([]byte(entry.Content), &ref); err != nil || ref.MessageID != platformMessageID || ref.ToolLogID == 0 {
+							t.Errorf("unexpected tool delivery reference: %s (err=%v)", entry.Content, err)
+						}
+					}
+				}
+				texts := assistantTexts(engine.SessionManager.GetOrCreate(sessionKey))
+				if archives != want || refs != want || len(texts) != want || (want == 1 && texts[0] != text) {
+					t.Errorf("delivery records=%d archives=%d assistant history=%q, want %d confirmed delivery", refs, archives, texts, want)
+				}
+			}
+			got := runScriptedTurn(t, scriptedTurn{
+				event: model.OneBotEvent{
+					SelfID: 43, UserID: userID, MessageID: 1, MessageType: "private",
+					Message: json.RawMessage(`[{"type":"text","data":{"text":"start fixture"}}]`),
+				},
+				toolCalls: []core.ToolCall{toolCall("fixture_send", "send_message", map[string]any{"messages": plainChain(text)})},
+				// The model ends without text so the only wire send can be the tool's.
+				finalContent: "",
+				wantSends:    1,
+				acks:         map[int]map[string]any{0: tc.ack},
+				beforeACK:    func(int) { assertDelivery(0) },
+				prepare: func(e *llm.Engine) {
+					timeout := "5s"
+					if tc.ack == nil {
+						timeout = "500ms"
+					}
+					e.Scope = newTestScopeWithEnv(t, map[string]string{"ONEBOT_ACTION_TIMEOUT": timeout})
+					e.Scope.Logger = logs.New("fixture-instance", "Fixture", 200)
+					enableHistoryTest(t, e)
+					engine = e
+				},
+			})
+			if _, sentText := bodyOf(t, got.sent[0]); got.sent[0].Action != "send_private_msg" || sentText != text {
+				t.Errorf("unexpected wire action: %+v", got.sent[0])
+			}
+			assertDelivery(tc.want)
 		})
 	}
 }
