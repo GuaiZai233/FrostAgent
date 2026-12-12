@@ -367,13 +367,28 @@ func (l *fileLock) release() {
 }
 
 func acquireFileLock(path string) (*fileLock, error) {
+	return acquireFileLockContext(context.Background(), path)
+}
+
+func acquireFileLockContext(ctx context.Context, path string) (*fileLock, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return nil, fmt.Errorf("create security lock directory: %w", err)
 	}
-	for i := 0; i < 300; i++ {
+	const retryDelay = 10 * time.Millisecond
+	var timer *time.Timer
+	for range 300 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err == nil {
-			return &fileLock{file: file, path: path}, nil
+			lock := &fileLock{file: file, path: path}
+			// Cancellation can race with a successful exclusive create.
+			if err := ctx.Err(); err != nil {
+				lock.release()
+				return nil, err
+			}
+			return lock, nil
 		}
 		if !os.IsExist(err) {
 			return nil, fmt.Errorf("create security lock file: %w", err)
@@ -382,7 +397,20 @@ func acquireFileLock(path string) (*fileLock, error) {
 			_ = os.Remove(path)
 			continue
 		}
-		time.Sleep(10 * time.Millisecond)
+		if timer == nil {
+			timer = time.NewTimer(retryDelay)
+			defer timer.Stop()
+		} else {
+			timer.Reset(retryDelay)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return nil, errors.New("security store lock timeout")
 }
