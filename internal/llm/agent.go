@@ -1579,7 +1579,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != toolResult && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
 				securityContent += "\n" + execution.PlatformActionPayload
 			}
-			if blocked, decision := e.securityEvaluate(runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
+			if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
 				historyRestricted = true
 				toolResult = e.isolatedToolResult(tc.Function.Name, runCtx.SessionID, decision)
 				toolSucceeded = false
