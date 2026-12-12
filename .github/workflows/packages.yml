@@ -34,7 +34,9 @@ jobs:
           go test -c -o /tmp/frostagent-managementipc.test ./internal/managementipc
           /tmp/frostagent-managementipc.test -test.v
           sudo /tmp/frostagent-managementipc.test -test.v
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload backend bundles
+        if: github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && !github.event.deleted)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: frostagent-backend-bundles
           path: bin/packages/*.zip
