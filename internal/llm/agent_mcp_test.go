@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -203,19 +204,19 @@ func TestAgentLoopMCPIntegration_ServerHotDisableAndDoubleCheck(t *testing.T) {
 	}
 	waitForMCPConnection(t, mgr, "github")
 
-	rounds := 0
+	var rounds atomic.Int32
 	provider := injectionProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
-		rounds++
+		round := rounds.Add(1)
 		hasTool := slices.ContainsFunc(req.Tools, func(tool core.Tool) bool { return tool.Name == toolName })
-		switch rounds {
+		switch round {
 		case 1:
 			if !hasTool {
-				t.Fatalf("first request did not advertise %s", toolName)
+				return nil, fmt.Errorf("first request did not advertise %s", toolName)
 			}
 			// The request is already in the provider; the response still refers
 			// to the tool it saw before the server was disabled.
 			if err := mgr.SetServerEnabled(ctx, "github", false); err != nil {
-				t.Fatalf("disable server during first request: %v", err)
+				return nil, fmt.Errorf("disable server during first request: %w", err)
 			}
 			return &core.ChatResponse{Message: core.ChatMessage{
 				Role: core.RoleAssistant,
@@ -226,18 +227,17 @@ func TestAgentLoopMCPIntegration_ServerHotDisableAndDoubleCheck(t *testing.T) {
 			}}, nil
 		case 2:
 			if hasTool {
-				t.Errorf("second request still advertised %s", toolName)
+				return nil, fmt.Errorf("second request still advertised %s", toolName)
 			}
 			if !slices.ContainsFunc(req.Messages, func(message core.ChatMessage) bool {
 				content, _ := message.Content.(string)
 				return message.Role == core.RoleTool && message.ToolCallID == callID && strings.Contains(content, "服务器已禁用")
 			}) {
-				t.Errorf("second request did not carry the disabled result for %s: %+v", callID, req.Messages)
+				return nil, fmt.Errorf("second request did not carry the disabled result for %s: %+v", callID, req.Messages)
 			}
 			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: finalAnswer}}, nil
 		default:
-			t.Fatalf("unexpected model request %d", rounds)
-			return nil, nil
+			return nil, fmt.Errorf("unexpected model request %d", round)
 		}
 	})
 	engine := &Engine{
@@ -248,11 +248,17 @@ func TestAgentLoopMCPIntegration_ServerHotDisableAndDoubleCheck(t *testing.T) {
 		SessionManager: NewSessionManager(),
 	}
 
-	if result := engine.Run("check issue"); result != finalAnswer {
-		t.Errorf("unexpected engine response: %q", result)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "check issue"}}, RunContext{Context: ctx})
+	if result.Error != nil {
+		t.Fatalf("engine run failed: %v", result.Error)
 	}
-	if rounds != 2 {
-		t.Errorf("expected exactly two requests in one Run, got %d", rounds)
+	if result.Content != finalAnswer {
+		t.Errorf("unexpected engine response: %q", result.Content)
+	}
+	if got := rounds.Load(); got != 2 {
+		t.Errorf("expected exactly two requests in one Run, got %d", got)
 	}
 	if got := executions.Load(); got != 0 {
 		t.Errorf("disabled MCP server executed %d remote calls", got)
