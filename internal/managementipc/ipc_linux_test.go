@@ -51,6 +51,18 @@ func TestLinuxEndpointOwnershipAndStaleSocket(t *testing.T) {
 		t.Fatal("replaced unrelated file")
 	}
 }
+func TestUnsafeDirectoryDiagnosticOmitsPath(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	err := protectedDirectory(filepath.Join(dir, "management.sock"), false)
+	const want = "unsafe IPC directory"
+	if got := DialDiagnostic(err); got != want {
+		t.Fatalf("diagnostic = %q, want %q", got, want)
+	}
+}
+
 func TestLinuxRootPeerAndMissingSocket(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("UID 0 case runs explicitly in Linux CI")

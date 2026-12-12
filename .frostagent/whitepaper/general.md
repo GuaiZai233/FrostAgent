@@ -39,6 +39,10 @@
 
 OpenAI 兼容响应中的 `reasoning_content` 通过现有 `ProviderState` 保存，不混入 assistant 可见正文；后续请求只在端点身份、实际请求 URL、模型以及正文和工具调用均未变化时，将其恢复为 assistant 消息的 `reasoning_content`。空字符串与缺失字段分别保留。DeepSeek 思考模式带工具的请求需要回传此前所有 assistant 消息的思考数据，因此工具调用回复和普通最终回复都保留此状态，并随内部会话消息转换和历史序列化传递。最终模型响应的状态随完整发送确认保留到会话历史和执行序列，且仅在确认正文与模型原文完全一致时保留；分段拼接、过滤改写和部分发送不会继承不匹配的真实思考。切换端点或模型、修改消息后仍不回放旧状态。按照 Maintainer 选择的兼容策略，带工具的 Chat Completions 请求对缺失或失配状态的 assistant 消息在发送时补 `reasoning_content: ""`，覆盖旧历史、压缩确认和其他合成消息；占位值不写成持久化的模型思考状态。不带工具的请求继续省略缺失字段。
 
+### 模型显示名称
+
+模型路由器的「获取名称」保留上游模型 ID 用于请求，并单独读取模型列表中的显示名（`display_name`、OpenAI 兼容列表的 `name`，或 Gemini 的 `displayName`）。优先采用上游提供的与 ID 不同的名称。如果唯一有效的上游名称与 ID 相同，仍采用该名称。上游未提供有效名称时，需手动填写显示名称；已保存或手动填写的名称不会被覆盖。自定义端点仍手动填写。
+
 ### 模型能力元数据 (models.dev 提示)
 
 进程启动时从 `https://models.dev/models.json?type=all` 拉取一次模型列表，之后每 48 小时刷新一次。成功的结果写入 `data/models_dev_cache.json`；拉取失败时沿用内存中的上一份数据，若本进程也没有缓存则不提供任何元数据。拉取在后台进行，不阻塞启动。
@@ -172,7 +176,7 @@ Race detector 只能发现本次测试实际执行路径中的 Go 共享内存�
 - **压缩指令与会话数据分层**：自动与手动压缩共用同一请求构造：固定压缩规则单独作为 `system` 消息，已有群聊总结与新消息 JSONL 作为 `user` 消息发送。群友正文、图片描述和旧摘要不拼入系统指令，JSONL 内的角色元数据与原始内容保持不变。失败时仍按既有策略保留缓冲并重试，不将空响应视为成功摘要。
 - **批次阈值与安全缓冲区解耦及 Invariant 保证**：将 Batch 触发阈值（`bufferSize`）与未提交消息缓冲区上限（`maxBufferSize`，默认 200 条）解耦，系统强制维护 `maxBufferSize >= bufferSize` 的不变量约束（非法值会自动修正并告警）。在 safety buffer 容量范围内有效避免因 in-flight compaction/retry 导致的新消息被意外淘汰。
 - **基于确认位点（Committed Sequence）的水位裁剪**：每次快照记录 `ThroughSequence`，仅当 LLM 成功返回有效总结且会话代数（`generation`）匹配时，`CommitGroupCompact` 才安全移除小于等于该位点的已提交消息，后续并发流入的新消息被完整保留。
-- **失败容错与自动退避重试**：当异步 LLM 调用遭遇超时、网络波动或错误时，快照中的原始消息在 safety buffer 容量范围内继续保留在内存缓冲区中；Compactor 依据 `max(retryDelay, remaining cooldown)` 延迟在后台自动重新调度压缩（其中 `retryDelay` 为最小失败退避时间，实际重试仍严格遵循 `minInterval` 冷却期），或在后续新消息到达时合并重试。
+- **失败容错与自动退避重试**：当异步 LLM 调用遭遇超时、网络波动或错误时，快照中的原始消息在 safety buffer 容量范围内继续保留在内存缓冲区中；Compactor 依据 `max(retryDelay, remaining cooldown)` 延迟在后台自动重新调度压缩（其中 `retryDelay` 为最小失败退避时间，实际重试仍严格遵循 `minInterval` 冷却期），或在后续新消息到达时合并重试。有效的群聊压缩模型路由被禁用时，不记录调用失败日志，也不为该结果安排后台退避重试；路由恢复后，后续正常触发可继续处理仍在缓冲区内的消息。
 - **异步 Dirty 持久化与单 Owner 单 Writer 状态机 (Single-Owner Single-Writer Persistence)**：LLM 压缩成功后优先原子提交内存状态；若磁盘持久化失败，系统记录 `pendingPersist[owner]` 并在后台通过单 Owner 唯一 Worker 独立按指数退避重试落盘，无需阻塞对话流程。每个会话同时仅允许单一 Worker 执行落盘，且 Worker 在完成当前写入后自动接力落盘最新版本（Latest Pending），彻底消除了并发 TOCTOU 乱序竞争，确保旧版本绝不覆盖新版本。
 - **退避唤醒通道与 Timer 抢占机制 (Wake Channel & Timer Preemption)**：持久化 Worker 在重试退避期间保持唯一身份，通过 `timer + wake channel` 机制监听唤醒事件。当新的总结入队时，直接更新 `pendingPersist` 并通过通道立即打断退避 Timer 唤醒 Worker 处理最新值，既无需共享持久化 Timer Map，也杜绝了旧 Timer 回调误删新定时器的生命周期竞争。
 - **调度定时器代数令牌（Scheduled Timer Generation Token）防竞态**：对于群聊压缩冷却触发的 `time.Timer`，分配单调递增的代数 Token，回调执行时严格校验 Token 归属，杜绝旧 Timer 回调误删新注册 Timer 的竞态条件。
@@ -626,7 +630,7 @@ FrostAgent 为智能体赋予执行 Shell 命令的能力，同时严格维持�
   - 通过固定命名空间与 `SANDBOX_SESSION_NAMESPACE` 对 FrostAgent `SessionID` 进行确定性 RFC4122 v5 UUID 映射，作为 Gateway `user_uuid`；
   - 同一 FrostAgent 会话内的多次命令执行保持文件系统状态（如创建文件、编译中间产物），但每次调用均为干净独立的 Shell 进程；
   - 不同会话严格对应不同的 Worker/用户隔离空间，互不可见且杜绝跨会话状态穿透；禁止在单次命令调用后自动释放沙箱。
-  - 原生 OneBot 的 `send_message` 与 `qq_extend_messages` 可发送 `/sandbox/` 下的图片、PDF、Python/技能产物。`internal/sandbox.ReadFile` 复用 `Backend.Exec`，以隔离模式 Python 读取固定大小分块；逐级目录描述符和 `O_NOFOLLOW` 拒绝符号链接，以 stat 指纹检测读取期间的文件变化，并检查超时、取消和截断。文件内容仅进入协议传输，不进入模型工具结果。白名单跨群仍从来源会话读取，目标授权逐写检查；`shared` 不适用于沙箱产物。
+  - 原生 OneBot 的 `send_message` 与 `qq_extend_messages` 可发送 `/sandbox/` 下的图片、PDF、Python/技能产物。`internal/sandbox.ReadFile` 复用 `Backend.Exec`，以隔离模式 Python 读取固定大小分块；逐级目录描述符和 `O_NOFOLLOW` 拒绝符号链接，以 stat 指纹检测读取期间的文件变化，并检查超时、取消和截断。文件内容仅进入协议传输，不进入模型工具结果。跨会话发送（目标群或目标用户）仍从来源会话读取，目标授权逐写检查：当前入站消息须已标记为管理员且发送者仍在管理员名单中，才不受目标白名单限制；`shared` 不适用于沙箱产物。
 - **凭据隔离与有界输出保护 (Credential Isolation & Bounded Output)**：
   - 沙箱网关的 `X-Auth-Token` 仅存在于控制面 HTTP 请求头，绝不作为环境变量或参数传递给沙箱容器，日志中对令牌自动脱敏；
   - `SANDBOX_BASE_URL`、`SANDBOX_AUTH_TOKEN` 与 `SANDBOX_SESSION_NAMESPACE` 作为同一 Control Plane 配置快照加载，修改后仅在重启 FrostAgent 时整体生效；运行期只允许热切换 `SANDBOX_ENABLED`，防止网关迁移或密钥轮换期间产生混合端点与凭据泄露窗口；

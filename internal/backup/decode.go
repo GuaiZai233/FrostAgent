@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
+	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
@@ -18,19 +19,20 @@ import (
 const MaxInstanceZIPBytes = 512 << 20
 
 type DecodedInstance struct {
-	Modules     []storage.ModulePayload
-	Sessions    *SessionStates
-	ToolHistory *ToolHistory
-	ChatHistory *ChatHistory
-	Manifest    Manifest
-	Settings    Settings
-	Memories    Memories
-	Summaries   Summaries
-	Stickers    Stickers
-	Images      map[string][]byte
-	Skills      []skills.Package
-	ComputerUse *ComputerUse
-	TokenUsage  *tokenusage.Snapshot
+	Modules        []storage.ModulePayload
+	Sessions       *SessionStates
+	ToolHistory    *ToolHistory
+	ChatHistory    *ChatHistory
+	Manifest       Manifest
+	Settings       Settings
+	Memories       Memories
+	Summaries      Summaries
+	Stickers       Stickers
+	Images         map[string][]byte
+	Skills         []skills.Package
+	ComputerUse    *ComputerUse
+	ScheduledTasks *scheduledtasks.Snapshot
+	TokenUsage     *tokenusage.Snapshot
 }
 
 // DecodeInstanceZIP accepts only the documented archive members and checks
@@ -52,7 +54,7 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 			return decoded, fmt.Errorf("duplicate or invalid ZIP member %q", name)
 		}
 		if name != "manifest.json" && name != "setting.json" && name != "memory.json" &&
-			name != "group_summaries.json" && name != "sticker/metadata.json" && name != "skills.json" && name != "token_usage.json" && name != "computer_use.json" && name != "chat_history.json" && name != "modules.json" && name != "session_states.json" && name != "tool_history.json" {
+			name != "group_summaries.json" && name != "sticker/metadata.json" && name != "skills.json" && name != "token_usage.json" && name != "computer_use.json" && name != "chat_history.json" && name != "modules.json" && name != "session_states.json" && name != "tool_history.json" && name != "scheduled_tasks.json" {
 			if !strings.HasPrefix(name, "sticker/files/") || !validStickerFilename(strings.TrimPrefix(name, "sticker/files/")) {
 				return decoded, fmt.Errorf("unexpected ZIP member %q", name)
 			}
@@ -166,6 +168,15 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 			return decoded, err
 		}
 		decoded.ComputerUse = &metadata
+	}
+	if data, ok := files["scheduled_tasks.json"]; ok {
+		decoded.ScheduledTasks = &scheduledtasks.Snapshot{}
+		if err := decodeMember("scheduled_tasks.json", data, decoded.ScheduledTasks); err != nil {
+			return decoded, err
+		}
+		if err := decoded.ScheduledTasks.Validate(); err != nil {
+			return decoded, fmt.Errorf("scheduled_tasks.json: %w", err)
+		}
 	}
 	if data, ok := files["token_usage.json"]; ok {
 		decoded.TokenUsage = &tokenusage.Snapshot{}

@@ -146,3 +146,22 @@ func (e *Engine) securityBlocks(run RunContext, stage security.WatchdogStage, so
 	blocked, _ := e.securityEvaluate(run, stage, source, content, tool)
 	return blocked
 }
+
+// isolatedToolResult replaces a tool result the result security check rejected
+// with the model-facing isolation notice and logs the outcome. Callers must
+// keep the history record restricted whenever they use it.
+func (e *Engine) isolatedToolResult(toolName, sessionID string, decision security.WatchdogDecision) string {
+	var isolated string
+	switch {
+	case decision.IsFailure:
+		isolated = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，外部工具结果已隔离", decision, sessionID)
+		e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果因安全审查服务异常被隔离: tool=%s eval_id=%s", toolName, decision.EvaluationID))
+	case decision.Action == security.WatchdogFilter && decision.SanitizedContent != "":
+		isolated = decision.SanitizedContent
+		e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果被安全控制过滤脱敏: tool=%s category=%s eval_id=%s", toolName, decision.Classification.Category, decision.EvaluationID))
+	default:
+		isolated = security.ReportRejection(e.Log(), "安全审查拦截：外部工具结果已隔离", decision, sessionID)
+		e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具结果被安全控制拦截: tool=%s reason=%s eval_id=%s", toolName, decision.Reason, decision.EvaluationID))
+	}
+	return isolated
+}

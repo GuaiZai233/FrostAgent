@@ -80,7 +80,7 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 		if err := checkReady(); err != nil {
 			return core.ToolExecutionResult{}, err
 		}
-		return executeInterruptibleTool(ctx, tool, call)
+		return e.executeInterruptibleTool(ctx, tool, call)
 	}
 	runID := run.ToolHistoryRunID
 	if runID == "" {
@@ -107,7 +107,8 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 			IsError bool `json:"isError"`
 		}
 		_ = json.Unmarshal([]byte(output.RawResult), &envelope)
-		output.HistoryRestricted = output.HistoryRestricted || execErr != nil || envelope.IsError
+		output.HistoryRestricted = output.HistoryRestricted || envelope.IsError
+		output.HistoryRestricted = output.HistoryRestricted || execErr != nil
 		record.ResultRaw, record.MCPResultRaw = output.Content, output.RawResult
 		record.State, record.CompletedAt = "executed", time.Now().UTC()
 		if execErr != nil {
@@ -118,7 +119,7 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 		}
 		return output, execErr
 	}}
-	output, err := executeInterruptibleTool(ctx, wrapped, call)
+	output, err := e.executeInterruptibleTool(ctx, wrapped, call)
 	// Cancellation can win while the initial write is in flight or before the
 	// worker starts. Claim the pending record before discarding it so a late
 	// worker cannot execute without its archive. Started tools own their record.

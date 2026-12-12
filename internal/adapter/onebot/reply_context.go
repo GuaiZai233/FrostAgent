@@ -3,9 +3,11 @@ package onebot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/quotetrace"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
@@ -49,11 +51,11 @@ func (c *wsConnection) SendActionAndWait(action model.OneBotAction, timeout time
 	return c.sendActionAndWaitTurn(action, timeout, nil)
 }
 
-func (c *wsConnection) sendActionAndWaitTurn(action model.OneBotAction, timeout time.Duration, turn *llm.SessionTurn) (oneBotAPIResponse, error) {
-	return c.sendActionAndWaitContext(action, timeout, turn, turn.Context())
+func (c *wsConnection) sendActionAndWaitTurn(action model.OneBotAction, timeout time.Duration, turn *llm.SessionTurn, recheck ...func() error) (oneBotAPIResponse, error) {
+	return c.sendActionAndWaitContext(action, timeout, turn, turn.Context(), recheck...)
 }
 
-func (c *wsConnection) sendActionAndWaitContext(action model.OneBotAction, timeout time.Duration, turn *llm.SessionTurn, ctx context.Context) (result oneBotAPIResponse, resultErr error) {
+func (c *wsConnection) sendActionAndWaitContext(action model.OneBotAction, timeout time.Duration, turn *llm.SessionTurn, ctx context.Context, recheck ...func() error) (result oneBotAPIResponse, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return oneBotAPIResponse{}, err
 	}
@@ -73,10 +75,19 @@ func (c *wsConnection) sendActionAndWaitContext(action model.OneBotAction, timeo
 		return oneBotAPIResponse{}, fmt.Errorf("marshal action failed: %w", err)
 	}
 
-	key, pending, writeErr := c.writeTurnMessagePending(websocket.TextMessage, actionBytes, turn)
+	var checked func() error
+	if len(recheck) > 0 {
+		checked = recheck[0]
+	}
+	key, pending, writeErr := c.writeTurnMessagePending(websocket.TextMessage, actionBytes, turn, checked)
 	defer func() { c.finishOutgoingError(key, pending, resultErr) }()
 	if writeErr != nil {
 		c.clearMessageRequest(echo, responseChannel)
+		var refused *writeRefusedError
+		if errors.As(writeErr, &refused) {
+			// Deterministic pre-write rejection: report it like a platform refusal.
+			return oneBotAPIResponse{Status: "failed", RetCode: 403}, refused.cause
+		}
 		return oneBotAPIResponse{}, fmt.Errorf("websocket write failed: %w", writeErr)
 	}
 	response, err := c.waitActionACK(action.Action, echo, responseChannel, timeout, ctx)
@@ -93,7 +104,7 @@ func (c *wsConnection) waitActionACK(actionName string, echo string, responseCha
 	response, err := waitActionResponse(ctx, c.Context(), responseChannel, timer.C, func() { c.clearMessageRequest(echo, responseChannel) })
 	if err != nil {
 		if err == context.DeadlineExceeded {
-			err = fmt.Errorf("action %s timeout after %v (echo=%s)", actionName, timeout, echo)
+			err = fmt.Errorf("action %s timeout after %v (echo=%s): %w", actionName, timeout, echo, err)
 		}
 		return response, err
 	}
@@ -105,9 +116,18 @@ func (c *wsConnection) waitActionACK(actionName string, echo string, responseCha
 		if detail == "" {
 			detail = fmt.Sprintf("retcode=%d", response.RetCode)
 		}
-		return response, fmt.Errorf("onebot api error: retcode=%d %s", response.RetCode, detail)
+		cause := fmt.Errorf("onebot api error: status=%q retcode=%d %s", response.Status, response.RetCode, detail)
+		if actionACKRejected(response) {
+			return response, core.NewToolFailure(core.ToolRejected, "", cause)
+		}
+		return response, cause
 	}
 	return response, nil
+}
+
+// Async or malformed acknowledgements do not prove that the action failed.
+func actionACKRejected(response oneBotAPIResponse) bool {
+	return response.Status == "failed" && response.RetCode != 0
 }
 
 func waitActionResponse(turnCtx, connCtx context.Context, responses <-chan oneBotAPIResponse, timeout <-chan time.Time, detach func()) (oneBotAPIResponse, error) {
@@ -323,7 +343,7 @@ func (c *wsConnection) resolveReplyResponse(event model.OneBotEvent, messageID i
 	c.rememberMessageSession(messageID, historyKey(event))
 
 	segments := c.resolveLocalImageSegments(ParseMessageSegments(data.Message))
-	visibleText := extractUserText(segments, data.Message, c.Scope)
+	visibleText := extractUserText(segments)
 	context := map[string]interface{}{
 		"message_id": messageID,
 		"message":    visibleText,

@@ -64,6 +64,9 @@ func fixtureSecretInsert(db *DB) string {
 func prepareOldSchema(t *testing.T, db *DB, version int) {
 	t.Helper()
 	compatibilityExec(t, db, `DROP TABLE IF EXISTS schema_migrations`)
+	if version < scheduledTasksSchemaVersion {
+		dropScheduledTaskTables(t, db)
+	}
 	if version < 22 {
 		restoreLegacyColumns(t, db)
 	}
@@ -150,6 +153,12 @@ func prepareOldSchema(t *testing.T, db *DB, version int) {
 	if _, err := db.SQL.Exec(db.Bind(`UPDATE schema_meta SET version = ?, min_compatible_version = ? WHERE id = 1`), version, version); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func dropScheduledTaskTables(t *testing.T, db *DB) {
+	t.Helper()
+	compatibilityExec(t, db, `DROP TABLE IF EXISTS scheduled_task_runs`)
+	compatibilityExec(t, db, `DROP TABLE IF EXISTS scheduled_tasks`)
 }
 
 func restoreLegacyColumns(t *testing.T, db *DB) {

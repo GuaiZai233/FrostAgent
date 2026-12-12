@@ -46,6 +46,99 @@ func validTestConfig() Config {
 	}
 }
 
+func TestBoundSandboxReleaseUsesCurrentCredentialsOnly(t *testing.T) {
+	cfg := validTestConfig()
+	manager := NewConfigManager(cfg)
+	var releases []string
+	dynamic := NewDynamicBackend(manager.Get, func(cfg Config) Backend {
+		return &stubBackend{releaseFunc: func(context.Context, string) error {
+			releases = append(releases, cfg.AuthToken)
+			return nil
+		}}
+	})
+	ctx := t.Context()
+	bound := BindDestination(dynamic)
+	if err := bound.Health(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Enabled = false
+	manager.ApplySnapshot(cfg)
+	if err := bound.Release(ctx, "fixture"); !errors.Is(err, ErrSandboxDisabled) {
+		t.Fatalf("release while disabled = %v, want ErrSandboxDisabled", err)
+	}
+	if len(releases) != 0 {
+		t.Fatal("bound release contacted the cached backend while disabled")
+	}
+
+	cfg.Enabled = true
+	cfg.AuthToken = "rotated-fixture-token"
+	manager.ApplySnapshot(cfg)
+	if err := bound.Release(ctx, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if len(releases) != 1 || releases[0] != cfg.AuthToken {
+		t.Fatal("bound release did not use the rotated credential")
+	}
+}
+
+func TestBoundSandboxReleaseRejectsRetirementDuringResolution(t *testing.T) {
+	cfg := validTestConfig()
+	manager := NewConfigManager(cfg)
+	factoryStarted, factoryFinish := make(chan struct{}), make(chan struct{})
+	var released bool
+	dynamic := NewDynamicBackend(manager.Get, func(Config) Backend {
+		close(factoryStarted)
+		<-factoryFinish
+		return &stubBackend{releaseFunc: func(context.Context, string) error {
+			released = true
+			return nil
+		}}
+	})
+	bound := BindDestination(dynamic)
+	result := make(chan error, 1)
+	go func() { result <- bound.Release(t.Context(), "fixture") }()
+	<-factoryStarted
+	cfg.BaseURL = "https://replacement.invalid"
+	cfg.AuthToken = "replacement-fixture-token"
+	cfg.Enabled = false
+	manager.ApplySnapshot(cfg)
+	close(factoryFinish)
+
+	if err := <-result; !errors.Is(err, ErrSandboxDestinationChanged) {
+		t.Fatalf("release during gateway retirement = %v, want ErrSandboxDestinationChanged", err)
+	}
+	if released {
+		t.Fatal("release contacted a retired gateway")
+	}
+}
+
+func TestBoundSandboxOperationsRejectDestinationChange(t *testing.T) {
+	cfg := validTestConfig()
+	manager := NewConfigManager(cfg)
+	var resolutions int
+	dynamic := NewDynamicBackend(manager.Get, func(cfg Config) Backend {
+		resolutions++
+		return &stubBackend{}
+	})
+	ctx := t.Context()
+	bound := BindDestination(dynamic)
+	if err := bound.Health(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg.BaseURL = "https://replacement.invalid"
+	manager.ApplySnapshot(cfg)
+	if _, err := bound.Exec(ctx, ExecRequest{SessionID: "fixture"}); !errors.Is(err, ErrSandboxDestinationChanged) {
+		t.Fatalf("exec after destination change = %v, want ErrSandboxDestinationChanged", err)
+	}
+	if err := bound.Health(ctx); !errors.Is(err, ErrSandboxDestinationChanged) {
+		t.Fatalf("health after destination change = %v, want ErrSandboxDestinationChanged", err)
+	}
+	if resolutions != 1 {
+		t.Fatalf("bound operation resolved a different backend: %d resolutions", resolutions)
+	}
+}
+
 func TestDynamicBackend_DisabledReturnsError(t *testing.T) {
 	db := NewDynamicBackend(
 		func() Config { return Config{Enabled: false} },

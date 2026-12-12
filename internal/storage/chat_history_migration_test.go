@@ -16,7 +16,7 @@ func TestChatHistoryMigrationPreservesV16(t *testing.T) {
 			compatibilityClose(t, db)
 			db = compatibilityReopen(t, root, cfg)
 			defer db.Close()
-			assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+			assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 			assertMigrationFixture(t, db)
 			if err := db.validateFutureLayout(context.Background(), db.SQL); err != nil {
 				t.Fatal(err)

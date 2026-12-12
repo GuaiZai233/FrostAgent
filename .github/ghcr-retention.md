@@ -24,7 +24,38 @@ The ten-image limit applies to commit-image roots, not the manifests they depend
 on; older manifests required by a retained image are kept. Older, unreferenced
 commit digests outside the ten-image window are deleted.
 
-## When cleanup runs
+## Native binary artifacts
+
+The **Native OCI bundles** workflow uses a separate package,
+`ghcr.io/guaizai233/frostagent-binaries`. It publishes OCI artifacts containing
+ZIPs, not runnable container images or GitHub Release assets. After the first
+publish, check package visibility (public for anonymous pulls) and the repository's
+Actions admin access. Use ORAS 1.4.0 to download a single platform, for example:
+
+```sh
+oras pull --platform linux/amd64 ghcr.io/guaizai233/frostagent-binaries:latest
+oras pull --platform darwin/arm64 ghcr.io/guaizai233/frostagent-binaries:v1.0.0
+```
+
+- Each `main` push builds its HEAD. `main` and `latest` track the same eight-platform
+  index: `linux/{amd64,arm64,386}`, `windows/{amd64,arm64,386}` and macOS
+  (`darwin/{amd64,arm64}`). `latest` means the development head, not a stable release.
+- Every main build also publishes `sha-<full commit SHA>` for `linux/amd64` and
+  `windows/amd64` only. A superseded build publishes just this compact index.
+  The two indexes share their amd64 manifests. After main moves, cleanup keeps
+  the ten most recently published historical SHA indexes plus the current SHA.
+  The old full index and its six extra platforms are collectible unless still referenced.
+- Valid `v*` version tags (including prereleases) publish all eight platforms
+  under their own tag, never move `latest`, and are protected indefinitely.
+- macOS does not support local management IPC. Use the bootstrap environment
+  variable and authenticated HTTP management described in [frostctl](../docs/frostctl.md).
+- Publication and cleanup share `ghcr-frostagent-binaries-maintenance`. Cleanup
+  runs after publishing, daily at 03:47 UTC, or via **Native OCI bundles → Run
+  workflow** on `main` (preview by default). Use `scripts/ghcr_cleanup.py --binaries`
+  for a local preview. A missing or inconsistent main pair blocks deletion;
+  rerun the current main publish to repair an interrupted alias update.
+
+## When Docker cleanup runs
 
 - After each successful image publication, within the publishing job.
 - Daily at 03:23 UTC (11:23 Asia/Shanghai), as a catch-up sweep.

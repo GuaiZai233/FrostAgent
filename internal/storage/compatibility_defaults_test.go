@@ -93,7 +93,7 @@ func testSchemaCompatibilityDefaults(t *testing.T, backend Backend) {
 				defer opened.Close()
 				expectedVersion, expectedFloor := version, 14
 				if historical {
-					expectedVersion, expectedFloor = SchemaVersion, SchemaVersion
+					expectedVersion, expectedFloor = SchemaVersion, currentSchemaCompatibilityFloor
 				}
 				assertCompatibilityVersions(t, opened, expectedVersion, expectedFloor)
 				if after := compatibilityDefaultsSnapshot(t, opened.SQL, backend); !historical && !reflect.DeepEqual(before, after) {

@@ -21,6 +21,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox/codeinterpreter"
+	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	logsvc "github.com/GuaiZai233/FrostAgent/internal/service/logs"
 	routersvc "github.com/GuaiZai233/FrostAgent/internal/service/modelrouter"
@@ -82,8 +83,8 @@ type Manager struct {
 	billing         atomic.Pointer[billing.Client]
 	globalApplyMu   sync.Mutex
 	settingsWriteMu settingsWriteLock
-	appliedGlobal   map[string]string
-	globalApplyHook func() error
+	runtimeGlobal   map[string]string // nil after an incomplete global rebuild
+	globalApplyHook func(func() error) error
 	mcpGetenv       func(string) string
 	sandbox         *sandbox.ConfigManager
 	security        *security.Controller
@@ -141,7 +142,7 @@ func newManager(root string, global *instanceconfig.Store, db *storage.DB, build
 	}
 	shutdown, shutdownCancel := context.WithCancel(context.Background())
 	m := &Manager{root: abs, global: global, instances: map[string]*managed{}, registry: registry{Version: 1, NextNumber: 1, Instances: []Info{}}, shutdown: shutdown, shutdownCancel: shutdownCancel, db: db, buildRuntime: builder}
-	m.appliedGlobal = global.Snapshot()
+	m.runtimeGlobal = global.Snapshot()
 	m.security = security.NewControllerSQL(db)
 	if global != nil {
 		rawTimeout := strings.TrimSpace(global.Get("SECURITY_GATEWAY_TIMEOUT"))
@@ -333,13 +334,14 @@ func (m *Manager) SecurityController() *security.Controller { return m.security 
 // GlobalConfig returns the global configuration store.
 func (m *Manager) GlobalConfig() *instanceconfig.Store { return m.global }
 
-func (m *Manager) SetGlobalApplyHook(hook func() error) { m.globalApplyHook = hook }
+// SetGlobalApplyHook wraps runtime apply so listeners can be configured first.
+func (m *Manager) SetGlobalApplyHook(hook func(func() error) error) { m.globalApplyHook = hook }
 
-func (m *Manager) applyGlobalSettings() error {
+func (m *Manager) applyGlobalSettings(apply func() error) error {
 	if m.globalApplyHook != nil {
-		return m.globalApplyHook()
+		return m.globalApplyHook(apply)
 	}
-	return m.ApplyGlobalSettings()
+	return apply()
 }
 
 // ControlPlaneGetenv returns the configuration getter used for control plane authorization.
@@ -732,6 +734,7 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 	stream := strings.HasSuffix(path, "/StreamLogs")
 	isSendMessage := path == "/api/v1/messages/send" || strings.HasSuffix(path, "/api/v1/messages/send")
 	isActionsCat := strings.HasPrefix(path, "/api/actionscat") || strings.HasPrefix(path, "/api/v1/actionscat")
+	scheduledExecution := isScheduledExecution(r.Method, path)
 	if isActionsCat {
 		if err := managementauth.Authorize(r.Context(), r.Header, m.mcpGetenv); err != nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -742,7 +745,7 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 			return
 		}
 	}
-	readOnly := r.Method == "GET" || isSendMessage || isActionsCat
+	readOnly := r.Method == http.MethodGet || isSendMessage || isActionsCat || scheduledExecution
 	method := path[strings.LastIndex(path, "/")+1:]
 	for _, prefix := range []string{"Get", "List", "Search", "Export", "Test"} {
 		if strings.HasPrefix(method, prefix) {
@@ -784,6 +787,15 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 			writeError(w, ErrClosing)
 			return
 		}
+		isSchedule := path == scheduledtasks.Path || strings.HasPrefix(path, scheduledtasks.Path+"/")
+		if isSchedule && r.Method != http.MethodGet && !scheduledExecution {
+			if err := m.rejectDeleting(id); err != nil {
+				if authorizeScheduledTasks(w, r, m.mcpGetenv) {
+					writeError(w, err)
+				}
+				return
+			}
+		}
 	}
 	i.mu.RLock()
 	rt := i.runtime
@@ -810,6 +822,15 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 	urlCopy := *r.URL
 	urlCopy.Path = path
 	req.URL = &urlCopy
+	if scheduledExecution {
+		// Preview and resend are admitted against the selected runtime by
+		// its handler. They must not hold the instance operation lock while
+		// waiting for a model, connector, or platform acknowledgement.
+		opUnlock()
+		opUnlock = nil
+		rt.Handler.ServeHTTP(w, req)
+		return
+	}
 	var before, globalBefore map[string]string
 	settingsDraft := settingsWrite && strings.HasSuffix(path, "/UpdateEnvVars")
 	wasRunning := rt.Scope.Context().Err() == nil
@@ -818,6 +839,9 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 	}
 	if settingsWrite {
 		globalBefore = m.global.Snapshot()
+		if settingsDraft {
+			req = req.WithContext(settingssvc.WithManagedGlobalApply(req.Context(), globalBefore))
+		}
 	}
 	response := w
 	var buffered *httptest.ResponseRecorder
@@ -837,6 +861,14 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 		after := i.config.Snapshot()
 		globalAfter := m.global.Snapshot()
 		instanceReload := !readOnly && !equalSettings(before, after) && !onlyHotInstanceChanges(before, after)
+		if settingsDraft && instanceReload && !equalSettings(globalBefore, globalAfter) {
+			if err := m.restrictSandboxBeforeReload(globalBefore, sandbox.LoadConfigFromMap(globalAfter), false); err != nil {
+				opUnlock()
+				opUnlock = nil
+				writeSettingsError(errors.Join(err, m.rollbackSettingsDraft(i, before, after, globalBefore, globalAfter, wasRunning, false)))
+				return
+			}
+		}
 		if instanceReload {
 			if err := m.reloadSQLRuntimeLocked(i, wasRunning, before); err != nil {
 				i.logger.Error(logs.SYSTEM, fmt.Sprintf("应用数据库设置失败: %v", err))
@@ -855,14 +887,14 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 			if !equalSettings(globalBefore, m.global.Snapshot()) {
 				opUnlock()
 				opUnlock = nil
-				if err := m.applyGlobalSettings(); err != nil {
+				if err := m.applyGlobalSettings(m.ApplyGlobalSettings); err != nil {
 					if settingsDraft {
 						writeSettingsError(errors.Join(err, m.rollbackSettingsDraft(i, before, after, globalBefore, globalAfter, wasRunning, instanceReload)))
 						return
 					}
 					rollbackErr := m.restoreGlobalSnapshot(globalBefore)
 					if rollbackErr == nil {
-						rollbackErr = m.applyGlobalSettings()
+						rollbackErr = m.applyGlobalSettings(m.ApplyRestoredGlobalSettings)
 					}
 					writeSettingsError(errors.Join(err, rollbackErr))
 					return
@@ -1176,7 +1208,7 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err := m.applyGlobalSettings(); err != nil {
+		if err := m.applyGlobalSettings(m.ApplyGlobalSettings); err != nil {
 			rollbackErr := m.restoreGlobalSnapshot(before)
 			if data.ExtraEnv != nil {
 				rollbackCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1184,7 +1216,7 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 				cancel()
 			}
 			if rollbackErr == nil {
-				rollbackErr = m.applyGlobalSettings()
+				rollbackErr = m.applyGlobalSettings(m.ApplyRestoredGlobalSettings)
 			}
 			writeError(w, errors.Join(err, rollbackErr))
 			return

@@ -14,6 +14,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
@@ -195,8 +196,16 @@ func TestQQForwardImageRejectsUntrustedMediaSources(t *testing.T) {
 func TestQQForwardImageToolLoop(t *testing.T) {
 	image := []byte("GIF89a tool loop fixture")
 	encoded := base64.StdEncoding.EncodeToString(image)
-	for _, dedicatedVision := range []bool{false, true} {
-		t.Run(fmt.Sprintf("dedicated=%v", dedicatedVision), func(t *testing.T) {
+	for _, tc := range []struct {
+		mode       modelrouter.BindingMode
+		wantCalls  int
+		wantResult string
+	}{
+		{mode: modelrouter.BindingDisabled, wantResult: "视觉能力已禁用"},
+		{mode: modelrouter.BindingFollowDialogue, wantCalls: 1, wantResult: "forwarded image description marker"},
+		{mode: modelrouter.BindingModel, wantCalls: 1, wantResult: "forwarded image description marker"},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
 			c := newWSConnection(nil)
 			defer c.Close()
 			c.Scope = newTestScopeWithEnv(t, nil)
@@ -214,10 +223,10 @@ func TestQQForwardImageToolLoop(t *testing.T) {
 				}
 				return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "forwarded image description marker"}}, nil
 			}}
-			provider := &mockLLMProvider{customChat: func(ctx context.Context, request core.ChatRequest) (*core.ChatResponse, error) {
+			provider := &mockLLMProvider{customChat: func(_ context.Context, request core.ChatRequest) (*core.ChatResponse, error) {
 				body, _ := json.Marshal(request.Messages)
-				if strings.Contains(string(body), "data:image/gif;base64,") {
-					return vision.Chat(ctx, request)
+				if strings.Contains(string(body), encoded) {
+					t.Errorf("image reached the dialogue request: %s", body)
 				}
 				providerCalls++
 				if providerCalls == 1 {
@@ -233,26 +242,28 @@ func TestQQForwardImageToolLoop(t *testing.T) {
 					args, _ := json.Marshal(map[string]any{"message_id": imageRef})
 					return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "inspect-forward", Type: "function", Function: core.ToolCallFunction{Name: tools.InspectMessageImageToolName, Arguments: string(args)}}}}}, nil
 				}
-				if !strings.Contains(string(body), "forwarded image description marker") || strings.Contains(string(body), encoded) {
+				if !strings.Contains(string(body), tc.wantResult) {
 					t.Errorf("incorrect inspection result: %s", body)
 				}
 				return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "fixture summary"}}, nil
 			}}
 			engine := newTestEngine(provider)
 			engine.Scope = c.Scope
-			if dedicatedVision {
-				engine.VisionProvider = vision
-			}
+			engine.VisionProvider = vision
+			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, tc.mode, false)
 			engine.ToolRegistry[qqextend.ToolName] = tools.QQTool()
 			engine.ToolRegistry[tools.InspectMessageImageToolName] = tools.InspectMessageImageTool(engine)
 			result := engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "fixture request"}}, llm.RunContext{
 				SessionID: c.historyKey(event), ActorPlatform: "qq", ActorUserID: fmt.Sprint(testUserID),
 				PlatformActionHook: c.qqActionHook(event, nil, func([]tools.Msg) { t.Error("image read counted as delivery") }, engine),
 				LoadObservedImage: func(ctx context.Context, id string, index int) ([]byte, error) {
+					if tc.wantCalls == 0 {
+						t.Error("disabled route attempted to load a forwarded image")
+					}
 					return c.loadObservedImage(ctx, event, resolvedReplyContext{}, nil, id, index)
 				},
 			})
-			if result.Error != nil || result.Content != "fixture summary" || providerCalls != 3 || imageCalls != 1 || imageRef == "" {
+			if result.Error != nil || result.Content != "fixture summary" || providerCalls != 3 || imageCalls != tc.wantCalls || imageRef == "" {
 				t.Fatalf("result=%+v dialogue=%d images=%d ref=%q", result, providerCalls, imageCalls, imageRef)
 			}
 		})

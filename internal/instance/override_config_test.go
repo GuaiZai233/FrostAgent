@@ -73,7 +73,7 @@ func TestOverrideConfigSerializesWithSQLDraftRollback(t *testing.T) {
 	ctx := llm.WithRunContext(context.Background(), llm.RunContext{SessionID: "fixture-session", InstanceID: info.ID, ActorPlatform: "onebot", ActorUserID: "fixture-admin", MemorySource: memory.GroupMessage{Content: "追加 new"}})
 	const args = `{"action":"append_system_prompt","value":"new","request":"追加 new"}`
 	calls := 0
-	m.SetGlobalApplyHook(func() error {
+	m.SetGlobalApplyHook(func(applyRuntime func() error) error {
 		calls++
 		if calls == 1 {
 			// This hook runs after both stores committed, while rollback is still
@@ -85,7 +85,7 @@ func TestOverrideConfigSerializesWithSQLDraftRollback(t *testing.T) {
 			}
 			return errors.New("synthetic apply failure")
 		}
-		return m.ApplyGlobalSettings()
+		return applyRuntime()
 	})
 	response := applySettingsDraft(m, info.ID, `{"updates":[{"key":"SYSTEM_PROMPT","value":"draft"},{"key":"CONTROL_TOKEN","value":"synthetic-draft-token"}]}`)
 	if response.Code == http.StatusOK || rt.Engine.Getenv("SYSTEM_PROMPT") != "original" {

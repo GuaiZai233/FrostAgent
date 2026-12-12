@@ -241,7 +241,9 @@ func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
 // ignored and the run gets no sandbox.
 func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, workDir string) bool {
 	done := make(chan bool, 1)
+	sandboxUse := e.reserveRunSandbox(runCtx)
 	go func() {
+		defer sandboxUse.Done()
 		// A panicking backend must not take the process down from a goroutine
 		// the task worker's recovery cannot see.
 		defer func() {
@@ -250,6 +252,10 @@ func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, wo
 				done <- false
 			}
 		}()
+		if !sandboxUse.Wait(ctx) {
+			done <- false
+			return
+		}
 		done <- e.prepareSubagentWorkDir(ctx, runCtx, workDir)
 	}()
 	select {
@@ -661,6 +667,22 @@ loop:
 			// No tools are declared (all disabled, or a resumed run lost its
 			// sandbox): strict endpoints reject native tool blocks then.
 			reqMsgs = flattenToolHistory(reqMsgs)
+		}
+
+		contextTokens, estimateErr := billing.EstimateTranscriptTokens(reqMsgs, reqTools)
+		if estimateErr != nil || contextTokens > MaxContextTokens {
+			report.Status = SubagentStatusPartial
+			if estimateErr != nil {
+				report.Report = "无法估算子Agent上下文 token 用量，已停止。"
+			} else {
+				report.Report = fmt.Sprintf("子Agent已用完上下文 token 预算（估算 %d，上限 %d）。", contextTokens, MaxContextTokens)
+			}
+			report.Report += "如 resumable 为 true，可用 resume_run_id 尝试继续。若无法继续或再次停止，请根据已有进展发起新任务。"
+			if lastText != "" {
+				report.Report += "\n\n此前的进展：\n" + lastText
+			}
+			finished = true
+			break
 		}
 
 		var reservationID string
@@ -1237,7 +1259,7 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	}
 	var content string
 	if err != nil {
-		content = e.Log().ReportError(logs.TOOL, "工具执行失败", fmt.Errorf("tool=%s: %w", name, err), runCtx.SessionID)
+		content = e.reportToolExecutionError(name, err, runCtx.SessionID)
 		step.Error = content
 	} else {
 		content = execution.Content
@@ -1249,7 +1271,7 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	if len(content) > MaxToolOutputBytes {
 		content = truncateUTF8(content, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
 	}
-	restricted := err != nil
+	restricted := false
 	if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, content, name); blocked || decision.Action == security.WatchdogFilter {
 		step.OK = false
 		step.Error = "result isolated by security review"

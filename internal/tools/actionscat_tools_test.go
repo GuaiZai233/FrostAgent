@@ -542,7 +542,7 @@ func TestActionsCatTools_Execution(t *testing.T) {
 	}
 	// Empty files
 	badFilesOut, _ := createVerTool.ExecuteContext(adminCtx, `{"action_id": "act_test_3", "files": {}}`)
-	if !strings.HasPrefix(badFilesOut, "[FrostAgent 错误] 创建版本参数校验失败 (Ref_ID: ") {
+	if !strings.HasPrefix(badFilesOut, "[FrostAgent 错误] 创建版本参数校验失败（参数无效：请检查 files 和其他构建参数的格式） (Ref_ID: ") {
 		t.Fatalf("expected empty files error, got: %s", badFilesOut)
 	}
 	// Successful version creation

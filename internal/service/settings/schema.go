@@ -37,7 +37,7 @@ func (s *Service) GetConfigSchema(ctx context.Context, req *connect.Request[v1.G
 		if meta.IsSecret {
 			defaultValue = ""
 		}
-		fields = append(fields, &v1.ConfigField{Key: key, Type: configType(key), Scope: scope, DefaultValue: defaultValue, DefaultHint: s.resetHint(key), Secret: meta.IsSecret, RestartRequired: instanceconfig.InstanceRestartKeys[key] || instanceconfig.ControlPlaneRestartKeys[key], Description: meta.Description, Constraints: "Validated by the server against the current scoped candidate configuration."})
+		fields = append(fields, &v1.ConfigField{Key: key, Type: configType(key), Scope: scope, DefaultValue: defaultValue, DefaultHint: s.resetHint(key), Secret: meta.IsSecret, RestartRequired: meta.RequiresRestart, Description: meta.Description, Constraints: "Validated by the server against the current scoped candidate configuration."})
 	}
 	sort.Slice(fields, func(i, j int) bool { return fields[i].Key < fields[j].Key })
 	return connect.NewResponse(&v1.GetConfigSchemaResponse{Fields: fields}), nil

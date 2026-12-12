@@ -170,6 +170,13 @@ message ListUpstreamModelsRequest {
 message ListUpstreamModelsResponse {
   repeated string models = 1;
   string error = 2;
+  repeated UpstreamModelInfo model_details = 3;
+}
+
+message UpstreamModelInfo {
+  string id = 1;
+  // Optional upstream label; never synthesized from the ID.
+  string display_name = 2;
 }
 
 message TestModelRequest {

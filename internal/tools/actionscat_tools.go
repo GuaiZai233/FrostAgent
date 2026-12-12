@@ -207,7 +207,7 @@ func ActionsCatRunActionTool(client *actionscat.Client) Tool {
 				Wait            *bool             `json:"wait"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" {
 				return "缺少必填参数 'action_id'", nil
@@ -293,7 +293,7 @@ func ActionsCatGetRunTool(client *actionscat.Client) Tool {
 				IncludeLogs *bool  `json:"include_logs"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" || strings.TrimSpace(input.RunID) == "" {
 				return "缺少必填参数 'action_id' 或 'run_id'", nil
@@ -368,7 +368,7 @@ func ActionsCatCreateActionTool(client *actionscat.Client, scopes ...*runtimesco
 				MaxConcurrency int    `json:"max_concurrency"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.Name) == "" {
 				return "缺少必填参数 'name'", nil
@@ -654,7 +654,7 @@ func ActionsCatCreateVersionTool(client *actionscat.Client, scopes ...*runtimesc
 
 			var input createVersionInput
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" {
 				return "缺少必填参数 'action_id'", nil
@@ -662,7 +662,7 @@ func ActionsCatCreateVersionTool(client *actionscat.Client, scopes ...*runtimesc
 
 			req, err := prepareCreateVersionReq(input)
 			if err != nil {
-				return reportToolFailure(ctx, "创建版本参数校验失败", err), nil
+				return reportToolFailure(ctx, "创建版本参数校验失败", invalidToolArguments("请检查 files 和其他构建参数的格式", err)), nil
 			}
 
 			ver, err := client.CreateVersion(ctx, input.ActionID, req)
@@ -732,7 +732,7 @@ func ActionsCatBuildVersionTool(client *actionscat.Client, scopes ...*runtimesco
 				VersionID string `json:"version_id"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" || strings.TrimSpace(input.VersionID) == "" {
 				return "缺少必填参数 'action_id' 或 'version_id'", nil
@@ -812,7 +812,7 @@ func ActionsCatGetBuildTool(client *actionscat.Client) Tool {
 				IncludeLogs *bool  `json:"include_logs"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" || strings.TrimSpace(input.BuildID) == "" {
 				return "缺少必填参数 'action_id' 或 'build_id'", nil
@@ -875,7 +875,7 @@ func ActionsCatListBuildsTool(client *actionscat.Client) Tool {
 				VersionID string `json:"version_id"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" {
 				return "缺少必填参数 'action_id'", nil
@@ -960,7 +960,7 @@ func ActionsCatActivateBuildTool(client *actionscat.Client, scopes ...*runtimesc
 				BuildID   string `json:"build_id"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" || strings.TrimSpace(input.VersionID) == "" || strings.TrimSpace(input.BuildID) == "" {
 				return "缺少必填参数 'action_id'、'version_id' 或 'build_id'", nil
@@ -1116,7 +1116,7 @@ func ActionsCatDeployActionTool(client *actionscat.Client, scopes ...*runtimesco
 
 			var input createVersionInput
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" {
 				return "缺少必填参数 'action_id'", nil
@@ -1124,7 +1124,7 @@ func ActionsCatDeployActionTool(client *actionscat.Client, scopes ...*runtimesco
 
 			req, err := prepareCreateVersionReq(input)
 			if err != nil {
-				return reportToolFailure(ctx, "部署参数校验失败", err), nil
+				return reportToolFailure(ctx, "部署参数校验失败", invalidToolArguments("请检查 files 和其他构建参数的格式", err)), nil
 			}
 
 			// Step 1: Create Version
@@ -1250,7 +1250,7 @@ func ActionsCatCreateScheduleTool(client *actionscat.Client, scopes ...*runtimes
 				Enabled  *bool  `json:"enabled"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" {
 				return "缺少必填参数 'action_id'", nil
@@ -1344,7 +1344,7 @@ func ActionsCatListSchedulesTool(client *actionscat.Client) Tool {
 				ActionID string `json:"action_id"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" {
 				return "缺少必填参数 'action_id'", nil
@@ -1410,7 +1410,7 @@ func ActionsCatDeleteScheduleTool(client *actionscat.Client, scopes ...*runtimes
 				ScheduleID string `json:"schedule_id"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ScheduleID) == "" {
 				return "缺少必填参数 'schedule_id'", nil
@@ -1506,7 +1506,7 @@ func ActionsCatCreateMatcherTool(client *actionscat.Client, scopes ...*runtimesc
 				Enabled          *bool             `json:"enabled"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" {
 				return "缺少必填参数 'action_id'", nil
@@ -1526,7 +1526,7 @@ func ActionsCatCreateMatcherTool(client *actionscat.Client, scopes ...*runtimesc
 			}
 			if matchType == "regex" {
 				if _, err := regexp.Compile(pattern); err != nil {
-					return reportToolFailure(ctx, "匹配表达式校验失败：不是合法的正则表达式", err), nil
+					return reportToolFailure(ctx, "匹配表达式校验失败：不是合法的正则表达式", invalidToolArguments("请修正 pattern 中的正则表达式", err)), nil
 				}
 			}
 
@@ -1608,7 +1608,7 @@ func ActionsCatListMatchersTool(client *actionscat.Client) Tool {
 				ActionID string `json:"action_id"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.ActionID) == "" {
 				return "缺少必填参数 'action_id'", nil
@@ -1674,7 +1674,7 @@ func ActionsCatDeleteMatcherTool(client *actionscat.Client, scopes ...*runtimesc
 				MatcherID string `json:"matcher_id"`
 			}
 			if err := json.Unmarshal([]byte(args), &input); err != nil {
-				return reportToolFailure(ctx, "参数解析错误", err), nil
+				return reportToolJSONError(ctx, err), nil
 			}
 			if strings.TrimSpace(input.MatcherID) == "" {
 				return "缺少必填参数 'matcher_id'", nil

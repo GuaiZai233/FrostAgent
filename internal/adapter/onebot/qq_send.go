@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
+	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -96,13 +97,14 @@ type qqItemResult struct {
 // qqSender is bound to one request's connection, conversation and turn authority.
 // Tests replace call, while production always uses the ACK-correlated transport.
 type qqSender struct {
-	event       model.OneBotEvent
-	call        func(model.OneBotAction) (oneBotAPIResponse, error)
-	reference   func(string) bool
-	own         func(string) bool
-	confirmed   func(oneBotAPIResponse, []tools.Msg)
-	decorate    func([]tools.OneBotSegment) []tools.OneBotSegment
-	sandboxFile func(string, int64) ([]byte, error)
+	event         model.OneBotEvent
+	call          func(model.OneBotAction) (oneBotAPIResponse, error)
+	reference     func(string) bool
+	own           func(string) bool
+	confirmed     func(oneBotAPIResponse, []tools.Msg)
+	decorate      func([]tools.OneBotSegment) []tools.OneBotSegment
+	sandboxFile   func(string, int64) ([]byte, error)
+	reportFailure func(string, error) string
 	// retainImage keeps delivered image bytes for console hover previews.
 	retainImage func(key string, data []byte)
 }
@@ -151,30 +153,48 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 		sessionID := sourceSessionID
 		destination := event
 		external := false
-		if groupID := request.Arguments.TargetGroupID; groupID != "" {
+		var targetID, targetKey, targetLabel string
+		switch {
+		case request.Arguments.TargetGroupID != "":
+			groupID := request.Arguments.TargetGroupID
 			id, _ := qqextend.ParseGroupID(groupID) // ValidateQQRequest checked the ID.
 			external = event.MessageType != "group" || event.GroupID != id
 			if external {
-				if !qqextend.TargetAllowed(qqextend.ConfiguredTargets(c.Scope), groupID) {
-					return core.PlatformActionResult{}, fmt.Errorf("目标群不在 qq_extend_messages 跨会话白名单中")
-				}
-				for _, m := range request.Arguments.Messages {
-					if m.Type == "quote" {
-						return core.PlatformActionResult{}, fmt.Errorf("跨会话发送不能引用来源会话消息，请使用转发")
-					}
-				}
+				targetID, targetKey, targetLabel = groupID, qqextend.TargetGroupsKey, "目标群"
 				destination.MessageType, destination.GroupID = "group", id
 				destination.UserID, destination.MessageID, destination.Message = 0, 0, nil
-				sessionID = c.historyKey(destination)
+			}
+		case request.Arguments.TargetUserID != "":
+			userID := request.Arguments.TargetUserID
+			id, _ := qqextend.ParseUserID(userID) // ValidateQQRequest checked the ID.
+			external = event.MessageType != "private" || event.UserID != id
+			if external {
+				targetID, targetKey, targetLabel = userID, qqextend.TargetUsersKey, "目标用户"
+				destination.MessageType, destination.UserID = "private", id
+				destination.GroupID, destination.MessageID, destination.Message = 0, 0, nil
 			}
 		}
 		var targetSession *llm.SessionContext
 		var targetEpoch uint64
+		var confirmTarget func() bool
 		if external {
+			allowed, err := c.qqCrossSessionTargetAllowed(event, targetKey, targetID)
+			if err != nil {
+				return core.PlatformActionResult{}, err
+			}
+			if !allowed {
+				return core.PlatformActionResult{}, core.NewToolFailure(core.ToolUnavailable, fmt.Sprintf("%s不在跨会话白名单中，请使用当前会话或等待管理员授权", targetLabel), nil)
+			}
+			if err := rejectCrossSessionQuotes(request.Arguments.Messages); err != nil {
+				return core.PlatformActionResult{}, err
+			}
+			sessionID = c.historyKey(destination)
 			if engine == nil || engine.SessionManager == nil {
 				return core.PlatformActionResult{}, fmt.Errorf("目标群会话不可用")
 			}
-			targetSession = engine.SessionManager.GetOrCreate(sessionID)
+			var releaseTarget func()
+			targetSession, confirmTarget, releaseTarget = engine.SessionManager.ReserveOutboundSession(sessionID)
+			defer releaseTarget()
 			if err := targetSession.RecoveryError(); err != nil {
 				return core.PlatformActionResult{}, fmt.Errorf("目标群会话暂时无法恢复: %w", err)
 			}
@@ -204,6 +224,9 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 		// runs right after the send (or its fallback) that produced it.
 		var lastSent any
 		sender := qqSender{event: destination,
+			reportFailure: func(summary string, err error) string {
+				return c.Scope.Log().ReportToolError(logs.WEBSOCKET, summary, err, sourceSessionID)
+			},
 			retainImage: func(key string, data []byte) {
 				if engine != nil {
 					runtimescope.First([]*runtimescope.Scope{engine.Scope}).Log().PutSessionImage(key, data)
@@ -216,6 +239,11 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 				if engine == nil {
 					return nil, fmt.Errorf("沙箱文件读取不可用")
 				}
+				use := engine.ReserveSandboxSession(sourceSessionID)
+				defer use.Done()
+				if !use.Wait(ctx) {
+					return nil, ctx.Err()
+				}
 				return sandbox.ReadFile(ctx, engine.SandboxBackend, sourceSessionID, name, limit)
 			},
 			call: func(action model.OneBotAction) (oneBotAPIResponse, error) {
@@ -225,12 +253,27 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 				if turn.Interrupted() {
 					return oneBotAPIResponse{}, context.Canceled
 				}
-				// Settings are hot: revocation must also stop later split parts and fallbacks.
-				if external && !qqextend.TargetAllowed(qqextend.ConfiguredTargets(c.Scope), request.Arguments.TargetGroupID) {
-					return oneBotAPIResponse{Status: "failed", RetCode: 403}, fmt.Errorf("目标群已移出跨会话白名单，未发送")
+				// Settings are hot: revocation must also stop later split parts and
+				// fallbacks. Re-check before the write and again under the socket
+				// lock, so a revocation landing while this writer queues also wins.
+				recheck := func() error {
+					if !external {
+						return nil
+					}
+					allowed, err := c.qqCrossSessionTargetAllowed(event, targetKey, targetID)
+					if err != nil {
+						return err
+					}
+					if !allowed {
+						return core.NewToolFailure(core.ToolUnavailable, fmt.Sprintf("%s已移出跨会话白名单，未发送", targetLabel), nil)
+					}
+					if targetSession.Epoch() != targetEpoch {
+						return fmt.Errorf("%s会话已重置，未发送", targetLabel)
+					}
+					return nil
 				}
-				if external && targetSession.Epoch() != targetEpoch {
-					return oneBotAPIResponse{Status: "failed", RetCode: 403}, fmt.Errorf("目标群会话已重置，未发送")
+				if err := recheck(); err != nil {
+					return oneBotAPIResponse{Status: "failed", RetCode: 403}, err
 				}
 				action.TempChat = origin
 				action.Model = modelName
@@ -238,7 +281,7 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 				if strings.HasPrefix(action.Action, "upload_") && timeout == defaultActionACKTimeout {
 					timeout = 120 * time.Second
 				}
-				response, err := c.sendActionAndWaitTurn(action, timeout, turn)
+				response, err := c.sendActionAndWaitTurn(action, timeout, turn, recheck)
 				if err == nil {
 					c.recordBotMessageRef(sessionID, action, response, true)
 					lastSent = outboundMessageBody(action.Params)
@@ -256,10 +299,7 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 			confirmed: func(response oneBotAPIResponse, messages []tools.Msg) {
 				c.rememberActionMessageSession(response, sessionID)
 				if external {
-					// The target group's next normal turn must not see a temporary reply.
-					if origin == nil {
-						recordQQTargetDelivery(engine, targetSession, targetEpoch, messages)
-					}
+					commitQQTargetDelivery(engine, targetSession, targetEpoch, confirmTarget, origin == nil, destination.MessageType == "group", messages)
 				} else if delivered != nil {
 					var visible *llm.RenderedReply
 					if rendered, ok := outboundVisible(lastSent); ok {
@@ -281,7 +321,7 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 		}
 		for _, m := range request.Arguments.Messages {
 			if (m.IsSticker || m.Type == "mface") && sticker.ActivityLevel(c.Scope.Getenv(sticker.ActivityEnvKey)) == 0 {
-				return core.PlatformActionResult{}, fmt.Errorf("表情包发送功能已被禁用")
+				return core.PlatformActionResult{}, core.NewToolFailure(core.ToolUnavailable, "表情包发送功能已被禁用，请使用普通消息", nil)
 			}
 		}
 		result, err := sender.execute(request)
@@ -298,14 +338,57 @@ func (c *wsConnection) qqActionHookSent(origin *model.TempChatOrigin, modelName 
 	}
 }
 
-func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epoch uint64, messages []tools.Msg) {
-	text := qqDeliveredText(messages)
-	if text == "" {
-		return
+// rejectCrossSessionQuotes refuses source-conversation quotes on external
+// targets: the quote's message ID would not resolve in the destination.
+func rejectCrossSessionQuotes(messages []tools.Msg) error {
+	for _, m := range messages {
+		if m.Type == "quote" {
+			return fmt.Errorf("跨会话发送不能引用来源会话消息，请使用转发")
+		}
 	}
+	return nil
+}
+
+// qqCrossSessionTargetAllowed evaluates both authorization paths from the same
+// confirmed instance settings. The admin exemption also requires the trusted
+// intake role, so later grants cannot promote an already accepted message.
+func (c *wsConnection) qqCrossSessionTargetAllowed(event model.OneBotEvent, targetKey, targetID string) (bool, error) {
+	if c.Scope == nil || c.Scope.Config == nil {
+		return false, nil
+	}
+	var allowed bool
+	err := c.Scope.Config.ReadConfirmed(func(get func(string) string) {
+		allowed = event.IsAdmin && event.UserID > 0 &&
+			admincmd.MatchesAdminQQIDs(strconv.FormatInt(event.UserID, 10), get(admincmd.AdminQQIDsEnv))
+		allowed = allowed || qqextend.TargetAllowed(get(targetKey), targetID)
+	})
+	if err != nil {
+		return false, core.NewToolFailure(core.ToolUnavailable, "暂时无法确认跨会话发送权限，请停止向该目标发送", fmt.Errorf("无法确认跨会话发送权限: %w", err))
+	}
+	return allowed, nil
+}
+
+func isConfiguredQQAdmin(userID int64, scope *runtimescope.Scope) bool {
+	// Use live instance settings even when a startup-injected value exists.
+	return userID > 0 && scope != nil && scope.Config != nil &&
+		admincmd.MatchesAdminQQIDs(strconv.FormatInt(userID, 10), scope.Config.Get(admincmd.AdminQQIDsEnv))
+}
+
+// commitQQTargetDelivery publishes a confirmed destination at the same reset
+// boundary as its history. Temporary replies are kept out of normal history.
+func commitQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epoch uint64, confirm func() bool, recordHistory, group bool, messages []tools.Msg) {
+	text := qqDeliveredText(messages)
+	recorded := false
 	session.WithEpochCommit(epoch, func() {
+		if !confirm() || !recordHistory || text == "" {
+			return
+		}
+		recorded = true
 		id := session.AddMessageAtEpoch(core.ChatMessage{Role: core.RoleAssistant, Content: text}, epoch)
 		session.SetHistoryImageKeys(id, qqDeliveredImageKeys(messages))
+		if !group {
+			return
+		}
 		name := engine.Getenv("BOT_NAME")
 		if name == "" {
 			name = defaultBotName
@@ -316,7 +399,9 @@ func recordQQTargetDelivery(engine *llm.Engine, session *llm.SessionContext, epo
 		}
 		session.AppendGroupCompactMessage(llm.GroupCompactMessage{Role: "assistant", Sender: name, Content: text, Time: llm.FormatMessageTime(time.Now()), ImageKeys: qqDeliveredImageKeys(messages)}, maxBuffer)
 	})
-	engine.TrimSession(session)
+	if recorded {
+		engine.TrimSession(session)
+	}
 }
 
 func (c *wsConnection) resolveMarketFace(ctx context.Context, event model.OneBotEvent, m tools.Msg) (tools.Msg, error) {
@@ -456,8 +541,8 @@ func (s qqSender) execute(request tools.QQRequest) (core.PlatformActionResult, e
 		public = []tools.Msg{{Type: "plain", Text: fmt.Sprintf("[合并转发 %d 条消息]", len(nodes))}}
 	}
 	response, action, fallback, err := s.tryActions(candidates)
-	item := qqResult(0, response, action, fallback, err)
-	result := core.PlatformActionResult{}
+	item := s.result(response, action, fallback, err)
+	result := core.PlatformActionResult{Failed: err != nil}
 	if err == nil && len(public) > 0 {
 		result.MessagesSent = 1
 		if s.confirmed != nil {
@@ -523,7 +608,7 @@ func qqActionDescription(action model.OneBotAction) string {
 // Only an explicit, terminal rejection may select a compatibility action.
 // Async/timeout/disconnect responses do not prove that a write was unexecuted.
 func qqUnsupported(response oneBotAPIResponse) bool {
-	if response.Status != "failed" || response.RetCode == 0 {
+	if !actionACKRejected(response) {
 		return false
 	}
 	if response.RetCode == 1404 {
@@ -539,7 +624,7 @@ func qqUnsupported(response oneBotAPIResponse) bool {
 }
 
 func qqPathRejected(response oneBotAPIResponse) bool {
-	if response.Status != "failed" || response.RetCode == 0 {
+	if !actionACKRejected(response) {
 		return false
 	}
 	text := strings.ToLower(response.Message + " " + response.Wording)
@@ -551,14 +636,22 @@ func qqPathRejected(response oneBotAPIResponse) bool {
 	return false
 }
 
-func qqResult(index int, response oneBotAPIResponse, action, fallback string, err error) qqItemResult {
-	item := qqItemResult{Index: index, Status: "confirmed", Action: action, Fallback: fallback}
+func (s qqSender) result(response oneBotAPIResponse, action, fallback string, err error) qqItemResult {
+	item := qqItemResult{Status: "confirmed", Action: action, Fallback: fallback}
 	if err != nil {
 		item.Status = "unknown"
-		if response.Status == "failed" && response.RetCode != 0 {
+		if actionACKRejected(response) {
 			item.Status = "rejected"
 		}
-		item.Error = err.Error()
+		summary := "QQ 操作失败"
+		if item.Status == "rejected" {
+			summary = "QQ 操作被拒绝"
+		}
+		if s.reportFailure != nil {
+			item.Error = s.reportFailure(summary, err)
+		} else {
+			item.Error = core.ToolFailureSummary(summary, err)
+		}
 		return item
 	}
 	var data map[string]json.RawMessage
@@ -737,10 +830,13 @@ func (s qqSender) send(messages []tools.Msg) (core.PlatformActionResult, error) 
 	result := core.PlatformActionResult{}
 	for _, part := range parts {
 		response, action, fallback, err := s.sendPart(part)
+		item := s.result(response, action, fallback, err)
 		for i := part.start; i < part.end; i++ {
-			items[i] = qqResult(i, response, action, fallback, err)
+			item.Index = i
+			items[i] = item
 		}
 		if err != nil {
+			result.Failed = true
 			break
 		}
 		// Decorate only the first confirmed message in this logical send.
@@ -780,7 +876,7 @@ func (s qqSender) sendPart(part qqSendPart) (oneBotAPIResponse, string, string, 
 	if qqPathRejected(response) {
 		chain, inlineErr := qqInlinePart(part)
 		if inlineErr != nil {
-			return response, action.Action, "", fmt.Errorf("%v; inline fallback: %w", err, inlineErr)
+			return response, action.Action, "", core.NewToolFailure(core.ToolInvalidArguments, "共享路径发送被拒绝，转为内联也失败；请检查文件是否可读，且内联总量不超过 30 MiB", fmt.Errorf("%v; inline fallback: %w", err, inlineErr))
 		}
 		if chain != nil {
 			segments = chain

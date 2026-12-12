@@ -10,6 +10,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
@@ -92,7 +93,7 @@ func TestActionsCatFailuresRetainEndpointsOnlyInOwningStore(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertToolErrorReference(t, store, reply, "参数解析错误", "unexpected end")
+			assertToolErrorReference(t, store, reply, "参数解析错误（参数无效：请按工具参数定义提供有效的 JSON 对象）", "unexpected end")
 		})
 	}
 }
@@ -119,5 +120,42 @@ func TestImageRuntimeFailuresRetainEndpointsOnlyInOwningStore(t *testing.T) {
 			}
 			assertToolErrorReference(t, store, reply, summary, raw)
 		})
+	}
+}
+
+func TestAgentRepairsInvalidMessageFromToolResult(t *testing.T) {
+	tool := SendMsgTool()
+	call := func(id, arguments string) core.ChatMessage {
+		return core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: id, Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: arguments}}}}
+	}
+	rounds, sends := 0, 0
+	engine := &llm.Engine{
+		Scope:        runtimescope.New(nil, nil, logs.New("tool-repair", "test", 30)),
+		ToolRegistry: map[string]llm.ToolExecutor{tool.Name(): tool}, MaxIterations: 3,
+		Provider: specificReplyProvider{chat: func(req core.ChatRequest) core.ChatMessage {
+			rounds++
+			switch rounds {
+			case 1:
+				return call("first", `{"messages":[{"type":"plain","text":""}]}`)
+			case 2:
+				last := req.Messages[len(req.Messages)-1]
+				if last.Role != core.RoleTool || last.ToolCallID != "first" || !strings.Contains(last.Content.(string), "参数无效：messages[0].text 不能为空") || sends != 0 {
+					t.Fatalf("invalid message had no repair hint or reached delivery: %+v, sends=%d", last, sends)
+				}
+				return call("retry", `{"messages":[{"type":"plain","text":"fixed"}]}`)
+			default:
+				return core.ChatMessage{Role: core.RoleAssistant, Content: "done"}
+			}
+		}},
+	}
+	result := engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "run"}}, llm.RunContext{SendHook: func(payload string) error {
+		sends++
+		if !strings.Contains(payload, "fixed") {
+			t.Fatalf("unexpected delivered message: %s", payload)
+		}
+		return nil
+	}})
+	if result.Error != nil || rounds != 3 || sends != 1 {
+		t.Fatalf("repair failed: error=%v rounds=%d sends=%d", result.Error, rounds, sends)
 	}
 }

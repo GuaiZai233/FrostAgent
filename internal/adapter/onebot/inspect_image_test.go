@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 
 	"github.com/gorilla/websocket"
@@ -122,12 +123,26 @@ func TestLoadObservedImageCountsUnreadableImageSlots(t *testing.T) {
 }
 
 func TestWSInspectMessageImageUsesGetMsgAndVision(t *testing.T) {
-	t.Run("dedicated vision", func(t *testing.T) { testWSInspectMessageImage(t, true) })
-	t.Run("dialogue fallback", func(t *testing.T) { testWSInspectMessageImage(t, false) })
+	for _, tc := range []struct {
+		name        string
+		mode        modelrouter.BindingMode
+		unavailable bool
+		wantResult  string
+	}{
+		{name: "dedicated vision", mode: modelrouter.BindingModel, wantResult: "历史消息里的图片是一张海报"},
+		{name: "follow dialogue", mode: modelrouter.BindingFollowDialogue, wantResult: "历史消息里的图片是一张海报"},
+		{name: "disabled", mode: modelrouter.BindingDisabled, wantResult: "视觉能力已禁用"},
+		{name: "unavailable dedicated vision", mode: modelrouter.BindingModel, unavailable: true, wantResult: "图片识别模型不可用"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testWSInspectMessageImage(t, tc.mode, tc.unavailable, tc.wantResult)
+		})
+	}
 }
 
-func testWSInspectMessageImage(t *testing.T, dedicatedVision bool) {
+func testWSInspectMessageImage(t *testing.T, mode modelrouter.BindingMode, unavailable bool, wantResult string) {
 	t.Helper()
+	wantVision := mode != modelrouter.BindingDisabled && !unavailable
 	imageBytes := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x03}
 	visionProvider := &mockLLMProvider{responses: []*core.ChatResponse{{
 		Message: core.ChatMessage{Role: core.RoleAssistant, Content: "历史消息里的图片是一张海报。"},
@@ -149,13 +164,8 @@ func testWSInspectMessageImage(t *testing.T, dedicatedVision bool) {
 		{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "我看过那张海报了"}},
 	}}
 	engine := newTestEngine(dialogueProvider)
-	if dedicatedVision {
-		engine.VisionProvider = visionProvider
-	} else {
-		dialogueProvider.responses = []*core.ChatResponse{
-			dialogueProvider.responses[0], visionProvider.responses[0], dialogueProvider.responses[1],
-		}
-	}
+	engine.VisionProvider = visionProvider
+	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, mode, unavailable)
 	engine.ToolRegistry[tools.InspectMessageImageToolName] = tools.InspectMessageImageTool(engine)
 
 	srv, wsURL := startReplyWSTestServer(t, engine)
@@ -186,48 +196,34 @@ func testWSInspectMessageImage(t *testing.T, dedicatedVision bool) {
 		t.Fatalf("send event: %v", err)
 	}
 
-	_, lookupBytes, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("read get_msg request: %v", err)
-	}
-	var lookupAction model.OneBotAction
-	if err := json.Unmarshal(lookupBytes, &lookupAction); err != nil {
-		t.Fatalf("parse get_msg request: %v", err)
-	}
-	if lookupAction.Action != "get_msg" {
-		t.Fatalf("first action = %q, want get_msg", lookupAction.Action)
-	}
-
-	lookupResponse, err := json.Marshal(map[string]any{
-		"status":  "ok",
-		"retcode": 0,
-		"echo":    lookupAction.Echo,
-		"data": map[string]any{
-			"message_id":   42,
-			"message_type": "private",
-			"user_id":      10001,
-			"message": []map[string]any{{
-				"type": "image",
-				"data": map[string]any{
-					"base64": base64.StdEncoding.EncodeToString(imageBytes),
-				},
-			}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("marshal get_msg response: %v", err)
-	}
-	if err := conn.WriteMessage(websocket.TextMessage, lookupResponse); err != nil {
-		t.Fatalf("send get_msg response: %v", err)
-	}
-
-	_, replyBytes, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("read final reply: %v", err)
-	}
 	var replyAction model.OneBotAction
-	if err := json.Unmarshal(replyBytes, &replyAction); err != nil {
-		t.Fatalf("parse final reply: %v", err)
+	if err := conn.ReadJSON(&replyAction); err != nil {
+		t.Fatalf("read first action: %v", err)
+	}
+	if wantVision {
+		if replyAction.Action != "get_msg" {
+			t.Fatalf("first action = %q, want get_msg", replyAction.Action)
+		}
+		lookupResponse := map[string]any{
+			"status":  "ok",
+			"retcode": 0,
+			"echo":    replyAction.Echo,
+			"data": map[string]any{
+				"message_id":   42,
+				"message_type": "private",
+				"user_id":      event.UserID,
+				"message": []map[string]any{{
+					"type": "image",
+					"data": map[string]any{"base64": base64.StdEncoding.EncodeToString(imageBytes)},
+				}},
+			},
+		}
+		if err := conn.WriteJSON(lookupResponse); err != nil {
+			t.Fatalf("send get_msg response: %v", err)
+		}
+		if err := conn.ReadJSON(&replyAction); err != nil {
+			t.Fatalf("read final reply: %v", err)
+		}
 	}
 	if replyAction.Action != "send_private_msg" {
 		t.Fatalf("final action = %q, want send_private_msg", replyAction.Action)
@@ -238,33 +234,28 @@ func testWSInspectMessageImage(t *testing.T, dedicatedVision bool) {
 		t.Fatalf("send final ack: %v", err)
 	}
 
-	wantVisionCalls, wantDialogueCalls, finalRequestIndex := 1, 2, 1
-	if !dedicatedVision {
-		wantVisionCalls, wantDialogueCalls, finalRequestIndex = 0, 3, 2
+	if dialogueProvider.reqCount != 2 {
+		t.Fatalf("dialogue provider calls = %d, want 2", dialogueProvider.reqCount)
 	}
-	if visionProvider.reqCount != wantVisionCalls {
-		t.Fatalf("vision provider calls = %d, want %d", visionProvider.reqCount, wantVisionCalls)
+	if wantVision {
+		if visionProvider.reqCount != 1 {
+			t.Fatalf("vision provider calls = %d, want 1", visionProvider.reqCount)
+		}
+		imageRequest, err := json.Marshal(visionProvider.requests[0].Messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(imageRequest), "data:image/png;base64,"+base64.StdEncoding.EncodeToString(imageBytes)) {
+			t.Fatalf("image description request lost image bytes: %s", imageRequest)
+		}
+	} else if visionProvider.reqCount != 0 {
+		t.Fatalf("vision provider calls = %d, want 0", visionProvider.reqCount)
 	}
-	if dialogueProvider.reqCount != wantDialogueCalls {
-		t.Fatalf("dialogue provider calls = %d, want %d", dialogueProvider.reqCount, wantDialogueCalls)
-	}
-	imageProvider := visionProvider
-	imageRequestIndex := 0
-	if !dedicatedVision {
-		imageProvider, imageRequestIndex = dialogueProvider, 1
-	}
-	imageRequest, err := json.Marshal(imageProvider.requests[imageRequestIndex].Messages)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(imageRequest), "data:image/png;base64,"+base64.StdEncoding.EncodeToString(imageBytes)) {
-		t.Fatalf("image description request lost image bytes: %s", imageRequest)
-	}
-	secondRequest, err := json.Marshal(dialogueProvider.requests[finalRequestIndex].Messages)
+	secondRequest, err := json.Marshal(dialogueProvider.requests[1].Messages)
 	if err != nil {
 		t.Fatalf("marshal second dialogue request: %v", err)
 	}
-	if !strings.Contains(string(secondRequest), "历史消息里的图片是一张海报") {
-		t.Fatalf("tool result did not reach the dialogue model: %s", string(secondRequest))
+	if !strings.Contains(string(secondRequest), wantResult) || strings.Contains(string(secondRequest), base64.StdEncoding.EncodeToString(imageBytes)) {
+		t.Fatalf("expected textual tool result %q in dialogue request: %s", wantResult, secondRequest)
 	}
 }

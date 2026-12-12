@@ -105,6 +105,21 @@ func safeInboundFileName(raw string) string {
 	return name
 }
 
+// inboundFileDisplayName derives a label without turning the attachment source
+// into prompt text. An unnamed file can still be imported as attachment.bin.
+func inboundFileDisplayName(data map[string]any) string {
+	name := strings.TrimSpace(fileDataString(data, "name", "file"))
+	if name == "" || strings.Contains(name, "://") || strings.HasPrefix(strings.ToLower(name), "data:") {
+		return ""
+	}
+	for _, key := range []string{"base64", "url"} {
+		if name == strings.TrimSpace(fileDataString(data, key)) {
+			return ""
+		}
+	}
+	return safeInboundFileName(name)
+}
+
 func fileDataString(data map[string]any, keys ...string) string {
 	for _, key := range keys {
 		if value, ok := data[key].(string); ok && value != "" {
@@ -232,10 +247,14 @@ func (c *wsConnection) rememberFileSegments(event model.OneBotEvent, senderID in
 		if len(source) > 8192 || len(fileID) > 512 {
 			source, fileID = "", ""
 		}
+		name := inboundFileDisplayName(seg.Data)
+		if name == "" {
+			name = "attachment.bin"
+		}
 		f := &inboundFile{
 			sessionID: sessionID, session: session, epoch: epoch, messageID: messageID, sourceID: sourceID,
 			senderID: max(senderID, 0), groupID: event.GroupID, index: fileIndex,
-			name: safeInboundFileName(fileDataString(seg.Data, "name", "file")),
+			name: name,
 			url:  source, fileID: fileID, size: fileDataInt(seg.Data, "file_size", "size"),
 			busID: fileDataInt(seg.Data, "busid", "bus_id"), seen: now, gate: make(chan struct{}, 1),
 		}
@@ -626,11 +645,19 @@ func (t *inboundFileTurn) importFile(ctx context.Context, ref string) llm.Receiv
 	defer cancel()
 	stop := context.AfterFunc(c.Context(), cancel)
 	defer stop()
+	if !c.mock {
+		use := c.engine.ReserveSandboxSession(file.sessionID)
+		defer use.Done()
+		if !use.Wait(ctx) {
+			result.Error = "附件准备已取消"
+			return result
+		}
+	}
 	// Imports in one turn are serialized so concurrent tool calls cannot spend
 	// the same remaining budget twice.
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	backend := c.inboundSandbox()
+	backend := sandbox.BindDestination(c.engine.SandboxBackend)
 	var healthErr error
 	if backend == nil {
 		healthErr = sandbox.ErrSandboxDisabled
@@ -648,17 +675,12 @@ func (t *inboundFileTurn) importFile(ctx context.Context, ref string) llm.Receiv
 	limit := t.remaining + t.charged[file]
 	info := c.prepareInboundFile(ctx, backend, file, limit)
 	if info.Status == "ready" {
+		if !c.mock {
+			c.engine.TrackSandboxImport(file.sessionID, backend, inboundFileLifetime)
+		}
 		t.remaining = limit - info.Size
 		t.charged[file] = info.Size
 	}
 	result.Size, result.Path, result.Status, result.Error = info.Size, info.Path, info.Status, info.Error
 	return result
-}
-
-func (c *wsConnection) inboundSandbox() sandbox.Backend {
-	backend := c.engine.SandboxBackend
-	if dynamic, ok := backend.(*sandbox.DynamicBackend); ok && dynamic == nil {
-		return nil
-	}
-	return backend
 }

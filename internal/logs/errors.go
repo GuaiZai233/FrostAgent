@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/google/uuid"
 )
 
@@ -42,4 +43,10 @@ func (s *Store) ReportError(category Category, summary string, err error, traceI
 	}
 	id := s.Error(category, content, traceID...)
 	return fmt.Sprintf("[FrostAgent 错误] %s (Ref_ID: %s)", summary, id)
+}
+
+// ReportToolError retains the cause and returns a model-facing diagnosis with
+// the same lookup reference as other system errors.
+func (s *Store) ReportToolError(category Category, summary string, err error, traceID ...string) string {
+	return s.ReportError(category, core.ToolFailureSummary(summary, err), err, traceID...)
 }

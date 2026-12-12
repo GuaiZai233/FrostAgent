@@ -47,7 +47,7 @@ func testYAMLControlTokenMigration(t *testing.T, backend Backend) {
 		t.Fatal(err)
 	}
 	manifest := guides[0]
-	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+	assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 	assertMigrationHistory(t, db, manifest)
 	prepareOldSchema(t, db, v1BaselineVersion)
 	compatibilityExec(t, db, `INSERT INTO settings (scope, instance_id, key, value) VALUES ('global', '', ?, 'synthetic-legacy-token'), ('global', '', ?, 'synthetic-legacy-token'), ('instance', 'synthetic-one', ?, 'unrelated-scope'), ('global', 'synthetic-malformed', ?, 'unrelated-id')`,
@@ -59,7 +59,7 @@ func testYAMLControlTokenMigration(t *testing.T, backend Backend) {
 	}
 
 	state, err := MigrationStatus(ctx, root, config)
-	if err != nil || state.Version != v1BaselineVersion || state.MinCompatibleVersion != v1BaselineVersion || !reflect.DeepEqual(state.Pending, []migrationguide.Manifest{manifest}) {
+	if err != nil || state.Version != v1BaselineVersion || state.MinCompatibleVersion != v1BaselineVersion || !reflect.DeepEqual(state.Pending, []migrationguide.Manifest(guides)) {
 		t.Fatalf("before migration: state=%+v, error=%v", state, err)
 	}
 	console := captureMigrationConsole(t, func() {
@@ -75,7 +75,7 @@ func testYAMLControlTokenMigration(t *testing.T, backend Backend) {
 	assertMigrationSetting(t, db, "instance", "synthetic-one", legacyControlKey, "unrelated-scope")
 	assertMigrationSetting(t, db, "global", "synthetic-malformed", legacyControlKey, "unrelated-id")
 	assertMigrationHistory(t, db, manifest)
-	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+	assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 	version, floor, err := readMigrationVersions(ctx, db.SQL)
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func testYAMLControlTokenMigrationFromAdminOnly(t *testing.T, backend Backend) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+	assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 	assertMigrationSetting(t, db, "global", "", currentControlKey, "synthetic-admin-token")
 	assertMissingMigrationSetting(t, db, "global", "", legacyAdminKey)
 	assertMissingMigrationSetting(t, db, "global", "", legacyControlKey)
@@ -368,7 +368,7 @@ func TestPostgresMigrationYAMLUsesApplicationSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err := MigrationStatus(ctx, root, config)
-	if err != nil || state.Version != SchemaVersion || len(state.Applied) != 1 {
+	if err != nil || state.Version != SchemaVersion || len(state.Applied) != SchemaVersion-v1BaselineVersion {
 		t.Fatalf("status with shadowed history: %+v, %v", state, err)
 	}
 	checkSettings := func(appKey string) {
@@ -470,7 +470,7 @@ func TestPostgresMigrationYAMLShadowedSchemaStartup(t *testing.T) {
 	if opened.EmbeddingStorageReady.Load() {
 		t.Fatal("embedding discovery selected the shadow schema")
 	}
-	assertCompatibilityVersions(t, opened, SchemaVersion, SchemaVersion)
+	assertCompatibilityVersions(t, opened, SchemaVersion, currentSchemaCompatibilityFloor)
 	assertRuntimePath := func() {
 		t.Helper()
 		assertMigrationSetting(t, opened, "global", "", currentControlKey, "synthetic-app-token")
@@ -534,7 +534,7 @@ func testYAMLSettingConflictPolicies(t *testing.T, backend Backend) {
 			_, _, db := compatibilityDatabase(t, backend)
 			prepareOldSchema(t, db, v1BaselineVersion)
 			compatibilityExec(t, db, `INSERT INTO settings (scope, instance_id, key, value) VALUES ('instance', 'synthetic-a', 'OLD', 'synthetic-source'), ('instance', 'synthetic-a', 'NEW', ?), ('instance', 'synthetic-b', 'OLD', 'synthetic-only'), ('global', '', 'OLD', 'outside-scope')`, tc.target)
-			manifest := migrationguide.Manifest{Version: SchemaVersion, FromVersion: v1BaselineVersion, ID: "synthetic-conflict", Checksum: "synthetic-checksum", Steps: []migrationguide.Step{
+			manifest := migrationguide.Manifest{Version: v1BaselineVersion + 1, FromVersion: v1BaselineVersion, ID: "synthetic-conflict", Checksum: "synthetic-checksum", Steps: []migrationguide.Step{
 				{Type: "sql", Statements: []string{`UPDATE settings SET value='synthetic-will-rollback' WHERE scope='global' AND key='OLD'`}},
 				{Type: "rename_setting", Scope: "instance", From: "OLD", To: "NEW", OnConflict: tc.policy},
 			}}
@@ -557,7 +557,7 @@ func testYAMLSettingConflictPolicies(t *testing.T, backend Backend) {
 			assertMissingMigrationSetting(t, db, "instance", "synthetic-a", "OLD")
 			assertMissingMigrationSetting(t, db, "instance", "synthetic-b", "OLD")
 			assertMigrationSetting(t, db, "global", "", "OLD", "synthetic-will-rollback")
-			assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+			assertCompatibilityVersions(t, db, v1BaselineVersion+1, v1BaselineVersion+1)
 		})
 	}
 }
@@ -577,7 +577,7 @@ func testYAMLDefaultDeleteAndDialectSteps(t *testing.T, backend Backend) {
 	compatibilityExec(t, db, `INSERT INTO instances (id, name, created_at) VALUES ('synthetic-a', 'Example A', 'now'), ('synthetic-b', 'Example B', 'now')`)
 	compatibilityExec(t, db, `INSERT INTO settings (scope, instance_id, key, value) VALUES
 		('instance', 'synthetic-a', 'DEFAULT', ''), ('global', '', 'DELETE', 'old'), ('instance', 'synthetic-a', 'DELETE', 'retained')`)
-	manifest := migrationguide.Manifest{Version: SchemaVersion, FromVersion: v1BaselineVersion, ID: "synthetic-add-delete", Checksum: "synthetic-checksum", Steps: []migrationguide.Step{
+	manifest := migrationguide.Manifest{Version: v1BaselineVersion + 1, FromVersion: v1BaselineVersion, ID: "synthetic-add-delete", Checksum: "synthetic-checksum", Steps: []migrationguide.Step{
 		{Type: "set_setting_default", Scope: "instance", Key: "DEFAULT", Value: new("default")},
 		{Type: "delete_setting", Scope: "global", Key: "DELETE"},
 		{Type: "sql",
@@ -620,7 +620,7 @@ steps:
       - INSERT INTO settings VALUES ('global', '', 'SYNTHETIC_SOURCE', 'test')
       - INSERT INTO settings VALUES ('global', '', 'SYNTHETIC_COPY', 'duplicate')
 `
-	sequence, err := migrationguide.Load(fstest.MapFS{"test.yaml": {Data: []byte(guide)}}, v1BaselineVersion, SchemaVersion, nil)
+	sequence, err := migrationguide.Load(fstest.MapFS{"test.yaml": {Data: []byte(guide)}}, v1BaselineVersion, v1BaselineVersion+1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +847,7 @@ func TestYAMLStatusAllowsUnknownHistoryForNewerSchema(t *testing.T) {
 	compatibilityExec(t, db, `INSERT INTO schema_migrations VALUES (?, 'synthetic-future', 'synthetic-checksum', ?, 'now')`, version, SchemaVersion)
 	compatibilityClose(t, db)
 
-	if state, err := MigrationStatus(ctx, root, config); err != nil || state.Version != version || len(state.Applied) != 1 || len(state.Pending) != 0 {
+	if state, err := MigrationStatus(ctx, root, config); err != nil || state.Version != version || len(state.Applied) != SchemaVersion-v1BaselineVersion || len(state.Pending) != 0 {
 		t.Fatalf("status for newer schema with unknown history: %+v, %v", state, err)
 	}
 }
@@ -856,10 +856,10 @@ func TestYAMLRollbackRejectsAlteredMigrationHistory(t *testing.T) {
 	for _, tc := range []struct{ name, sql, want string }{
 		{"checksum", `UPDATE schema_migrations SET checksum='synthetic-altered'`, "checksum mismatch"},
 		{"previous floor above v22", `UPDATE schema_migrations SET prev_min_compatible_version=23`, "invalid previous compatibility floor"},
-		{"previous floor below v22", `UPDATE schema_migrations SET prev_min_compatible_version=7`, "invalid previous compatibility floor"},
+		{"previous floor below v22", `UPDATE schema_migrations SET prev_min_compatible_version=7 WHERE version=23`, "invalid previous compatibility floor"},
 		{"current floor", `UPDATE schema_meta SET min_compatible_version=22`, "migration history and compatibility floor disagree"},
 		{"missing row", `DELETE FROM schema_migrations`, "read migration history"},
-		{"future row", `INSERT INTO schema_migrations VALUES (24, 'synthetic-future', 'synthetic-checksum', 23, 'now')`, "ahead of schema"},
+		{"future row", fmt.Sprintf(`INSERT INTO schema_migrations VALUES (%d, 'synthetic-future', 'synthetic-checksum', 23, 'now')`, SchemaVersion+1), "ahead of schema"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -890,7 +890,7 @@ func TestPostgresMigrationStatusWhileWriterOpen(t *testing.T) {
 	root, config, db := compatibilityDatabase(t, Postgres)
 	defer compatibilityClose(t, db)
 	state, err := MigrationStatus(ctx, root, config)
-	if err != nil || state.Version != SchemaVersion || state.MinCompatibleVersion != SchemaVersion {
+	if err != nil || state.Version != SchemaVersion || state.MinCompatibleVersion != currentSchemaCompatibilityFloor {
 		t.Fatalf("read-only migration status with writer open: %+v, %v", state, err)
 	}
 	if err := ApplyPendingMigrations(ctx, root, config, MigrationOptions{}); err == nil || !strings.Contains(err.Error(), "another FrostAgent process is using this PostgreSQL database") {

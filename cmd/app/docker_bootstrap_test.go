@@ -171,11 +171,11 @@ func TestDockerControlTokenDatabaseSwitch(t *testing.T) {
 	gateway.prepare = func(next *instance.Manager) error {
 		return initializeDockerControlToken(next.GlobalConfig(), func(string) string { return input })
 	}
-	gateway.apply = func(next *instance.Manager) error {
+	gateway.apply = func(next *instance.Manager, applyRuntime func() error) error {
 		if input != "" && next.GlobalConfig().Get("CONTROL_TOKEN") == "" {
 			t.Error("listeners were applied before target credential initialization")
 		}
-		return next.ApplyGlobalSettings()
+		return applyRuntime()
 	}
 	assertAccess := func(token string, want int) {
 		t.Helper()

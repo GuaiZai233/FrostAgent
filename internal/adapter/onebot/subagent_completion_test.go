@@ -244,7 +244,7 @@ func TestOneBotSubagentCompletionDropsStaleDestination(t *testing.T) {
 func TestOneBotSubagentCompletionRejectsCrossSessionSend(t *testing.T) {
 	for _, messageType := range []string{"group", "private"} {
 		t.Run(messageType, func(t *testing.T) {
-			wake := &subagentWake{destination: &subagentDestination{event: model.OneBotEvent{MessageType: messageType, GroupID: 20}}}
+			wake := &subagentWake{destination: &subagentDestination{event: model.OneBotEvent{MessageType: messageType, GroupID: 20, UserID: 11}}}
 			var calls int
 			hook := wake.limitPlatformAction(func(context.Context, string) (core.PlatformActionResult, error) {
 				calls++
@@ -253,11 +253,25 @@ func TestOneBotSubagentCompletionRejectsCrossSessionSend(t *testing.T) {
 			if _, err := hook(context.Background(), `{"action":"send","arguments":{"target_group_id":"21"}}`); err == nil || calls != 0 {
 				t.Fatalf("foreign group send was not rejected by the adapter: %v", err)
 			}
+			if _, err := hook(context.Background(), `{"action":"send","arguments":{"target_user_id":"31"}}`); err == nil || calls != 0 {
+				t.Fatalf("foreign user send was not rejected by the adapter: %v", err)
+			}
 			if _, err := hook(context.Background(), `{"action":"send","arguments":{}}`); err != nil || calls != 1 {
 				t.Fatalf("current-conversation send did not reach ordinary validation: %v", err)
 			}
 		})
 	}
+	t.Run("same private peer", func(t *testing.T) {
+		wake := &subagentWake{destination: &subagentDestination{event: model.OneBotEvent{MessageType: "private", UserID: 11}}}
+		var calls int
+		hook := wake.limitPlatformAction(func(context.Context, string) (core.PlatformActionResult, error) {
+			calls++
+			return core.PlatformActionResult{}, nil
+		})
+		if _, err := hook(context.Background(), `{"action":"send","arguments":{"target_user_id":"11"}}`); err != nil || calls != 1 {
+			t.Fatalf("same-peer target is the current conversation: %v", err)
+		}
+	})
 }
 
 // A completion is a new model wake, not a second delivery of the originating

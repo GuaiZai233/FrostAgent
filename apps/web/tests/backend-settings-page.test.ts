@@ -35,6 +35,8 @@ try {
     { key: 'ENABLE_STICKER_CONFIRM', value: 'true', isSecret: false },
   ];
   let fail = false;
+  let validationMessage = '';
+  let networkFailure = false;
   let failLoad = true;
   let holdExtra = false;
   let releaseExtra: (() => void) | undefined;
@@ -58,6 +60,8 @@ try {
       signal.throwIfAborted();
       pageSignal = signal;
       writes.push(changes);
+      if (networkFailure) throw new Error('synthetic network failure');
+      if (validationMessage) return { success: false, error: validationMessage, errors: [{ message: validationMessage }] };
       if (fail) return { success: false, error: 'synthetic save failure' };
       values = values.map((item) => {
         const change = changes.find(({ key }) => key === item.key);
@@ -132,7 +136,7 @@ try {
   await settle();
   assert.equal(el('settings-draft-banner').hidden, false, 'failed saves retain the draft');
   assert.equal(toggle.checked, false);
-  assert.match(errors.at(-1)!, /synthetic save failure/);
+  assert.equal(errors.at(-1), '保存未完成，剩余更改仍保留在草稿中：synthetic save failure');
   fail = false;
   el('settings-draft-save').click();
   await settle();
@@ -326,7 +330,7 @@ try {
     assert.equal(switchControl.type, 'checkbox', 'Sandbox must use a switch in the new form');
     assert.equal(switchControl.checked, enabled, 'Sandbox display must match stored setting value');
     assert.match(el('settings-form').innerHTML, /启用隔离命令执行/);
-    assert.match(el('settings-form').innerHTML, /全局共享 · 保存后生效/);
+    assert.match(el('settings-form').innerHTML, /全局共享 · 仅更改此项时保留实例运行时/);
     const before = writes.length;
     switchControl.checked = !enabled;
     emit(switchControl, 'change');
@@ -344,6 +348,19 @@ try {
     assert.equal(el('settings-draft-banner').hidden, true);
     cleanup();
   }
+
+  values = [
+    { key: 'LISTEN_ADDR', value: '127.0.0.1:11024', isSecret: false },
+    { key: 'WS_LISTEN_ADDR', value: '127.0.0.1:11023', isSecret: false },
+    { key: 'TIME_SLEEP_TIMEOUT_SECONDS', value: '60', isSecret: false },
+  ];
+  cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
+  await settle();
+  const lifecycleText = (key: string) => root.querySelector(`[data-setting-row="${key}"]`)!.textContent;
+  assert.match(lifecycleText('LISTEN_ADDR'), /仅更改此项时保留实例运行时.*管理面会重新绑定监听地址/s);
+  assert.match(lifecycleText('WS_LISTEN_ADDR'), /保存时重载各实例.*重新绑定适配器监听地址/s);
+  assert.match(lifecycleText('TIME_SLEEP_TIMEOUT_SECONDS'), /保存时重载实例/);
+  cleanup();
 
   values = [
     { key: 'ENABLE_POKE', value: '', isSecret: false },
@@ -558,6 +575,102 @@ try {
   await settle();
   assert.ok(writes.at(-1)?.some(({ key, value }) => key === 'ENABLE_THINKING_STATUS' && value === 'true'));
   assert.equal(el('thinking-status-cb').checked, true, 'saved opt-in reloads');
+  cleanup();
+
+  values = [
+    { key: 'SANDBOX_ALLOW_NETWORK', value: '', isSecret: false },
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: '', resetHint: 'frostagent', isSecret: false },
+  ];
+  cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
+  await settle();
+  const networkSwitch = () => el('setting-SANDBOX_ALLOW_NETWORK');
+  const namespaceInput = () => el('setting-SANDBOX_SESSION_NAMESPACE');
+  const beforeSandboxSave = writes.length;
+  networkSwitch().checked = true;
+  emit(networkSwitch(), 'change');
+  for (const invalidNamespace of ['', '   ', ' frostagent ']) {
+    namespaceInput().value = invalidNamespace;
+    emit(namespaceInput(), 'input');
+    el('settings-draft-save').click();
+    await settle();
+    assert.equal(writes.length, beforeSandboxSave, 'a shared sandbox namespace must not reach the API');
+    assert.match(errors.at(-1) ?? '', /「允许沙箱联网」.*「沙箱会话命名空间」.*my-frostagent/u);
+    assert.equal(el('settings-draft-banner').hidden, false);
+  }
+
+  namespaceInput().value = 'my-frostagent';
+  emit(namespaceInput(), 'input');
+  validationMessage = '请在「沙箱网关地址」填写有效的 HTTP 或 HTTPS 地址';
+  el('settings-draft-save').click();
+  await settle();
+  assert.equal(errors.at(-1), `设置校验未通过，剩余更改仍保留在草稿中：${validationMessage}`);
+  assert.equal(el('settings-draft-banner').hidden, false);
+  validationMessage = '';
+  networkFailure = true;
+  el('settings-draft-save').click();
+  await settle();
+  assert.equal(errors.at(-1), '保存未完成，剩余更改仍保留在草稿中：synthetic network failure');
+  assert.equal(el('settings-draft-banner').hidden, false);
+  networkFailure = false;
+  el('settings-draft-save').click();
+  await settle();
+  assert.deepEqual(writes.at(-1)?.map(({ key, value }) => ({ key, value })), [
+    { key: 'SANDBOX_ALLOW_NETWORK', value: 'true' },
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: 'my-frostagent' },
+  ]);
+  assert.equal(el('settings-draft-banner').hidden, true);
+
+  namespaceInput().value = '';
+  emit(namespaceInput(), 'input');
+  el('settings-draft-save').click();
+  await settle();
+  assert.equal(writes.length, beforeSandboxSave + 3, 'clearing the namespace alone must be rejected while networking is on');
+  networkSwitch().checked = false;
+  emit(networkSwitch(), 'change');
+  el('settings-draft-save').click();
+  await settle();
+  assert.deepEqual(writes.at(-1)?.map(({ key, value }) => ({ key, value })), [
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: null },
+    { key: 'SANDBOX_ALLOW_NETWORK', value: 'false' },
+  ]);
+  assert.equal(el('settings-draft-banner').hidden, true);
+  cleanup();
+
+  values = [
+    { key: 'SANDBOX_ALLOW_NETWORK', value: 'yes', isSecret: false },
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: 'synthetic-installation', isSecret: false },
+  ];
+  cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
+  await settle();
+  assert.equal(networkSwitch().checked, true, 'the switch renders stored sandbox boolean aliases as enabled');
+  const beforeAliasSave = writes.length;
+  namespaceInput().value = '';
+  emit(namespaceInput(), 'input');
+  networkSwitch().checked = false;
+  emit(networkSwitch(), 'change');
+  el('settings-draft-save').click();
+  await settle();
+  assert.equal(writes.length, beforeAliasSave + 1, 'disabling a stored alias writes the draft exactly once');
+  assert.deepEqual(writes.at(-1)?.map(({ key, value }) => ({ key, value })), [
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: null },
+    { key: 'SANDBOX_ALLOW_NETWORK', value: 'false' },
+  ]);
+  assert.equal(el('settings-draft-banner').hidden, true);
+  cleanup();
+
+  values = [
+    { key: 'SANDBOX_ALLOW_NETWORK', value: String.fromCodePoint(0xfeff) + 'true', isSecret: false },
+    { key: 'SANDBOX_SESSION_NAMESPACE', value: 'synthetic-installation', isSecret: false },
+  ];
+  cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
+  await settle();
+  assert.equal(networkSwitch().checked, false, 'Go does not trim a leading BOM');
+  const beforeBOMSave = writes.length;
+  namespaceInput().value = '';
+  emit(namespaceInput(), 'input');
+  el('settings-draft-save').click();
+  await settle();
+  assert.equal(writes.length, beforeBOMSave + 1, 'clearing the namespace must not be blocked when Go parses networking as disabled');
   cleanup();
 
   const draft = new SettingsDraft([{ key: 'BOT_NAME', value: 'old', isSecret: false }], [{ key: 'EMPTY', value: '' }]);

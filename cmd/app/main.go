@@ -55,13 +55,12 @@ func runWithContext(ctx context.Context, dataDir string, listenLocal func(string
 		logs.General.Warn(logs.SYSTEM, "control-plane log persistence is degraded")
 	}
 	defer logs.General.StopPersistence()
-	catalogCtx, stopCatalog := context.WithCancel(ctx)
-	defer stopCatalog()
-	modelcatalog.Start(catalogCtx, modelcatalog.New(
+	stopCatalog := modelcatalog.Start(ctx, modelcatalog.New(
 		modelcatalog.DefaultURL,
 		filepath.Join(dataDir, "models_dev_cache.json"),
 		modelcatalog.RefreshInterval,
 	))
+	defer stopCatalog()
 	gateway, err := newStorageGateway(ctx, dataDir)
 	if err != nil {
 		return err
@@ -123,13 +122,13 @@ func runWithContext(ctx context.Context, dataDir string, listenLocal func(string
 		}
 		return listeners.Apply(handlers)
 	}
-	gateway.apply = func(next *instance.Manager) error {
+	gateway.apply = func(next *instance.Manager, applyRuntime func() error) error {
 		if err := applyListeners(next.GlobalConfig()); err != nil {
 			return err
 		}
-		return next.ApplyGlobalSettings()
+		return applyRuntime()
 	}
-	manager.SetGlobalApplyHook(func() error { return gateway.apply(manager) })
+	manager.SetGlobalApplyHook(func(applyRuntime func() error) error { return gateway.apply(manager, applyRuntime) })
 	if err := applyListeners(global); err != nil {
 		return err
 	}
@@ -169,7 +168,7 @@ func runWithContext(ctx context.Context, dataDir string, listenLocal func(string
 						err = applyListeners(global)
 					}
 					if err == nil {
-						err = manager.ApplyGlobalSettings()
+						err = manager.ApplyRestoredGlobalSettings()
 					}
 				}
 			}

@@ -74,6 +74,9 @@ func TestSendMsgToolKeepsBasicSchemaAndCurrentSession(t *testing.T) {
 	for _, args := range []string{
 		`{"session":"group:42","messages":[{"type":"plain","text":"fixture"}]}`,
 		`{"target_group_id":"42","messages":[{"type":"plain","text":"fixture"}]}`,
+		`{"target_user_id":"42","messages":[{"type":"plain","text":"fixture"}]}`,
+		`{"target_user_id":"","messages":[{"type":"plain","text":"fixture"}]}`,
+		`{"target_user_id":null,"messages":[{"type":"plain","text":"fixture"}]}`,
 	} {
 		result, err := tool.ExecuteResult(context.Background(), args)
 		if err == nil || !strings.Contains(err.Error(), "qq_extend_messages") || result.MessagePayload != "" || result.PlatformActionPayload != "" {

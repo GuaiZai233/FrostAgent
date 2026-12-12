@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
 
 func TestErrorUUIDCorrelatesReplyStoreAndStream(t *testing.T) {
@@ -101,6 +103,23 @@ func TestReportErrorWithoutUnderlyingError(t *testing.T) {
 	entry, found := store.FindError(strings.TrimSuffix(suffix, ")"))
 	if !found || entry.Content != "消息处理失败：输入过长" {
 		t.Fatalf("missing fixed-error diagnostics: %+v", entry)
+	}
+}
+
+func TestReportToolErrorSeparatesRepairHintAndPrivateCause(t *testing.T) {
+	store := New("synthetic-instance", "test", 2)
+	const raw = "渲染失败: synthetic-detail"
+	var reply string
+	captureConsole(t, func() {
+		reply = store.ReportToolError(TOOL, "工具执行失败", core.NewToolFailure(core.ToolInvalidArguments, "width 必须是整数", errors.New(raw)), "synthetic-trace")
+	})
+	const prefix = "[FrostAgent 错误] 工具执行失败（参数无效：width 必须是整数） (Ref_ID: "
+	if !strings.HasPrefix(reply, prefix) || strings.Contains(reply, raw) {
+		t.Fatalf("unexpected tool diagnosis: %q", reply)
+	}
+	entry, found := store.FindError(strings.TrimSuffix(strings.TrimPrefix(reply, prefix), ")"))
+	if !found || !strings.HasSuffix(entry.Content, "："+raw) || entry.TraceID != "synthetic-trace" {
+		t.Fatalf("lost diagnostics: %+v", entry)
 	}
 }
 

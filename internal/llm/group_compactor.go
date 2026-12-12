@@ -546,8 +546,13 @@ func (c *GroupCompactor) compact(
 	}
 	response, err := c.provider.Chat(c.Context(), request)
 	if err != nil {
-		c.Log().Error(logs.LLM_RESPONSE, fmt.Sprintf("群聊 running compact LLM调用失败 (%s): %v", owner, err))
-		c.Log().Warn(logs.SYSTEM, fmt.Sprintf("群聊 running compact 失败 (%s): %v", owner, err))
+		if errors.Is(err, modelrouter.ErrDisabled) {
+			// Leave the batch for a future trigger after the route is re-enabled.
+			retryOnFailure = false
+		} else {
+			c.Log().Error(logs.LLM_RESPONSE, fmt.Sprintf("群聊 running compact LLM调用失败 (%s): %v", owner, err))
+			c.Log().Warn(logs.SYSTEM, fmt.Sprintf("群聊 running compact 失败 (%s): %v", owner, err))
+		}
 		for _, cb := range onComplete {
 			if cb != nil {
 				cb(err)

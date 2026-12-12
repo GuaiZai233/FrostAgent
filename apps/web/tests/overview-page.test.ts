@@ -20,6 +20,7 @@ const source = { ...instance, id: 'fixture-b', name: 'Source' };
 let pending: (() => void) | undefined;
 let deferOverview = false;
 let overviewLoads = 0;
+let currentModelDisplayName: string | undefined = 'Fixture <Chat>';
 let toolEnabled = true;
 let rejectToggle = false;
 let toggleCalls = 0;
@@ -38,7 +39,7 @@ globalThis.fetch = async (input, init) => {
   assert.ok(path.endsWith('/GetOverview'), path);
   overviewLoads++;
   if (deferOverview) await new Promise<void>((resolve) => { pending = resolve; });
-  return Response.json({ tokenUsage: { available: true, modules: [{ module: 'dialogue', requests: '1', total: { value: '15' } }] }, status: 2, botName: 'Example', uptimeSeconds: '1', totalMessagesProcessed: '3', tools: Array.from({ length: 16 }, (_, i) => ({ name: `tool-${i}`, description: '<img src=x onerror=alert(1)> Example', enabled: i === 0 ? toolEnabled : true, available: true })) });
+  return Response.json({ tokenUsage: { available: true, modules: [{ module: 'dialogue', requests: '1', total: { value: '15' } }] }, status: 2, botName: 'Example', currentModel: 'fixture-upstream', currentModelDisplayName, uptimeSeconds: '1', totalMessagesProcessed: '3', tools: Array.from({ length: 16 }, (_, i) => ({ name: `tool-${i}`, description: '<img src=x onerror=alert(1)> Example', enabled: i === 0 ? toolEnabled : true, available: true })) });
 };
 const flush = async () => { for (let i = 0; i < 8; i++) await setImmediate(); };
 
@@ -50,13 +51,18 @@ try {
   assert.equal(root.querySelector('#quick-config'), null, 'quick configuration must stay in Settings');
   assert.equal(root.querySelector<HTMLElement>('#overview-error')!.style.display, 'none', 'merged overview must load without stale event handlers');
   assert.equal(root.querySelectorAll('#overview-tools-strip article').length, 10);
+  const toolSwitchWarning = /更改工具开关会重载实例，可能中断正在进行的回复/;
+  assert.match(root.querySelector('#overview-tools-strip')!.previousElementSibling!.textContent!, toolSwitchWarning);
   assert.equal(root.querySelectorAll('#overview-tools-strip img').length, 0, 'tool descriptions must remain escaped');
   assert.ok(root.querySelector('#token-usage-title')!.compareDocumentPosition(root.querySelector('#overview-resources-title')!) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, 'usage must appear before resources');
+  assert.equal(root.querySelector('[title="fixture-upstream"]')?.textContent?.trim(), 'Fixture <Chat>');
   const usageTable = root.querySelector<HTMLElement>('.token-usage-table-wrap')!;
   usageTable.scrollLeft = 240;
   usageTable.focus();
+  currentModelDisplayName = undefined;
   tick();
   await flush();
+  assert.equal(root.querySelector('[title="fixture-upstream"]')?.textContent?.trim(), 'fixture-upstream');
   assert.equal(root.querySelector<HTMLElement>('.token-usage-table-wrap')!.scrollLeft, 240, 'polling must preserve usage scroll');
   assert.equal(document.activeElement?.classList.contains('token-usage-table-wrap'), true, 'polling must preserve table keyboard focus');
   const firstCard = root.querySelector<HTMLElement>('#overview-tools-strip article')!;
@@ -98,6 +104,7 @@ try {
   assert.equal(document.activeElement?.id, 'overview-all-tools', 'polling must preserve tool-list keyboard focus');
   root.querySelector<HTMLButtonElement>('#overview-all-tools')!.click();
   assert.equal(document.querySelectorAll('dialog .overview-all-tools article').length, 16);
+  assert.match(document.querySelector('dialog .dialog-description')!.textContent!, toolSwitchWarning);
   toggle = document.querySelector<HTMLInputElement>('dialog [data-tool-toggle="tool-0"]')!;
   assert.equal(toggle.checked, false, 'disabled card must remain in all-tools dialog');
   toggle.click();

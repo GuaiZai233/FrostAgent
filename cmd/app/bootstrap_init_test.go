@@ -38,7 +38,7 @@ func TestBootstrapIPCUnlocksHTTPOnlyAfterSuccessfulApply(t *testing.T) {
 		t.Fatal("unauthenticated HTTP was allowed to initialize")
 	}
 	var attempted string
-	manager.SetGlobalApplyHook(func() error {
+	manager.SetGlobalApplyHook(func(func() error) error {
 		if token := manager.GlobalConfig().Get("CONTROL_TOKEN"); token != "" {
 			attempted = token
 			return errors.New("synthetic apply failure: " + token)
@@ -48,7 +48,7 @@ func TestBootstrapIPCUnlocksHTTPOnlyAfterSuccessfulApply(t *testing.T) {
 	if w := call(true, ""); w.Code == http.StatusOK || attempted == "" || strings.Contains(w.Body.String(), attempted) || manager.GlobalConfig().Get("CONTROL_TOKEN") != "" {
 		t.Fatal("apply failure did not roll back without disclosing the token")
 	}
-	manager.SetGlobalApplyHook(func() error { return nil })
+	manager.SetGlobalApplyHook(func(func() error) error { return nil })
 	w := call(true, "")
 	var success struct{ Token string }
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &success) != nil || len(success.Token) != 64 || w.Header().Get("Cache-Control") != "no-store" {

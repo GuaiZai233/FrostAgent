@@ -21,7 +21,7 @@ func TestPostgresMigrationSessionState(t *testing.T) {
 				db = compatibilityReopen(t, root, config)
 				defer db.Close()
 				assertMigrationFixture(t, db)
-				assertCompatibilityVersions(t, db, SchemaVersion, SchemaVersion)
+				assertCompatibilityVersions(t, db, SchemaVersion, currentSchemaCompatibilityFloor)
 				if err := db.validateFutureLayout(context.Background(), db.SQL); err != nil {
 					t.Fatal(err)
 				}

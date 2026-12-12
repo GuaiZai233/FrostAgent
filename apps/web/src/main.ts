@@ -46,6 +46,11 @@ const mountSkillsPage = lazyMount(() =>
 const mountSecurityPage = lazyMount(() =>
   import('./pages/security').then(({ mountSecurityPage }) => mountSecurityPage),
 );
+const mountScheduledTasksPage = lazyMount(() =>
+  import('./pages/scheduled-tasks').then(
+    ({ mountScheduledTasksPage }) => mountScheduledTasksPage,
+  ),
+);
 
 // Initialize Theme
 themeManager.init();
@@ -60,6 +65,7 @@ const navItems = [
   { path: '/stickers', label: '表情包摘取', iconName: 'sticker' },
   { path: '/mcp', label: 'MCP服务器', iconName: 'server' },
   { path: '/skills', label: 'Skills', iconName: 'sparkles' },
+  { path: '/scheduled-tasks', label: '定时任务', iconName: 'calendar' },
   { path: '/chat', label: '直接对话', iconName: 'bot' },
   { path: '/logs', label: '日志查询', iconName: 'receipt_long' },
   { path: '/security', label: '安全控制', iconName: 'lock' },
@@ -282,6 +288,7 @@ function initAppShell(): void {
   router.register('/stickers', '表情包摘取', mountStickersPage);
   router.register('/chat', '直接对话', mountChatPage);
   router.register('/skills', 'Skills', mountSkillsPage);
+  router.register('/scheduled-tasks', '定时任务', mountScheduledTasksPage);
   router.register('/logs', '日志查询', mountLogsPage);
   router.register('/settings', '系统设置', mountSettingsPage);
   router.registerRedirect(resolveSettingsRedirect);

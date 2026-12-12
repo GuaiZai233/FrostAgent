@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 )
 
 // ErrSandboxDisabled is returned when sandbox functionality is not enabled.
 var ErrSandboxDisabled = errors.New("sandbox is disabled")
+
+// ErrSandboxDestinationChanged is returned when an operation bound to a destination
+// would otherwise run against a different sandbox gateway or namespace.
+var ErrSandboxDestinationChanged = errors.New("sandbox destination changed")
 
 // BackendFactory creates a Backend from the given Config.
 type BackendFactory func(Config) Backend
@@ -120,6 +125,8 @@ func (m *ConfigManager) SyncNetworkPolicy(ctx context.Context) error {
 		}
 		old := cfg
 		old.BaseURL, old.AuthToken, old.PolicyOwner = key.baseURL, state.authToken, key.owner
+		state.confirmed = false
+		m.applied[key] = state
 		if err := apply(ctx, old, false); err != nil {
 			errs = append(errs, fmt.Errorf("revoke on previous gateway %s: %w", key.baseURL, err))
 			continue
@@ -133,6 +140,11 @@ func (m *ConfigManager) SyncNetworkPolicy(ctx context.Context) error {
 	if state, ok := m.applied[current]; !ok || !state.confirmed || state.allow != cfg.AllowNetwork || state.authToken != cfg.AuthToken {
 		if cfg.AllowNetwork {
 			m.applied[current] = appliedPolicy{authToken: cfg.AuthToken, allow: true}
+		} else if ok {
+			// A lost deny reply can mean the gateway already blocked networking.
+			// Keep tracking any possible allow, but never skip a subsequent restore.
+			state.confirmed = false
+			m.applied[current] = state
 		}
 		if err := apply(ctx, cfg, cfg.AllowNetwork); err != nil {
 			errs = append(errs, err)
@@ -178,30 +190,47 @@ func NewDynamicBackend(loadConfig func() Config, factory BackendFactory) *Dynami
 	}
 }
 
-func (d *DynamicBackend) resolve() (Backend, error) {
-	cfg := d.loadConfig()
-	if !cfg.Enabled {
-		return nil, ErrSandboxDisabled
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("sandbox config invalid: %w", err)
-	}
-
+func (d *DynamicBackend) resolve(destination *sandboxDestination) (Backend, Config, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.backend != nil && d.lastConfig == cfg {
-		return d.backend, nil
+	cfg := d.loadConfig()
+	if destination != nil && destinationOf(cfg) != *destination {
+		return nil, Config{}, ErrSandboxDestinationChanged
+	}
+	if !cfg.Enabled {
+		return nil, Config{}, ErrSandboxDisabled
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, Config{}, fmt.Errorf("sandbox config invalid: %w", err)
 	}
 
-	d.backend = d.factory(cfg)
+	if d.backend != nil && d.lastConfig == cfg {
+		return d.backend, cfg, nil
+	}
+
+	backend := d.factory(cfg)
+	if destination != nil {
+		// A configuration update can complete while the client is being
+		// constructed. Check before admitting an operation on that client.
+		current := d.loadConfig()
+		switch {
+		case destinationOf(current) != *destination:
+			return nil, Config{}, ErrSandboxDestinationChanged
+		case !current.Enabled:
+			return nil, Config{}, ErrSandboxDisabled
+		case current != cfg:
+			return nil, Config{}, errors.New("sandbox configuration changed while resolving backend")
+		}
+	}
+	d.backend = backend
 	d.lastConfig = cfg
-	return d.backend, nil
+	return backend, cfg, nil
 }
 
 // Exec executes a command in the sandbox, resolving the backend dynamically.
 func (d *DynamicBackend) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
-	b, err := d.resolve()
+	b, _, err := d.resolve(nil)
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -212,7 +241,7 @@ func (d *DynamicBackend) Exec(ctx context.Context, req ExecRequest) (ExecResult,
 // If the sandbox is currently disabled, it performs best-effort cleanup on the
 // previously cached backend (if any) rather than failing immediately.
 func (d *DynamicBackend) Release(ctx context.Context, sessionID string) error {
-	b, err := d.resolve()
+	b, _, err := d.resolve(nil)
 	if err != nil {
 		if errors.Is(err, ErrSandboxDisabled) {
 			d.mu.Lock()
@@ -229,9 +258,110 @@ func (d *DynamicBackend) Release(ctx context.Context, sessionID string) error {
 
 // Health checks the sandbox runtime health, resolving the backend dynamically.
 func (d *DynamicBackend) Health(ctx context.Context) error {
-	b, err := d.resolve()
+	b, _, err := d.resolve(nil)
 	if err != nil {
 		return err
 	}
 	return b.Health(ctx)
+}
+
+// BindDestination restricts a multi-step operation and any later release to the
+// currently configured sandbox destination. Each call uses the current
+// credentials for that destination. A fixed backend uses its own configuration.
+func BindDestination(backend Backend) *DestinationBackend {
+	switch b := backend.(type) {
+	case nil:
+		return nil
+	case *DestinationBackend:
+		return b
+	case *DynamicBackend:
+		if b == nil {
+			return nil
+		}
+		return &DestinationBackend{dynamic: b, destination: destinationOf(b.loadConfig())}
+	default:
+		return &DestinationBackend{fixed: b}
+	}
+}
+
+type sandboxDestination struct{ baseURL, namespace, owner string }
+
+func destinationOf(cfg Config) sandboxDestination {
+	return sandboxDestination{strings.TrimRight(cfg.BaseURL, "/"), cfg.SessionNamespace, cfg.Owner()}
+}
+
+// DestinationBackend performs sandbox operations at the destination captured by
+// BindDestination, resolving the current credentials for each operation.
+type DestinationBackend struct {
+	fixed       Backend
+	dynamic     *DynamicBackend
+	destination sandboxDestination
+}
+
+// MatchesCurrentDestination reports whether the bound destination is still
+// configured. Each operation checks again against the snapshot it actually uses.
+func (d *DestinationBackend) MatchesCurrentDestination() bool {
+	return d.dynamic == nil || d.destination == destinationOf(d.dynamic.loadConfig())
+}
+
+type gatewayRequestGuardKey struct{}
+
+// GatewayRequestGuard returns the admission check for a destination-bound
+// operation, or nil for an unbound operation. Gateway transports call it just
+// before admitting each request, including after provisioning or lock waits.
+func GatewayRequestGuard(ctx context.Context) func() error {
+	check, _ := ctx.Value(gatewayRequestGuardKey{}).(func() error)
+	return check
+}
+
+func (d *DestinationBackend) resolve(ctx context.Context) (Backend, context.Context, error) {
+	if d.dynamic == nil {
+		return d.fixed, ctx, nil
+	}
+	// Do not use the disabled fallback of the unbound Release method.
+	b, cfg, err := d.dynamic.resolve(&d.destination)
+	if err != nil {
+		return nil, ctx, err
+	}
+	check := func() error {
+		current := d.dynamic.loadConfig()
+		switch {
+		case destinationOf(current) != d.destination:
+			return ErrSandboxDestinationChanged
+		case !current.Enabled:
+			return ErrSandboxDisabled
+		case current.AuthToken != cfg.AuthToken:
+			return errors.New("sandbox credentials changed before request")
+		default:
+			return nil
+		}
+	}
+	return b, context.WithValue(ctx, gatewayRequestGuardKey{}, check), nil
+}
+
+func (d *DestinationBackend) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	b, ctx, err := d.resolve(ctx)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return b.Exec(ctx, req)
+}
+
+func (d *DestinationBackend) Health(ctx context.Context) error {
+	b, ctx, err := d.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	return b.Health(ctx)
+}
+
+func (d *DestinationBackend) Release(ctx context.Context, sessionID string) error {
+	b, ctx, err := d.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return b.Release(ctx, sessionID)
 }

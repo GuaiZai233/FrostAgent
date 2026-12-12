@@ -160,7 +160,7 @@ func (d *subagentDestination) complete(ctx context.Context, ticket llm.SubagentT
 			d.engine.PauseOnStorageError(err)
 			return
 		}
-		if snapshot.IsDisabled(modelrouter.WorkloadDialogue, oneBotRouteScope(d.event)) {
+		if snapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(d.event)) {
 			return
 		}
 	}
@@ -267,6 +267,10 @@ func (w *subagentWake) limitPlatformAction(next func(context.Context, string) (c
 		}
 		if group := request.Arguments.TargetGroupID; group != "" &&
 			(w.destination.event.MessageType != "group" || group != strconv.FormatInt(w.destination.event.GroupID, 10)) {
+			return core.PlatformActionResult{}, errors.New("subagent completion cannot send to another conversation")
+		}
+		if user := request.Arguments.TargetUserID; user != "" &&
+			(w.destination.event.MessageType != "private" || user != strconv.FormatInt(w.destination.event.UserID, 10)) {
 			return core.PlatformActionResult{}, errors.New("subagent completion cannot send to another conversation")
 		}
 		return next(ctx, raw)

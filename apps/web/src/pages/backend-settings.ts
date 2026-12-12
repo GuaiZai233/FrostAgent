@@ -21,7 +21,7 @@ import { escapeHtml } from '../utils/formatters';
 import { icon } from '../components/icons';
 import { toast } from '../components/toast';
 import { openDialog } from '../components/dialog';
-import { renderBackendSettingsForm } from './backend-settings-form';
+import { renderBackendSettingsForm, sandboxNetworkEnabled } from './backend-settings-form';
 import { SettingsDraft } from './settings-draft';
 import { dedicatedSettingKeys, settingFields } from './backend-setting-fields';
 import {
@@ -84,6 +84,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
             <label class="text-xs font-semibold" for="embedding-enabled">启用Embedding</label>
             <label class="toggle-switch"><input type="checkbox" id="embedding-enabled" role="switch" aria-label="启用Embedding" disabled><span aria-hidden="true"></span></label>
           </div>
+          <p class="text-xs text-muted mt-2">更改此设置会在保存时重载当前实例。</p>
           <p id="embedding-sqlite-warning" class="text-xs text-destructive mt-2" hidden>sqlite不支持向量存储，反思后embedding的结果将不会持久化！</p>
         </article>
         <!-- Group Behavior Settings Card -->
@@ -112,6 +113,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
               <span class="text-xs font-medium">分段消息上限（2～20 段；0 或留空为不限制；超出时随机保留上限数量的分段，其余丢弃）</span>
               <input id="multi-segment-max-segments" type="number" class="input input-sm settings-default-input font-mono text-xs w-28" min="0" max="20" step="1" placeholder="0" />
             </label>
+            <p class="text-xs text-muted mt-2">更改多段回复设置会在保存时重载当前实例。</p>
           </div>
           <div class="mb-4 pb-4 border-b border-border" id="poke-card">
             <div class="flex items-center gap-2.5 mb-3">
@@ -784,7 +786,16 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
       input.disabled = disabled;
       return;
     }
-    for (const { key, value } of draft.pending()) {
+    const changes = draft.pending();
+    if (changes.some(({ key }) => key === 'SANDBOX_ALLOW_NETWORK' || key === 'SANDBOX_SESSION_NAMESPACE')) {
+      const allowNetwork = sandboxNetworkEnabled(draft.get('SANDBOX_ALLOW_NETWORK'));
+      const namespace = draft.get('SANDBOX_SESSION_NAMESPACE').trim();
+      if (allowNetwork && (!namespace || namespace === 'frostagent')) {
+        toast.error('开启「允许沙箱联网」前，请将「沙箱会话命名空间」设为本部署独有的名称（例如 my-frostagent），默认名称 frostagent 不可用于联网');
+        return;
+      }
+    }
+    for (const { key, value } of changes) {
       if (value === null) continue;
       if (key === 'MULTI_SEGMENT_REPLY_MAX_SEGMENTS' && Number(value) === 1) {
         toast.error('分段消息上限不能为 1；如需单条回复，请关闭“允许多段回复”');
@@ -807,7 +818,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
     try {
       extraChanges.forEach(({ key, value }) => validateExtra(key, value ?? ''));
     } catch (error) { toast.error(String(error)); return; }
-    const changes = current.pending();
+    const saveFailure = '保存未完成，剩余更改仍保留在草稿中';
     saving = true;
     renderAll();
     try {
@@ -820,7 +831,15 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
       if (changes.length) {
         controller.signal.throwIfAborted();
         const response = await api.updateEnvVars(changes, controller.signal);
-        if (!response.success) throw new Error(response.error);
+        if (!response.success) {
+          if (!isUnmounted) {
+            const validationMessage = response.errors?.map(({ message }) => message).join('；');
+            toast.error(validationMessage
+              ? `设置校验未通过，剩余更改仍保留在草稿中：${validationMessage}`
+              : `${saveFailure}：${response.error || '请重试'}`);
+          }
+          return;
+        }
         current.acknowledgeSettings(changes);
         if (changes.some(({ key }) => key === 'CONTROL_TOKEN')) {
           setControlToken(current.get('CONTROL_TOKEN').trim());
@@ -831,7 +850,7 @@ export function mountBackendSettingsPage(container: HTMLElement, api = createIns
       saving = false;
       await loadData();
     } catch (error) {
-      if (!isUnmounted) toast.error('保存未完成，剩余更改仍保留在草稿中: ' + String(error));
+      if (!isUnmounted) toast.error(`${saveFailure}：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       saving = false;
       if (!isUnmounted) renderAll();

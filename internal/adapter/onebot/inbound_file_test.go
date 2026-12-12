@@ -17,12 +17,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -41,11 +43,14 @@ func (f inboundRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) 
 // Emulates only the sandbox transport; the production Python writer itself is
 // exercised separately on Linux. Files remain separated by the backend session.
 type inboundMemoryBackend struct {
-	mu     sync.Mutex
-	files  map[string][]byte
-	stages map[string][]byte
-	calls  int
-	health error
+	mu         sync.Mutex
+	files      map[string][]byte
+	stages     map[string][]byte
+	calls      int
+	health     error
+	released   []string
+	releaseErr error
+	onRelease  func()
 }
 
 func newInboundBackend() *inboundMemoryBackend {
@@ -56,7 +61,28 @@ func (b *inboundMemoryBackend) Health(context.Context) error {
 	defer b.mu.Unlock()
 	return b.health
 }
-func (*inboundMemoryBackend) Release(context.Context, string) error { return nil }
+func (b *inboundMemoryBackend) Release(_ context.Context, sessionID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.released = append(b.released, sessionID)
+	if b.onRelease != nil {
+		b.onRelease()
+	}
+	if b.releaseErr != nil {
+		return b.releaseErr
+	}
+	for key := range b.files {
+		if strings.HasPrefix(key, sessionID+":") {
+			delete(b.files, key)
+		}
+	}
+	for key := range b.stages {
+		if strings.HasPrefix(key, sessionID+":") {
+			delete(b.stages, key)
+		}
+	}
+	return nil
+}
 func (b *inboundMemoryBackend) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
 	if err := ctx.Err(); err != nil {
 		return sandbox.ExecResult{}, err
@@ -275,6 +301,217 @@ func TestInboundFilesReuseIsolationAndExpiry(t *testing.T) {
 	}
 	if count.Load() != 2 {
 		t.Fatalf("rejected imports downloaded: %d", count.Load())
+	}
+}
+
+func TestInboundSandboxIdleReleaseAndReimport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		data := []byte("fixture")
+		var downloads atomic.Int32
+		backend := newInboundBackend()
+		scope := runtimescope.New(nil, nil, nil)
+		defer func() { scope.Cancel(); scope.Wait() }()
+		engine := &llm.Engine{Scope: scope, SandboxBackend: backend, SessionManager: llm.NewSessionManager(scope)}
+		c := newWSConnection(nil, scope)
+		c.engine, c.fileHTTPClient = engine, inboundFixtureClient(data, &downloads)
+		defer c.cancel()
+
+		ctx := c.Context()
+		event := fileEvent(101, 11, "notes.docx", int64(len(data)))
+		id := c.historyKey(event)
+		session := engine.SessionManager.GetOrCreate(id)
+		c.rememberInboundFiles(event)
+		turn, infos := listTurn(t, c, event, session)
+		ref := infos[0].Ref
+		first := turn.importFile(ctx, ref)
+		if first.Status != "ready" || downloads.Load() != 1 {
+			t.Fatalf("initial import: %+v, downloads=%d", first, downloads.Load())
+		}
+		key := id + ":" + first.Path
+		time.Sleep(inboundFileLifetime - time.Minute)
+		use := engine.ReserveSandboxSession(id)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if len(backend.released) != 0 || !bytes.Equal(backend.files[key], data) {
+			t.Fatalf("active sandbox was released: %v", backend.released)
+		}
+		use.Done()
+		time.Sleep(inboundFileLifetime)
+		synctest.Wait()
+		if len(backend.released) != 1 || backend.released[0] != id || backend.files[key] != nil {
+			t.Fatalf("idle sandbox was not released: %v", backend.released)
+		}
+
+		// The original descriptor expired during the idle window. Quoting the
+		// original message restores authorization while preserving the reference.
+		if expired := turn.importFile(ctx, ref); expired.Status != "unavailable" {
+			t.Fatalf("expired descriptor reused: %+v", expired)
+		}
+		quote := &resolvedReplyContext{SessionID: id, MessageID: "101", SenderID: event.UserID, Segments: ParseMessageSegments(event.Message)}
+		event.MessageID = 102
+		event.Message = json.RawMessage(`[{"type":"text","data":{"text":"read the file"}}]`)
+		turn, infos = listTurn(t, c, event, session, quote)
+		if len(infos) != 1 || infos[0].Ref != ref || downloads.Load() != 1 {
+			t.Fatalf("quoted descriptor: %+v, downloads=%d", infos, downloads.Load())
+		}
+		if got := turn.importFile(ctx, ref); got.Status != "ready" || got.Path != first.Path || downloads.Load() != 2 {
+			t.Fatalf("re-import: %+v, downloads=%d", got, downloads.Load())
+		}
+
+		for i, corrupt := range [][]byte{[]byte("altered"), []byte("short")} {
+			backend.files[key] = corrupt
+			if got := turn.importFile(ctx, ref); got.Status != "ready" || !bytes.Equal(backend.files[key], data) || downloads.Load() != int32(3+i) {
+				t.Fatalf("corrupt sandbox file reused: %+v, bytes=%q, downloads=%d", got, backend.files[key], downloads.Load())
+			}
+		}
+		delete(backend.files, key)
+		c.fileHTTPClient = inboundFixtureClient([]byte("short"), &downloads)
+		if got := turn.importFile(ctx, ref); got.Status != "unavailable" || got.Path != "" || backend.files[key] != nil {
+			t.Fatalf("truncated download published: %+v", got)
+		}
+	})
+}
+
+func TestInboundSandboxReleaseRespectsDestination(t *testing.T) {
+	for _, change := range []struct {
+		name string
+		edit func(*sandbox.Config)
+	}{
+		{"gateway", func(c *sandbox.Config) { c.BaseURL = "https://gateway-b.invalid" }},
+		{"namespace", func(c *sandbox.Config) { c.SessionNamespace = "fixture-b" }},
+		{"owner", func(c *sandbox.Config) { c.PolicyOwner = "fixture-owner-b" }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				data := []byte("fixture")
+				var downloads atomic.Int32
+				scope := runtimescope.New(nil, nil, nil)
+				defer func() { scope.Cancel(); scope.Wait() }()
+				original, replacement := newInboundBackend(), newInboundBackend()
+				first := sandbox.Config{Enabled: true, BaseURL: "https://gateway-a.invalid", SessionNamespace: "fixture-a", AuthToken: "fixture-token"}
+				second := first
+				change.edit(&second)
+				manager := sandbox.NewConfigManager(first)
+				backend := sandbox.NewDynamicBackend(manager.Get, func(cfg sandbox.Config) sandbox.Backend {
+					if cfg == first {
+						return original
+					}
+					return replacement
+				})
+				engine := &llm.Engine{Scope: scope, SandboxBackend: backend, SessionManager: llm.NewSessionManager(scope)}
+				c := newWSConnection(nil, scope)
+				c.engine, c.fileHTTPClient = engine, inboundFixtureClient(data, &downloads)
+				defer c.cancel()
+
+				ctx := c.Context()
+				event := fileEvent(101, 11, "notes.docx", int64(len(data)))
+				id := c.historyKey(event)
+				session := c.engine.SessionManager.GetOrCreate(id)
+				c.rememberInboundFiles(event)
+				turn, infos := listTurn(t, c, event, session)
+				imported := turn.importFile(ctx, infos[0].Ref)
+				if imported.Status != "ready" {
+					t.Fatalf("initial import: %+v", imported)
+				}
+
+				manager.ApplySnapshot(second)
+				use := c.engine.ReserveSandboxSession(id)
+				reportPath := "/sandbox/report.txt"
+				if !use.Wait(ctx) {
+					t.Fatal("ordinary turn canceled")
+				}
+				if err := sandbox.WriteFile(ctx, backend, id, reportPath, data); err != nil {
+					t.Fatal(err)
+				}
+				use.Done()
+				time.Sleep(inboundFileLifetime)
+				synctest.Wait()
+				if len(replacement.released) != 0 || !bytes.Equal(replacement.files[id+":"+reportPath], data) {
+					t.Fatalf("replacement sandbox report was released: %v", replacement.released)
+				}
+				if len(original.released) != 0 || !bytes.Equal(original.files[id+":"+imported.Path], data) {
+					t.Fatalf("retired sandbox was contacted for release: %v", original.released)
+				}
+
+				// Observing a mismatch consumes old eligibility, even if the
+				// destination is subsequently configured again.
+				manager.ApplySnapshot(first)
+				use = c.engine.ReserveSandboxSession(id)
+				use.Done()
+				time.Sleep(inboundFileLifetime)
+				synctest.Wait()
+				if len(original.released) != 0 {
+					t.Fatalf("invalidated eligibility was reused: %v", original.released)
+				}
+			})
+		})
+	}
+}
+
+func TestInboundSandboxReleaseFailureAllowsMessage(t *testing.T) {
+	for _, releaseErr := range []error{errors.New("synthetic release failure"), sandbox.ErrSandboxDisabled} {
+		t.Run(releaseErr.Error(), func(t *testing.T) {
+			released := make(chan struct{}, 2)
+			backend := newInboundBackend()
+			backend.releaseErr = releaseErr
+			backend.onRelease = func() {
+				select {
+				case released <- struct{}{}:
+				default:
+				}
+			}
+			var downloads atomic.Int32
+			engine := newFileToolEngine(fileToolProvider(t, nil, nil), backend)
+			server, address := startInboundServer(t, engine, inboundFixtureClient([]byte("fixture"), &downloads))
+			defer server.Close()
+			ws, _, err := websocket.DefaultDialer.Dial(address, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.Close()
+
+			event := fileEvent(101, 11, "notes.docx", 7)
+			id := historyKey(event)
+			key := id + ":/sandbox/received/fixture/notes.docx"
+			backend.files[key] = []byte("fixture")
+			use := engine.ReserveSandboxSession(id)
+			engine.TrackSandboxImport(id, sandbox.BindDestination(backend), time.Nanosecond)
+			use.Done()
+			select {
+			case <-released:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no release attempt")
+			}
+			backend.mu.Lock()
+			backend.releaseErr = nil
+			backend.mu.Unlock()
+			event.Message = json.RawMessage(`[{"type":"text","data":{"text":"hello"}}]`)
+			if err := ws.WriteJSON(event); err != nil {
+				t.Fatal(err)
+			}
+			_ = ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var action model.OneBotAction
+			if err := ws.ReadJSON(&action); err != nil {
+				t.Fatal(err)
+			}
+			if action.Action != "send_private_msg" || downloads.Load() != 0 {
+				t.Fatalf("ordinary message after release failure: %+v, downloads=%d", action, downloads.Load())
+			}
+			if err := ws.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo, "data": map[string]any{"message_id": 102}}); err != nil {
+				t.Fatal(err)
+			}
+			waitTurnEnd(t, engine.SessionManager.GetOrCreate(id), event.UserID)
+			select {
+			case <-released:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ordinary turn did not re-arm idle release")
+			}
+			backend.mu.Lock()
+			defer backend.mu.Unlock()
+			if len(backend.released) != 2 || backend.files[key] != nil {
+				t.Fatalf("recovered sandbox not released: %v", backend.released)
+			}
+		})
 	}
 }
 

@@ -1,0 +1,108 @@
+name: Native OCI bundles
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/binaries.yml
+      - scripts/*binaries*.py
+      - scripts/*ghcr_cleanup.py
+      - scripts/package_backend.py
+      - scripts/build_metadata.py
+  schedule:
+    - cron: '47 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview native bundle cleanup without deleting versions
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !github.event.deleted)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: '1.4.0'
+      - run: python3 -m unittest discover -s scripts -p 'test_publish_binaries.py' -v
+      - run: python3 -m unittest discover -s scripts -p 'test_ghcr_cleanup.py' -v
+
+  publish:
+    needs: verify
+    if: github.repository == 'GuaiZai233/FrostAgent' && github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ghcr-frostagent-binaries-maintenance
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: pnpm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        with:
+          version: '1.75.0'
+          setup_only: true
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: '1.4.0'
+      - run: pnpm install --frozen-lockfile
+      - run: make build-web proto-generate-go
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish native OCI indexes
+        run: python3 scripts/publish_binaries.py
+      - name: Clean up old native bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ghcr_cleanup.py --binaries --apply
+
+  cleanup:
+    if: >-
+      github.repository == 'GuaiZai233/FrostAgent' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ghcr-frostagent-binaries-maintenance
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Clean up old native bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLY_CLEANUP: ${{ github.event_name == 'schedule' || !inputs.dry_run }}
+        run: |
+          if [[ "$APPLY_CLEANUP" == 'true' ]]; then
+            python3 scripts/ghcr_cleanup.py --binaries --apply
+          else
+            python3 scripts/ghcr_cleanup.py --binaries
+          fi

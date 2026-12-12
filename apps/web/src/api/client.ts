@@ -51,6 +51,7 @@ import {
   type GetStateResponse,
   type SaveDraftResponse,
   type PublishResponse,
+  type ListUpstreamModelsResponse,
   type TestModelResponse,
   type DialogueItem,
   type ListDialoguesResponse,
@@ -819,7 +820,7 @@ export function createInstanceAPI(options: { globalModelCatalog?: boolean; catal
       return settingsClient.deleteEnvVar({ key });
     },
 
-    updateEnvVars(changes: { key: string; value: string | null; isSecret: boolean }[], signal?: AbortSignal): Promise<{ success: boolean; error: string }> {
+    updateEnvVars(changes: { key: string; value: string | null; isSecret: boolean }[], signal?: AbortSignal) {
       return settingsClient.updateEnvVars({
         updates: changes.filter((change) => change.value !== null).map(({ key, value, isSecret }) => ({ key, value: value!, isSecret })),
         clearKeys: changes.filter((change) => change.value === null).map(({ key }) => key),
@@ -874,9 +875,7 @@ export function createInstanceAPI(options: { globalModelCatalog?: boolean; catal
       return modelRouterClient.publish({ expectedConfiguration });
     },
 
-    listUpstreamModels(
-      endpointId: string,
-    ): Promise<{ models: string[]; error: string }> {
+    listUpstreamModels(endpointId: string): Promise<ListUpstreamModelsResponse> {
       return modelRouterClient.listUpstreamModels({ endpointId });
     },
 

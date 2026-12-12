@@ -127,6 +127,7 @@ export function openSessionHistoryDialog(
                     rawText: record.content,
                     imageDescription: record.imageDescription,
                     model: record.role === 'assistant' ? record.model : undefined,
+                    modelDisplayName: record.role === 'assistant' ? record.modelDisplayName : undefined,
                   }, false, undefined, botName, false)}
                   ${record.replyTo ? `<p class="text-[11px] text-muted mt-1">回复 #${escapeHtml(record.replyTo)}</p>` : ''}
                   ${record.deliveryStatus === 'sent' ? '<p class="text-[11px] text-muted mt-1">已写入传输连接，未经平台确认</p>' : ''}

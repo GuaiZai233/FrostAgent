@@ -15,8 +15,10 @@ type Tool struct {
 	executeResult  func(ctx context.Context, args string) (core.ToolExecutionResult, error)
 	enabled        func() bool
 	disabledError  error
-	// configured gates model discovery; stale calls retain executor-specific feedback.
-	configured func() bool
+	// configured and configuredForContext gate model discovery; stale calls
+	// retain executor-specific feedback.
+	configured           func() bool
+	configuredForContext func(context.Context) bool
 	// legacySettings lists retired names whose persisted disables can be cleared.
 	legacySettings map[string]string
 	// proactiveAllowed marks tools permitted during an unaddressed proactive
@@ -26,7 +28,13 @@ type Tool struct {
 
 // IsEnabled reports whether this tool is currently available to the model.
 func (t Tool) IsEnabled() bool {
-	return (t.enabled == nil || t.enabled()) && (t.configured == nil || t.configured())
+	return t.IsEnabledForContext(context.Background())
+}
+
+// IsEnabledForContext reports availability for a particular agent turn.
+func (t Tool) IsEnabledForContext(ctx context.Context) bool {
+	return (t.enabled == nil || t.enabled()) && (t.configured == nil || t.configured()) &&
+		(t.configuredForContext == nil || t.configuredForContext(ctx))
 }
 
 // IsProactiveAllowed reports whether the tool is safe to call during an

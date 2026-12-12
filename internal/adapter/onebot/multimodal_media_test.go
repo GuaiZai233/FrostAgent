@@ -3,40 +3,49 @@ package onebot
 import (
 	"encoding/base64"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/parity"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
-	"github.com/gorilla/websocket"
+	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 )
 
 func TestOneBotMediaRouting(t *testing.T) {
 	wav := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt synthetic-voice"))
 	mp3 := base64.StdEncoding.EncodeToString([]byte("ID3\x04\x00synthetic-transcoded-voice"))
-	inlineVoice := `[{"type":"record","data":{"file":"base64://` + wav + `"}}]`
-	remoteVoice := `[{"type":"record","data":{"file":"synthetic-voice.amr"}}]`
+	// A complete ISO BMFF file-type box recognized by the video loader.
+	mp4 := base64.StdEncoding.EncodeToString([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42"))
+	const sourceURL = "https://synthetic.invalid/inbound-media"
+	inlineVoice := `[{"type":"record","data":{"file":"base64://` + wav + `","url":"` + sourceURL + `"}}]`
+	inlineVideo := `[{"type":"video","data":{"file":"base64://` + mp4 + `","url":"` + sourceURL + `"}}]`
+	remoteVoice := `[{"type":"record","data":{"file":"synthetic-voice.amr","url":"` + sourceURL + `"}}]`
 	for _, tc := range []struct {
 		name         string
 		message      string
-		capabilities []string
-		mediaRoute   bool
+		mode         modelrouter.BindingMode
+		unavailable  bool
+		format       api.Format
+		withoutVideo bool
 		getRecord    map[string]any // nil: the action fails
-		wantFormat   string         // input_audio format seen by the consuming model
-		wantData     string
+		mediaFormat  string
+		payload      string
 		wantGuidance string
 	}{
-		{name: "placeholder", message: inlineVoice, wantGuidance: parity.NoMediaGuidance},
-		{name: "dialogue audio", message: inlineVoice, capabilities: []string{"audio"}, wantFormat: "wav", wantData: wav},
-		{name: "dialogue without video capability", message: `[{"type":"video","data":{"file":"base64://` + wav + `"}}]`, capabilities: []string{"audio"}, wantGuidance: parity.MediaUnavailableGuidance},
-		{name: "dedicated media", message: inlineVoice, mediaRoute: true, wantFormat: "wav", wantData: wav},
-		{name: "transcoded record", message: remoteVoice, mediaRoute: true, getRecord: map[string]any{"base64": mp3, "file": "/synthetic/onebot/voice.mp3"}, wantFormat: "mp3", wantData: mp3},
-		{name: "unreadable record", message: remoteVoice, mediaRoute: true, wantGuidance: parity.MediaUnavailableGuidance},
+		{name: "unconfigured with audio-capable dialogue", message: inlineVoice, payload: wav, wantGuidance: parity.NoMediaGuidance},
+		{name: "disabled with video-capable dialogue", mode: modelrouter.BindingDisabled, message: inlineVideo, payload: mp4, wantGuidance: parity.NoMediaGuidance},
+		{name: "native audio", message: inlineVoice, mode: modelrouter.BindingFollowDialogue, mediaFormat: "wav", payload: wav},
+		{name: "native video", message: inlineVideo, mode: modelrouter.BindingFollowDialogue, mediaFormat: "mp4", payload: mp4},
+		{name: "dedicated audio", message: inlineVoice, mode: modelrouter.BindingModel, mediaFormat: "wav", payload: wav},
+		{name: "dedicated video", message: inlineVideo, mode: modelrouter.BindingModel, mediaFormat: "mp4", payload: mp4},
+		{name: "unsupported native video capability", message: inlineVideo, mode: modelrouter.BindingFollowDialogue, withoutVideo: true, payload: mp4, wantGuidance: "主对话模型或接口不支持当前消息的第 1 个附件（视频）"},
+		{name: "unsupported native audio API", message: inlineVoice, mode: modelrouter.BindingFollowDialogue, format: api.Anthropic, payload: wav, wantGuidance: "主对话模型或接口不支持当前消息的第 1 个附件（音频）"},
+		{name: "unavailable dedicated media", message: inlineVoice, mode: modelrouter.BindingModel, unavailable: true, payload: wav, wantGuidance: parity.MediaRouteUnavailableGuidance},
+		{name: "transcoded record", message: remoteVoice, mode: modelrouter.BindingModel, getRecord: map[string]any{"base64": mp3, "file": "/synthetic/onebot/voice.mp3"}, mediaFormat: "mp3", payload: mp3},
+		{name: "unreadable record", message: remoteVoice, mode: modelrouter.BindingModel, wantGuidance: parity.MediaUnavailableGuidance},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dialogue := &mockLLMProvider{}
@@ -44,28 +53,13 @@ func TestOneBotMediaRouting(t *testing.T) {
 			engine := newTestEngine(dialogue)
 			engine.MediaProvider = media
 			engine.Scope = newTestScopeWithEnv(t, map[string]string{"BOT_NAME": "synthetic-bot", "BOT_ALIASES": ""})
-			engine.ModelRouter = modelrouter.New(filepath.Join(t.TempDir(), "router.json"), engine.Scope)
-			cfg := engine.ModelRouter.Draft()
-			cfg.Endpoints = []modelrouter.Endpoint{{ID: "endpoint", DisplayName: "Endpoint", BaseURL: "https://example.com/v1", Enabled: true}}
-			cfg.Models = []modelrouter.Model{{ID: "model", DisplayName: "Model", EndpointID: "endpoint", UpstreamModel: "synthetic-model", Enabled: true, Capabilities: append([]string{"text"}, tc.capabilities...)}}
-			cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "model"}
-			if tc.mediaRoute {
-				cfg.GlobalBindings[modelrouter.WorkloadMedia] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "model"}
-			}
-			if err := engine.ModelRouter.SaveDraft(cfg); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := engine.ModelRouter.Publish(); err != nil {
-				t.Fatal(err)
-			}
-			srv, url := startReplyWSTestServer(t, engine)
-			defer srv.Close()
-			conn, _, err := websocket.DefaultDialer.Dial(url, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadMedia, tc.mode, tc.unavailable, func(cfg *modelrouter.Configuration) {
+				if tc.withoutVideo {
+					cfg.Models[0].Capabilities = []string{"text", "audio"}
+				}
+				cfg.Endpoints[0].APIFormat = string(tc.format)
+			})
+			conn := openMultimodalWS(t, engine)
 			// Short numeric IDs are synthetic transport fixtures.
 			event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 1, Message: json.RawMessage(tc.message)}
 			if err := conn.WriteJSON(event); err != nil {
@@ -94,26 +88,8 @@ func TestOneBotMediaRouting(t *testing.T) {
 				_ = conn.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo, "data": tc.getRecord})
 			}
 
-			dialogue.mu.Lock()
-			defer dialogue.mu.Unlock()
-			media.mu.Lock()
-			defer media.mu.Unlock()
-			if len(dialogue.requests) != 1 {
-				t.Fatalf("dialogue calls=%d", len(dialogue.requests))
-			}
-			messages := dialogue.requests[0].Messages
-			last := messages[len(messages)-1].Content
-			prompt, _ := last.(string)
-			if !tc.mediaRoute && tc.wantFormat != "" {
-				parts, ok := last.([]core.ContentPart)
-				if !ok || len(parts) != 2 || parts[1].InputAudio == nil || parts[1].InputAudio.Format != tc.wantFormat || parts[1].InputAudio.Data != tc.wantData {
-					t.Fatalf("dialogue lost audio payload: %+v", last)
-				}
-				prompt = parts[0].Text
-			}
-			if _, ok := last.([]core.ContentPart); ok && (tc.mediaRoute || tc.wantFormat == "") {
-				t.Fatalf("media must not reach the dialogue model: %+v", last)
-			}
+			req := singleMultimodalRequest(t, dialogue)
+			prompt, nativeParts := dialoguePromptWithoutPayload(t, req, tc.payload, sourceURL, "synthetic-voice.amr")
 			if !strings.Contains(prompt, "[语音]") && !strings.Contains(prompt, "[视频]") {
 				t.Fatalf("media placeholder missing: %s", prompt)
 			}
@@ -124,22 +100,28 @@ func TestOneBotMediaRouting(t *testing.T) {
 				t.Fatalf("unexpected media guidance: %s", prompt)
 			}
 
-			wantMediaCalls := 0
-			if tc.mediaRoute && tc.wantFormat != "" {
-				wantMediaCalls = 1
-				if media.requests[0].UsageModule != "vision" {
-					t.Fatalf("media usage module=%q, want the rollback-safe vision module", media.requests[0].UsageModule)
+			if tc.mediaFormat != "" && tc.mode == modelrouter.BindingFollowDialogue {
+				assertMediaPart(t, nativeParts, tc.mediaFormat, tc.payload)
+			} else if len(nativeParts) != 0 {
+				t.Fatalf("unexpected native media parts: %+v", nativeParts)
+			}
+			const transcription = llm.MediaResultLabel + "说话内容：synthetic transcription"
+			if tc.mode == modelrouter.BindingModel && tc.mediaFormat != "" {
+				preprocessed := singleMultimodalRequest(t, media)
+				if preprocessed.UsageModule != "vision" {
+					t.Fatalf("media usage module=%q, want vision", preprocessed.UsageModule)
 				}
-				request := media.requests[0].Messages[len(media.requests[0].Messages)-1].Content.([]core.ContentPart)
-				if len(request) != 2 || request[1].InputAudio == nil || request[1].InputAudio.Format != tc.wantFormat || request[1].InputAudio.Data != tc.wantData {
-					t.Fatalf("media model got wrong payload: %+v", request)
-				}
-				if !strings.Contains(prompt, llm.MediaResultLabel+"说话内容：synthetic transcription") {
+				_, parts := dialoguePromptWithoutPayload(t, preprocessed, tc.payload, sourceURL)
+				assertMediaPart(t, parts, tc.mediaFormat, tc.payload)
+				if !strings.Contains(prompt, transcription) {
 					t.Fatalf("transcription missing from dialogue prompt: %s", prompt)
 				}
-			}
-			if len(media.requests) != wantMediaCalls {
-				t.Fatalf("media calls=%d want=%d", len(media.requests), wantMediaCalls)
+			} else {
+				media.mu.Lock()
+				defer media.mu.Unlock()
+				if len(media.requests) != 0 || strings.Contains(prompt, transcription) {
+					t.Fatalf("unexpected media transcription: calls=%d prompt=%s", len(media.requests), prompt)
+				}
 			}
 
 			sessCore, ok := engine.SessionManager.Get(historyKey(event))
@@ -147,16 +129,31 @@ func TestOneBotMediaRouting(t *testing.T) {
 				t.Fatal("session missing")
 			}
 			sess := sessCore.(*llm.SessionContext)
-			if stored, _ := sess.LastActualRequest(); tc.wantData != "" && strings.Contains(stored, tc.wantData) {
+			if stored, _ := sess.LastActualRequest(); tc.payload != "" && strings.Contains(stored, tc.payload) {
 				t.Fatalf("checkpointed request kept audio bytes: %s", stored)
 			}
 			// The reply goroutine may still be committing history after the
 			// send ACK, so read it through the locked snapshot.
 			for _, history := range sess.Snapshot() {
-				if text, _ := history.Content.(string); tc.wantData != "" && strings.Contains(text, tc.wantData) {
+				if text, _ := history.Content.(string); tc.payload != "" && strings.Contains(text, tc.payload) {
 					t.Fatalf("history kept audio bytes: %s", text)
 				}
 			}
 		})
+	}
+}
+
+func assertMediaPart(t *testing.T, parts []core.ContentPart, format, payload string) {
+	t.Helper()
+	if len(parts) != 1 {
+		t.Fatalf("got %d media parts, want one", len(parts))
+	}
+	part := parts[0]
+	if format == "mp4" {
+		if part.Type != string(core.ContentPartTypeVideo) || part.VideoURL == nil || part.VideoURL.URL != "data:video/mp4;base64,"+payload {
+			t.Fatalf("incorrect video part: %+v", part)
+		}
+	} else if part.Type != string(core.ContentPartTypeAudio) || part.InputAudio == nil || part.InputAudio.Format != format || part.InputAudio.Data != payload {
+		t.Fatalf("incorrect audio part: %+v", part)
 	}
 }

@@ -53,7 +53,7 @@ func TestAwarenessSettingsAreManagedAndValidated(t *testing.T) {
 	}
 }
 
-func TestAwarenessQuietHoursPersistenceDefaultsAndHotApply(t *testing.T) {
+func TestAwarenessQuietHoursPersistenceDefaultsAndLiveGetter(t *testing.T) {
 	t.Setenv("FROSTAGENT_DB_DRIVER", "sqlite")
 	t.Setenv("FROSTAGENT_DB_DSN", filepath.Join(t.TempDir(), "settings.db"))
 	db, err := storage.Open(context.Background(), t.TempDir())
@@ -70,8 +70,8 @@ func TestAwarenessQuietHoursPersistenceDefaultsAndHotApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	for key, want := range defaults {
-		if fresh.Get(key) != want || instanceconfig.InstanceRestartKeys[key] {
-			t.Fatalf("%s must default to %q and support hot apply", key, want)
+		if fresh.Get(key) != want {
+			t.Fatalf("%s must default to %q", key, want)
 		}
 	}
 	store, err := instanceconfig.OpenDatabase(db, "fixture-existing", false)

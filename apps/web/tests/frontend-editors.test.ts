@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { create } from '@bufbuild/protobuf';
-import { ModelRouterConfigurationSchema, ModelWorkload } from '@frostagent/proto';
+import { ModelBindingMode, ModelRouterConfigurationSchema, ModelWorkload } from '@frostagent/proto';
 import { ModelRouterEditorError } from '../src/api/model-router-editor';
 import { toast } from '../src/components/toast';
 import { mountDialoguePage } from '../src/pages/dialogue';
@@ -199,24 +199,50 @@ try {
   routerRoot.remove();
 
   const hintRoot = root();
+  const hintConfig = create(ModelRouterConfigurationSchema, {
+    version: active.version,
+    endpoints: active.endpoints.map((endpoint) => ({ ...endpoint, enabled: true })),
+    models: [{ id: 'dialogue', endpointId: 'provider', enabled: true, capabilities: ['vision', 'audio', 'video'] }],
+    globalBindings: [
+      { workload: ModelWorkload.DIALOGUE, mode: ModelBindingMode.MODEL, modelId: 'dialogue' },
+      { workload: ModelWorkload.VISION, mode: ModelBindingMode.DISABLED },
+    ],
+  });
   const stopHintRouter = mountModelRouterPage(hintRoot, {
     hasInstance: true,
     async getModelRouterState() {
-      return { active, draft: active, hasDraftSecretChanges: false, loadError: '' };
+      return { active: hintConfig, draft: hintConfig, hasDraftSecretChanges: false, loadError: '' };
     },
   } as unknown as NonNullable<Parameters<typeof mountModelRouterPage>[1]>);
   await settle();
-  const visionHint = '仅用于图片内容转述，如果配置，将默认使用该模型处理图片后，再传入主模型。';
+  const visionHint = '跟随主对话模型时，图片作为原生内容随主对话请求发送，要求主模型支持识图。指定模型时，主对话接收该模型的转述文本。禁用或未配置时仅提供占位符和不可用提示，图片识别工具也会停用。';
   click(hintRoot, '[data-router-tab="global"]');
-  const globalVision = hintRoot.querySelector(`[data-global-workload="${ModelWorkload.VISION}"]`)!;
+  const abilitySections = Array.from(hintRoot.querySelectorAll('#router-tab-content section'));
+  assert.deepEqual(abilitySections.map((section) => section.querySelector('h2')?.textContent), ['对话与多模态', '后台处理与检索']);
+  assert.deepEqual(abilitySections.map((section) => Array.from(section.querySelectorAll<HTMLSelectElement>('[data-global-workload]'), (select) => Number(select.dataset.globalWorkload))), [
+    [ModelWorkload.DIALOGUE, ModelWorkload.SUBAGENT, ModelWorkload.VISION, ModelWorkload.MEDIA],
+    [ModelWorkload.REFLECTION, ModelWorkload.MEMORY_EXTRACT, ModelWorkload.GROUP_COMPACT, ModelWorkload.EMBEDDING],
+  ]);
+  const globalVision = hintRoot.querySelector<HTMLSelectElement>(`[data-global-workload="${ModelWorkload.VISION}"]`)!;
+  assert.equal(globalVision.value, 'disabled');
   assert.equal(globalVision.nextElementSibling?.textContent, visionHint);
   assert.ok(globalVision.nextElementSibling?.classList.contains('text-muted'));
-  const mediaHint = '仅用于转述音频、视频等多模态内容，如果配置，将默认使用该模型处理内容后，再传入主模型。';
-  const globalMedia = hintRoot.querySelector(`[data-global-workload="${ModelWorkload.MEDIA}"]`)!;
+  const mediaHint = '跟随主对话模型时，音视频作为原生内容随主对话请求发送，要求主模型和接口格式支持对应类型。指定模型时，主对话接收该模型的转述文本。禁用或未配置时仅提供占位符和不可用提示。';
+  const globalMedia = hintRoot.querySelector<HTMLSelectElement>(`[data-global-workload="${ModelWorkload.MEDIA}"]`)!;
+  assert.equal(globalMedia.value, 'disabled');
   assert.equal(globalMedia.nextElementSibling?.textContent, mediaHint);
   assert.equal(globalMedia.previousElementSibling?.querySelector('strong')?.textContent, '多模态（全链路）');
   // The media workload sits right after the image workload.
   assert.equal(globalVision.closest('.card')?.nextElementSibling, globalMedia.closest('.card'));
+  const abilityBadge = (workload: ModelWorkload) => hintRoot.querySelector(`[data-global-workload="${workload}"]`)?.closest('.card')?.querySelector('.badge')?.textContent;
+  assert.equal(abilityBadge(ModelWorkload.DIALOGUE), '已配置');
+  assert.equal(abilityBadge(ModelWorkload.REFLECTION), '已配置');
+  click(hintRoot, '[data-router-tab="catalog"]');
+  hintRoot.querySelector<HTMLInputElement>('[data-endpoint-toggle="provider"]')!.click();
+  click(hintRoot, '[data-router-tab="global"]');
+  assert.equal(abilityBadge(ModelWorkload.DIALOGUE), '模型不可用');
+  assert.equal(abilityBadge(ModelWorkload.REFLECTION), '模型不可用');
+  assert.equal(abilityBadge(ModelWorkload.VISION), '已禁用');
   click(hintRoot, '[data-router-tab="groups"]');
   click(hintRoot, '#add-group');
   const groupDialog = document.querySelector('dialog')!;

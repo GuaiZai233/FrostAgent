@@ -36,7 +36,7 @@ import (
 type envEntry struct {
 	Description     string
 	IsSecret        bool
-	RequiresRestart bool
+	RequiresRestart bool // A changed value rebuilds instance runtimes through the SQL Settings RPC.
 	AllowMultiline  bool
 }
 
@@ -44,37 +44,46 @@ type envEntry struct {
 // when Connect has already compressed or framed the response body.
 const WriteStateHeader = "X-FrostAgent-Write-State"
 
+type managedGlobalApplyKey struct{}
+
+// WithManagedGlobalApply marks a batch whose changes will be applied by its
+// manager after the handler returns. before is the manager's pre-write snapshot.
+func WithManagedGlobalApply(ctx context.Context, before map[string]string) context.Context {
+	return context.WithValue(ctx, managedGlobalApplyKey{}, before)
+}
+
 // knownEnvVars is the registry of all env keys the settings page manages.
 var knownEnvVars = map[string]envEntry{
 	chathistory.PrivateEnabledKey:              {"是否保存私聊原文（默认开启；关闭后保留已有档案）", false, false, false},
 	chathistory.GroupWhitelistKey:              {"群聊原文持久化白名单（默认空；群内未触发回复的消息也记录；移除后保留历史）", false, false, false},
-	qqextend.TargetGroupsKey:                   {"QQ 扩展消息允许跨会话发送到的目标群白名单，空列表禁止跨会话发送", false, false, false},
-	proactive.AwarenessEnabled:                 {"主动感知：不定期自动注入提示词，主动开启私聊或群聊话题", false, false, false},
-	proactive.AwarenessInterval:                {"主动感知活跃阈值，例如 30m - 2h", false, false, false},
-	proactive.AwarenessQuietHoursEnabled:       {"主动感知免打扰开关，默认开启", false, false, false},
-	proactive.AwarenessQuietHoursStart:         {"主动感知免打扰开始时间（服务端本地时区），默认 23:00", false, false, false},
-	proactive.AwarenessQuietHoursEnd:           {"主动感知免打扰结束时间（服务端本地时区），默认 07:00", false, false, false},
-	proactive.AwarenessPrivateWhitelistEnabled: {"主动感知是否仅对私聊白名单生效", false, false, false},
-	proactive.AwarenessPrivateWhitelist:        {"主动感知私聊用户白名单", false, false, false},
-	proactive.AwarenessGroupWhitelistEnabled:   {"主动感知是否仅对群聊白名单生效", false, false, false},
-	proactive.AwarenessGroupWhitelist:          {"主动感知群聊白名单", false, false, false},
+	qqextend.TargetGroupsKey:                   {"普通用户通过 QQ 扩展消息跨会话发送的目标群白名单，留空则禁止；机器人管理员不受此限制", false, false, false},
+	qqextend.TargetUsersKey:                    {"普通用户通过 QQ 扩展消息跨会话私发的目标 QQ 号白名单，留空则禁止；机器人管理员不受此限制", false, false, false},
+	proactive.AwarenessEnabled:                 {"主动感知：不定期自动注入提示词，主动开启私聊或群聊话题", false, true, false},
+	proactive.AwarenessInterval:                {"主动感知活跃阈值，例如 30m - 2h", false, true, false},
+	proactive.AwarenessQuietHoursEnabled:       {"主动感知免打扰开关，默认开启", false, true, false},
+	proactive.AwarenessQuietHoursStart:         {"主动感知免打扰开始时间（服务端本地时区），默认 23:00", false, true, false},
+	proactive.AwarenessQuietHoursEnd:           {"主动感知免打扰结束时间（服务端本地时区），默认 07:00", false, true, false},
+	proactive.AwarenessPrivateWhitelistEnabled: {"主动感知是否仅对私聊白名单生效", false, true, false},
+	proactive.AwarenessPrivateWhitelist:        {"主动感知私聊用户白名单", false, true, false},
+	proactive.AwarenessGroupWhitelistEnabled:   {"主动感知是否仅对群聊白名单生效", false, true, false},
+	proactive.AwarenessGroupWhitelist:          {"主动感知群聊白名单", false, true, false},
 
 	"ENABLE_THINKING_STATUS":               {"当Bot开始思考轮次时，展示正在输入的标识（默认开启）。（QQ：对方正在输入……; Telegram：Typing…）", false, false, false},
-	"ENABLE_MULTI_SEGMENT_REPLY":           {"是否允许多段回复", false, false, false},
-	"BALANCE_QUERY_CONFIG":                 {"额度查询请求与凭据配置", true, false, false},
-	"DISABLED_TOOLS":                       {"已关闭的原生工具名称（JSON 数组）", false, false, false},
-	richimage.ThemeModeKey:                 {"渲染图片深浅色模式：model（默认，由模型传参决定）；day_night（服务端 20:00 至次日 04:00 深色，其余浅色，忽略模型参数）", false, false, false},
-	timesleep.TimeoutKey:                   {"time_sleep 单次挂起超时秒数，默认 60，达到上限时报 Timeout", false, false, false},
-	"MULTI_SEGMENT_REPLY_MAX_SEGMENTS":     {"多段回复分段上限（0 或留空为不限制；1 视为关闭多段回复；超出时随机保留上限数量的分段，其余丢弃）", false, false, false},
-	"LISTEN_ADDR":                          {"HTTP 监听地址", false, true, false},
-	"WS_LISTEN_ADDR":                       {"WebSocket 监听地址", false, true, false},
+	"ENABLE_MULTI_SEGMENT_REPLY":           {"是否允许多段回复", false, true, false},
+	"BALANCE_QUERY_CONFIG":                 {"额度查询请求与凭据配置。专用接口保存或清除配置时，值发生变化会重建实例运行时。", true, true, false},
+	"DISABLED_TOOLS":                       {"已关闭的原生工具名称（JSON 数组）。专用开关更改此值时会重建实例运行时。", false, true, false},
+	richimage.ThemeModeKey:                 {"渲染图片深浅色模式：model（默认，由模型传参决定）；day_night（服务端 20:00 至次日 04:00 深色，其余浅色，忽略模型参数）", false, true, false},
+	timesleep.TimeoutKey:                   {"time_sleep 单次挂起超时秒数，默认 60，达到上限时报 Timeout", false, true, false},
+	"MULTI_SEGMENT_REPLY_MAX_SEGMENTS":     {"多段回复分段上限（0 或留空为不限制；1 视为关闭多段回复；超出时随机保留上限数量的分段，其余丢弃）", false, true, false},
+	"LISTEN_ADDR":                          {"HTTP 监听地址，保存时管理面会重新绑定", false, false, false},
+	"WS_LISTEN_ADDR":                       {"WebSocket 监听地址，保存时会重新绑定并重载实例运行时", false, true, false},
 	"ONEBOT_WS_ENABLED":                    {"启用 OneBot 真实 Endpoint 连接（默认 true，不影响网页直接对话）", false, true, false},
 	"ONEBOT_WS_MODE":                       {"OneBot：reverse 反向（FA 作为服务端）；forward 正向（FA 作为客户端）", false, true, false},
 	"ONEBOT_WS_URL":                        {"OneBot 正向 WebSocket Endpoint 地址", false, true, false},
 	"ONEBOT_WS_TOKEN":                      {"OneBot 正向 WebSocket 访问令牌", true, true, false},
 	"ONEBOT_WS_INBOUND_TOKEN":              {"OneBot 反向 WebSocket 入站令牌", true, true, false},
-	"HTTP_ALLOWED_ORIGINS":                 {"管理面允许的跨域 Origin，多个值以英文逗号分隔", false, true, false},
-	"WS_ALLOWED_ORIGINS":                   {"允许的 WebSocket Origin", false, true, false},
+	"HTTP_ALLOWED_ORIGINS":                 {"管理面允许的跨域 Origin，多个值以英文逗号分隔，后续 HTTP 请求使用新规则", false, false, false},
+	"WS_ALLOWED_ORIGINS":                   {"允许的 WebSocket Origin，后续 WebSocket 握手使用新规则", false, false, false},
 	"SECURITY_CONTROL_MODE":                {"全局安全控制模式", false, false, false},
 	"SYSTEM_PROMPT":                        {"系统提示词", false, false, true},
 	"LOG_STORAGE_MIB":                      {"持久化日志预算（MiB，包含图片，超限删除最旧记录）", false, false, false},
@@ -108,36 +117,36 @@ var knownEnvVars = map[string]envEntry{
 	"STICKER_ACTIVITY_MODE":                {"表情包积极度计数模式（bot_turns / all_messages）", false, false, false},
 	"ENABLE_STICKER_CONFIRM":               {"返回表情包的具体描述，Bot 的返回表情包行为将会更精准，但会降低响应速度。", false, false, false},
 	"GROUP_COMPACT_BUFFER_SIZE":            {"群聊和私聊 running compact 的消息批量阈值", false, true, false},
-	"GROUP_COMPACT_MAX_BUFFER_SIZE":        {"群聊 running compact 最大缓冲消息数量", false, false, false},
+	"GROUP_COMPACT_MAX_BUFFER_SIZE":        {"群聊 running compact 最大缓冲消息数量", false, true, false},
 	"GROUP_COMPACT_MIN_INTERVAL":           {"同一群聊或私聊 running compact 最小触发间隔（如 30s）", false, true, false},
 	"GROUP_RAW_CONTEXT_MAX_CHARS":          {"群聊未压缩原消息临时上下文的最大字符数（默认 12000）", false, false, false},
 	"MEMORY_EXTRACT_BATCH_MIN":             {"自动记忆提取的最小累计轮数", false, false, false},
 	"MEMORY_EXTRACT_BATCH_MAX":             {"自动记忆提取的最大累计轮数", false, false, false},
 	"ONEBOT_ACTION_TIMEOUT":                {"OneBot API 动作确认超时时间（默认 10s）", false, false, false},
 	"BILLING_ENABLED":                      {"是否启用 Alcyone 计费", false, true, false},
-	"ALCYONE_BASE_URL":                     {"Alcyone 计费服务地址", false, true, false},
-	"ALCYONE_SERVICE_TOKEN":                {"Alcyone 计费服务通信 Token", true, true, false},
-	"ALCYONE_TIMEOUT":                      {"计费请求超时时间", false, true, false},
+	"ALCYONE_BASE_URL":                     {"Alcyone 计费服务地址，保存时会更新管理面的计费客户端", false, true, false},
+	"ALCYONE_SERVICE_TOKEN":                {"Alcyone 计费服务通信 Token，保存时会更新管理面的计费客户端", true, true, false},
+	"ALCYONE_TIMEOUT":                      {"计费请求超时时间，保存时会更新管理面的计费客户端", false, true, false},
 	"SANDBOX_ENABLED":                      {"是否启用隔离命令执行", false, false, false},
 	"SANDBOX_ALLOW_NETWORK":                {"是否允许沙箱内命令访问公网（内网与云元数据地址仍被禁止）", false, false, false},
-	"SANDBOX_BASE_URL":                     {"Sandbox Gateway 地址", false, true, false},
-	"SANDBOX_AUTH_TOKEN":                   {"Sandbox Gateway 认证 Token", true, true, false},
-	"SANDBOX_SESSION_NAMESPACE":            {"Sandbox 会话基础命名空间", false, true, false},
-	"CONTROL_TOKEN":                        {"MCP 管理面认证 Token", true, true, false},
-	"MCP_ENFORCE_LOCAL_TOKEN":              {"兼容字段，已停用；所有 HTTP 管理请求始终要求 Token", false, true, false},
+	"SANDBOX_BASE_URL":                     {"Sandbox Gateway 地址。应用 SQL 全局设置时会发布新的沙箱配置快照。独立文件模式下，单项写入仅更新文件和进程环境，运行中的沙箱继续使用原快照，直到下次发布。", false, false, false},
+	"SANDBOX_AUTH_TOKEN":                   {"Sandbox Gateway 认证 Token。应用 SQL 全局设置时会发布新的沙箱配置快照。独立文件模式下，单项写入仅更新文件和进程环境，运行中的沙箱继续使用原快照，直到下次发布。", true, false, false},
+	"SANDBOX_SESSION_NAMESPACE":            {"Sandbox 会话基础命名空间。应用 SQL 全局设置时会发布新的沙箱配置快照。独立文件模式下，单项写入仅更新文件和进程环境，运行中的沙箱继续使用原快照，直到下次发布。", false, false, false},
+	"CONTROL_TOKEN":                        {"HTTP 管理面认证 Token，后续管理请求使用新令牌", true, false, false},
+	"MCP_ENFORCE_LOCAL_TOKEN":              {"兼容字段，已停用；所有 HTTP 管理请求始终要求 Token", false, false, false},
 	"BILLING_MAX_OUTPUT_TOKENS":            {"计费预扣款最大预留输出 Token", false, true, false},
 	"BILLING_SAFETY_MULTIPLIER":            {"计费预扣款输入 Token 安全倍率", false, true, false},
-	"BILLING_PROMPT_PRICE_PER_MILLION":     {"每百万输入 Token 的计费价格", false, false, false},
-	"BILLING_COMPLETION_PRICE_PER_MILLION": {"每百万输出 Token 的计费价格", false, false, false},
-	"ENABLE_EMBEDDING":                     {"启用记忆向量检索", false, false, false},
+	"BILLING_PROMPT_PRICE_PER_MILLION":     {"每百万输入 Token 的计费价格", false, true, false},
+	"BILLING_COMPLETION_PRICE_PER_MILLION": {"每百万输出 Token 的计费价格", false, true, false},
+	"ENABLE_EMBEDDING":                     {"启用记忆向量检索", false, true, false},
 	"MEMORY_REFLECTION_TIMEOUT":            {"记忆反思独立超时时间", false, true, false},
-	"SECURITY_GATEWAY_TIMEOUT":             {"安全审查网关独立超时时间", false, true, false},
-	"SECURITY_CLASSIFIER_TIMEOUT":          {"安全审查分类器独立超时时间", false, true, false},
+	"SECURITY_GATEWAY_TIMEOUT":             {"安全审查网关独立超时时间，保存全局值时也会更新管理面的审查超时", false, true, false},
+	"SECURITY_CLASSIFIER_TIMEOUT":          {"安全审查分类器独立超时时间，保存全局值时也会更新管理面的兼容审查超时", false, true, false},
 	"AGENT_MAX_ITERATIONS":                 {"智能体单次处理允许的最大迭代轮数（默认 35）", false, true, false},
 	"ACTIONSCAT_ENABLED":                   {"是否启用 ActionsCat（默认开启，关闭后隐藏全部工具并拒绝调用）", false, false, false},
-	"ACTIONSCAT_ENDPOINT":                  {"ActionsCat 核心服务地址", false, true, false},
-	"ACTIONSCAT_MANAGEMENT_TOKEN":          {"ActionsCat 管理 API 认证 Token", true, true, false},
-	"ACTIONSCAT_DISPATCH_TOKEN":            {"ActionsCat 事件调度 Token（可选，默认复用管理 Token）", true, true, false},
+	"ACTIONSCAT_ENDPOINT":                  {"ActionsCat 核心服务地址", false, false, false},
+	"ACTIONSCAT_MANAGEMENT_TOKEN":          {"ActionsCat 管理 API 认证 Token", true, false, false},
+	"ACTIONSCAT_DISPATCH_TOKEN":            {"ActionsCat 事件调度 Token（可选，默认复用管理 Token）", true, false, false},
 }
 
 var retiredGlobalSettingKeys = sync.OnceValue(func() map[string]string {
@@ -386,7 +395,11 @@ func (s *Service) UpdateEnvVar(
 				res.Success = false
 				res.Error = err.Error()
 			}
-			return connect.NewResponse(res), nil
+			response := connect.NewResponse(res)
+			if errors.Is(err, instanceconfig.ErrOutcomeUnknown) {
+				response.Header().Set(WriteStateHeader, "unknown")
+			}
+			return response, nil
 		}
 	}
 	s.mu.Lock()
@@ -459,7 +472,11 @@ func (s *Service) DeleteEnvVar(
 				res.Success = false
 				res.Error = err.Error()
 			}
-			return connect.NewResponse(res), nil
+			response := connect.NewResponse(res)
+			if errors.Is(err, instanceconfig.ErrOutcomeUnknown) {
+				response.Header().Set(WriteStateHeader, "unknown")
+			}
+			return response, nil
 		}
 	}
 	s.mu.Lock()
@@ -703,20 +720,25 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	}
 	changes := make([]change, 0, len(req.Msg.Updates)+len(req.Msg.ClearKeys))
 	seen := make(map[string]bool)
-	failure := func(err error) (*connect.Response[v1.UpdateEnvVarsResponse], error) {
+	failure := func(err error) *connect.Response[v1.UpdateEnvVarsResponse] {
 		state := "failed"
 		if errors.Is(err, instanceconfig.ErrOutcomeUnknown) {
 			state = "unknown"
 		}
 		response := connect.NewResponse(&v1.UpdateEnvVarsResponse{Error: err.Error(), State: state})
 		response.Header().Set(WriteStateHeader, state)
-		return response, nil
+		return response
+	}
+	validationFailure := func(err error) *connect.Response[v1.UpdateEnvVarsResponse] {
+		response := failure(err)
+		response.Msg.Errors = []*v1.ConfigValidationError{{Message: response.Msg.Error}}
+		return response
 	}
 	if len(req.Msg.Updates)+len(req.Msg.ClearKeys) > len(knownEnvVars) {
-		return failure(errors.New("too many setting changes"))
+		return failure(errors.New("too many setting changes")), nil
 	}
 	if err := s.databaseStateError(); err != nil {
-		return failure(err)
+		return failure(err), nil
 	}
 	add := func(key, value string, clear bool) error {
 		key = strings.TrimSpace(key)
@@ -779,15 +801,13 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 		}
 	}
 	if err := s.validateConnectionChanges(connectionChanges); err != nil {
-		return failure(err)
+		return validationFailure(err), nil
 	}
-	if req.Msg.Scope != "" {
-		if err := s.validateScopedCandidate(connectionChanges); err != nil {
-			return failure(err)
-		}
+	if err := s.validateSandboxCandidate(connectionChanges); err != nil {
+		return validationFailure(err), nil
 	}
 	if err := s.validateListenerChanges(connectionChanges); err != nil {
-		return failure(err)
+		return validationFailure(err), nil
 	}
 	diff := []*v1.ConfigChange{}
 	for _, change := range changes {
@@ -807,7 +827,7 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	for _, change := range changes {
 		if !change.clear {
 			if err := s.validateEmbeddingUpdate(ctx, change.key, change.value); err != nil {
-				return failure(err)
+				return failure(err), nil
 			}
 		}
 	}
@@ -819,7 +839,7 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 	}
 	if hasDatabase {
 		if err := instanceconfig.ApplyDatabaseChanges(ctx, databaseChanges); err != nil {
-			return failure(err)
+			return failure(err), nil
 		}
 	} else {
 		for index, change := range changes {
@@ -831,14 +851,22 @@ func (s *Service) updateEnvVarsLocked(ctx context.Context, req *connect.Request[
 				for _, previous := range changes[:index] {
 					err = errors.Join(err, previous.store.Update(previous.key, previous.previous, !previous.existed))
 				}
-				return failure(err)
+				return failure(err), nil
 			}
 		}
 	}
-	for _, key := range []string{"SANDBOX_ENABLED", "SANDBOX_ALLOW_NETWORK"} {
-		if seen[key] {
-			if err := s.refreshSandboxFlag(ctx, key); err != nil {
-				return failure(err)
+	// The manager applies the full committed snapshot, including the endpoint
+	// and owner. Refreshing individual flags first would use the old destination.
+	// Keep the inline path for standalone callers and same-value sync retries.
+	if seen["SANDBOX_ENABLED"] || seen["SANDBOX_ALLOW_NETWORK"] {
+		globalBefore, managed := ctx.Value(managedGlobalApplyKey{}).(map[string]string)
+		if !managed || s.global == nil || maps.Equal(globalBefore, s.global.Snapshot()) {
+			for _, key := range []string{"SANDBOX_ENABLED", "SANDBOX_ALLOW_NETWORK"} {
+				if seen[key] {
+					if err := s.refreshSandboxFlag(ctx, key); err != nil {
+						return failure(err), nil
+					}
+				}
 			}
 		}
 	}
@@ -879,7 +907,11 @@ func (s *Service) refreshSandboxFlag(ctx context.Context, key string) error {
 }
 
 func networkSyncFailure(err error) string {
-	return fmt.Sprintf("沙箱联网开关已保存，但同步到沙箱网关失败（关闭联网时已有沙箱的联网权限可能尚未回收）：%v", err)
+	if errors.Is(err, sandbox.ErrSharedOwner) {
+		return sandboxConfigError(sandbox.ErrSharedOwner).Error()
+	}
+	// Gateway errors can include a URL with credentials or an untrusted body.
+	return "沙箱联网开关已保存，但同步到沙箱网关失败（关闭联网时已有沙箱的联网权限可能尚未回收），请检查网关配置及可用性"
 }
 
 func validateUpdate(key, value string) error {
@@ -894,6 +926,10 @@ func validateUpdate(key, value string) error {
 	}
 	if key == qqextend.TargetGroupsKey {
 		_, err := qqextend.ParseTargetGroups(value)
+		return err
+	}
+	if key == qqextend.TargetUsersKey {
+		_, err := qqextend.ParseTargetUsers(value)
 		return err
 	}
 	if key == proactive.AwarenessInterval {

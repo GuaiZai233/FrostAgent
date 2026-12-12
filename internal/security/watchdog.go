@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 type WatchdogStage string
@@ -119,7 +121,7 @@ type AuditEvent struct {
 type AuditStore struct {
 	path  string
 	limit int
-	mu    sync.Mutex
+	mu    *semaphore.Weighted
 	db    *storage.DB
 }
 
@@ -127,19 +129,31 @@ func NewSQLAuditStore(db *storage.DB, limit int) *AuditStore {
 	if limit <= 0 {
 		limit = 1000
 	}
-	return &AuditStore{db: db, limit: limit}
+	return &AuditStore{db: db, limit: limit, mu: semaphore.NewWeighted(1)}
 }
 
 func NewAuditStore(path string, limit int) *AuditStore {
 	if limit <= 0 {
 		limit = 1000
 	}
-	return &AuditStore{path: path, limit: limit}
+	return &AuditStore{path: path, limit: limit, mu: semaphore.NewWeighted(1)}
 }
 
 func (s *AuditStore) Append(event AuditEvent) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.AppendContext(context.Background(), event)
+}
+
+// AppendContext records an event. Cancellation interrupts waits for the store
+// semaphore, the file lock or a database connection. Once the file lock is
+// acquired, the filesystem operations are not interruptible.
+func (s *AuditStore) AppendContext(ctx context.Context, event AuditEvent) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.mu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer s.mu.Release(1)
 	if event.At.IsZero() {
 		event.At = time.Now().UTC()
 	}
@@ -147,7 +161,7 @@ func (s *AuditStore) Append(event AuditEvent) error {
 		event.ID = ContentHash(event.At.String() + event.Hash)[:16]
 	}
 	if s.db != nil {
-		return s.appendSQL(event)
+		return s.appendSQL(ctx, event)
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
@@ -156,7 +170,7 @@ func (s *AuditStore) Append(event AuditEvent) error {
 	if err := ensureParent(s.path); err != nil {
 		return err
 	}
-	lock, err := acquireFileLock(s.path + ".lock")
+	lock, err := acquireFileLockContext(ctx, s.path+".lock")
 	if err != nil {
 		return err
 	}
@@ -199,8 +213,10 @@ func (s *AuditStore) Append(event AuditEvent) error {
 }
 
 func (s *AuditStore) List(limit int) ([]AuditEvent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.mu.Acquire(context.Background(), 1); err != nil {
+		return nil, err
+	}
+	defer s.mu.Release(1)
 	if s.db != nil {
 		return s.listSQL(limit)
 	}
@@ -404,6 +420,18 @@ const (
 	MaxInspectionSize = 256 * 1024 // 256 KiB
 )
 
+// appendAudit records a decision. A cancelled evaluation must not wait for
+// audit storage: the store lock and the SQL transaction follow the evaluation
+// context, so a cancelled turn stops waiting and the record is abandoned
+// rather than written later, when it could outlive the database, a restore or
+// an instance deletion.
+func (w *Watchdog) appendAudit(ctx context.Context, event AuditEvent) {
+	if w == nil || w.audit == nil {
+		return
+	}
+	_ = w.audit.AppendContext(ctx, event)
+}
+
 func (w *Watchdog) Evaluate(p Principal, stage WatchdogStage, source WatchdogSource, content string, meta AuditEvent) WatchdogDecision {
 	return w.EvaluateWithContext(context.Background(), p, stage, source, content, meta)
 }
@@ -440,8 +468,8 @@ func (w *Watchdog) evaluateWithContext(ctx context.Context, p Principal, stage W
 		meta.Reason = "input exceeds maximum inspection limit"
 		meta.Hash = ContentHash(content)
 		meta.Preview = safePreview(content)
-		if !dryRun && w.audit != nil {
-			_ = w.audit.Append(meta)
+		if !dryRun {
+			w.appendAudit(ctx, meta)
 		}
 		return WatchdogDecision{
 			Action:       WatchdogBlock,
@@ -461,7 +489,7 @@ func (w *Watchdog) evaluateWithContext(ctx context.Context, p Principal, stage W
 	hasPriorBlock := false
 	if w.access != nil {
 		var accessErr error
-		lastBlockedHash, accessErr = w.access.LastBlockedHash(p, time.Now().UTC().Add(-w.strikeWindow))
+		lastBlockedHash, accessErr = w.access.LastBlockedHashContext(ctx, p, time.Now().UTC().Add(-w.strikeWindow))
 		if accessErr != nil {
 			logs.Error(logs.SYSTEM, fmt.Sprintf("安全控制存储状态异常 (Fail-Closed): principal=%s error_type=%s reason=%s eval_id=%s", p.Key(), ErrorType(accessErr), SafeErrorSummary(accessErr), evaluationID))
 			meta.At = time.Now().UTC()
@@ -472,8 +500,8 @@ func (w *Watchdog) evaluateWithContext(ctx context.Context, p Principal, stage W
 			meta.Reason = fmt.Sprintf("access control unavailable: %s", SafeErrorSummary(accessErr))
 			meta.Hash = normHash
 			meta.Preview = safePreview(content)
-			if !dryRun && w.audit != nil {
-				_ = w.audit.Append(meta)
+			if !dryRun {
+				w.appendAudit(ctx, meta)
 			}
 			return WatchdogDecision{
 				Action:       WatchdogBlock,
@@ -669,8 +697,8 @@ func (w *Watchdog) evaluateWithContext(ctx context.Context, p Principal, stage W
 	meta.Category = classification.Category
 	meta.RiskLevel = classification.RiskLevel
 
-	if !dryRun && w.audit != nil && action != WatchdogPass {
-		_ = w.audit.Append(meta)
+	if !dryRun && action != WatchdogPass {
+		w.appendAudit(ctx, meta)
 	}
 
 	isFailure = isFailure || classifierErr || storeErr != nil
