@@ -18,16 +18,29 @@ FrostAgent 按插件根目录下的固定路径识别页面，不读取 `metadat
 
 ```text
 maimai-counter/
-├── metadata.yml
-├── permissions.yml
-├── main.js
-├── assets/
-├── settings_schema.yml (optional)
-└── dash/
+├── metadata.yml             # 插件元数据
+├── permissions.yml          # 权限声明
+├── main.ts                  # 插件入口
+├── settings_schema.yml      # 可选，配置定义
+├── package.json             # 可选，npm 分发与开发依赖
+├── tsconfig.json            # 可选，开发环境配置
+├── src/                     # 可选，其他源码
+│   ├── api.ts
+│   └── utils.ts
+├── assets/                  # 可选，静态资源
+└── dash/                    # 可选，管理面板
     ├── general/
     │   └── index.html
     └── settings/
         └── index.html
+```
+
+而最简单的插件只需要：
+
+```
+hello-world/
+├── metadata.yml
+└── main.ts
 ```
 
 ---
@@ -45,36 +58,14 @@ desc: |
   多个群可以共享人数，并支持每日自动重置。
 
 version: "0.1.0"
-author: frostfallx
-repo: [https://github.com/example/frostagent_plugin_maimai_counter](https://github.com/example/frostagent_plugin_maimai_counter)
-social_link: [https://github.com/frostfallx](https://github.com/frostfallx)
+author: example
+repo: https://github.com/example/frostagent_plugin_maimai_counter
 license: MIT
 
 frostagent_version: ">=1.0.0 <2.0.0"
 api_version: "^1.0.0"
 
-permissions:
-  - name: events.message.read
-    scope:
-      chatTypes: [group]
-      groupsFrom: /enabledGroups
-    reason: 识别人数查询和修改命令。
-
-  - name: messages.send
-    scope:
-      target: currentConversation
-    reason: 向命令所在群发送结果。
-
-  - name: storage.private
-    scope:
-      access: [read, write]
-    reason: 保存人数和操作记录。
-
-  - name: jobs.schedule
-    reason: 每日自动重置人数。
-
-  - name: ui.panel
-    reason: 提供人数管理页面。
+main: main.ts
 ```
 
 ---
