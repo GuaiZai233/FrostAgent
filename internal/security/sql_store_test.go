@@ -2,11 +2,13 @@ package security
 
 import (
 	"context"
-	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
 func TestSQLAccessAndAuditPersistWithoutLegacyFiles(t *testing.T) {
@@ -73,19 +75,37 @@ func TestCancelledEvaluationDoesNotWaitForAccessLookup(t *testing.T) {
 		classified++
 		return ClassificationResult{Category: RiskCategoryNone, RiskLevel: RiskLevelNone}, nil
 	}})
-	tx, err := db.SQL.BeginTx(context.Background(), nil)
+	pool, ok := db.SQL.(*sql.DB)
+	if !ok {
+		t.Fatal("expected a live SQL connection pool")
+	}
+	waitCtx, stopWaiting := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopWaiting()
+	conn, err := pool.Conn(waitCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	defer conn.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	waitCount := pool.Stats().WaitCount
 	done := make(chan WatchdogDecision, 1)
 	go func() {
 		done <- controller.EvaluateWithContext(ctx, principal, StageToolResult, SourceToolResult,
 			"synthetic-receipt-text", AuditEvent{Session: "synthetic-session"})
 	}()
-	// Let the lookup park on the held connection before cancelling.
-	time.Sleep(100 * time.Millisecond)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for pool.Stats().WaitCount == waitCount {
+		select {
+		case <-ticker.C:
+		case decision := <-done:
+			t.Fatalf("evaluation returned before the access lookup queued: %+v", decision)
+		case <-waitCtx.Done():
+			t.Fatal("access lookup did not wait for the SQL connection")
+		}
+	}
 	cancel()
 	var decision WatchdogDecision
 	select {
@@ -99,11 +119,12 @@ func TestCancelledEvaluationDoesNotWaitForAccessLookup(t *testing.T) {
 	if classified != 0 {
 		t.Fatalf("stalled lookup must never reach the classifier: %d", classified)
 	}
-	if err := tx.Rollback(); err != nil {
+	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
-	events, err := controller.Audit.List(10)
+	checkCtx, stopChecking := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopChecking()
+	events, err := controller.Audit.Query(checkCtx, AuditQuery{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}

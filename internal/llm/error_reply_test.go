@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -598,7 +599,7 @@ func TestCancelledTurnAbandonsQueuedAuditAppend(t *testing.T) {
 	e.Security.SetMode(security.ControlModeAggressive)
 	classifierEntered := make(chan struct{}, 1)
 	releaseClassifier := make(chan struct{})
-	e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(_ context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+	e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(ctx context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
 		if input.Stage != security.StageToolResult || !strings.Contains(input.Content, marker) {
 			return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
 		}
@@ -606,10 +607,14 @@ func TestCancelledTurnAbandonsQueuedAuditAppend(t *testing.T) {
 		case classifierEntered <- struct{}{}:
 		default:
 		}
-		<-releaseClassifier
-		return security.ClassificationResult{Category: security.RiskCategoryMaliciousExecution, RiskLevel: security.RiskLevelHigh}, nil
+		select {
+		case <-releaseClassifier:
+			return security.ClassificationResult{Category: security.RiskCategoryMaliciousExecution, RiskLevel: security.RiskLevelHigh}, nil
+		case <-ctx.Done():
+			return security.ClassificationResult{}, ctx.Err()
+		}
 	}})
-	runCtx, cancel := context.WithCancel(context.Background())
+	runCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	run := mustRun(ctx)
 	run.Context = runCtx
@@ -623,14 +628,33 @@ func TestCancelledTurnAbandonsQueuedAuditAppend(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("receipt inspection never started")
 	}
-	tx, err := auditDB.SQL.BeginTx(context.Background(), nil)
+	pool, ok := auditDB.SQL.(*sql.DB)
+	if !ok {
+		t.Fatal("expected a live SQL connection pool")
+	}
+	waitCtx, stopWaiting := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stopWaiting()
+	conn, err := pool.Conn(waitCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The filter decision is reached while the turn is live; its audit append
-	// then queues behind the held connection.
+	defer conn.Close()
+
+	// The classifier has passed the access lookup. Hold the sole connection
+	// until the audit append has queued and the cancelled turn has returned.
+	waitCount := pool.Stats().WaitCount
 	close(releaseClassifier)
-	time.Sleep(50 * time.Millisecond)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for pool.Stats().WaitCount == waitCount {
+		select {
+		case <-ticker.C:
+		case result := <-done:
+			t.Fatalf("turn returned before the audit append queued: %+v", result)
+		case <-waitCtx.Done():
+			t.Fatal("audit append did not wait for the SQL connection")
+		}
+	}
 	cancel()
 	select {
 	case result := <-done:
@@ -640,18 +664,19 @@ func TestCancelledTurnAbandonsQueuedAuditAppend(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("cancelled turn waited for audit storage instead of exiting")
 	}
-	if err := tx.Rollback(); err != nil {
+	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
-	events, err := e.Security.Audit.List(10)
+	checkCtx, stopChecking := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stopChecking()
+	events, err := e.Security.Audit.Query(checkCtx, security.AuditQuery{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(events) != 0 {
 		t.Fatalf("cancelled evaluation wrote a late audit record: %+v", events)
 	}
-	records, err := e.ToolHistory.Export(ctx)
+	records, err := e.ToolHistory.Export(checkCtx)
 	if err != nil || len(records) != 1 {
 		t.Fatalf("archive missing: %v %v", records, err)
 	}
