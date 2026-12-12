@@ -12,6 +12,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
 type gateTool struct{ *proactiveMessageTool }
@@ -141,5 +142,53 @@ func TestAwarenessRejectedBatchRetainsConfirmedReply(t *testing.T) {
 	rows, err := e.ToolHistory.Export(ctx)
 	if result.Error != nil || result.Silent || result.Content != "" || provider.rounds != 2 || sends.Load() != 1 || send.calls != 1 || read.calls != 0 || err != nil || len(rows) != 1 || rows[0].Tool != send.Name() || rows[0].State != "complete" {
 		t.Fatalf("result=%+v rounds=%d sends=%d executions=%d/%d rows=%+v err=%v", result, provider.rounds, sends.Load(), send.calls, read.calls, rows, err)
+	}
+}
+
+// Terminal control must not lose earlier usage, durable writes or the private
+// call/result pairs. None of the internal checkpoint is public session history.
+func TestDialogueTerminalFinalization(t *testing.T) {
+	for _, name := range []string{StaySilentToolName, security.BanUserToolName, "exhaust"} {
+		t.Run(name, func(t *testing.T) {
+			e, ctx, _ := historyEngine(t)
+			e.SessionManager = NewSessionManager()
+			e.MaxIterations = 2
+			session := e.SessionManager.GetOrCreate("fixture-session")
+			turn := session.ReserveSequenceTurn("fixture-lane", true, false)
+			turn.Wait()
+			defer turn.Done()
+			run := mustRun(ctx)
+			run.SessionID, run.Turn, run.Epoch = session.ID(), turn, turn.Epoch()
+			write := &structuredResultTool{staticTool: staticTool{name: "memory"}, output: core.ToolExecutionResult{Content: "written", MemoryWritten: true}}
+			terminal := &structuredResultTool{staticTool: staticTool{name: name}, output: core.ToolExecutionResult{Content: "ok"}}
+			if name == security.BanUserToolName {
+				terminal.err = security.ErrBanUserSuccess
+			}
+			e.ToolRegistry = map[string]ToolExecutor{write.Name(): write, name: terminal}
+			first, last := injectionCalls(write.Name()), injectionCalls(name)
+			first.Usage = &core.Usage{PromptTokens: 4, CompletionTokens: 1, TotalTokens: 5}
+			last.Usage = &core.Usage{PromptTokens: 6, CompletionTokens: 2, TotalTokens: 8}
+			e.Provider = &scriptedLLMProvider{responses: []*core.ChatResponse{first, last}}
+			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "fixture"}}, run)
+			if result.Error != nil || result.LLMFailed || result.FinalMessage != nil || !result.MemoryWritten || result.Usage != (core.Usage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13}) {
+				t.Fatalf("terminal result=%+v", result)
+			}
+			if result.Silent != (name == StaySilentToolName) || result.StaySilentCalled != result.Silent || result.Banned != (name == security.BanUserToolName) {
+				t.Fatalf("wrong control: %+v", result)
+			}
+			if name == "exhaust" && !strings.Contains(result.Content, "达到最大迭代次数") {
+				t.Fatalf("limit: %+v", result)
+			}
+			var ids []string
+			for _, m := range result.Transcript {
+				if m.Role == "tool" {
+					ids = append(ids, m.ToolCallID)
+				}
+			}
+			rows, err := e.ToolHistory.Export(ctx)
+			if len(ids) != 2 || ids[0] != write.Name() || ids[1] != name || len(session.Snapshot()) != 0 || err != nil || len(rows) != 2 || rows[0].State != "complete" || rows[1].State != "complete" {
+				t.Fatalf("private ids=%v public=%+v archive=%+v error=%v", ids, session.Snapshot(), rows, err)
+			}
+		})
 	}
 }
