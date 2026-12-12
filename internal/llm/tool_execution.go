@@ -19,6 +19,10 @@ type contextualToolExecutor interface {
 // executeToolResult adapts legacy executors at one compatibility boundary.
 // Builtin tools implement StructuredToolExecutor and bypass text inference.
 func executeToolResult(ctx context.Context, tool ToolExecutor, call ToolCall) (core.ToolExecutionResult, error) {
+	return executeGoTool(ctx, tool, call, true)
+}
+
+func executeGoTool(ctx context.Context, tool ToolExecutor, call ToolCall, legacyEffects bool) (core.ToolExecutionResult, error) {
 	var raw string
 	var historyRestricted bool
 	ctx = core.WithRawToolResultReceiver(ctx, func(value string) { raw = value })
@@ -39,7 +43,7 @@ func executeToolResult(ctx context.Context, tool ToolExecutor, call ToolCall) (c
 		content, err = tool.Execute(call.Function.Arguments)
 	}
 	result := core.ToolExecutionResult{Content: content, RawResult: raw, HistoryRestricted: historyRestricted}
-	if err == nil {
+	if err == nil && legacyEffects {
 		result.MemoryWritten = isMemoryWriteAction(call, content)
 		if looksLikeMessagePayload(content) {
 			result.MessagePayload = content

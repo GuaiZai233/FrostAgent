@@ -43,7 +43,7 @@ type Registration struct {
 var (
 	ErrConflict  = errors.New("tool name already registered")
 	ErrInvalid   = errors.New("invalid tool registration")
-	toolName     = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+	toolName     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	externalName = regexp.MustCompile(`^(mcp|plugin)__[A-Za-z0-9_]+__[A-Za-z0-9_]+$`)
 )
 
