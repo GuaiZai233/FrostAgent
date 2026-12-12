@@ -168,3 +168,21 @@ P0 回滚只涉及本文、索引链接及新增/强化的回归用例。跨实�
 - **MCP 兼容边界。** 前台每次请求更新 `mcp.Directory`；Manager、服务器对象、连接代际、目录版本和单工具策略在实际 RPC 准入再核对。重新同步目录（即使描述未变）、同名换代或禁用后重启都可能拒绝在途旧响应；下一次请求刷新。重复 remote 名整组不提供，包括已授权的计划任务；计划任务仍用专用只读校验而非前台分派。MCP 原文与 `isError`/受限状态仍归档。外部文本或结构化数据中的 `messages`、记忆标记、平台操作等均不授权，不自动发消息。只有旧宿主 Facade 的内置 `memory`、`send_message`、`send_sticker` 字符串夹具保留各自的识别；新注册无此例外。
 - **部署影响。** 仓库内核对了 `internal/mcp/config.go`、SQL `mcp_servers` / `mcp_tool_policies`、工具调用入口、计划任务和现有文档；未发现依赖隐式交付的部署注册清单。没有导出或核验现场数据库、连接或真实历史，不据此断言没有用户依赖。依赖旧 JSON 隐式发送的实例会失去该副作用。上线前按 §6 C 在隔离副本核验；需要发消息时由宿主另行发起明确授权的原生工具调用，不能按内容形状恢复外部权限。没有已批准的逐注册兼容名单。
 - **验证与回滚。** `go test ./internal/core ./internal/toolruntime ./internal/mcp ./internal/llm ./internal/tools ./internal/instance ./internal/adapter/onebot ./internal/scheduledtasks`；并发另跑 `go test -race ./internal/toolruntime ./internal/mcp` 及 llm/OneBot 的 `TestInstalled*`、`TestAgentLoopMCPIntegration*`、`TestToolRequest*`、`TestOneBotSendHookCommitsOnceAfterACK`。无数据库迁移、配置改名或新持久化格式。回滚先暂停入口、排空或取消当前 Run，核对 ACK/未知外部操作，避免重放；部署上一个已验证的 P0 二进制并重建 Runtime。回滚会恢复旧 MCP 文本识别，须先禁用未经审计的相关 MCP 注册。代码回退可先撤销生产切换，再逆序撤销 P1 Adapter、Registry 和契约，保留并行文档更新及独立 shutdown 修复。
+
+## 8. P2 前台 Agent 执行边界与回滚
+
+在已验收 P1 `ea6b80ba` 上，`320b9f41` 先用原循环锁定门禁，`4bad4036` 将前台 `Run`、`RunMessages`、`RunMessagesWithContext` 等共用的 `runLoopWithResult` 切换到 [agent.Engine.Run](../../internal/agent/engine.go)。没有并行运行两份循环，也没有引入开关、配置项、迁移或新的存储格式。原 `llm.Engine` 仍是 Host 装配与调用方的兼容入口，不是新的依赖隔离边界。子代理、计划任务和直接处理入站贴纸的专用路径不改用前台循环；不涉及 P3 装配。
+
+| 边界 | 迁移后的职责 |
+| --- | --- |
+| `internal/agent` | 每次 Run 单独持有预算、Usage、记忆写入位和主动回复已送达位。每轮重新准备请求；先判结算，再判截断，随后整批预检、静默独占检查、顺序分派并按原 ID 配对结果。封闭决策区分继续、完成、静默、封禁、取消、失败和耗尽，工具数据不能自行指示终止。截断工具批次不重放调用或签名，改为文本和重试提示；只有策略重试可扩充预算。 |
+| [Host 入口与收尾](../../internal/llm/dialogue_run.go) | 每次调用单独构造 `dialogueRun`，沿用可信上下文、固定路由和技能激活。映射 `AgentRunResult`；普通耗尽仍给错误文本，主动耗尽仍静默并返回错误。收尾只保存请求私有、已补齐工具配对的检查点，合并记忆位、等待适用的账务结果，最后复核取消。不能代替 Adapter 再次发送或提交公开历史。 |
+| [模型网关](../../internal/llm/dialogue_model.go) | 复用 `core.LLMProvider.Chat` 和 `chatAndSettle`，沿用 Token 预估、额度预留、原始请求追踪和独立 worker 的结算/释放。网关区分模型调用错误与结算错误；不新建供应商协议。现有前台 `Chat` 返回聚合响应（含工具、Usage、截断、ProviderState），协议流式解析仍属 Provider。 |
+| [策略与 Hooks](../../internal/llm/dialogue_policy.go) | Host 负责访问、取消和 epoch，保留首次强制等待及恢复后再检查、提示刷新、临时会话限制、附件、审查与贴纸宽限。`Prepare` 将同一模型请求的定义和绑定分派器一并交给核心；主动感知可在确认后继续，普通主动引用完成合法批次即结束。 |
+| [工具分派与提交](../../internal/llm/dialogue_dispatch.go) | 使用 P1 原请求快照和调用许可。按原顺序检查主动整批、逐项 epoch 与入参，写受限 `running` 后才可启动执行器；结果、待交付 payload 和投递返回文本仍分别审查。贴纸配对保留两条工具记录和一次 Hook；`SendHook` 仍独占平台 ACK 和送达历史。临时会话仅豁免新增归档，不豁免计费、截断或主动批次门禁。 |
+
+**依赖与验证。** `go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./internal/agent` 的非标准库闭包仅 `internal/core` 和 `internal/agent` 自身；不含 `llm`、平台、Provider 实现、MCP、Sandbox、SQL、JS。独立 [fake 测试](../../internal/agent/engine_test.go) 覆盖决策、批次、配对、取消、重试上限和 Usage；[前台组合回归](../../internal/llm/dialogue_gates_test.go) 通过安装工具、模拟账务端点和真实工具归档验证 §6 B 的组合，以及已确认后拒绝、静默/封禁/耗尽的私有历史和费用。
+
+生成 Go/Web protobuf、构建 Web 嵌入资源后，`go test -count=1 ./...` 通过；`go test -race -count=1` 分包覆盖 `internal/{agent,core,llm,tools,adapter/onebot,toolruntime,mcp}`，包括原 OneBot ACK、MCP 热禁用、会话注入和晚到结算回归。`go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l` 和 `git diff --check` 通过。未接真实厂商、平台或生产数据库。
+
+**回滚。** 暂停新入口，排空或取消在途 Run，核对未决预留和未知 ACK，不自动重放。部署 `ea6b80ba` 的 P1 二进制、重建 Runtime 后恢复入口；代码回退可单独撤销 P2 生产切换，保留先行回归测试和 P1 的注册/授权边界。无需转换数据或回退 P1 的 MCP 安全行为。
