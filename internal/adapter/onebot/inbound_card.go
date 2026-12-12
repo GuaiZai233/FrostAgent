@@ -109,34 +109,40 @@ func cardLink(value any) string {
 	return text
 }
 
-var cardURLInText = regexp.MustCompile(`(?i)\bhttps?://[^\s\p{Z}<>"\x60]+`)
+const (
+	cardURLProsePunctuation = "，。！？；：、（）【】《》「」『』“”‘’…"
+	cardURLChars            = `[^\s\p{Z}<>"\x60` + cardURLProsePunctuation + `]`
+)
+
+var (
+	cardURLInText    = regexp.MustCompile(`(?i)\bhttps?://` + cardURLChars + `+`)
+	cardURLRemainder = regexp.MustCompile(`^` + cardURLChars + `*`)
+)
 
 func withoutCardSources(fields []string, link string, sources ...any) []string {
 	sourceKeys := make(map[string]struct{}, len(sources))
+	var sourceSuffixes []string
 	for _, value := range sources {
-		if source := cardSourceKey(cardField(value)); source != "" {
-			sourceKeys[source] = struct{}{}
+		source := cardField(value)
+		if source == "" {
+			continue
+		}
+		sourceKeys[cardSourceKey(source)] = struct{}{}
+		// A known path or query may itself contain prose punctuation.
+		base, _, _ := strings.Cut(source, "#")
+		if i := strings.IndexAny(base, cardURLProsePunctuation); i >= 0 {
+			sourceSuffixes = append(sourceSuffixes, base[i:])
 		}
 	}
 	if len(sourceKeys) > 0 {
 		for i, field := range fields {
-			if _, matches := sourceKeys[cardSourceKey(field)]; matches {
+			// Match whole fields literally, including non-HTTP sources. Parse URLs
+			// only after finding text boundaries so fragments cannot absorb prose.
+			if _, matches := sourceKeys[field]; matches {
 				fields[i] = ""
 				continue
 			}
-			fields[i] = strings.TrimSpace(cardURLInText.ReplaceAllStringFunc(field, func(candidate string) string {
-				if _, matches := sourceKeys[cardSourceKey(candidate)]; matches {
-					return ""
-				}
-				// Keep punctuation surrounding a URL in prose.
-				trimmed := strings.TrimRight(candidate, ".,;!?)]}'…。，、！？；）】」』”’")
-				if trimmed != candidate {
-					if _, matches := sourceKeys[cardSourceKey(trimmed)]; matches {
-						return candidate[len(trimmed):]
-					}
-				}
-				return candidate
-			}))
+			fields[i] = stripCardSourceURLs(field, sourceKeys, sourceSuffixes)
 		}
 	}
 	// An explicit link can contain punctuation as part of its path or query.
@@ -144,6 +150,48 @@ func withoutCardSources(fields []string, link string, sources ...any) []string {
 		fields = append(fields, link)
 	}
 	return fields
+}
+
+func stripCardSourceURLs(field string, sourceKeys map[string]struct{}, sourceSuffixes []string) string {
+	matchLength := func(candidate string) int {
+		if _, matches := sourceKeys[cardSourceKey(candidate)]; matches {
+			return len(candidate)
+		}
+		trimmed := strings.TrimRight(candidate, ".,;!?)]}'")
+		if trimmed != candidate {
+			if _, matches := sourceKeys[cardSourceKey(trimmed)]; matches {
+				return len(trimmed)
+			}
+		}
+		return 0
+	}
+	var out strings.Builder
+	last := 0
+	for _, span := range cardURLInText.FindAllStringIndex(field, -1) {
+		start, end := span[0], span[1]
+		if start < last {
+			continue
+		}
+		length := matchLength(field[start:end])
+		for _, suffix := range sourceSuffixes {
+			if !strings.HasPrefix(field[end:], suffix) || strings.Contains(field[start:end], "#") {
+				continue
+			}
+			// Include any fragment or extra query parameters before comparing.
+			limit := end + len(suffix)
+			limit += len(cardURLRemainder.FindString(field[limit:]))
+			length = max(length, matchLength(field[start:limit]))
+		}
+		if length > 0 {
+			out.WriteString(field[last:start])
+			last = start + length
+		}
+	}
+	if last == 0 {
+		return field
+	}
+	out.WriteString(field[last:])
+	return strings.TrimSpace(out.String())
 }
 
 func cardSourceKey(text string) string {

@@ -110,6 +110,89 @@ func TestInboundCardsExposeReadableFieldsWithoutPreviewSources(t *testing.T) {
 	}
 }
 
+func TestInboundCardCaptionKeepsTextAroundAttachmentURL(t *testing.T) {
+	const previewPath = "/cover.png?signature=synthetic-caption-preview"
+	const preview = "https://synthetic.invalid" + previewPath
+	const previewWithPunctuation = preview + "&label=预览，封面"
+	const article = "https://synthetic.invalid/independent-article"
+	const publicCover = "https://synthetic.invalid/图，文?view=cover"
+	for _, tc := range []struct {
+		name    string
+		source  string
+		caption string
+		link    string
+		want    string
+	}{
+		{
+			name:    "Chinese punctuation before prose",
+			source:  preview,
+			caption: "封面：" + preview + "，详情见正文",
+			want:    "封面：，详情见正文",
+		},
+		{
+			name:    "leading attachment fragment before prose and link",
+			source:  preview,
+			caption: "https://synthetic.invalid:443" + previewPath + "#preview 请阅读 " + article,
+			want:    "请阅读 " + article,
+		},
+		{
+			name:    "attachment fragment before Chinese punctuation and link",
+			source:  preview,
+			caption: "封面：" + preview + "#preview，详情：" + article,
+			want:    "封面：，详情：" + article,
+		},
+		{
+			name:    "punctuation inside the known attachment query",
+			source:  previewWithPunctuation,
+			caption: "Cover: " + previewWithPunctuation + " details follow",
+			want:    "Cover:  details follow",
+		},
+		{
+			name:    "punctuation in both query and prose",
+			source:  previewWithPunctuation,
+			caption: "封面：" + previewWithPunctuation + "。请阅读：" + article,
+			want:    "封面：。请阅读：" + article,
+		},
+		{
+			name:    "independent link and repeated attachment in one sentence",
+			source:  preview,
+			caption: article + "，封面：" + preview + "；缩略图：" + preview + "#preview。",
+			want:    article + "，封面：；缩略图：。",
+		},
+		{
+			name:    "distinct query and explicit link ending in punctuation",
+			source:  publicCover,
+			caption: publicCover + "#preview，另见：" + publicCover + "&page=2",
+			link:    publicCover + "!",
+			want:    "，另见：" + publicCover + "&page=2 | " + publicCover + "!",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dialogue := &mockLLMProvider{}
+			engine := newTestEngine(dialogue)
+			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false)
+			conn := openMultimodalWS(t, engine)
+			message, err := json.Marshal([]map[string]any{{"type": "share", "data": map[string]string{
+				"content": tc.caption,
+				"image":   tc.source,
+				"url":     tc.link,
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 1, Message: message}
+			if err := conn.WriteJSON(event); err != nil {
+				t.Fatal(err)
+			}
+			ackMultimodalReply(t, conn, "send_private_msg")
+			prompt, parts := dialoguePromptWithoutPayload(t, singleMultimodalRequest(t, dialogue), "synthetic-caption-preview", "#preview")
+			if len(parts) != 0 || !strings.Contains(prompt, "[share: "+tc.want+"]") {
+				t.Fatalf("card caption or article link was lost: %s, %+v", prompt, parts)
+			}
+		})
+	}
+}
+
 func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 	const oldURL = "https://synthetic.invalid/legacy-preview.png"
 	const oldCaption = "legacy caption remains readable"
