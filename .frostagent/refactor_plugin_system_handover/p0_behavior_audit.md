@@ -1,6 +1,6 @@
 # P0 现状审计与行为基线
 
-基线为 PR #442 工作树的 `b75d76d6`，其中包含设计提交 `1753f2bc` 和 main 的 `ce558edb`。本文的「当前」指该 Go 实现。「后续」列记录设计要求和迁移时要核实的能力，权限名称以设计为准，未定义的只列能力。P0 的代码交付为回归测试。 [总体设计 §2.1](general_desgin.md#21-三层各自负责什么) · [P0 交付条款](general_desgin.md#p0现状审计与行为基线)
+基线为 PR #442 工作树的 `b75d76d6`，其中包含设计提交 `1753f2bc` 和 main 的 `ce558edb`。本文的「当前」指该 Go 实现。「后续」列记录设计要求和迁移时要核实的能力，权限名称以设计为准，未定义的只列能力。P0 的代码交付为回归测试。 [总体设计 §2.1](general_design.md#21-三层各自负责什么) · [P0 交付条款](general_design.md#p0现状审计与行为基线)
 
 ## 1. 当前依赖与迁移矩阵
 
@@ -129,7 +129,7 @@ OneBot 事件 → 连接/平台识别、入口访问与安全、唤醒、会话 
 | `ban_user` 与 `stay_silent` | 封禁工具从可信 Actor 写入 AccessStore 并关联审计，Engine 识别成功 sentinel。静默由 Engine 显式终止且整批独占。 | `ban_user` 当前按响应顺序执行，成功会阻止后续同批工具，已完成的前序操作不会撤销。失败走普通错误，off 模式不封禁。OneBot 对真实封禁按有效性和主动/系统唤醒条件处理拒绝通知，移除相关会话输入/群暂存；不把封禁或静默等同于会话重置。`stay_silent` 在混合批次中阻止所有工具后续请模型重选，正常独占成功结束；已确认送达仍保留。 |
 | 文件、进程与计划任务 | sandbox.Backend 和 adapter 文件钩子控制会话/子代理可访问路径与外部沙箱调用；ActionsCat 远端操作受其客户端、管理权限和实例开关约束；计划任务工具在模型可见性与执行两处检查可信 OneBot QQ 管理员轮次，目标固定为当前会话。 | 文件/命令成功依赖实际远端操作，取消或错误可能留有已产生副作用；输出和诊断限额独立。创建成功以 `scheduled_tasks` 提交为准，`scheduled_task_runs` 由到期调度 worker 认领时创建。到期重新校验目标、revision、适用的只读能力和发送结果。已发出但结果未知的操作需要先核对平台或服务状态。 |
 
-这里的 `SendHook` 兼容接缝是完整交付入口。后续的统一分派、提交服务及收尾阶段应消费这一结果，保持一次平台发送和一份相应成功记录；可见聊天归档、会话历史和内部工具调用归档仍分别承担原职责。后续还须在提交点绑定实际注册 ID、owner、generation、有效调用，复查授权撤销、scope、取消与 epoch；P0 所列 Go 检查没有这套通用注册身份。 [OneBot Hook](../../internal/adapter/onebot/ws_server.go#L1198) · [ACK 与聊天归档](../../internal/adapter/onebot/reply_context.go#L65) · [会话历史归并](../../internal/llm/public_replies.go) · [控制分支](../../internal/llm/agent.go#L1515) · [后续契约](general_desgin.md#52-副作用提交规则)
+这里的 `SendHook` 兼容接缝是完整交付入口。后续的统一分派、提交服务及收尾阶段应消费这一结果，保持一次平台发送和一份相应成功记录；可见聊天归档、会话历史和内部工具调用归档仍分别承担原职责。后续还须在提交点绑定实际注册 ID、owner、generation、有效调用，复查授权撤销、scope、取消与 epoch；P0 所列 Go 检查没有这套通用注册身份。 [OneBot Hook](../../internal/adapter/onebot/ws_server.go#L1198) · [ACK 与聊天归档](../../internal/adapter/onebot/reply_context.go#L65) · [会话历史归并](../../internal/llm/public_replies.go) · [控制分支](../../internal/llm/agent.go#L1515) · [后续契约](general_design.md#52-副作用提交规则)
 
 ## 6. 黄金与回归验证
 
@@ -160,3 +160,11 @@ D. **资源换代与失败恢复。** 在隔离目录建立两个实例，分别
 3. **观察 worker 恢复。** 临时扩展上述构建故障 fixture。复用 `TestSQLConnectionModesFollowInstanceLifecycle` 的模拟 WebSocket 对端，给 A 配置合法 forward URL，启用 A 并等待初始连接后再安装故障注入。应用草稿后依次等待旧连接断开和恢复配置的 Runtime 连回原对端，确认旧 Scope 已取消、当前 Runtime 已换代、对端当前只有一个 A 连接，并通过该连接完成一次消息和 ACK。记录故障条件命中次数、回滚 builder 读到的设置值，以及连接断开和重新建立的顺序。这一步观察 forward worker，其余后台资源仍需各自的恢复证据。 [模拟连接夹具](../../internal/instance/connections_test.go#L18) · [候选发布前检查](../../internal/instance/connections_test.go#L276)
 
 P0 回滚只涉及本文、索引链接及新增/强化的回归用例。跨实例注册撤销、插件 generation、兼容 Adapter 授权和真实外部集成的验证留在相应迁移阶段。
+
+## 7. P1 迁移与回滚（不改写上述 P0 基线）
+
+- **契约与所有权。** `core.ToolBinding` 只组合原 `Tool` 定义和 `ToolExecutor(context.Context, ToolCall)`，模型 ID/参数不是授权。`internal/toolruntime` 的每个 Registry 归一代 Engine 所有；同名注册失败，不覆盖。`Handle.Dispose` 只撤销本实例中的该次登记。内置保留原名称，MCP 沿用 `SanitizeExposedToolName` 和原配置，预留 `plugin__<namespace>__<tool>`，不启用插件。注册校验对象 Schema、嵌套类型与引用，不加载远程引用；描述上限 64 KiB，Schema 上限 256 KiB，子 Schema 深度上限 64。内置登记失败中止构建；外部无效定义隔离并记日志。参数保留原始串，沿用各工具解析、MCP 对象解码、业务校验和安全审查，不把 Schema 当成权限。
+- **请求与分派。** `buildRuntime` 收集完整列表后 `InstallTools` 一次，旧 map 留给管理卡片和显式构造旧 Engine 的调用方；已安装实例不从 map 回退。对话、子代理每次发模型请求都重取独立快照，按主动/临时/工具开关、子代理 profile 和沙箱条件过滤。模型收到的定义是深复制。执行在原有结算、截断、整批预检与受限 running 归档之后，在 worker 里复查请求身份、注册、配置、授权、取消和 epoch。旧请求不能调用新加入或替换的工具。`memory`、封禁、文件等同步操作仍由可信 Go 工具执行及校验；不承诺撤销已经获准发出的外部操作。消息/平台操作只在检查结果后、进入原 Hook 前消费一次待交付许可；贴纸配对要求两项都有效，仍只执行一次 Hook。确认、引用、失败/超时和历史归属见 §5。
+- **MCP 兼容边界。** 前台每次请求更新 `mcp.Directory`；Manager、服务器对象、连接代际、目录版本和单工具策略在实际 RPC 准入再核对。重新同步目录（即使描述未变）、同名换代或禁用后重启都可能拒绝在途旧响应；下一次请求刷新。重复 remote 名整组不提供，包括已授权的计划任务；计划任务仍用专用只读校验而非前台分派。MCP 原文与 `isError`/受限状态仍归档。外部文本或结构化数据中的 `messages`、记忆标记、平台操作等均不授权，不自动发消息。只有旧宿主 Facade 的内置 `memory`、`send_message`、`send_sticker` 字符串夹具保留各自的识别；新注册无此例外。
+- **部署影响。** 仓库内核对了 `internal/mcp/config.go`、SQL `mcp_servers` / `mcp_tool_policies`、工具调用入口、计划任务和现有文档；未发现依赖隐式交付的部署注册清单。没有导出或核验现场数据库、连接或真实历史，不据此断言没有用户依赖。依赖旧 JSON 隐式发送的实例会失去该副作用。上线前按 §6 C 在隔离副本核验；需要发消息时由宿主另行发起明确授权的原生工具调用，不能按内容形状恢复外部权限。没有已批准的逐注册兼容名单。
+- **验证与回滚。** `go test ./internal/core ./internal/toolruntime ./internal/mcp ./internal/llm ./internal/tools ./internal/instance ./internal/adapter/onebot ./internal/scheduledtasks`；并发另跑 `go test -race ./internal/toolruntime ./internal/mcp` 及 llm/OneBot 的 `TestInstalled*`、`TestAgentLoopMCPIntegration*`、`TestToolRequest*`、`TestOneBotSendHookCommitsOnceAfterACK`。无数据库迁移、配置改名或新持久化格式。回滚先暂停入口、排空或取消当前 Run，核对 ACK/未知外部操作，避免重放；部署上一个已验证的 P0 二进制并重建 Runtime。回滚会恢复旧 MCP 文本识别，须先禁用未经审计的相关 MCP 注册。代码回退可先撤销生产切换，再逆序撤销 P1 Adapter、Registry 和契约，保留并行文档更新及独立 shutdown 修复。

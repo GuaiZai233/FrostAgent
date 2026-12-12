@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -135,5 +136,75 @@ func TestToolRequestRejectsReplacementAuthority(t *testing.T) {
 				t.Fatal("changed authority committed")
 			}
 		})
+	}
+}
+
+func TestInstalledToolsNeverFallBackOrTransferPendingDelivery(t *testing.T) {
+	for _, phase := range []string{"advertised", "prepared", "removed"} {
+		t.Run(phase, func(t *testing.T) {
+			e, ctx, _ := historyEngine(t)
+			if err := e.InstallTools(nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			var handle toolruntime.Handle
+			var calls, deliveries atomic.Int32
+			name := "send_message"
+			replacement := newToggleTool(name)
+			e.ToolRegistry[name] = replacement // stale management facade
+			replace := func() {
+				handle.Dispose()
+				if phase != "removed" {
+					if _, err := e.RegisterBuiltin(e.toolRegistry, replacement, false); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			original := recordedTool{ToolExecutor: newToggleTool(name), execute: func(context.Context) (core.ToolExecutionResult, error) {
+				calls.Add(1)
+				if phase == "prepared" {
+					replace()
+				}
+				return core.ToolExecutionResult{Content: "ready", MessagePayload: `{"messages":[{"type":"plain","text":"prepared"}]}`}, nil
+			}}
+			var err error
+			handle, err = e.RegisterBuiltin(e.toolRegistry, original, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rounds atomic.Int32
+			e.Provider = injectionProvider(func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+				if rounds.Add(1) == 1 {
+					if len(req.Tools) != 1 || req.Tools[0].Name != name {
+						return nil, errors.New("missing original")
+					}
+					if phase != "prepared" {
+						replace()
+					}
+					return toolCallResponse("request", name, "{}"), nil
+				}
+				if phase == "removed" && len(req.Tools) != 0 {
+					return nil, errors.New("facade restored revoked tool")
+				}
+				return textResponse("done"), nil
+			})
+			run := mustRun(ctx)
+			run.SendHook = func(string) error { deliveries.Add(1); return nil }
+			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "test"}}, run)
+			if result.Error != nil || rounds.Load() != 2 || replacement.runs.Load() != 0 || deliveries.Load() != 0 || (calls.Load() == 1) != (phase == "prepared") {
+				t.Fatalf("result=%+v rounds=%d calls=%d replacement=%d deliveries=%d", result, rounds.Load(), calls.Load(), replacement.runs.Load(), deliveries.Load())
+			}
+			records, err := e.ToolHistory.Export(ctx)
+			if err != nil || len(records) != 1 || !records[0].Restricted || records[0].State != "complete" {
+				t.Fatalf("archive: %+v, %v", records, err)
+			}
+		})
+	}
+}
+
+func TestInstallToolsRejectsDuplicateAcrossScopes(t *testing.T) {
+	var e Engine
+	tool := newToggleTool("read")
+	if err := e.InstallTools([]ToolExecutor{tool}, []ToolExecutor{tool}); !errors.Is(err, toolruntime.ErrConflict) || e.toolRegistry != nil || len(e.ToolRegistry) != 0 {
+		t.Fatalf("partial install: %v", err)
 	}
 }

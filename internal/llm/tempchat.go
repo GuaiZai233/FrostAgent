@@ -2,8 +2,6 @@ package llm
 
 import (
 	"time"
-
-	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
 
 // tempChatToolBlocked reports whether a temporary conversation may not call the
@@ -20,17 +18,6 @@ func tempChatToolBlocked(name string, t *TempChat) bool {
 		return t.NoMemory
 	}
 	return false
-}
-
-// tempChatTools drops the tools a temporary conversation may not use.
-func tempChatTools(tools []core.Tool, t *TempChat) []core.Tool {
-	allowed := make([]core.Tool, 0, len(tools))
-	for _, tool := range tools {
-		if !tempChatToolBlocked(tool.Name, t) {
-			allowed = append(allowed, tool)
-		}
-	}
-	return allowed
 }
 
 // EphemeralMessages returns a private copy of the committed history, when

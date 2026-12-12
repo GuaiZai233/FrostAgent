@@ -201,26 +201,26 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 
 	skillStore := skills.NewStore(db, instanceID)
 
-	// Register tools
-	registry := make(map[string]tools.Tool)
+	// Preserve duplicate names until the registry can reject them.
+	var builtins, childTools []llm.ToolExecutor
 	balanceTool := tools.BalanceQueryTool(config.Get, func(endpointID string) (balancequery.ProviderCredential, error) {
 		credential, err := routerManager.EndpointCredential(endpointID)
 		return balancequery.ProviderCredential{APIKey: credential.APIKey, BaseURL: credential.BaseURL}, err
 	})
-	registry[balanceTool.Name()] = balanceTool
+	builtins = append(builtins, balanceTool)
 	sendMsgTool := tools.SendMsgTool()
-	registry[sendMsgTool.Name()] = sendMsgTool
+	builtins = append(builtins, sendMsgTool)
 	qqTool := tools.QQTool()
-	registry[qqTool.Name()] = qqTool
+	builtins = append(builtins, qqTool)
 	richImageTool := tools.SendRichImageTool(config.Get)
-	registry[richImageTool.Name()] = richImageTool
+	builtins = append(builtins, richImageTool)
 	staySilentTool := tools.StaySilentTool()
-	registry[staySilentTool.Name()] = staySilentTool
+	builtins = append(builtins, staySilentTool)
 	timeSleepTool := tools.TimeSleepTool(config.Get)
-	registry[timeSleepTool.Name()] = timeSleepTool
+	builtins = append(builtins, timeSleepTool)
 	if securityController != nil {
 		banUserTool := tools.NewBanUserTool(securityController)
-		registry[banUserTool.Name()] = banUserTool
+		builtins = append(builtins, banUserTool)
 	}
 
 	var dynamicSandbox *sandbox.DynamicBackend
@@ -235,17 +235,17 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 				codeinterpreter.WithNetworkPolicy(func() bool { return sandboxManager.Get().AllowNetwork }))
 		})
 		commandTool := tools.ExecuteCommandTool(dynamicSandbox)
-		registry[commandTool.Name()] = commandTool
+		builtins = append(builtins, commandTool)
 	}
 	// Always registered: the adapter reports a disabled or unhealthy sandbox
 	// for each import instead of the model seeing an unknown tool.
 	importFileTool := tools.ImportReceivedFileTool()
-	registry[importFileTool.Name()] = importFileTool
+	builtins = append(builtins, importFileTool)
 
 	// Initialize ActionsCat client & tools
 	actionsCatClient := actionscat.New(scope.Getenv)
 	actionsCatTool := tools.ActionsCatTool(actionsCatClient, scope)
-	registry[actionsCatTool.Name()] = actionsCatTool
+	builtins = append(builtins, actionsCatTool)
 
 	// Initialize sticker subsystem
 	stickerVision := &sticker.LLMVisionCaller{Scope: scope,
@@ -261,9 +261,9 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		summarizer = sticker.NewSummarizer(stickerStore, stickerVision, scope)
 		stealer = sticker.NewStealer(stickerStore, summarizer)
 		stickerTool := tools.SendStickerTool(stickerStore, prefix)
-		registry[stickerTool.Name()] = stickerTool
+		builtins = append(builtins, stickerTool)
 		stealStickerTool := tools.StealStickerTool(stealer)
-		registry[stealStickerTool.Name()] = stealStickerTool
+		builtins = append(builtins, stealStickerTool)
 		scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 表情包摘取子系统已初始化", "✓ 表情包摘取子系统已初始化")
 		if enabled {
 			summarizer.EnqueueUnsummarized()
@@ -275,12 +275,7 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		skillBackend = dynamicSandbox
 	}
 	for _, tool := range tools.SkillTools(skillStore, skillBackend, sessionManager) {
-		registry[tool.Name()] = tool
-	}
-
-	executorMap := make(map[string]llm.ToolExecutor)
-	for name, tool := range registry {
-		executorMap[name] = tool
+		builtins = append(builtins, tool)
 	}
 
 	billingCfg := billing.LoadConfig(scope.Getenv)
@@ -295,7 +290,6 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	version := buildinfo.DisplayVersion()
 	engine := &llm.Engine{Scope: scope,
 		MaxIterations:  maxIterations,
-		ToolRegistry:   executorMap,
 		Provider:       foregroundProvider,
 		VisionProvider: visionProvider,
 		MediaProvider:  mediaProvider,
@@ -312,7 +306,6 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		SandboxBackend: sandboxBackend(dynamicSandbox),
 		// Subagent components
 		SubagentProvider:      subagentProvider,
-		SubagentTools:         make(map[string]llm.ToolExecutor),
 		SubagentMaxIterations: positiveIntFromEnv(scope, "SUBAGENT_MAX_ITERATIONS", 0),
 		SubagentRunTimeout:    durationFromEnv(scope, "SUBAGENT_RUN_TIMEOUT", llm.DefaultSubagentRunTimeout),
 		Security:              securityController,
@@ -354,26 +347,26 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	engine.ChatHistory = chathistory.NewRecorder(chathistory.NewStore(db, instanceID), scope.Getenv,
 		func(message string) { scope.Log().Warn(logs.SYSTEM, message) })
 	historyTool := tools.NewChatHistoryTool(engine)
-	engine.ToolRegistry[historyTool.Name()] = historyTool
+	builtins = append(builtins, historyTool)
 	toolHistoryTool := tools.NewToolHistoryTool(engine)
-	engine.ToolRegistry[toolHistoryTool.Name()] = toolHistoryTool
+	builtins = append(builtins, toolHistoryTool)
 	memTool := tools.NewMemoryTool(engine)
-	engine.ToolRegistry[memTool.Name()] = memTool
+	builtins = append(builtins, memTool)
 	overrideConfigTool := tools.OverrideFrostAgentConfigTool(engine, settingsWriteMu)
-	engine.ToolRegistry[overrideConfigTool.Name()] = overrideConfigTool
+	builtins = append(builtins, overrideConfigTool)
 	// Register the context-image inspection tool after the engine so it can use
 	// the routed vision/dialogue providers and the shared security controller.
 	inspectImageTool := tools.InspectMessageImageTool(engine)
-	engine.ToolRegistry[inspectImageTool.Name()] = inspectImageTool
+	builtins = append(builtins, inspectImageTool)
 	// use_subagent runs its loop on the engine (billing, security, sandbox).
 	// The sandbox file tools are subagent-only and never reach the main model.
 	if dynamicSandbox != nil {
 		for _, tool := range []tools.Tool{tools.SandboxReadFileTool(dynamicSandbox), tools.SandboxWriteFileTool(dynamicSandbox)} {
-			engine.SubagentTools[tool.Name()] = tool
+			childTools = append(childTools, tool)
 		}
 	}
 	subAgentTool := tools.SubAgentTool(engine)
-	engine.ToolRegistry[subAgentTool.Name()] = subAgentTool
+	builtins = append(builtins, subAgentTool)
 	mux := http.NewServeMux()
 	if skillStore != nil {
 		mux.Handle("/api/skills", skillservice.New(skillStore, mcpGetenv))
@@ -460,7 +453,7 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	mux.Handle(scheduledtasks.Path, scheduledHandler)
 	mux.Handle(scheduledtasks.Path+"/", scheduledHandler)
 	scheduleTool := tools.ScheduleTaskTool(scheduled, scope)
-	engine.ToolRegistry[scheduleTool.Name()] = scheduleTool
+	builtins = append(builtins, scheduleTool)
 	engine.Awareness = &llm.AwarenessService{Engine: engine, Resolve: func(target llm.AwarenessTarget) (llm.AwarenessSender, bool) {
 		if (target.AdapterID != "" && target.AdapterID != "onebot") || !memory.IsQQPlatform(target.Platform) {
 			return nil, false
@@ -513,7 +506,10 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 			}
 		},
 	})
-	engine.ToolRegistry[frostInfoTool.Name()] = frostInfoTool
+	builtins = append(builtins, frostInfoTool)
+	if err := engine.InstallTools(builtins, childTools); err != nil {
+		return nil, fmt.Errorf("register instance tools: %w", err)
+	}
 	// Keep OneBot available for reverse connections and browser mock sessions.
 	// The adapter rejects real inbound connections in forward mode.
 	mux.HandleFunc("/ws/onebot", ob.Handler())

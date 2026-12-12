@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
@@ -51,6 +53,11 @@ func (e *Engine) registerGoTool(r *toolruntime.Registry, tool ToolExecutor, suba
 			}
 			if a, ok := tool.(interface{ IsEnabledForContext(context.Context) bool }); ok {
 				if !a.IsEnabledForContext(ctx) {
+					if reason, ok := tool.(interface{ UnavailableReason(context.Context) error }); ok {
+						if err := reason.UnavailableReason(ctx); err != nil {
+							return err
+						}
+					}
 					return toolruntime.ErrUnavailable
 				}
 			} else if a, ok := tool.(interface{ IsEnabled() bool }); ok && !a.IsEnabled() {
@@ -100,7 +107,7 @@ func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (to
 			}
 		}
 	}
-	return toolRequest{ctx, snapshot}, tools
+	return toolRequest{context.WithValue(ctx, turnToolCatalogKey{}, snapshot), snapshot}, tools
 }
 
 func (e *Engine) childTools(ctx context.Context, r *toolruntime.Registry, names []string, sandboxReady bool) (toolRequest, []core.Tool) {
@@ -113,9 +120,75 @@ func (e *Engine) childTools(ctx context.Context, r *toolruntime.Registry, names 
 	// Keep the profile's order and deduplicate repeated grants.
 	tools := snapshot.Tools()
 	slices.SortFunc(tools, func(a, b core.Tool) int { return slices.Index(names, a.Name) - slices.Index(names, b.Name) })
-	return toolRequest{ctx, snapshot}, tools
+	return toolRequest{context.WithValue(ctx, turnToolCatalogKey{}, snapshot), snapshot}, tools
 }
 
 func (q toolRequest) bind(call ToolCall) (*toolruntime.Invocation, bool) {
 	return q.snapshot.Bind(core.ToolCall{ID: call.ID, Type: call.Type, Function: core.ToolCallFunction(call.Function)})
+}
+
+// InstallTools runs once during construction, before publication. Build both
+// management projections only after every registration has succeeded.
+func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
+	r := new(toolruntime.Registry)
+	mainTools, childTools := make(map[string]ToolExecutor), make(map[string]ToolExecutor)
+	for _, tool := range builtins {
+		if _, err := e.RegisterBuiltin(r, tool, false); err != nil {
+			return err
+		}
+		mainTools[tool.Name()] = tool
+	}
+	for _, tool := range child {
+		if _, err := e.RegisterBuiltin(r, tool, true); err != nil {
+			return err
+		}
+		childTools[tool.Name()] = tool
+	}
+	e.ToolRegistry, e.SubagentTools = mainTools, childTools
+	e.toolRegistry = r
+	if e.MCPManager != nil {
+		e.mcpDirectory = mcp.NewDirectory(e.MCPManager, r)
+	}
+	return nil
+}
+
+// builtinRegistry imports maps only for manually constructed legacy engines.
+// An installed but empty registry is authoritative, including after disposal.
+func (e *Engine) builtinRegistry(child bool) *toolruntime.Registry {
+	r := e.toolRegistry
+	if r == nil {
+		r = new(toolruntime.Registry)
+		for name, tool := range e.ToolRegistry {
+			// Legacy child maps could override a shared tool for this profile.
+			if child && e.SubagentTools[name] != nil {
+				continue
+			}
+			if _, err := e.registerGoTool(r, tool, false, true); err != nil {
+				e.Log().Warn(logs.TOOL, err.Error())
+			}
+		}
+		if child {
+			for _, tool := range e.SubagentTools {
+				if _, err := e.registerGoTool(r, tool, true, true); err != nil {
+					e.Log().Warn(logs.TOOL, err.Error())
+				}
+			}
+		}
+	}
+	return r
+}
+
+func (e *Engine) requestRegistry() *toolruntime.Registry { return e.registryFor(false) }
+
+func (e *Engine) registryFor(child bool) *toolruntime.Registry {
+	r, d := e.builtinRegistry(child), e.mcpDirectory
+	if e.toolRegistry == nil && e.MCPManager != nil {
+		d = mcp.NewDirectory(e.MCPManager, r)
+	}
+	if d != nil {
+		if err := d.Refresh(); err != nil {
+			e.Log().Warn(logs.TOOL, err.Error())
+		}
+	}
+	return r
 }

@@ -269,7 +269,10 @@ func TestToolHistoryStickerPairReferencesAndStorageFailures(t *testing.T) {
 				}
 				return core.ToolExecutionResult{Content: "fixture-prepared", MessagePayload: payload}, nil
 			}}
-			e.ToolRegistry = map[string]ToolExecutor{"send_message": tool, "send_sticker": tool}
+			textTool, stickerTool := tool, tool
+			textTool.ToolExecutor = &staticTool{name: "send_message"}
+			stickerTool.ToolExecutor = &staticTool{name: "send_sticker"}
+			e.ToolRegistry = map[string]ToolExecutor{"send_message": textTool, "send_sticker": stickerTool}
 			run.SendHook = func(string) error {
 				sends++
 				if stage == "after delivery" {
@@ -284,7 +287,8 @@ func TestToolHistoryStickerPairReferencesAndStorageFailures(t *testing.T) {
 			call := func(name string) ToolCall {
 				return ToolCall{ID: name + "-fixture", Function: ToolCallFunction{Name: name, Arguments: `{}`}}
 			}
-			text, sticker, err := e.deliverStickerPair(ctx, &run, call("send_message"), call("send_sticker"))
+			request, _ := e.dialogueTools(ctx, e.requestRegistry())
+			text, sticker, err := e.deliverStickerPair(request, &run, call("send_message"), call("send_sticker"))
 			switch stage {
 			case "success":
 				if err != nil || calls != 2 || sends != 1 || !toolhistory.ValidRef(text.ToolHistoryRefID) || !toolhistory.ValidRef(sticker.ToolHistoryRefID) || text.ToolHistoryRefID == sticker.ToolHistoryRefID {

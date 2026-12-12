@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -273,50 +272,6 @@ func formatExitCode(code *int) string {
 	return fmt.Sprint(*code)
 }
 
-// subagentTools resolves the definition's tool whitelist as it stands now.
-// Subagent-only tools come from SubagentTools; shared tools go through the
-// main registry so that instance-level disables still apply. Runs call it
-// again before every model call and tool dispatch, so a tool disabled
-// mid-run stops being offered and executed.
-func (e *Engine) subagentTools(def subagent.Definition, runCtx RunContext, sandboxReady bool) ([]core.Tool, map[string]ToolExecutor) {
-	executors := make(map[string]ToolExecutor)
-	var defs []core.Tool
-	for _, name := range def.Tools {
-		if sandboxToolNames[name] && !sandboxReady {
-			continue
-		}
-		if tempChatToolBlocked(name, runCtx.TempChat) {
-			continue
-		}
-		if _, dup := executors[name]; dup {
-			continue
-		}
-		tool, ok := e.subagentToolExecutor(name)
-		if !ok {
-			continue
-		}
-		executors[name] = tool
-		defs = append(defs, core.Tool{Name: tool.Name(), Description: tool.Description(), Parameters: tool.Parameters()})
-	}
-	return defs, executors
-}
-
-// subagentToolExecutor resolves one tool. The instance-level DISABLED_TOOLS
-// switch applies to subagent-only tools as well as shared ones.
-func (e *Engine) subagentToolExecutor(name string) (ToolExecutor, bool) {
-	tool, ok := e.SubagentTools[name]
-	if !ok {
-		return e.findToolExecutor(name)
-	}
-	if !e.ToolEnabled(name) {
-		return nil, false
-	}
-	if availability, has := tool.(interface{ IsEnabled() bool }); has && !availability.IsEnabled() {
-		return nil, false
-	}
-	return tool, true
-}
-
 // subagentToolsSupported reports whether the subagent route accepts tool
 // definitions. A route whose capabilities are known and omit "tools" runs in
 // text-only mode; unknown capabilities are treated like the dialogue loop
@@ -550,11 +505,11 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// A text-only route gets neither tools nor a sandbox.
 	toolsAllowed := e.subagentToolsSupported(runCtx)
 	sandboxReady := toolsAllowed && e.probeSubagentSandbox(ctx, runCtx, subagentWorkDir(report.RunID))
-	resolveTools := func() ([]core.Tool, map[string]ToolExecutor) {
+	resolveTools := func() (toolRequest, []core.Tool) {
 		if !toolsAllowed {
-			return nil, map[string]ToolExecutor{}
+			return toolRequest{ctx: ctx}, nil
 		}
-		return e.subagentTools(def, runCtx, sandboxReady)
+		return e.childTools(ctx, e.registryFor(true), def.Tools, sandboxReady)
 	}
 	if sandboxReady {
 		report.WorkDir = subagentWorkDir(report.RunID)
@@ -613,7 +568,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		}
 	}()
 
-	tools, _ := resolveTools()
+	_, tools := resolveTools()
 	e.Log().InfoWithConsoleSummary(logs.TOOL,
 		fmt.Sprintf("【子Agent开始】agent=%s run=%s resumed=%t sandbox=%t tools=%d", def.Name, report.RunID, resumed, sandboxReady, len(tools)),
 		"【子Agent开始】"+def.Name, runCtx.SessionID)
@@ -651,7 +606,7 @@ loop:
 			break
 		}
 
-		tools, _ = resolveTools()
+		request, tools := resolveTools()
 		finalTurn := i == maxIterations-1 && len(tools) > 0
 		reqMsgs, toolChoice := withSecurityNotice(messages, notices.SecurityNotice), ""
 		if finalTurn {
@@ -850,10 +805,10 @@ loop:
 				timedOut = true
 				break loop
 			}
-			// runSubagentTool re-resolves the tool before and after the
+			// runSubagentTool checks the advertised registration before and after the
 			// argument review, so a tool disabled while the model was
 			// thinking or under review is not executed.
-			content, step, fatal := e.runSubagentTool(ctx, runCtx, resolveTools, report.WorkDir, tc, func() bool { return started.mark(tc.ID) }, warn)
+			content, step, fatal := e.runSubagentTool(request, runCtx, report.WorkDir, tc, func() bool { return started.mark(tc.ID) }, warn)
 			if fatal != nil {
 				if runCanceled(parent) {
 					return report, context.Canceled
@@ -1183,16 +1138,25 @@ func (e *Engine) subagentEpochStale(runCtx RunContext) bool {
 // which the caller shows to the model outside the transcript. A non-nil error
 // stops the run: it is either the context error of an interrupted call or a
 // tool history storage failure.
-func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve func() ([]core.Tool, map[string]ToolExecutor), workDir string, tc core.ToolCall, markStarted func() bool, warn func(string)) (string, SubagentStep, error) {
+func (e *Engine) runSubagentTool(request toolRequest, runCtx RunContext, workDir string, tc core.ToolCall, markStarted func() bool, warn func(string)) (string, SubagentStep, error) {
+	ctx := request.ctx
 	name := tc.Function.Name
 	step := SubagentStep{Tool: name}
-	unavailable := func(executors map[string]ToolExecutor) (string, SubagentStep, error) {
+	available := func() bool { return request.snapshot.Available(ctx, name) }
+	unavailable := func() (string, SubagentStep, error) {
 		step.Error = "tool not available"
-		return fmt.Sprintf("工具 %s 不存在或子Agent无权使用。可用工具：%s", name, strings.Join(executorNames(executors), ", ")), step, nil
+		var names []string
+		if request.snapshot != nil {
+			for _, d := range request.snapshot.Tools() {
+				if request.snapshot.Available(ctx, d.Name) {
+					names = append(names, d.Name)
+				}
+			}
+		}
+		return fmt.Sprintf("工具 %s 不存在或子Agent无权使用。可用工具：%s", name, strings.Join(names, ", ")), step, nil
 	}
-	_, executors := resolve()
-	if _, ok := executors[name]; !ok {
-		return unavailable(executors)
+	if !available() {
+		return unavailable()
 	}
 	args := tc.Function.Arguments
 	if name == subagent.ToolExecuteCommand {
@@ -1215,10 +1179,8 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 		return "", step, err
 	}
 	// The tool may have been disabled while its arguments were under review.
-	_, executors = resolve()
-	tool, ok := executors[name]
-	if !ok {
-		return unavailable(executors)
+	if !available() {
+		return unavailable()
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolCallLog(name, args), "【子Agent调用工具】"+name, runCtx.SessionID)
 
@@ -1229,7 +1191,7 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 		if err := e.subagentAccess(ctx, runCtx); err != nil {
 			return errSubagentAccessRevoked
 		}
-		if _, current := resolve(); current[name] == nil {
+		if !available() {
 			return errSubagentToolUnavailable
 		}
 		return nil
@@ -1237,15 +1199,26 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	// The call counts as started when the executor really begins, which is
 	// after the archive record was claimed, so a call that never reached the
 	// tool is not recorded as one with unknown side effects.
-	tool = startMarkingTool{ToolExecutor: tool, name: name, mark: markStarted}
-	execution, err := e.executeRecordedTool(ctx, tool, ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: args}}, stillAvailable)
+	call := ToolCall{ID: tc.ID, Type: tc.Type, Function: ToolCallFunction{Name: name, Arguments: args}}
+	invocation, ok := request.bind(call)
+	if !ok {
+		return unavailable()
+	}
+	tool := recordedTool{execute: func(ctx context.Context) (core.ToolExecutionResult, error) {
+		return invocation.ExecuteWhen(ctx, func() error {
+			if !markStarted() {
+				return errSubagentSealed
+			}
+			return nil
+		})
+	}}
+	execution, err := e.executeRecordedTool(ctx, tool, call, stillAvailable)
 	if errors.Is(err, errSubagentAccessRevoked) {
 		step.Error = "blocked by security control"
 		return "安全控制已阻止该工具调用。", step, nil
 	}
 	if errors.Is(err, errSubagentToolUnavailable) {
-		_, executors = resolve()
-		return unavailable(executors)
+		return unavailable()
 	}
 	if errors.Is(err, errSubagentSealed) {
 		return "", step, context.Canceled
@@ -1295,22 +1268,6 @@ func (e *Engine) runSubagentTool(ctx context.Context, runCtx RunContext, resolve
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, "【子Agent】"+formatToolResultLog(name, content), "【子Agent工具结果】...", runCtx.SessionID)
 	return content, step, nil
-}
-
-// startMarkingTool reports the moment its tool really starts executing.
-type startMarkingTool struct {
-	ToolExecutor
-	name string
-	// mark returns false once the run's checkpoint has been sealed; the tool
-	// then must not start.
-	mark func() bool
-}
-
-func (t startMarkingTool) ExecuteResult(ctx context.Context, args string) (core.ToolExecutionResult, error) {
-	if !t.mark() {
-		return core.ToolExecutionResult{}, errSubagentSealed
-	}
-	return executeToolResult(ctx, t.ToolExecutor, ToolCall{Function: ToolCallFunction{Name: t.name, Arguments: args}})
 }
 
 // subagentStarted records, safely across goroutines, which tool calls began.
@@ -1464,30 +1421,4 @@ func commandSucceeded(content string) (bool, *int) {
 		return false, nil
 	}
 	return !out.TimedOut && out.ExitCode != nil && *out.ExitCode == 0, out.ExitCode
-}
-
-func executorNames(executors map[string]ToolExecutor) []string {
-	names := make([]string, 0, len(executors))
-	for name := range executors {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
-}
-
-// withoutUnavailableSubagentTool hides use_subagent when the subagent
-// workload cannot run for this request, so the model does not waste a round
-// calling a tool that can only fail.
-func (e *Engine) withoutUnavailableSubagentTool(tools []core.Tool, runCtx RunContext) []core.Tool {
-	idx := -1
-	for i, tool := range tools {
-		if tool.Name == SubagentToolName {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 || (runCtx.SubagentCompletion != nil && e.SubagentRouteError(runCtx) == nil) {
-		return tools
-	}
-	return append(append([]core.Tool(nil), tools[:idx]...), tools[idx+1:]...)
 }

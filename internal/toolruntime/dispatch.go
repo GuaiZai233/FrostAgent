@@ -22,6 +22,7 @@ type requestKey struct{}
 
 type Snapshot struct {
 	registry   *Registry
+	rejected   map[string]error
 	entries    map[string]*entry
 	allow      Policy
 	requestErr func() error
@@ -35,12 +36,25 @@ func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context,
 	r.mu.RUnlock()
 	s := &Snapshot{registry: r, entries: entries, allow: allow, requestErr: ctx.Err}
 	for name, e := range entries {
-		if ctx.Err() != nil || (allow != nil && !allow(ctx, name)) || e.check(ctx) != nil {
+		if ctx.Err() != nil || (allow != nil && !allow(ctx, name)) {
+			delete(entries, name)
+			continue
+		}
+		if err := e.check(ctx); err != nil {
+			if e.owner.Source == Builtin && !errors.Is(err, ErrUnavailable) {
+				if s.rejected == nil {
+					s.rejected = make(map[string]error)
+				}
+				s.rejected[name] = err
+			}
 			delete(entries, name)
 		}
 	}
 	return context.WithValue(ctx, requestKey{}, s), s
 }
+
+// Rejection returns an inert host diagnosis, never an executor or grant.
+func (s *Snapshot) Rejection(name string) error { return s.rejected[name] }
 
 func (s *Snapshot) Has(name string) bool { return s != nil && s.entries[name] != nil }
 
@@ -78,6 +92,15 @@ func (s *Snapshot) Bind(call core.ToolCall) (*Invocation, bool) {
 	return &Invocation{snapshot: s, entry: s.entries[call.Function.Name], call: call}, true
 }
 
+// Available rechecks a batch member without consuming the invocation.
+func (s *Snapshot) Available(ctx context.Context, name string) bool {
+	if !s.Has(name) {
+		return false
+	}
+	i := Invocation{snapshot: s, entry: s.entries[name]}
+	return i.check(ctx) == nil
+}
+
 func (i *Invocation) check(ctx context.Context) error {
 	s, e := i.snapshot, i.entry
 	if s == nil || ctx.Value(requestKey{}) != s {
@@ -109,11 +132,24 @@ func (i *Invocation) check(ctx context.Context) error {
 // Execute is the dispatcher. Call inside the execution worker, after any
 // archive writes and resource waits. No registry lock spans an executor or RPC.
 func (i *Invocation) Execute(ctx context.Context) (core.ToolExecutionResult, error) {
+	return i.ExecuteWhen(ctx, nil)
+}
+
+// ExecuteWhen marks the start of a subagent call only after final admission.
+func (i *Invocation) ExecuteWhen(ctx context.Context, start func() error) (core.ToolExecutionResult, error) {
 	if !i.started.CompareAndSwap(false, true) {
 		return core.ToolExecutionResult{}, ErrUnavailable
 	}
 	if err := i.check(ctx); err != nil {
 		return core.ToolExecutionResult{}, err
+	}
+	if start != nil {
+		if err := start(); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
+		if err := i.check(ctx); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
 	}
 	result, err := i.entry.execute(ctx, i.call)
 	if i.entry.owner.Source != Builtin {
@@ -128,9 +164,36 @@ func (i *Invocation) Execute(ctx context.Context) (core.ToolExecutionResult, err
 
 // AdmitDelivery consumes the one pending delivery attempt. Invoke immediately
 // before the host hook, after output inspection. A rejection is not retryable.
-func (i *Invocation) AdmitDelivery(ctx context.Context) error {
+func (i *Invocation) AdmitDelivery(ctx context.Context, paired ...*Invocation) error {
 	if !i.pending.CompareAndSwap(true, false) {
 		return ErrUnavailable
 	}
-	return i.check(ctx)
+	if err := i.check(ctx); err != nil {
+		return err
+	}
+	if len(paired) == 0 {
+		return nil
+	}
+	for _, other := range paired {
+		if other.snapshot != i.snapshot || !other.pending.CompareAndSwap(true, false) {
+			return ErrUnavailable
+		}
+		if err := other.check(ctx); err != nil {
+			return err
+		}
+	}
+	// A paired policy check may have blocked while another member was
+	// revoked. Admit the whole group against one current registry view.
+	r := i.snapshot.registry
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.entries[i.entry.name] != i.entry {
+		return ErrUnavailable
+	}
+	for _, other := range paired {
+		if r.entries[other.entry.name] != other.entry {
+			return ErrUnavailable
+		}
+	}
+	return ctx.Err()
 }

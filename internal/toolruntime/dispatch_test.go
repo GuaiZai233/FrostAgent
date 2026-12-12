@@ -184,3 +184,33 @@ func TestConcurrentRegistryViews(t *testing.T) {
 		t.Fatal("no executions or leaked registration")
 	}
 }
+
+func TestPairRechecksAllRegistrationsAfterPolicy(t *testing.T) {
+	var r Registry
+	text, sticker := fixture("text"), fixture("sticker")
+	prepare := func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+		return core.ToolExecutionResult{MessagePayload: "prepared"}, nil
+	}
+	text.Tool.Execute, sticker.Tool.Execute = prepare, prepare
+	h := mustRegister(t, &r, text)
+	revoke := false
+	sticker.Check = func(context.Context) error {
+		if revoke {
+			h.Dispose()
+		}
+		return nil
+	}
+	mustRegister(t, &r, sticker)
+	ctx, s := r.Snapshot(t.Context(), nil)
+	a, b := bind(t, s, "text"), bind(t, s, "sticker")
+	if _, err := a.Execute(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Execute(ctx); err != nil {
+		t.Fatal(err)
+	}
+	revoke = true
+	if err := a.AdmitDelivery(ctx, b); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("stale pair: %v", err)
+	}
+}

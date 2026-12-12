@@ -30,11 +30,6 @@ func (e *Engine) runForcedMentionSleep(ctx context.Context) (guidance string, ab
 	if runCanceled(ctx) {
 		return "", &AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
 	}
-	tool, ok := e.findToolExecutor(timesleep.ToolName)
-	if !ok {
-		e.Log().WarnWithConsoleSummary(logs.TOOL, "后端强制挂起已跳过：time_sleep 工具未启用", "强制挂起已跳过")
-		return "", nil
-	}
 	call := ToolCall{
 		ID:   "forced_time_sleep_" + uuid.NewString(),
 		Type: "function",
@@ -43,9 +38,15 @@ func (e *Engine) runForcedMentionSleep(ctx context.Context) (guidance string, ab
 			Arguments: fmt.Sprintf(`{"seconds":%d}`, ForcedMentionSleepSeconds),
 		},
 	}
+	request, _ := e.dialogueTools(ctx, e.requestRegistry())
+	invocation, ok := request.bind(call)
+	if !ok {
+		e.Log().WarnWithConsoleSummary(logs.TOOL, "后端强制挂起已跳过：time_sleep 工具未启用", "强制挂起已跳过")
+		return "", nil
+	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, fmt.Sprintf("后端强制挂起 %d 秒：引用 Bot 消息且仅 @Bot", ForcedMentionSleepSeconds), "【后端强制挂起】")
 
-	execution, err := e.executeRecordedTool(ctx, tool, call)
+	execution, err := e.executeRecordedTool(request.ctx, recordedTool{execute: invocation.Execute}, call)
 	if errors.Is(err, errToolHistoryStorage) {
 		return "", &AgentRunResult{Error: err}
 	}

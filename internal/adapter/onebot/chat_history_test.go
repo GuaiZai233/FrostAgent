@@ -233,6 +233,9 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 					e.Scope = newTestScopeWithEnv(t, map[string]string{"ONEBOT_ACTION_TIMEOUT": timeout})
 					e.Scope.Logger = logs.New("fixture-instance", "Fixture", 200)
 					enableHistoryTest(t, e)
+					if err := e.InstallTools([]llm.ToolExecutor{e.ToolRegistry["send_message"], e.ToolRegistry["qq_extend_messages"]}, nil); err != nil {
+						t.Fatal(err)
+					}
 					engine = e
 				},
 			})

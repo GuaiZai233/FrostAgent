@@ -13,7 +13,7 @@
 
 ### 插件系统目标架构（规划中）
 
-[解耦与插件系统总体设计](../refactor_plugin_system_handover/general_desgin.md) 将 FrostAgent 分为三层。Go Host 保留 Agent 主循环、会话、模型路由、计费、存储、平台连接和安全审查。随程序分发的 Core Plugin 承担表情包选择、记忆提取等业务策略，Community Plugin 提供按需安装的社区扩展。
+[解耦与插件系统总体设计](../refactor_plugin_system_handover/general_design.md) 将 FrostAgent 分为三层。Go Host 保留 Agent 主循环、会话、模型路由、计费、存储、平台连接和安全审查。随程序分发的 Core Plugin 承担表情包选择、记忆提取等业务策略，Community Plugin 提供按需安装的社区扩展。
 
 两类 TypeScript 插件都通过 Cordis Root Context 中的 `frostagent_core` 调用宿主。受限 Host Bridge 交换版本化 DTO，Go 负责最终授权、操作确认与资源回收。JS Runtime 不可用时，Host 仍能管理实例和处理基础对话，依赖插件的功能会标为不可用。各业务的现行实现仍以对应章节为准。
 

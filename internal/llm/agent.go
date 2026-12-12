@@ -22,9 +22,9 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 	"github.com/google/uuid"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,22 +106,6 @@ func IsProactiveAllowedTool(name string) bool {
 	}
 }
 
-func (e *Engine) isToolAllowedForProactive(name string) bool {
-	// The sticker ban cannot be overridden by a tool's proactive opt-in.
-	if name == "send_sticker" {
-		return false
-	}
-	if IsProactiveAllowedTool(name) {
-		return true
-	}
-	if tool, exists := e.findToolExecutor(name); exists {
-		if pa, ok := tool.(interface{ IsProactiveAllowed() bool }); ok {
-			return pa.IsProactiveAllowed()
-		}
-	}
-	return false
-}
-
 // Engine 结构体，用于管理智能体的执行
 type Engine struct {
 	ToolHistory *toolhistory.Store
@@ -133,8 +117,12 @@ type Engine struct {
 	// BannedRejectGate rate-limits security rejection replies sent to banned users.
 	BannedRejectGate poke.Gate
 	*runtimescope.Scope
-	MaxIterations          int
+	MaxIterations int
+	// ToolRegistry and SubagentTools remain the management/legacy facade.
+	// Once installed, model dispatch never resolves an executor from these maps.
 	ToolRegistry           map[string]ToolExecutor
+	toolRegistry           *toolruntime.Registry
+	mcpDirectory           *mcp.Directory
 	Provider               core.LLMProvider // LLM 供应商接口
 	BaseURL                string           // API 地址
 	APIKey                 string           // API 密钥
@@ -1082,30 +1070,8 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			}
 			sess.SetLastUserPromptAtEpoch(traceEpoch, lastUser)
 		}
-		modelTools := e.effectiveTools(ctx)
-		if hasRunCtx && runCtx.Proactive {
-			var proactiveTools []core.Tool
-			for _, t := range modelTools {
-				if e.isToolAllowedForProactive(t.Name) {
-					if t.Name == "send_message" {
-						if runCtx.Awareness {
-							t.Description = "Send text and native mentions to the current conversation. No triggering message exists. Only known current-group member IDs may be mentioned; session changes, quotes, media and files are unavailable."
-							t.Parameters = proactive.AwarenessParameters()
-						} else {
-							t.Description = proactive.SpecificReplyDescription
-							t.Parameters = proactive.SpecificReplyParameters()
-						}
-					}
-					proactiveTools = append(proactiveTools, t)
-				}
-			}
-			modelTools = proactiveTools
-		}
-		if hasRunCtx && runCtx.TempChat != nil {
-			modelTools = tempChatTools(modelTools, runCtx.TempChat)
-		}
-		modelTools = e.withoutUnavailableSubagentTool(modelTools, runCtx)
-		toolCtx := context.WithValue(ctx, turnToolCatalogKey{}, modelTools)
+		request, modelTools := e.dialogueTools(ctx, e.requestRegistry())
+		toolCtx := request.ctx
 		if hasRunCtx && runCtx.Proactive && !runCtx.Awareness && TurnHasTool(toolCtx, "inspect_message_image") {
 			requestMessages = slices.Insert(requestMessages, 1, ChatMessage{Role: "system", Content: WrapRuntimeGuidance(proactive.ImageInspectionGuidance)})
 		}
@@ -1411,7 +1377,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 				if tc.Function.Name == "send_message" {
 					specificReplyCalls++
 				}
-				if !e.isToolAllowedForProactive(tc.Function.Name) ||
+				if !request.snapshot.Available(toolCtx, tc.Function.Name) ||
 					(tc.Function.Name == "send_message" && (specificReplyDelivered || specificReplyCalls > 1 || !proactiveSendAllowed(runCtx, tc.Function.Arguments))) {
 					e.Log().WarnWithConsoleSummary(logs.SYSTEM, fmt.Sprintf("主动回复批次包含禁止的工具调用 [%s]，整批静默终止", tc.Function.Name), "主动回复禁止副作用工具")
 					// After a confirmed send, finish as a tool-only answer so the
@@ -1464,7 +1430,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 				if e.stickerNeededBeforeReply() {
 					stickerCall := responseMsg.ToolCalls[tcIndex+1]
 					startedTools[tc.ID], startedTools[stickerCall.ID] = true, true
-					textResult, stickerResult, archiveErr := e.deliverStickerPair(ctx, &runCtx, tc, stickerCall)
+					textResult, stickerResult, archiveErr := e.deliverStickerPair(request, &runCtx, tc, stickerCall)
 					if archiveErr != nil {
 						return AgentRunResult{Error: archiveErr, MemoryWritten: memoryWritten, Usage: totalUsage}
 					}
@@ -1494,11 +1460,11 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			var toolResult string
 			var execution core.ToolExecutionResult
 			toolSucceeded := false
-			// 从 map 或 MCP Manager 中找到工具执行
-			if tool, exists := e.findToolExecutor(tc.Function.Name); exists && !(hasRunCtx && tempChatToolBlocked(tc.Function.Name, runCtx.TempChat)) {
+			invocation, exists := request.bind(tc)
+			if exists {
 				var err error
 				startedTools[tc.ID] = true
-				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(toolCtx, tc.Function.Name, runCtx), tool, tc)
+				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(toolCtx, tc.Function.Name, runCtx), recordedTool{execute: invocation.Execute}, tc)
 				if errors.Is(err, errToolHistoryStorage) {
 					return AgentRunResult{Error: err, MemoryWritten: memoryWritten, Usage: totalUsage}
 				}
@@ -1556,6 +1522,8 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 						memoryWritten = true
 					}
 				}
+			} else if reason := request.snapshot.Rejection(tc.Function.Name); reason != nil {
+				toolResult = e.reportToolExecutionError(tc.Function.Name, reason, runCtx.SessionID)
 			} else {
 				toolResult = e.reportMissingTool(tc.Function.Name, runCtx.SessionID)
 			}
@@ -1609,7 +1577,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 				}
 				var delivered bool
 				var deliveryStatus toolDeliveryStatus
-				toolResult, delivered, deliveryStatus = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
+				toolResult, delivered, deliveryStatus = e.deliverToolResult(toolCtx, tc.Function.Name, execution, toolResult, invocation)
 				if delivered && hasRunCtx && runCtx.Proactive && tc.Function.Name == "send_message" {
 					specificReplyDelivered = true
 					specificReplyEchoes.Record(execution.MessagePayload)
@@ -1764,68 +1732,21 @@ func (e *Engine) trimMessagesForSession(messages []ChatMessage) []ChatMessage {
 	return trimmed
 }
 
-func (e *Engine) findToolExecutor(name string) (ToolExecutor, bool) {
-	if e == nil {
-		return nil, false
-	}
-	if tool, exists := e.ToolRegistry[name]; exists {
-		if !e.ToolEnabled(name) {
-			return nil, false
-		}
-		return tool, true
-	}
-	if e.MCPManager != nil {
-		if adapter, ok := e.MCPManager.LookupAdapter(name); ok {
-			return adapter, true
-		}
-	}
-	return nil, false
-}
-
 type turnToolCatalogKey struct{}
 
 // TurnHasTool reports whether this request advertised the named tool.
 func TurnHasTool(ctx context.Context, name string) bool {
-	catalog, _ := ctx.Value(turnToolCatalogKey{}).([]core.Tool)
-	return slices.ContainsFunc(catalog, func(tool core.Tool) bool { return tool.Name == name })
+	catalog, _ := ctx.Value(turnToolCatalogKey{}).(*toolruntime.Snapshot)
+	return catalog.Has(name)
 }
 
-// EffectiveTools returns the current effective tool definitions (builtins + enabled MCP tools).
+// EffectiveTools returns enabled definitions outside a particular Run.
 func (e *Engine) EffectiveTools() []core.Tool {
-	return e.effectiveTools(context.Background())
-}
-
-func (e *Engine) effectiveTools(ctx context.Context) []core.Tool {
 	if e == nil {
 		return nil
 	}
-	var modelTools []core.Tool
-	if len(e.ToolRegistry) > 0 {
-		for _, t := range e.ToolRegistry {
-			if !e.ToolEnabled(t.Name()) {
-				continue
-			}
-			if availability, ok := t.(interface{ IsEnabledForContext(context.Context) bool }); ok {
-				if !availability.IsEnabledForContext(ctx) {
-					continue
-				}
-			} else if availability, ok := t.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
-				continue
-			}
-			modelTools = append(modelTools, core.Tool{
-				Name:        t.Name(),
-				Description: t.Description(),
-				Parameters:  t.Parameters(),
-			})
-		}
-	}
-	if e.MCPManager != nil {
-		modelTools = append(modelTools, e.MCPManager.EffectiveTools()...)
-	}
-	sort.SliceStable(modelTools, func(i, j int) bool {
-		return modelTools[i].Name < modelTools[j].Name
-	})
-	return modelTools
+	_, snapshot := e.requestRegistry().Snapshot(context.Background(), nil)
+	return snapshot.Tools()
 }
 
 // ModelTools returns the current effective tools sorted by name.
