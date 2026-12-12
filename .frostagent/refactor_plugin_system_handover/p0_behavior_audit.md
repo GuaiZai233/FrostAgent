@@ -181,7 +181,7 @@ P0 回滚只涉及本文、索引链接及新增/强化的回归用例。跨实�
 | [策略与 Hooks](../../internal/llm/dialogue_policy.go) | Host 负责访问、取消和 epoch，保留首次强制等待及恢复后再检查、提示刷新、临时会话限制、附件、审查与贴纸宽限。`Prepare` 将同一模型请求的定义和绑定分派器一并交给核心；主动感知可在确认后继续，普通主动引用完成合法批次即结束。 |
 | [工具分派与提交](../../internal/llm/dialogue_dispatch.go) | 使用 P1 原请求快照和调用许可。按原顺序检查主动整批、逐项 epoch 与入参，写受限 `running` 后才可启动执行器；结果、待交付 payload 和投递返回文本仍分别审查。贴纸配对保留两条工具记录和一次 Hook；`SendHook` 仍独占平台 ACK 和送达历史。临时会话仅豁免新增归档，不豁免计费、截断或主动批次门禁。 |
 
-**依赖与验证。** `go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./internal/agent` 的非标准库闭包仅 `internal/core` 和 `internal/agent` 自身；不含 `llm`、平台、Provider 实现、MCP、Sandbox、SQL、JS。独立 [fake 测试](../../internal/agent/engine_test.go) 覆盖决策、批次、配对、取消、重试上限和 Usage；[前台组合回归](../../internal/llm/dialogue_gates_test.go) 通过安装工具、模拟账务端点和真实工具归档验证 §6 B 的组合，以及已确认后拒绝、静默/封禁/耗尽的私有历史和费用。
+**依赖与验证。** `go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./internal/agent` 的非标准库闭包仅 `internal/core` 和 `internal/agent` 自身；不含 `llm`、平台、Provider 实现、MCP、Sandbox、SQL、JS。独立 [fake 测试](../../internal/agent/engine_test.go) 覆盖决策、批次、配对、取消、重试上限和 Usage；[前台组合回归](../../internal/llm/dialogue_gates_test.go) 通过安装工具、模拟账务端点和真实工具归档验证 §6 B 的组合，以及已确认后拒绝、静默/封禁/耗尽的私有历史、记忆写入位和累计 Usage。
 
 生成 Go/Web protobuf、构建 Web 嵌入资源后，`go test -count=1 ./...` 通过；`go test -race -count=1` 分包覆盖 `internal/{agent,core,llm,tools,adapter/onebot,toolruntime,mcp}`，包括原 OneBot ACK、MCP 热禁用、会话注入和晚到结算回归。`go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l` 和 `git diff --check` 通过。未接真实厂商、平台或生产数据库。
 
