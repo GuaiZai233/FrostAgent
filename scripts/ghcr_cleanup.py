@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 
 
 REPOSITORY = 'GuaiZai233/FrostAgent'
+BINARY_REGISTRY = REPOSITORY.lower() + '-binaries'
 RELEASE_TAG = re.compile(r'v?\d+\.\d+\.\d+(?:[-_][0-9A-Za-z_.-]+)?\Z')
 SHA_TAG = re.compile(r'sha-[0-9a-f]{7,40}\Z')
 INTERMEDIATE_RETENTION = 10
@@ -133,7 +134,11 @@ def manifest_references(manifest):
 
 
 class GHCR:
-    def __init__(self, token, actor):
+    registry = REPOSITORY.lower()
+
+    def __init__(self, token, actor, *, binaries=False):
+        if binaries:
+            self.registry = BINARY_REGISTRY
         if not token or not actor:
             raise CleanupError('GH_TOKEN and GITHUB_ACTOR are required')
         self.api_headers = {
@@ -145,11 +150,12 @@ class GHCR:
         owner_type = repository['owner']['type']
         if owner_type not in {'User', 'Organization'}:
             raise CleanupError('Unsupported package owner type')
-        owner, package = REPOSITORY.split('/')
+        owner = REPOSITORY.split('/')[0]
+        package = self.registry.split('/')[1]
         scope = 'users' if owner_type == 'User' else 'orgs'
         self.path = f'/{scope}/{owner}/packages/container/{quote(package.lower(), safe="")}/versions'
         credentials = base64.b64encode(f'{actor}:{token}'.encode()).decode()
-        query = urlencode({'service': 'ghcr.io', 'scope': f'repository:{REPOSITORY.lower()}:pull'})
+        query = urlencode({'service': 'ghcr.io', 'scope': f'repository:{self.registry}:pull'})
         auth, _ = request_json(f'https://ghcr.io/token?{query}',
                                headers={'Authorization': f'Basic {credentials}'})
         if not isinstance(auth, dict) or not auth.get('token'):
@@ -184,7 +190,7 @@ class GHCR:
 
     def registry_tags(self):
         """Read every GHCR tag page without trusting links to other hosts."""
-        path = f'/v2/{REPOSITORY.lower()}/tags/list'
+        path = f'/v2/{self.registry}/tags/list'
         url = f'https://ghcr.io{path}?n=100'
         visited = set()
         tags = []
@@ -194,7 +200,7 @@ class GHCR:
             visited.add(url)
             payload, headers = request_json(url, headers=self.registry_headers)
             if (not isinstance(payload, dict)
-                    or payload.get('name') != REPOSITORY.lower()
+                    or payload.get('name') != self.registry
                     or not isinstance(payload.get('tags'), list)):
                 raise CleanupError('Invalid registry tag listing; refusing cleanup')
             batch = payload['tags']
@@ -225,7 +231,7 @@ class GHCR:
         return version
 
     def manifest(self, reference):
-        url = f'https://ghcr.io/v2/{REPOSITORY.lower()}/manifests/{quote(reference, safe=":")}'
+        url = f'https://ghcr.io/v2/{self.registry}/manifests/{quote(reference, safe=":")}'
         manifest, headers = request_json(url, headers=self.registry_headers)
         digest = headers.get('Docker-Content-Digest', '')
         if not DIGEST.fullmatch(digest) or (DIGEST.fullmatch(reference) and reference != digest):
@@ -246,6 +252,10 @@ def cleanup(client, *, apply=False, log=print):
                 raise CleanupError('Duplicate image tags; refusing cleanup')
             tags[tag] = digest
 
+    binaries = client.registry == BINARY_REGISTRY
+    if binaries and not {'main', 'latest'}.intersection(tags):
+        log('No binary main published yet; skipping cleanup')
+        return []
     if 'main' not in tags or tags.get('latest') != tags['main']:
         raise CleanupError('main and latest must point to the same image; refusing cleanup')
 
@@ -254,6 +264,18 @@ def cleanup(client, *, apply=False, log=print):
     # delete anything unless both APIs agree on the complete tag-to-digest map.
     reconcile_registry_tags(client, tags)
 
+    protected = {tag for tag in tags if protected_tag(tag)}
+    if binaries:
+        # Unlike Docker, the current commit also has a separate two-platform
+        # index. Keep it outside the ten historical slots, even on a rerun.
+        digest, main = client.manifest('main')
+        revision = main.get('annotations', {}).get('org.opencontainers.image.revision')
+        if (digest != tags['main'] or main.get('mediaType') not in INDEX_TYPES
+                or not isinstance(revision, str) or not re.fullmatch('[0-9a-f]{40}', revision)
+                or f'sha-{revision}' not in tags):
+            raise CleanupError('Missing or inconsistent binary main revision; refusing cleanup')
+        protected.add(f'sha-{revision}')
+
     # Keep the ten most recent SHA-tagged intermediate images. The current
     # main/latest image and release-tagged images are protected separately and
     # do not consume the ten-image allowance.
@@ -261,7 +283,7 @@ def cleanup(client, *, apply=False, log=print):
     for version in versions:
         version_id, digest, names, created_at = version_key(version)
         sha_tags = tuple(tag for tag in names if SHA_TAG.fullmatch(tag))
-        if sha_tags and not any(protected_tag(tag) for tag in names):
+        if sha_tags and protected.isdisjoint(names):
             intermediate.append((created_at, version_id, digest, sha_tags))
     intermediate.sort(reverse=True)
     retained_sha_tags = {
@@ -273,7 +295,7 @@ def cleanup(client, *, apply=False, log=print):
     # Resolve all protected tags and selected historical commit tags before the
     # first DELETE. Validate their registry digests and preserve dependencies.
     pending = []
-    root_tags = {tag for tag in tags if protected_tag(tag)} | retained_sha_tags
+    root_tags = protected | retained_sha_tags
     for tag in sorted(root_tags):
         expected = tags[tag]
         digest, manifest = client.manifest(tag)
@@ -320,9 +342,11 @@ def cleanup(client, *, apply=False, log=print):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true', help='delete planned versions (default: dry-run)')
+    parser.add_argument('--binaries', action='store_true', help='target the separate native OCI package')
     args = parser.parse_args(argv)
     try:
-        cleanup(GHCR(os.environ.get('GH_TOKEN'), os.environ.get('GITHUB_ACTOR')), apply=args.apply)
+        client = GHCR(os.environ.get('GH_TOKEN'), os.environ.get('GITHUB_ACTOR'), binaries=args.binaries)
+        cleanup(client, apply=args.apply)
     except (CleanupError, KeyError, TypeError) as error:
         print(f'GHCR cleanup failed: {error}', file=sys.stderr)
         return 1
