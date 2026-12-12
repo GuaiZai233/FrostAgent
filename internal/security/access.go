@@ -358,12 +358,73 @@ func truncate(value string, limit int) string {
 
 type fileLock struct {
 	file *os.File
-	path string
 }
 
+// Every upgraded participant must hold the exclusive kernel lock on the
+// current file before unlinking it. Keep the descriptor locked until close.
+// Legacy writers can still unlink by name, so upgrade all shared writers.
 func (l *fileLock) release() {
-	_ = l.file.Close()
-	_ = os.Remove(l.path)
+	defer l.file.Close()
+	if currentLockFile(l.file) {
+		_ = os.Remove(l.file.Name())
+	}
+}
+
+func currentLockFile(file *os.File) bool {
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	current, err := os.Lstat(file.Name())
+	return err == nil && os.SameFile(info, current)
+}
+
+func isStaleLock(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && time.Since(info.ModTime()) > 30*time.Second
+}
+
+// A creator can be suspended for longer than the stale interval between
+// O_EXCL and the kernel lock. Never enter the store with a detached file.
+func claimCreatedLock(file *os.File) (*fileLock, error) {
+	locked, err := tryLockFile(file)
+	if !locked || !currentLockFile(file) {
+		_ = file.Close()
+		return nil, err
+	}
+	return &fileLock{file: file}, nil
+}
+
+func removeStaleLock(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !isStaleLock(info) {
+		return false
+	}
+	file, err := openLockFile(path, false)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	return reapStaleLock(file)
+}
+
+func reapStaleLock(file *os.File) bool {
+	// The path may have changed before open. Don't take the kernel lock
+	// away from a fresh creator that hasn't yet had a chance to claim it.
+	info, err := file.Stat()
+	if err != nil || !isStaleLock(info) {
+		return false
+	}
+	locked, err := tryLockFile(file)
+	if err != nil || !locked {
+		return false
+	}
+	// Another reaper may already have detached this file. While locked,
+	// validate both the identity and age of the current directory entry.
+	current, err := os.Lstat(file.Name())
+	if err != nil || !os.SameFile(info, current) || !isStaleLock(current) {
+		return false
+	}
+	return os.Remove(file.Name()) == nil
 }
 
 func acquireFileLock(path string) (*fileLock, error) {
@@ -380,21 +441,23 @@ func acquireFileLockContext(ctx context.Context, path string) (*fileLock, error)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		file, err := openLockFile(path, true)
 		if err == nil {
-			lock := &fileLock{file: file, path: path}
-			// Cancellation can race with a successful exclusive create.
-			if err := ctx.Err(); err != nil {
-				lock.release()
-				return nil, err
+			lock, err := claimCreatedLock(file)
+			if err != nil {
+				return nil, fmt.Errorf("create security lock file: %w", err)
 			}
-			return lock, nil
-		}
-		if !os.IsExist(err) {
+			if lock != nil {
+				// Cancellation can race with a successful exclusive create.
+				if err := ctx.Err(); err != nil {
+					lock.release()
+					return nil, err
+				}
+				return lock, nil
+			}
+		} else if !os.IsExist(err) {
 			return nil, fmt.Errorf("create security lock file: %w", err)
-		}
-		if info, statErr := os.Stat(path); statErr == nil && time.Since(info.ModTime()) > 30*time.Second {
-			_ = os.Remove(path)
+		} else if removeStaleLock(path) {
 			continue
 		}
 		if timer == nil {
