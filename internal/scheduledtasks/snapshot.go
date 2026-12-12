@@ -1,6 +1,7 @@
 package scheduledtasks
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -44,9 +45,33 @@ type snapshotScanner func(...any) error
 
 func (f snapshotScanner) Scan(values ...any) error { return f(values...) }
 
-// ExportSnapshot is read from the same SQL snapshot as the rest of the instance ZIP.
-func ExportSnapshot(ctx context.Context, db *storage.DB, instanceID string) (Snapshot, error) {
+// ExportSnapshot reads from the same SQL snapshot as the rest of the instance ZIP.
+// It reserves the expanded JSON size before retaining each record. Empty
+// snapshots are omitted from the ZIP and consume no budget.
+func ExportSnapshot(ctx context.Context, db *storage.DB, instanceID string, reserve func(uint64) error) (Snapshot, error) {
 	result := Snapshot{Version: snapshotVersion}
+	envelope, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return result, err
+	}
+	var recordJSON bytes.Buffer
+	encoder := json.NewEncoder(&recordJSON)
+	encoder.SetIndent("    ", "  ")
+	reserveRecord := func(record any) error {
+		recordJSON.Reset()
+		if err := encoder.Encode(record); err != nil {
+			return err
+		}
+		// The first line needs four spaces. The first record in an array
+		// replaces null with [\n and \n  ] (+2 bytes), while later records
+		// add a comma and newline (+2 bytes). Encode adds a trailing newline
+		// of its own that is not part of the budget for this record.
+		size := uint64(recordJSON.Len() - 1 + 4 + 2)
+		if len(result.Tasks) == 0 && len(result.Runs) == 0 {
+			size += uint64(len(envelope) + 1) // Include the final newline.
+		}
+		return reserve(size)
+	}
 	rows, err := db.SQL.QueryContext(ctx, db.Bind(`SELECT `+taskColumns+`, deleted_at
 		FROM scheduled_tasks WHERE instance_id=? ORDER BY id`), instanceID)
 	if err != nil {
@@ -59,7 +84,11 @@ func ExportSnapshot(ctx context.Context, db *storage.DB, instanceID string) (Sna
 		if err != nil {
 			return result, err
 		}
-		result.Tasks = append(result.Tasks, SnapshotTask{Task: task, DeletedAt: readInstant(deleted)})
+		item := SnapshotTask{Task: task, DeletedAt: readInstant(deleted)}
+		if err := reserveRecord(item); err != nil {
+			return result, err
+		}
+		result.Tasks = append(result.Tasks, item)
 	}
 	if err := rows.Err(); err != nil {
 		return result, err
@@ -79,6 +108,9 @@ func ExportSnapshot(ctx context.Context, db *storage.DB, instanceID string) (Sna
 			return rows.Scan(append(values, &item.TaskID, &item.Revision, &item.Platform, &item.AdapterID, &item.MessageType, &item.TargetID)...)
 		}))
 		if err != nil {
+			return result, err
+		}
+		if err := reserveRecord(item); err != nil {
 			return result, err
 		}
 		result.Runs = append(result.Runs, item)
