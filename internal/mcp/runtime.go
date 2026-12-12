@@ -43,23 +43,35 @@ func (d *Directory) Refresh() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	current := d.manager.runtimeTools()
+	var retire []toolruntime.Handle
+	var add []toolruntime.Registration
 	for name, old := range d.live {
 		if _, ok := current[old.binding]; !ok {
-			old.handle.Dispose()
+			retire = append(retire, old.handle)
 			delete(d.live, name)
 		}
 	}
-	var errs []error
 	for binding, def := range current {
 		if _, ok := d.live[binding.name]; ok {
 			continue
 		}
-		h, err := d.registry.Register(toolruntime.Registration{
+		add = append(add, toolruntime.Registration{
 			Owner: toolruntime.Owner{Source: toolruntime.MCP, ID: binding.target.ServerID, Generation: binding.generation},
 			Tool:  core.ToolBinding{Definition: def, Execute: binding.execute},
 			Check: binding.check,
 		})
-		if err != nil {
+	}
+	if len(retire) == 0 && len(add) == 0 {
+		return nil
+	}
+	published := d.registry.PublishMCP(retire, add)
+	var errs []error
+	for binding := range current {
+		if _, ok := d.live[binding.name]; ok {
+			continue
+		}
+		h, ok := published[binding.name]
+		if !ok {
 			// Never log the untrusted schema or resolver's diagnostic text.
 			errs = append(errs, fmt.Errorf("MCP registration rejected: %s", binding.name))
 			continue
@@ -76,10 +88,18 @@ func (m *Manager) runtimeTools() map[runtimeBinding]core.Tool {
 		return nil
 	}
 	out := make(map[runtimeBinding]core.Tool)
-	for id, s := range m.servers {
+	// Pin every server's state until the whole discovery view is captured.
+	// The manager serializes these reads; no policy callbacks or I/O here.
+	for _, s := range m.servers {
 		s.mu.RLock()
+		defer s.mu.RUnlock()
+	}
+	for id, s := range m.servers {
 		if !s.retired && s.cfg.Enabled && s.status == StatusConnected && s.session != nil {
 			for _, item := range s.catalog.EffectiveItems() {
+				if policy, ok := s.cfg.Tools[item.RemoteName]; ok && !policy.Enabled {
+					continue
+				}
 				target := ToolTarget{ServerID: s.cfg.ID, RemoteName: item.RemoteName}
 				name, ok := m.exposedNameLocked(target)
 				if !ok {
@@ -89,7 +109,6 @@ func (m *Manager) runtimeTools() map[runtimeBinding]core.Tool {
 				out[binding] = core.Tool{Name: name, Description: item.Description, Parameters: item.Parameters}
 			}
 		}
-		s.mu.RUnlock()
 	}
 	return out
 }

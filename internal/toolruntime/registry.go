@@ -56,6 +56,7 @@ type entry struct {
 	schema            []byte
 	execute           core.ToolExecutor
 	check             Check
+	catalogVisible    bool // visibility captured in an atomic discovery batch
 }
 
 type Registry struct {
@@ -80,39 +81,88 @@ func (h Handle) Dispose() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if current := r.entries[h.name]; current != nil && current.id == h.id {
+	r.disposeLocked(h)
+}
+
+func (r *Registry) disposeLocked(h Handle) {
+	if current := r.entries[h.name]; h.registry == r && current != nil && current.id == h.id {
 		delete(r.entries, h.name)
 	}
 }
 
-func (r *Registry) Register(reg Registration) (Handle, error) {
+func prepare(reg Registration) (*entry, error) {
 	d := reg.Tool.Definition
 	if reg.Tool.Execute == nil || reg.Check == nil || !validName(reg.Owner, d.Name) || !utf8.ValidString(d.Description) || len(d.Description) > 64<<10 {
-		return Handle{}, fmt.Errorf("%w: owner, name, description, executor or policy", ErrInvalid)
+		return nil, fmt.Errorf("%w: owner, name, description, executor or policy", ErrInvalid)
 	}
 	schema, err := json.Marshal(d.Parameters)
 	if err != nil || len(schema) > 256<<10 {
-		return Handle{}, fmt.Errorf("%w: invalid or oversized schema for %s", ErrInvalid, d.Name)
+		return nil, fmt.Errorf("%w: invalid or oversized schema for %s", ErrInvalid, d.Name)
 	}
 	var parsed jsonschema.Schema
 	if json.Unmarshal(schema, &parsed) != nil || parsed.Type != "object" || !validTypes(&parsed, 0) {
-		return Handle{}, fmt.Errorf("%w: expected object schema for %s", ErrInvalid, d.Name)
+		return nil, fmt.Errorf("%w: expected object schema for %s", ErrInvalid, d.Name)
 	}
 	// Never load external references from an untrusted tool definition.
 	if _, err := parsed.Resolve(nil); err != nil {
-		return Handle{}, fmt.Errorf("%w: invalid schema for %s: %v", ErrInvalid, d.Name, err)
+		return nil, fmt.Errorf("%w: invalid schema for %s: %v", ErrInvalid, d.Name, err)
+	}
+	return &entry{owner: reg.Owner, name: d.Name, description: d.Description, schema: schema, execute: reg.Tool.Execute, check: reg.Check}, nil
+}
+
+func (r *Registry) Register(reg Registration) (Handle, error) {
+	e, err := prepare(reg)
+	if err != nil {
+		return Handle{}, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.entries[d.Name] != nil {
-		return Handle{}, fmt.Errorf("%w: %s", ErrConflict, d.Name)
+	return r.registerLocked(e)
+}
+
+func (r *Registry) registerLocked(e *entry) (Handle, error) {
+	if r.entries[e.name] != nil {
+		return Handle{}, fmt.Errorf("%w: %s", ErrConflict, e.name)
 	}
 	if r.entries == nil {
 		r.entries = make(map[string]*entry)
 	}
 	r.nextID++
-	r.entries[d.Name] = &entry{id: r.nextID, owner: reg.Owner, name: d.Name, description: d.Description, schema: schema, execute: reg.Tool.Execute, check: reg.Check}
-	return Handle{registry: r, name: d.Name, id: r.nextID}, nil
+	e.id = r.nextID
+	r.entries[e.name] = e
+	return Handle{registry: r, name: e.name, id: e.id}, nil
+}
+
+// PublishMCP applies one already-filtered host discovery delta atomically.
+// Invalid or conflicting definitions are absent from the returned successes.
+// Schema parsing and any custom marshaling happen before the registry lock.
+func (r *Registry) PublishMCP(retire []Handle, add []Registration) map[string]Handle {
+	prepared := make([]*entry, 0, len(add))
+	for _, reg := range add {
+		if reg.Owner.Source != MCP {
+			continue
+		}
+		e, err := prepare(reg)
+		if err != nil {
+			continue
+		}
+		e.catalogVisible = true
+		prepared = append(prepared, e)
+	}
+	published := make(map[string]Handle, len(prepared))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, h := range retire {
+		if e := r.entries[h.name]; e != nil && e.catalogVisible {
+			r.disposeLocked(h)
+		}
+	}
+	for _, e := range prepared {
+		if h, err := r.registerLocked(e); err == nil {
+			published[e.name] = h
+		}
+	}
+	return published
 }
 
 // Resolve checks references and patterns but accepts unknown type names.

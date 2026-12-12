@@ -40,6 +40,12 @@ func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context,
 			delete(entries, name)
 			continue
 		}
+		// Catalog visibility was captured for all siblings together. Reading
+		// live revisions here would splice two catalogs during a refresh.
+		// Invocation.check still revalidates every entry at execution time.
+		if e.catalogVisible {
+			continue
+		}
 		if err := e.check(ctx); err != nil {
 			if e.owner.Source == Builtin && !errors.Is(err, ErrUnavailable) {
 				if s.rejected == nil {

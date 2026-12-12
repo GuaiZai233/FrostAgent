@@ -101,3 +101,39 @@ func TestHandleDisposesOnlyItsOwnRegistration(t *testing.T) {
 		t.Fatal("registrations leaked")
 	}
 }
+
+func TestPublishMCPKeepsExactOwnershipAndLiveChecks(t *testing.T) {
+	var r, other Registry
+	const name = "mcp__fixture__read"
+	reg := fixture(name)
+	reg.Owner = Owner{MCP, "fixture", 1}
+	reg.Check = func(context.Context) error { return ErrUnavailable }
+	first := r.PublishMCP(nil, []Registration{reg})[name]
+	foreign := other.PublishMCP(nil, []Registration{reg})[name]
+	builtin, err := r.Register(fixture("native"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := fixture("mcp__fixture__bad")
+	bad.Owner = reg.Owner
+	bad.Check = nil
+	if published := r.PublishMCP([]Handle{foreign, builtin}, []Registration{reg, bad, fixture("another")}); len(published) != 0 {
+		t.Fatalf("replaced or admitted invalid registrations: %v", published)
+	}
+	ctx, view := r.Snapshot(t.Context(), nil)
+	if first.ID() == 0 || len(view.Tools()) != 2 || !view.Has("native") || !view.Has(name) || view.Available(ctx, name) {
+		t.Fatalf("discovery or live check: %v", view.Tools())
+	}
+	call := core.ToolCall{Function: core.ToolCallFunction{Name: name}}
+	i, _ := view.Bind(call)
+	if _, err := i.Execute(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("dispatch: %v", err)
+	}
+	reg.Check = func(context.Context) error { return nil }
+	next := r.PublishMCP([]Handle{first}, []Registration{reg})[name]
+	r.PublishMCP([]Handle{first}, nil)
+	ctx, view = r.Snapshot(t.Context(), nil)
+	if next.ID() == first.ID() || !view.Available(ctx, name) {
+		t.Fatal("stale handle removed replacement")
+	}
+}

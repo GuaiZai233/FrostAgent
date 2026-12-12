@@ -345,3 +345,68 @@ func TestInstalledMCPDataOnlyAndSingleToolRevocation(t *testing.T) {
 		}
 	}
 }
+
+func TestInstalledMCPAtomicCatalogDuringRefresh(t *testing.T) {
+	var calls atomic.Int32
+	read := func(string) (string, error) { calls.Add(1); return "data", nil }
+	factory := createTestMCPFactory("fixture", map[string]func(string) (string, error){"a": read, "b": read})
+	mgr := mcp.NewManagerWithFactory(nil, nil, factory)
+	t.Cleanup(func() { _ = mgr.Close() })
+	if err := mgr.AddServer(t.Context(), mcp.ServerConfig{ID: "fixture", Name: "fixture", Enabled: true, Transport: mcp.TransportConfig{Type: mcp.TransportStdio, Command: "fixture"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForMCPConnection(t, mgr, "fixture")
+	e := &Engine{MCPManager: mgr}
+	if err := e.InstallTools(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := mgr.GetServer("fixture")
+	var seen int
+	ctx, view := e.requestRegistry().Snapshot(t.Context(), func(ctx context.Context, name string) bool {
+		seen++
+		if seen == 2 {
+			if err := srv.SyncCatalog(ctx); err != nil {
+				t.Fatal(err)
+			}
+			// Re-enter the installed path from policy: callbacks must not hold
+			// the directory or registry lock, even during publication.
+			if defs := e.EffectiveTools(); len(defs) != 2 {
+				t.Fatalf("nested catalog: %+v", defs)
+			}
+		}
+		return true
+	})
+	if seen != 2 || len(view.Tools()) != 2 {
+		t.Fatalf("torn catalog: %v", view.Tools())
+	}
+	for _, def := range view.Tools() {
+		i, ok := view.Bind(core.ToolCall{Function: core.ToolCallFunction{Name: def.Name, Arguments: `{}`}})
+		if !ok {
+			t.Fatal("missing binding")
+		}
+		if _, err := i.Execute(ctx); err == nil || calls.Load() != 0 {
+			t.Fatalf("stale registration executed: %v, calls=%d", err, calls.Load())
+		}
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 60 {
+				_, defs := e.dialogueTools(t.Context(), e.requestRegistry())
+				if len(defs) != 2 || defs[0].Name != "mcp__fixture__a" || defs[1].Name != "mcp__fixture__b" {
+					t.Errorf("partial catalog: %+v", defs)
+					return
+				}
+			}
+		})
+	}
+	for range 25 {
+		if err := srv.SyncCatalog(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.mcpDirectory.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+}
