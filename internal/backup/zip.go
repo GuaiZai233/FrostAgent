@@ -32,7 +32,7 @@ func BuildInstanceZIP(db *storage.DB, instanceID, imageDir string, checkpoints .
 	if err != nil {
 		return nil, err
 	}
-	// Encoding, compression and file I/O must not hold the SQL connection.
+	// Build and compress ZIP members, and read sticker files, after releasing the SQL connection.
 	return data.build(imageDir)
 }
 
@@ -125,7 +125,8 @@ func collectInstanceZIPData(db *storage.DB, instanceID string, checkpoints ...[]
 		{"sticker/metadata.json", stickers},
 	}
 	if schema >= scheduledtasks.SchemaVersion {
-		snapshot, err := scheduledtasks.ExportSnapshot(context.Background(), db, instanceID)
+		budget := zipBudget{limit: MaxInstanceZIPBytes}
+		snapshot, err := scheduledtasks.ExportSnapshot(context.Background(), db, instanceID, budget.reserve)
 		if err != nil {
 			return nil, err
 		}
