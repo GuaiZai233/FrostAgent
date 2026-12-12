@@ -53,27 +53,40 @@ func TestInboundFileSourceNeverBecomesCatalogName(t *testing.T) {
 }
 
 func TestInboundCardsExposeReadableFieldsWithoutPreviewSources(t *testing.T) {
-	const sharePreview = "https://synthetic.invalid/structured-preview.png?signature=synthetic-share"
+	const sharePreviewPath = "/structured-preview.png?signature=synthetic-share"
+	const sharePreview = "https://synthetic.invalid" + sharePreviewPath
+	const sharePreviewWithPort = "HTTPS://SYNTHETIC.INVALID:443" + sharePreviewPath
 	const arkPreview = "https://synthetic.invalid/ark-preview.png"
-	const songSource = "https://synthetic.invalid/track.mp3?signature=synthetic-track"
+	const songSource = "http://[2001:db8::1]/track.mp3?signature=synthetic-track"
+	const songSourceWithPort = "http://[2001:db8::1]:80/track.mp3?signature=synthetic-track"
 	const sharedArkURL = "https://synthetic.invalid/same-preview.png?signature=synthetic-preview"
 	const shareDestination = "https://synthetic.invalid/structured-article"
-	const arkDestination = "https://synthetic.invalid/quoted-article"
+	const inlineArticle = "https://synthetic.invalid/structured-preview.png?view=article"
+	const arkDestination = "https://reader@synthetic.invalid/quoted-article"
+	const arkSource = "https://preview@synthetic.invalid/quoted-article"
 	dialogue := &mockLLMProvider{}
 	engine := newTestEngine(dialogue)
 	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false)
+	routes := engine.ModelRouter.Active()
+	routes.GlobalBindings[modelrouter.WorkloadMedia] = modelrouter.Binding{Mode: modelrouter.BindingDisabled}
+	if err := engine.ModelRouter.SaveDraft(routes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ModelRouter.PublishExpectedRoutes(routes); err != nil {
+		t.Fatal(err)
+	}
 	conn := openMultimodalWS(t, engine)
 	event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 2,
 		Message: json.RawMessage(`[{"type":"reply","data":{"id":"1"}},` +
-			`{"type":"share","data":{"url":"` + shareDestination + `","title":"Structured headline","content":"Structured caption","image":"` + sharePreview + `"}},` +
+			`{"type":"share","data":{"url":"` + shareDestination + `","title":"Structured headline","content":"Structured caption. Article: ` + inlineArticle + ` Cover: <` + sharePreviewWithPort + `>","image":"` + sharePreview + `"}},` +
 			`{"type":"share","data":{"url":"` + shareDestination + `","title":"` + sharePreview + `","content":"Caption without preview","image":"` + sharePreview + `"}},` +
 			`{"type":"contact","data":{"type":"qq","id":"synthetic-contact"}},` +
-			`{"type":"music","data":{"type":"custom","title":"Song title","url":"` + songSource + `#play","audio":"` + songSource + `"}}]`)}
+			`{"type":"music","data":{"type":"custom","title":"Song title","content":"Listen here (` + songSource + `).","url":"` + songSourceWithPort + `#play","audio":"` + songSource + `"}}]`)}
 	if err := conn.WriteJSON(event); err != nil {
 		t.Fatal(err)
 	}
 	quote, err := json.Marshal([]map[string]any{{"type": "json", "data": map[string]any{
-		"data": `{"app":"com.tencent.miniapp","meta":{"news":{"title":"Quoted headline","desc":"Quoted caption","jumpUrl":"` + arkDestination + `","preview":"` + arkPreview + `"}}}`,
+		"data": `{"app":"com.tencent.miniapp","meta":{"news":{"title":"Quoted headline","desc":"Quoted caption ` + arkPreview + ` continues.","jumpUrl":"` + arkDestination + `","preview":"` + arkPreview + `","image":"` + arkSource + `"}}}`,
 	}}, {"type": "json", "data": map[string]any{
 		"data": `{"app":"com.tencent.miniapp","meta":{"news":{"title":"Same source headline","desc":"` + sharedArkURL + `#preview","jumpUrl":"` + sharedArkURL + `","preview":"` + sharedArkURL + `"}}}`,
 	}}})
@@ -82,13 +95,13 @@ func TestInboundCardsExposeReadableFieldsWithoutPreviewSources(t *testing.T) {
 	}
 	answerQuoteLookup(t, conn, event, 1, quote)
 	ackMultimodalReply(t, conn, "send_private_msg")
-	prompt, parts := dialoguePromptWithoutPayload(t, singleMultimodalRequest(t, dialogue), sharePreview, arkPreview, songSource, sharedArkURL, "synthetic-share", "synthetic-track", "synthetic-preview")
+	prompt, parts := dialoguePromptWithoutPayload(t, singleMultimodalRequest(t, dialogue), sharePreview, arkPreview, songSource, sharedArkURL, arkSource, "synthetic-share", "synthetic-track", "synthetic-preview", "#play")
 	if len(parts) != 0 {
-		t.Fatalf("card image reached the provider with vision disabled: %+v", parts)
+		t.Fatalf("card attachments reached the provider with vision and media disabled: %+v", parts)
 	}
 	for _, want := range []string{
-		"Structured headline", "Structured caption", "synthetic-contact", "Song title", "<reply_context>",
-		"Quoted headline", "Quoted caption", "Same source headline", arkDestination,
+		"Structured headline", "Structured caption. Article: " + inlineArticle + " Cover:", "synthetic-contact", "Song title", "Listen here", "<reply_context>",
+		"Quoted headline", "Quoted caption", "continues.", "Same source headline", arkDestination,
 		"[share: Caption without preview | " + shareDestination + "]",
 	} {
 		if !strings.Contains(prompt, want) {

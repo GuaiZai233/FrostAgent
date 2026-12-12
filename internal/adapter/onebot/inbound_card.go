@@ -5,7 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"net/url"
-	"slices"
+	"regexp"
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
@@ -28,15 +28,15 @@ func inboundCardText(seg content.MessageSegment) string {
 	switch seg.Type {
 	case "share":
 		fields = withoutCardSources([]string{
-			cardField(seg.Data["title"]), cardField(seg.Data["content"]), cardLink(seg.Data["url"]),
-		}, seg.Data["image"])
+			cardField(seg.Data["title"]), cardField(seg.Data["content"]),
+		}, cardLink(seg.Data["url"]), seg.Data["image"])
 	case "contact":
 		fields = []string{cardField(seg.Data["type"]), cardField(seg.Data["id"])}
 	case "music":
 		fields = withoutCardSources([]string{
 			cardField(seg.Data["title"]), cardField(seg.Data["content"]),
-			cardField(seg.Data["type"]), cardField(seg.Data["id"]), cardLink(seg.Data["url"]),
-		}, seg.Data["audio"], seg.Data["image"])
+			cardField(seg.Data["type"]), cardField(seg.Data["id"]),
+		}, cardLink(seg.Data["url"]), seg.Data["audio"], seg.Data["image"])
 	case "json":
 		fields = arkCardFields(seg.Data["data"])
 	case "xml":
@@ -81,11 +81,11 @@ func arkCardFields(raw any) []string {
 		if detail, ok := meta[name].(map[string]any); ok {
 			sources = append(sources, detail["preview"], detail["musicUrl"], detail["image"], detail["audio"])
 			return withoutCardSources([]string{
-				cardField(detail["title"]), cardField(detail["desc"]), cardField(detail["id"]), cardLink(detail["jumpUrl"]),
-			}, sources...)
+				cardField(detail["title"]), cardField(detail["desc"]), cardField(detail["id"]),
+			}, cardLink(detail["jumpUrl"]), sources...)
 		}
 	}
-	return withoutCardSources([]string{cardField(card["prompt"]), cardField(card["title"]), cardField(card["desc"])}, sources...)
+	return withoutCardSources([]string{cardField(card["prompt"]), cardField(card["title"]), cardField(card["desc"])}, "", sources...)
 }
 
 func cardField(value any) string {
@@ -109,15 +109,39 @@ func cardLink(value any) string {
 	return text
 }
 
-func withoutCardSources(fields []string, sources ...any) []string {
+var cardURLInText = regexp.MustCompile(`(?i)\bhttps?://[^\s\p{Z}<>"\x60]+`)
+
+func withoutCardSources(fields []string, link string, sources ...any) []string {
+	sourceKeys := make(map[string]struct{}, len(sources))
 	for _, value := range sources {
-		source := cardSourceKey(cardField(value))
-		if source == "" {
-			continue
+		if source := cardSourceKey(cardField(value)); source != "" {
+			sourceKeys[source] = struct{}{}
 		}
-		fields = slices.DeleteFunc(fields, func(field string) bool {
-			return cardSourceKey(field) == source
-		})
+	}
+	if len(sourceKeys) > 0 {
+		for i, field := range fields {
+			if _, matches := sourceKeys[cardSourceKey(field)]; matches {
+				fields[i] = ""
+				continue
+			}
+			fields[i] = strings.TrimSpace(cardURLInText.ReplaceAllStringFunc(field, func(candidate string) string {
+				if _, matches := sourceKeys[cardSourceKey(candidate)]; matches {
+					return ""
+				}
+				// Keep punctuation surrounding a URL in prose.
+				trimmed := strings.TrimRight(candidate, ".,;!?)]}'…。，、！？；）】」』”’")
+				if trimmed != candidate {
+					if _, matches := sourceKeys[cardSourceKey(trimmed)]; matches {
+						return candidate[len(trimmed):]
+					}
+				}
+				return candidate
+			}))
+		}
+	}
+	// An explicit link can contain punctuation as part of its path or query.
+	if _, matches := sourceKeys[cardSourceKey(link)]; link != "" && !matches {
+		fields = append(fields, link)
 	}
 	return fields
 }
@@ -127,8 +151,16 @@ func cardSourceKey(text string) string {
 	if link == nil {
 		return text
 	}
+	authority := strings.ToLower(link.Host)
+	port := link.Port()
+	if (link.Scheme == "https" && port == "443") || (link.Scheme == "http" && port == "80") {
+		authority = strings.TrimSuffix(authority, ":"+port)
+	}
+	if link.User != nil {
+		authority = link.User.String() + "@" + authority
+	}
 	// Fragments are client-side. Keep the path and query, including any signature.
-	return link.Scheme + "://" + strings.ToLower(link.Host) + link.RequestURI()
+	return link.Scheme + "://" + authority + link.RequestURI()
 }
 
 func parseCardLink(text string) *url.URL {
