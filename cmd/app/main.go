@@ -55,13 +55,12 @@ func runWithContext(ctx context.Context, dataDir string, listenLocal func(string
 		logs.General.Warn(logs.SYSTEM, "control-plane log persistence is degraded")
 	}
 	defer logs.General.StopPersistence()
-	catalogCtx, stopCatalog := context.WithCancel(ctx)
-	defer stopCatalog()
-	modelcatalog.Start(catalogCtx, modelcatalog.New(
+	stopCatalog := modelcatalog.Start(ctx, modelcatalog.New(
 		modelcatalog.DefaultURL,
 		filepath.Join(dataDir, "models_dev_cache.json"),
 		modelcatalog.RefreshInterval,
 	))
+	defer stopCatalog()
 	gateway, err := newStorageGateway(ctx, dataDir)
 	if err != nil {
 		return err
