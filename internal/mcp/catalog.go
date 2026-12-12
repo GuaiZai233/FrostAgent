@@ -36,12 +36,20 @@ func (c *ToolCatalog) UpdateRemote(tools []*officialmcp.Tool, policies map[strin
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Ambiguous remote names have no reliable schema or read-only grant.
+	// Reject every occurrence, independent of order or the number of repeats.
+	counts := make(map[string]int, len(tools))
+	for _, t := range tools {
+		if t != nil {
+			counts[t.Name]++
+		}
+	}
 	newItems := make(map[string]CatalogItem, len(tools))
 	for _, t := range tools {
 		if t == nil {
 			continue
 		}
-		if _, duplicate := newItems[t.Name]; duplicate {
+		if counts[t.Name] != 1 {
 			continue
 		}
 		enabled := true

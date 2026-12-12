@@ -621,7 +621,7 @@ func (s *ServerRuntime) admitTool(remoteName string, readOnly bool, binding *run
 		m := binding.manager
 		m.mu.RLock()
 		defer m.mu.RUnlock()
-		if m.closed || !m.active || m.servers[binding.target.ServerID] != s {
+		if m.closed || !m.active || m.servers[binding.serverKey] != s {
 			return nil, binding.target.ServerID, "MCP 工具调用失败：服务器已禁用或已替换", "请从当前提供的工具中选择"
 		}
 		if _, reserved := m.builtinNames[binding.name]; reserved || m.exposedToTarget[binding.name] != binding.target {

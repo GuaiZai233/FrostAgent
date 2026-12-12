@@ -335,7 +335,7 @@ func (m *Manager) RemoveServer(id string) error {
 	delete(m.servers, id)
 	// Clean up stable tool name mappings associated with this server
 	for exposed, target := range m.exposedToTarget {
-		if target.ServerID == id {
+		if target.ServerID == srv.ID() {
 			delete(m.exposedToTarget, exposed)
 			delete(m.targetToExposed, target)
 		}

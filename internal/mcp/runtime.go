@@ -22,6 +22,7 @@ type Directory struct {
 type runtimeBinding struct {
 	manager              *Manager
 	server               *ServerRuntime
+	serverKey            string // Add/Update key may be trimmed; the wire name uses the persisted ID.
 	target               ToolTarget
 	name                 string
 	generation, revision uint64
@@ -79,12 +80,12 @@ func (m *Manager) runtimeTools() map[runtimeBinding]core.Tool {
 		s.mu.RLock()
 		if !s.retired && s.cfg.Enabled && s.status == StatusConnected && s.session != nil {
 			for _, item := range s.catalog.EffectiveItems() {
-				target := ToolTarget{ServerID: id, RemoteName: item.RemoteName}
+				target := ToolTarget{ServerID: s.cfg.ID, RemoteName: item.RemoteName}
 				name, ok := m.exposedNameLocked(target)
 				if !ok {
 					continue
 				}
-				binding := runtimeBinding{manager: m, server: s, target: target, name: name, generation: s.generation, revision: item.revision}
+				binding := runtimeBinding{manager: m, server: s, serverKey: id, target: target, name: name, generation: s.generation, revision: item.revision}
 				out[binding] = core.Tool{Name: name, Description: item.Description, Parameters: item.Parameters}
 			}
 		}

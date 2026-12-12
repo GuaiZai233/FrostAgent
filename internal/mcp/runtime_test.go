@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
+	officialmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestDirectoryPinsTargetThroughRPCAdmission(t *testing.T) {
@@ -118,5 +120,77 @@ func TestExposedNameCollisionDoesNotOverwrite(t *testing.T) {
 	}
 	if _, ok := m.exposedNameLocked(other); ok || m.exposedToTarget[name] != first {
 		t.Fatal("mapping overwritten")
+	}
+}
+
+func TestDirectoryPreservesConfiguredServerName(t *testing.T) {
+	store := NewConfigStore(filepath.Join(t.TempDir(), "servers.json"))
+	factory := createTestServerFactory("fixture", map[string]func(string) (string, error){"read": func(string) (string, error) { return "data", nil }})
+	cfg := ServerConfig{ID: " srv ", Name: "fixture", Enabled: true, Transport: TransportConfig{Type: TransportStdio, Command: "fixture"}}
+	want := BuildFullName(cfg.ID, "read")
+	check := func(m *Manager, key string) {
+		t.Helper()
+		s, ok := m.GetServer(key)
+		if !ok {
+			t.Fatal("missing server")
+		}
+		waitForStatus(t, s, StatusConnected)
+		if defs := m.EffectiveTools(); len(defs) != 1 || defs[0].Name != want {
+			t.Fatalf("old catalog: %+v", defs)
+		}
+		var r toolruntime.Registry
+		if err := NewDirectory(m, &r).Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		ctx, view := r.Snapshot(t.Context(), nil)
+		i, ok := view.Bind(core.ToolCall{Function: core.ToolCallFunction{Name: want, Arguments: "{}"}})
+		if !ok {
+			t.Fatalf("catalog: %+v", view.Tools())
+		}
+		if got, err := i.Execute(ctx); err != nil || got.Content != "data" {
+			t.Fatalf("got %+v, %v", got, err)
+		}
+	}
+	m := NewManagerWithFactory(store, nil, factory)
+	defer m.Close()
+	if err := m.AddServer(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(m, "srv")
+	if err := m.UpdateServer(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(m, "srv")
+	reloaded := NewManagerWithFactory(store, nil, factory)
+	defer reloaded.Close()
+	if err := reloaded.LoadAndStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(reloaded, cfg.ID)
+}
+
+func TestDuplicateNameRevokesScheduledGrantInEitherOrder(t *testing.T) {
+	var calls atomic.Int32
+	factory := createTestServerFactory("fixture", map[string]func(string) (string, error){"read": func(string) (string, error) { calls.Add(1); return "data", nil }})
+	s := NewServerRuntimeWithFactory(ServerConfig{ID: "srv", Enabled: true}, factory)
+	if err := s.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	m := NewManager(nil, nil)
+	m.servers[s.ID()] = s
+	read := &officialmcp.Tool{Name: "read", Annotations: &officialmcp.ToolAnnotations{ReadOnlyHint: true}}
+	s.catalog.UpdateRemote([]*officialmcp.Tool{read}, nil)
+	id := m.ScheduledTools()[0].ID
+	for _, write := range []*officialmcp.Tool{{Name: "read"}, {Name: "read", Annotations: &officialmcp.ToolAnnotations{ReadOnlyHint: false}}} {
+		for _, items := range [][]*officialmcp.Tool{{read, write}, {write, read}, {read, write, read}} {
+			s.catalog.UpdateRemote(items, nil)
+			if len(m.ScheduledTools()) != 0 || len(m.EffectiveTools()) != 0 {
+				t.Fatal("duplicate advertised")
+			}
+			if _, err := m.CallScheduledTool(t.Context(), id, "{}"); err == nil || calls.Load() != 0 {
+				t.Fatalf("duplicate accepted: %v, calls=%d", err, calls.Load())
+			}
+		}
 	}
 }
