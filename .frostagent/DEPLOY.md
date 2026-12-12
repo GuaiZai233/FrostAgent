@@ -17,12 +17,11 @@ FrostAgent 是一个基于 Golang 编写的 AI 角色扮演、智能体调度框
 ### 0. 询问用户部署方式
 在得到明确回答之前，必须暂停后续部署流程，不得自行选择方案和操作。请停下来让用户回答：此项目以何方式部署？
 - Docker 部署（推荐）：容器化，文件结构更干净，克隆镜像，无需配置环境，更方便。前提：用户设备有 Docker 环境。
-- 二进制部署（如果没有 Docker 的话）：获取对应架构的二进制文件并运行，适合轻量部署。前提：Release 中有对应架构的预构建二进制，若无，需要用户手动构建；此外 Release 不一定为最新，请明确询问用户，需要稳定版（推荐小白），还是最新 main 分支，如果后者，请引导用户选择源码部署。
+- 二进制部署（如果没有 Docker 的话）：获取对应架构的二进制文件并运行，适合轻量部署。前提：ghcr 中有对应架构的预构建二进制（参考：`https://frostagent.guaitech.org/docs/guide/installation#支持的平台`），若无，需要用户手动构建；此外请明确询问用户，希望部署的版本：稳定版（即最新的大版本号）、最新 rc 版或 latest main 分支 commit build（不一定稳定）。二进制存在 ghcr.io 中，需要你额外询问用户并引入安装 ORAS CLI。详见`https://frostagent.guaitech.org/docs/guide/installation.html#下载预编译包`。
+
 - 源码部署：克隆完整项目，需配置环境、安装工具链，适合高手。必要时你协助配置环境。
 
 如果用户选择 Docker 部署，需确保有 Docker 环境；若无，需要明确询问用户，是否设法安装 Docker 环境，或改用其他方式部署，必要时你进行帮助。
-
-如果用户选择二进制部署，明确询问用户希望部署的版本：稳定版（即最新的大版本号）、最新 rc 版或 latest commit build（即最新版，但不一定稳定）。二进制存在 ghcr.io 中，需要你额外询问用户并引入安装 ORAS CLI。详见`https://frostagent.guaitech.org/docs/guide/installation.html#%E4%B8%8B%E8%BD%BD%E9%A2%84%E7%BC%96%E8%AF%91%E5%8C%85`
 
 方式选择妥当即可下一步。
 
