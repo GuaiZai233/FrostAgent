@@ -47,20 +47,40 @@ func TestFileLockDelayedReaperAndCreator(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer old.Close()
-			ageLockFile(t, path)
-			winner := mustAcquireLock(t, path)
-			// A second age check alone must not save this replacement.
-			ageLockFile(t, path)
-			if actor == "reaper" {
-				if reapStaleLock(old) {
-					t.Fatal("delayed reaper removed the replacement")
+			synctest.Test(t, func(t *testing.T) {
+				ageLockFile(t, path)
+				acquired := make(chan *fileLock, 1)
+				go func() {
+					lock, err := acquireFileLock(path)
+					if err != nil {
+						t.Errorf("replacement: %v", err)
+					}
+					acquired <- lock
+				}()
+				synctest.Wait()
+				// Some volumes keep the name reserved until old closes. If
+				// already replaced, age the winner to force an identity check.
+				if len(acquired) != 0 {
+					ageLockFile(t, path)
 				}
-			} else if lock, err := claimCreatedLock(old); lock != nil || err != nil {
-				t.Fatalf("detached creator got lock=%v err=%v", lock, err)
-			}
-			if !currentLockFile(winner.file) {
-				t.Fatal("replacement lock was lost")
-			}
+				if actor == "reaper" {
+					if reapStaleLock(old) {
+						t.Error("delayed reaper removed the replacement")
+					}
+					_ = old.Close()
+				} else if lock, err := claimCreatedLock(old); lock != nil || err != nil {
+					t.Errorf("detached creator got lock=%v err=%v", lock, err)
+					_ = old.Close()
+				}
+				winner := <-acquired
+				if winner == nil {
+					t.Fatal("no replacement owner")
+				}
+				defer winner.release()
+				if !currentLockFile(winner.file) {
+					t.Fatal("replacement lock was lost")
+				}
+			})
 		})
 	}
 }
