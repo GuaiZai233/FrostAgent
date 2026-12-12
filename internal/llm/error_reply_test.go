@@ -388,6 +388,88 @@ func TestLongDeliveryTextStaysBounded(t *testing.T) {
 	}
 }
 
+func TestCancelledTurnStopsPreDeliveryInspection(t *testing.T) {
+	const marker = "synthetic-prepared-request"
+	const waitLimit = 5 * time.Second
+	e, ctx, _ := historyEngine(t)
+	e.Scope = runtimescope.New(nil, nil, logs.New("pre-delivery-cancel", "test", 100))
+	tool := &structuredResultTool{staticTool: staticTool{name: "send_rich_image"}, output: core.ToolExecutionResult{
+		Content: marker, PlatformActionPayload: `{"action":"send","arguments":{}}`,
+	}}
+	e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
+	e.MaxIterations = 1
+	e.Provider = &mockMultiStepProvider{chatFunc: func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+		return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{
+			{ID: "call", Type: "function", Function: core.ToolCallFunction{Name: tool.Name(), Arguments: "{}"}},
+		}}}, nil
+	}}
+
+	started := make(chan struct{})
+	var inspectionErr error
+	e.Security = security.NewController(t.TempDir())
+	e.Security.SetMode(security.ControlModeAggressive)
+	e.Security.Watchdog.SetClassifier(&mockGateClassifier{fn: func(classifyCtx context.Context, input security.ClassificationInput) (security.ClassificationResult, error) {
+		if input.Stage != security.StageToolResult || !strings.Contains(input.Content, marker) {
+			return security.ClassificationResult{Category: security.RiskCategoryNone, RiskLevel: security.RiskLevelNone}, nil
+		}
+		close(started)
+		select {
+		case <-classifyCtx.Done():
+			inspectionErr = classifyCtx.Err()
+		case <-t.Context().Done():
+			// Release a classifier with the wrong context before fixture cleanup.
+			return security.ClassificationResult{}, t.Context().Err()
+		}
+		return security.ClassificationResult{}, inspectionErr
+	}})
+
+	session := &SessionContext{}
+	run := mustRun(ctx)
+	run.Turn = session.ReserveSequenceTurn("fixture-sender", false, false)
+	delivered := make(chan struct{}, 1)
+	run.PlatformActionHook = func(context.Context, string) (core.PlatformActionResult, error) {
+		delivered <- struct{}{}
+		return core.PlatformActionResult{}, nil
+	}
+	var result AgentRunResult
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		case <-time.After(waitLimit):
+			t.Error("turn did not exit after test cleanup canceled the classifier")
+		}
+	})
+	go func() {
+		defer close(done)
+		defer run.Turn.Done()
+		result = e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run)
+	}()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("turn returned before pre-delivery inspection started: %+v", result)
+	case <-time.After(waitLimit):
+		t.Fatal("pre-delivery inspection never started")
+	}
+
+	next := session.ReserveSequenceTurn("fixture-sender", true, false)
+	defer next.Done()
+	select {
+	case <-done:
+		if !errors.Is(result.Error, context.Canceled) || !errors.Is(inspectionErr, context.Canceled) {
+			t.Fatalf("turn error = %v, classifier error = %v; want context.Canceled", result.Error, inspectionErr)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("cancelled turn waited for pre-delivery inspection instead of exiting")
+	}
+	select {
+	case <-delivered:
+		t.Fatal("platform action was delivered after cancellation during inspection")
+	default:
+	}
+}
+
 // TestCancelledTurnStopsReceiptInspection pins that the post-receipt security
 // check follows the turn's cancellation: a turn cancelled while the classifier
 // inspects delivery text must exit promptly instead of waiting out the
