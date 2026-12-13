@@ -1,0 +1,258 @@
+package instance
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+)
+
+// RuntimeModule describes a built-in constructor, not a dynamic extension point.
+// Init is synchronous. It must return all acquired closers even on error and
+// leave activation (including worker admission) to the publishing Manager.
+type RuntimeModule struct {
+	Name         string
+	Dependencies []string
+	Init         func(RuntimeDependencies) (RuntimeContribution, error)
+}
+
+// RuntimeDependencies is passed by value. Scope includes the instance settings,
+// logger and cancellation context; a disabled management scope starts canceled.
+type RuntimeDependencies struct {
+	scope *runtimescope.Scope
+	runtimeServices
+}
+
+type runtimeServices struct {
+	engine *llm.Engine
+}
+
+type RuntimeContribution struct {
+	services   runtimeServices
+	tools      []llm.ToolExecutor
+	childTools []llm.ToolExecutor
+	handlers   []runtimeHandler
+	closers    []func() error
+}
+
+type runtimeHandler struct {
+	pattern string
+	handler http.Handler
+}
+
+func (c *RuntimeContribution) handle(pattern string, handler http.Handler) {
+	c.handlers = append(c.handlers, runtimeHandler{pattern, handler})
+}
+
+func (c *RuntimeContribution) onClose(close func()) {
+	c.closers = append(c.closers, func() error { close(); return nil })
+}
+
+type moduleState uint8
+
+const (
+	moduleNew moduleState = iota
+	moduleInitializing
+	moduleActive // constructed and validated, not necessarily published
+	moduleStopping
+	moduleStopped
+	moduleFailed
+)
+
+type moduleInstance struct {
+	name    string
+	state   moduleState
+	closers []func() error
+}
+
+// A generation owns its private registrations and its cleanup stack. There is
+// one writer during construction; after handoff only Close changes module state.
+type runtimeAssembly struct {
+	scope     *runtimescope.Scope
+	modules   []moduleInstance
+	services  runtimeServices
+	mux       *http.ServeMux
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Visit roots and prerequisites in declaration order, never in map order.
+// Finish the whole graph check before running even the first constructor.
+func orderModules(modules []RuntimeModule) ([]RuntimeModule, error) {
+	byName := make(map[string]RuntimeModule, len(modules))
+	for _, m := range modules {
+		if m.Name == "" || strings.TrimSpace(m.Name) != m.Name || m.Init == nil {
+			return nil, fmt.Errorf("invalid runtime module %q", m.Name)
+		}
+		if _, ok := byName[m.Name]; ok {
+			return nil, fmt.Errorf("duplicate runtime module %q", m.Name)
+		}
+		byName[m.Name] = m
+	}
+	var ordered []RuntimeModule
+	visiting, done := map[string]bool{}, map[string]bool{}
+	var visit func(RuntimeModule) error
+	visit = func(m RuntimeModule) error {
+		if done[m.Name] {
+			return nil
+		}
+		if visiting[m.Name] {
+			return fmt.Errorf("runtime dependency cycle at %q", m.Name)
+		}
+		visiting[m.Name] = true
+		for _, name := range m.Dependencies {
+			dep, ok := byName[name]
+			if !ok {
+				return fmt.Errorf("runtime module %q requires missing module %q", m.Name, name)
+			}
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		done[m.Name] = true
+		ordered = append(ordered, m)
+		return nil
+	}
+	for _, m := range modules {
+		if err := visit(m); err != nil {
+			return nil, err
+		}
+	}
+	return ordered, nil
+}
+
+// Stage on a private mux. ServeMux is authoritative for pattern equivalence
+// and conflicts, which go beyond byte-for-byte duplicate paths.
+func stageHandler(mux *http.ServeMux, h runtimeHandler) (err error) {
+	defer func() {
+		if conflict := recover(); conflict != nil {
+			err = fmt.Errorf("register runtime handler %q: %v", h.pattern, conflict)
+		}
+	}()
+	mux.Handle(h.pattern, h.handler)
+	return nil
+}
+
+func registerService[T any](slot **T, value *T, name string) error {
+	if value == nil {
+		return nil
+	}
+	if *slot != nil {
+		return fmt.Errorf("duplicate runtime service %q", name)
+	}
+	*slot = value
+	return nil
+}
+
+func (s *runtimeServices) merge(next runtimeServices) error {
+	return registerService(&s.engine, next.engine, "engine")
+}
+
+func (c RuntimeContribution) stage(deps *RuntimeDependencies, mux *http.ServeMux) error {
+	for _, close := range c.closers {
+		if close == nil {
+			return errors.New("nil runtime closer")
+		}
+	}
+	for _, set := range [][]llm.ToolExecutor{c.tools, c.childTools} {
+		for _, tool := range set {
+			if tool == nil {
+				return errors.New("nil runtime tool")
+			}
+		}
+	}
+	for _, h := range c.handlers {
+		if err := stageHandler(mux, h); err != nil {
+			return err
+		}
+	}
+	return deps.runtimeServices.merge(c.services)
+}
+
+func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule) error {
+	a.scope = deps.scope
+	complete := false
+	defer func() {
+		if !complete {
+			_ = a.Close() // logged per owner; preserve the construction error
+		}
+	}()
+	ordered, err := orderModules(modules)
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	var tools, childTools []llm.ToolExecutor
+	a.modules = make([]moduleInstance, len(ordered))
+	for i, m := range ordered {
+		owner := &a.modules[i]
+		owner.name, owner.state = m.Name, moduleInitializing
+		c, err := m.Init(deps)
+		owner.closers = c.closers // ownership transfers before checking either error
+		if err == nil {
+			err = c.stage(&deps, mux)
+		}
+		if err != nil {
+			owner.state = moduleFailed
+			return fmt.Errorf("runtime module %s: %w", m.Name, err)
+		}
+		tools = append(tools, c.tools...)
+		childTools = append(childTools, c.childTools...)
+		owner.state = moduleActive
+	}
+	if deps.engine == nil {
+		return errors.New("missing runtime engine")
+	}
+	// P1 validates schemas and duplicates across both scopes atomically. Never
+	// flatten to maps first, or install a partial registry on a later failure.
+	if err := deps.engine.InstallTools(tools, childTools); err != nil {
+		return fmt.Errorf("register instance tools: %w", err)
+	}
+	a.services, a.mux = deps.runtimeServices, mux
+	complete = true
+	return nil
+}
+
+// Isolate each release, including a broken closer, so it cannot skip the
+// remaining owners or prevent the generation from draining.
+func closeResource(close func() error) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("panic during cleanup: %v", v)
+		}
+	}()
+	return close()
+}
+
+func (a *runtimeAssembly) Close() error {
+	a.closeOnce.Do(func() {
+		a.scope.Cancel()
+		for i := len(a.modules) - 1; i >= 0; i-- {
+			owner := &a.modules[i]
+			if owner.state == moduleNew {
+				continue
+			}
+			failed := owner.state == moduleFailed
+			owner.state = moduleStopping
+			for j := len(owner.closers) - 1; j >= 0; j-- {
+				if err := closeResource(owner.closers[j]); err != nil {
+					err = fmt.Errorf("close runtime module %s resource %d: %w", owner.name, j, err)
+					a.scope.Log().Error(logs.SYSTEM, err.Error())
+					a.closeErr = errors.Join(a.closeErr, err)
+					failed = true
+				}
+			}
+			owner.state = moduleStopped
+			if failed {
+				owner.state = moduleFailed
+			}
+		}
+		a.scope.Wait()
+	})
+	return a.closeErr
+}
