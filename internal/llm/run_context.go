@@ -48,12 +48,16 @@ type RunContext struct {
 	ActorPlatform    string              // Trusted platform namespace; never populated from model content.
 	AdapterID        string              // Trusted transport adapter used for later delivery.
 	InstanceID       string              // Runtime instance used for audit/evaluation attribution.
-	SendHook         func(toolResultJSON string) error
+	// SendHook belongs to this turn. Outside mock runs, nil error means the
+	// adapter confirmed one message. Ordinary MessageAdapter.Send is not an ACK.
+	SendHook func(toolResultJSON string) error
 	// RefreshPrompt rebuilds the current adapter-owned input after time_sleep.
 	// DialogueAttachments are transient native parts for the current user prompt.
 	DialogueAttachments []core.ContentPart
 	// The callback retains original user text, quotes, metadata and image parts.
-	RefreshPrompt       func(context.Context) (PromptRefresh, error)
+	RefreshPrompt func(context.Context) (PromptRefresh, error)
+	// PlatformActionHook is an optional extension, not a send fallback. Only
+	// MessagesSent counts confirmed messages, including a partial delivery.
 	PlatformActionHook  func(context.Context, string) (core.PlatformActionResult, error)
 	LoadObservedSticker func(context.Context, string, int) ([]byte, error)
 	// LoadObservedImage resolves a trusted image attachment from a message that

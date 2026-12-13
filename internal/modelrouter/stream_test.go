@@ -2,6 +2,8 @@ package modelrouter
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
@@ -79,5 +82,63 @@ func TestStreamCapabilityRoutesChatCompletions(t *testing.T) {
 				t.Fatalf("routed response = %+v, error=%v, calls=%d", resp, err, calls.Load())
 			}
 		})
+	}
+}
+
+// A stream capability does not turn the Responses protocol into Chat SSE.
+func TestRoutedResponsesAggregatesAndPropagatesCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model  string `json:"model"`
+			Stream *bool  `json:"stream"`
+			Tools  []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "routed" || body.Stream != nil || r.Header.Get("Accept") == "text/event-stream" || len(body.Tools) != 1 || body.Tools[0].Name != "read" {
+			t.Errorf("unexpected Responses request: %+v, %v", body, err)
+		}
+		switch calls.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"status":"completed","output":[{"type":"function_call","name":"read","call_id":"fixture","arguments":"{}"}],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}`)
+		case 2:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case 3:
+			cancel()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+				t.Error("provider did not cancel HTTP request")
+			}
+		default:
+			t.Error("unexpected retry")
+		}
+	}))
+	defer server.Close()
+	manager := New(filepath.Join(t.TempDir(), "router.json"))
+	cfg := manager.Draft()
+	cfg.Endpoints = []Endpoint{{ID: "ep", DisplayName: "fixture", BaseURL: server.URL, APIFormat: string(api.Responses), Enabled: true}}
+	cfg.Models = []Model{{ID: "fixture", DisplayName: "fixture", EndpointID: "ep", UpstreamModel: "routed", Capabilities: []string{"stream"}, Enabled: true}}
+	cfg.GlobalBindings[WorkloadDialogue] = Binding{Mode: BindingModel, ModelID: "fixture"}
+	if err := manager.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	provider := manager.Provider(WorkloadDialogue, false, 10*time.Second)
+	req := core.ChatRequest{Model: "not-a-route", Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "fixture"}}, Tools: []core.Tool{{Name: "read", Parameters: map[string]any{"type": "object"}}}}
+	resp, err := provider.Chat(ctx, req)
+	if err != nil || resp == nil || resp.Usage == nil || resp.Usage.TotalTokens != 7 || len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].ID != "fixture" || resp.Message.ToolCalls[0].Function.Name != "read" {
+		t.Fatalf("routed Responses call: %+v, %v", resp, err)
+	}
+	if _, err := provider.Chat(ctx, req); err == nil || calls.Load() != 2 {
+		t.Fatalf("failure: %v; calls=%d", err, calls.Load())
+	}
+	if _, err := provider.Chat(ctx, req); !errors.Is(err, context.Canceled) || calls.Load() != 3 {
+		t.Fatalf("cancellation: %v; calls=%d", err, calls.Load())
 	}
 }

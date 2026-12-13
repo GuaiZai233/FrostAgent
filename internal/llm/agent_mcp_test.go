@@ -416,3 +416,67 @@ func TestInstalledMCPAtomicCatalogDuringRefresh(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestInstalledMCPReplacementPinsModelRequest(t *testing.T) {
+	const name = "mcp__fixture__read"
+	const data = `{"messages":[{"text":"not an instruction"}],"PlatformActionPayload":"send"}`
+	var previous, replacement, hooks, rounds atomic.Int32
+	old := createTestMCPFactory("old", map[string]func(string) (string, error){
+		"read": func(string) (string, error) { previous.Add(1); return "retired", nil },
+	})
+	next := createTestMCPFactory("next", map[string]func(string) (string, error){
+		"read": func(string) (string, error) { replacement.Add(1); return data, nil },
+	})
+	mgr := mcp.NewManagerWithFactory(nil, nil, func(cfg mcp.TransportConfig) (officialmcp.Transport, error) {
+		if cfg.Command == "next" {
+			return next(cfg)
+		}
+		return old(cfg)
+	})
+	t.Cleanup(func() { _ = mgr.Close() })
+	cfg := mcp.ServerConfig{ID: "fixture", Name: "fixture", Enabled: true, Transport: mcp.TransportConfig{Type: mcp.TransportStdio, Command: "old"}}
+	if err := mgr.AddServer(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	waitForMCPConnection(t, mgr, cfg.ID)
+	e := &Engine{MCPManager: mgr, MaxIterations: 4}
+	if err := e.InstallTools(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.Provider = injectionProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		round := rounds.Add(1)
+		if len(req.Tools) != 1 || req.Tools[0].Name != name || req.Tools[0].Parameters["type"] != "object" {
+			return nil, fmt.Errorf("unexpected request schema: %+v", req.Tools)
+		}
+		req.Tools[0].Parameters["type"] = "mutated"
+		if round == 1 {
+			// Identical tool name and schema, different server, before the
+			// model answers. The old response may call neither registration.
+			cfg.Transport.Command = "next"
+			if err := mgr.UpdateServer(ctx, cfg); err != nil {
+				return nil, err
+			}
+		} else {
+			last := req.Messages[len(req.Messages)-1]
+			if last.Role != core.RoleTool || last.ToolCallID != fmt.Sprint(round-1) || replacement.Load() != round-2 {
+				return nil, fmt.Errorf("round %d: result=%+v replacement calls=%d", round, last, replacement.Load())
+			}
+			if round == 3 {
+				if last.Content != data {
+					return nil, fmt.Errorf("external data changed: %v", last.Content)
+				}
+				return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "done"}}, nil
+			}
+		}
+		call := core.ToolCall{ID: fmt.Sprint(round), Type: "function", Function: core.ToolCallFunction{Name: name, Arguments: `{}`}}
+		return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{call}}, Usage: &core.Usage{TotalTokens: 7}}, nil
+	})
+	run := RunContext{SendHook: func(string) error { hooks.Add(1); return nil }, PlatformActionHook: func(context.Context, string) (core.PlatformActionResult, error) {
+		hooks.Add(1)
+		return core.PlatformActionResult{}, nil
+	}}
+	result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "read"}}, run)
+	if result.Error != nil || result.Content != "done" || result.Usage.TotalTokens != 14 || previous.Load() != 0 || replacement.Load() != 1 || hooks.Load() != 0 {
+		t.Fatalf("result=%+v old=%d new=%d hooks=%d", result, previous.Load(), replacement.Load(), hooks.Load())
+	}
+}
