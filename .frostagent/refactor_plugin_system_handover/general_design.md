@@ -999,6 +999,8 @@ P0–P5 先从 Go 代码里分离基础能力和业务策略，P6–P7 打通两
 
 ### P7：插件管理和 SDK
 
+本阶段适用 [Maintainer 批准的四项 A](p7_acceptance_a.md)，独立于 P6 的实验结论。仅对显式 `plugins` 构建和受信仓库制品实施，不开放通用第三方安装。见[来源与完整性](signature.md)、[版本边界](version_control.md)、[共享 SDK 及示例](../../libs/frostagent-core/README.md)、[验证与回滚](p0_behavior_audit.md#13-p7-插件管理和-sdk)。
+
 交付：
 
 - Manifest 校验；
