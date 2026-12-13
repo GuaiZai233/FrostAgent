@@ -288,6 +288,34 @@ func TestGoStickerRechecksAfterAdapterWait(t *testing.T) {
 	}
 }
 
+func TestGoStickerRollbackUsesOnlyOriginalBindings(t *testing.T) {
+	e := new(Engine)
+	if err := e.InstallTools([]ToolExecutor{policyNative("send_sticker", "original", ""), policyNative("steal_sticker", "collect", "")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.DisableStickerProvider()
+	// Management projections are not an authority to install an executor.
+	e.ToolRegistry["send_sticker"] = policyNative("send_sticker", "replacement", "")
+	delete(e.ToolRegistry, "steal_sticker")
+	if err := e.RestoreGoStickerProvider(); err != nil {
+		t.Fatal(err)
+	}
+	request, tools := e.dialogueTools(WithRunContext(t.Context(), RunContext{}), e.requestRegistry())
+	if len(tools) != 2 {
+		t.Fatalf("rollback omitted a registered tool: %+v", tools)
+	}
+	for name, want := range map[string]string{"send_sticker": "original", "steal_sticker": "collect"} {
+		invocation, ok := request.bind(ToolCall{Function: ToolCallFunction{Name: name}})
+		if !ok {
+			t.Fatal(name)
+		}
+		out, err := invocation.Execute(request.ctx)
+		if err != nil || out.Content != want {
+			t.Fatalf("%s: %+v %v", name, out, err)
+		}
+	}
+}
+
 func TestGoStickerCheckedHookPreservesDataAndMock(t *testing.T) {
 	for _, tc := range []struct {
 		name, content, payload string

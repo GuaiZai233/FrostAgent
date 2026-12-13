@@ -46,10 +46,11 @@ type PolicyDecision struct {
 // A slot belongs to one Engine. Replacing its immutable provider also
 // invalidates per-run state; no callback runs under a switch/registry lock.
 type dialoguePolicySlot struct {
-	mu            sync.Mutex
-	current       atomic.Pointer[policyProvider]
-	native        []toolruntime.Handle
-	companionBase string // captured at InstallTools, never reread the management map
+	mu                sync.Mutex
+	current           atomic.Pointer[policyProvider]
+	native            []toolruntime.Handle
+	originals         []ToolExecutor
+	describeCompanion func(string) string
 }
 
 type policyProvider struct {
@@ -135,11 +136,14 @@ func (e *Engine) applyToolGuidance(tools []core.Tool, p *policyProvider) {
 		if tools[i].Name != "send_message" {
 			continue
 		}
-		if base := e.policy.companionBase; base != "" {
-			tools[i].Description = base
+		var guidance string
+		if p != nil {
+			guidance = p.guidance
 		}
-		if p != nil && p.guidance != "" {
-			tools[i].Description += " " + p.guidance
+		if describe := e.policy.describeCompanion; describe != nil {
+			tools[i].Description = describe(guidance)
+		} else if guidance != "" {
+			tools[i].Description += " " + guidance
 		}
 	}
 }

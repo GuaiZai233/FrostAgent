@@ -138,6 +138,7 @@ func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
 	r := new(toolruntime.Registry)
 	mainTools, childTools := make(map[string]ToolExecutor), make(map[string]ToolExecutor)
 	var native []toolruntime.Handle
+	var originals []ToolExecutor
 	for _, tool := range builtins {
 		h, err := e.RegisterBuiltin(r, tool, false)
 		if err != nil {
@@ -145,6 +146,7 @@ func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
 		}
 		if stickerTool(tool.Name()) {
 			native = append(native, h)
+			originals = append(originals, tool)
 		}
 		mainTools[tool.Name()] = tool
 	}
@@ -154,9 +156,9 @@ func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
 		}
 		childTools[tool.Name()] = tool
 	}
-	e.policy.native = native
-	if tool, ok := mainTools["send_message"].(interface{ DescriptionWithoutPolicy() string }); ok {
-		e.policy.companionBase = tool.DescriptionWithoutPolicy()
+	e.policy.native, e.policy.originals = native, originals
+	if tool, ok := mainTools["send_message"].(interface{ DescriptionWithPolicy(string) string }); ok {
+		e.policy.describeCompanion = tool.DescriptionWithPolicy
 	}
 	e.ToolRegistry, e.SubagentTools = mainTools, childTools
 	e.toolRegistry = r

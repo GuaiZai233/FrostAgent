@@ -65,11 +65,7 @@ func (e *Engine) RestoreGoStickerProvider() error {
 		return toolruntime.ErrUnavailable
 	}
 	var native []toolruntime.Handle
-	for _, name := range []string{"send_sticker", "steal_sticker"} {
-		tool := e.ToolRegistry[name]
-		if tool == nil {
-			continue
-		}
+	for _, tool := range e.policy.originals {
 		h, err := e.RegisterBuiltin(e.toolRegistry, tool, false)
 		if err != nil {
 			for _, registered := range native {
