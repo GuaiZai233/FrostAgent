@@ -605,6 +605,10 @@ func (m *Manager) enable(id string, enabled, restart bool) error {
 	i.mu.Lock()
 	i.runtime = r
 	i.config = c
+	// Reverse WebSockets read the published runtime without taking i.op.
+	// Make its security classifier visible before releasing i.mu, but do
+	// not start workers until both MCP activation and persistence succeed.
+	r.publish()
 	i.mu.Unlock()
 	if m.shutdown.Err() != nil {
 		r.Stop()

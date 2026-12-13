@@ -19,26 +19,40 @@ type VisionCaller interface {
 
 type Summarizer struct {
 	*runtimescope.Scope
-	store  *Store
-	vision VisionCaller
-	queue  chan string
-	wg     sync.WaitGroup
-	stop   chan struct{}
+	store     *Store
+	vision    VisionCaller
+	queue     chan string
+	wg        sync.WaitGroup
+	stop      chan struct{}
+	startOnce sync.Once
+	stopOnce  sync.Once
 }
 
 func NewSummarizer(store *Store, vision VisionCaller, scopes ...*runtimescope.Scope) *Summarizer {
-	s := &Summarizer{
-		Scope:  runtimescope.First(scopes),
+	s := NewInactiveSummarizer(store, vision, runtimescope.First(scopes))
+	s.Start()
+	return s
+}
+
+// NewInactiveSummarizer lets a runtime wire the queue and stealer without
+// admitting a worker or issuing vision requests before publication.
+func NewInactiveSummarizer(store *Store, vision VisionCaller, scope *runtimescope.Scope) *Summarizer {
+	return &Summarizer{
+		Scope:  scope,
 		store:  store,
 		vision: vision,
 		queue:  make(chan string, 256),
 		stop:   make(chan struct{}),
 	}
-	s.wg.Add(1)
-	if !s.Go(s.worker) {
-		s.wg.Done()
-	}
-	return s
+}
+
+func (s *Summarizer) Start() {
+	s.startOnce.Do(func() {
+		s.wg.Add(1)
+		if !s.Go(s.worker) {
+			s.wg.Done()
+		}
+	})
 }
 
 func (s *Summarizer) Enqueue(id string) {
@@ -69,7 +83,8 @@ func (s *Summarizer) EnqueueUnsummarized() int {
 }
 
 func (s *Summarizer) Stop() {
-	close(s.stop)
+	s.startOnce.Do(func() {}) // fence concurrent or late Start before waiting
+	s.stopOnce.Do(func() { close(s.stop) })
 	s.wg.Wait()
 }
 

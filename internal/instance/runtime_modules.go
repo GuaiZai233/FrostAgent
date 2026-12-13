@@ -4,12 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 
+	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
 )
 
 // RuntimeModule describes a built-in constructor, not a dynamic extension point.
@@ -24,12 +28,21 @@ type RuntimeModule struct {
 // RuntimeDependencies is passed by value. Scope includes the instance settings,
 // logger and cancellation context; a disabled management scope starts canceled.
 type RuntimeDependencies struct {
-	scope *runtimescope.Scope
+	runtimeHost
+	scope      *runtimescope.Scope
+	connection wsclient.Config
 	runtimeServices
 }
 
 type runtimeServices struct {
-	engine *llm.Engine
+	models     *runtimeModels
+	memory     *runtimeMemory
+	features   *runtimeFeatures
+	stickers   *runtimeStickers
+	engine     *llm.Engine
+	dispatcher *core.DefaultDispatcher
+	platform   *runtimePlatform
+	usage      *storageusage.Collector
 }
 
 type RuntimeContribution struct {
@@ -50,6 +63,10 @@ func (c *RuntimeContribution) handle(pattern string, handler http.Handler) {
 }
 
 func (c *RuntimeContribution) onClose(close func()) {
+	if close == nil {
+		c.closers = append(c.closers, nil)
+		return
+	}
 	c.closers = append(c.closers, func() error { close(); return nil })
 }
 
@@ -150,10 +167,61 @@ func registerService[T any](slot **T, value *T, name string) error {
 }
 
 func (s *runtimeServices) merge(next runtimeServices) error {
-	return registerService(&s.engine, next.engine, "engine")
+	return errors.Join(
+		registerService(&s.models, next.models, "models"),
+		registerService(&s.memory, next.memory, "memory"),
+		registerService(&s.features, next.features, "features"),
+		registerService(&s.stickers, next.stickers, "stickers"),
+		registerService(&s.engine, next.engine, "engine"),
+		registerService(&s.dispatcher, next.dispatcher, "dispatcher"),
+		registerService(&s.platform, next.platform, "platform"),
+		registerService(&s.usage, next.usage, "usage"),
+	)
 }
 
-func (c RuntimeContribution) stage(deps *RuntimeDependencies, mux *http.ServeMux) error {
+// An interface holding a typed nil is not a usable executor or handler.
+// Check the value without invoking any methods on the registration.
+func nilRegistration(value any) bool {
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	}
+	return false
+}
+
+// Check the built-in producers before any dependent constructor can use
+// their output. Tool-only and handler-only modules need no service slot.
+func (s runtimeServices) validateOutput(name string) error {
+	var missing bool
+	switch name {
+	case "models":
+		missing = s.models == nil || s.models.router == nil || nilRegistration(s.models.vision)
+	case "memory":
+		missing = s.memory == nil || s.memory.sessions == nil || s.memory.compactor == nil || s.memory.store == nil || s.memory.groups == nil
+	case "tools":
+		missing = s.features == nil || s.features.skills == nil || s.features.actions == nil
+	case "stickers":
+		missing = s.stickers == nil || s.stickers.store == nil || s.stickers.summarizer == nil || s.stickers.stealer == nil
+	case "agent":
+		missing = s.engine == nil || s.dispatcher == nil
+	case "platform":
+		missing = s.platform == nil || s.platform.adapter == nil || s.platform.scheduled == nil || s.platform.awareness == nil
+	case "storage-usage":
+		missing = s.usage == nil
+	}
+	if missing {
+		return errors.New("incomplete runtime service contribution")
+	}
+	return nil
+}
+
+func (c RuntimeContribution) stage(name string, deps *RuntimeDependencies, mux *http.ServeMux) error {
+	if err := c.services.validateOutput(name); err != nil {
+		return err
+	}
 	for _, close := range c.closers {
 		if close == nil {
 			return errors.New("nil runtime closer")
@@ -161,12 +229,15 @@ func (c RuntimeContribution) stage(deps *RuntimeDependencies, mux *http.ServeMux
 	}
 	for _, set := range [][]llm.ToolExecutor{c.tools, c.childTools} {
 		for _, tool := range set {
-			if tool == nil {
+			if nilRegistration(tool) {
 				return errors.New("nil runtime tool")
 			}
 		}
 	}
 	for _, h := range c.handlers {
+		if nilRegistration(h.handler) {
+			return fmt.Errorf("nil runtime handler for %q", h.pattern)
+		}
 		if err := stageHandler(mux, h); err != nil {
 			return err
 		}
@@ -195,7 +266,7 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 		c, err := m.Init(deps)
 		owner.closers = c.closers // ownership transfers before checking either error
 		if err == nil {
-			err = c.stage(&deps, mux)
+			err = c.stage(m.Name, &deps, mux)
 		}
 		if err != nil {
 			owner.state = moduleFailed
@@ -240,6 +311,9 @@ func (a *runtimeAssembly) Close() error {
 			failed := owner.state == moduleFailed
 			owner.state = moduleStopping
 			for j := len(owner.closers) - 1; j >= 0; j-- {
+				if owner.closers[j] == nil {
+					continue // invalid registration, not an acquired resource
+				}
 				if err := closeResource(owner.closers[j]); err != nil {
 					err = fmt.Errorf("close runtime module %s resource %d: %w", owner.name, j, err)
 					a.scope.Log().Error(logs.SYSTEM, err.Error())

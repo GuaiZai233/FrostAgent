@@ -382,6 +382,19 @@ func (w *Watchdog) SetInstanceClassifier(instanceID string, classifier Classifie
 	w.instanceClassifiers[instanceID] = classifier
 }
 
+// ReleaseInstanceClassifier removes only the registration owned by the
+// draining generation. A replacement may already serve the same instance.
+func (w *Watchdog) ReleaseInstanceClassifier(instanceID string, owner *LLMClassifier) {
+	if w == nil || owner == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.instanceClassifiers[instanceID] == owner {
+		delete(w.instanceClassifiers, instanceID)
+	}
+}
+
 func (w *Watchdog) RemoveInstanceProvider(instanceID string) {
 	if w == nil || instanceID == "" {
 		return

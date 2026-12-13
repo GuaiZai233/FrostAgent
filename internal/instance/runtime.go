@@ -1,48 +1,7 @@
 package instance
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
-	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
-	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
-	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
-	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
-	"github.com/GuaiZai233/FrostAgent/internal/billing"
-	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
-	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
-	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
-	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
-	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/mcp"
-	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
-	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
-	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
-	"github.com/GuaiZai233/FrostAgent/internal/sandbox/codeinterpreter"
-	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
-	"github.com/GuaiZai233/FrostAgent/internal/security"
-	actionscatsvc "github.com/GuaiZai233/FrostAgent/internal/service/actionscat"
-	"github.com/GuaiZai233/FrostAgent/internal/service/botstatus"
-	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
-	logsvc "github.com/GuaiZai233/FrostAgent/internal/service/logs"
-	mcpsvc "github.com/GuaiZai233/FrostAgent/internal/service/mcp"
-	memsvc "github.com/GuaiZai233/FrostAgent/internal/service/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/service/messages"
-	routersvc "github.com/GuaiZai233/FrostAgent/internal/service/modelrouter"
-	"github.com/GuaiZai233/FrostAgent/internal/service/settings"
-	skillservice "github.com/GuaiZai233/FrostAgent/internal/service/skills"
-	stickersvc "github.com/GuaiZai233/FrostAgent/internal/service/sticker"
-	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
-	"github.com/GuaiZai233/FrostAgent/internal/skills"
-	"github.com/GuaiZai233/FrostAgent/internal/sticker"
-	"github.com/GuaiZai233/FrostAgent/internal/storage"
-	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
-	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
-	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
-	"github.com/GuaiZai233/FrostAgent/internal/tools"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -51,7 +10,19 @@ import (
 	"sync"
 	"time"
 
-	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
+	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
+	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
+	"github.com/GuaiZai233/FrostAgent/internal/billing"
+	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/mcp"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
+	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
 type Runtime struct {
@@ -62,9 +33,56 @@ type Runtime struct {
 	scheduledTasks *scheduledtasks.Service
 	backgroundOnce sync.Once
 	onebotClient   bool
+	publishOnce    sync.Once
+	assembly       *runtimeAssembly
+}
+
+// Manager-owned dependencies are borrowed for a single build. Neither a
+// candidate rollback nor a generation stop owns DB, MCP or shared policy.
+type runtimeHost struct {
+	dir, prefix, wsListenAddr, instanceID string
+	enabled                               bool
+	config, global                        *instanceconfig.Store
+	logger                                *logs.Store
+	billingClient                         *billing.Client
+	mcpManager                            *mcp.Manager
+	mcpGetenv                             func(string) string
+	sandboxManager                        *sandbox.ConfigManager
+	securityController                    *security.Controller
+	db                                    *storage.DB
+	settingsWriteMu                       tools.ConfigWriteLock
 }
 
 func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconfig.Store, logger *logs.Store, billingClient *billing.Client, mcpManager *mcp.Manager, mcpGetenv func(string) string, sandboxManager *sandbox.ConfigManager, instanceID string, enabled bool, securityController *security.Controller, db *storage.DB, settingsWriteMu tools.ConfigWriteLock) (*Runtime, error) {
+	return buildRuntimeWithModules(runtimeHost{
+		dir: dir, prefix: prefix, wsListenAddr: wsListenAddr, instanceID: instanceID, enabled: enabled,
+		config: config, global: global, logger: logger, billingClient: billingClient,
+		mcpManager: mcpManager, mcpGetenv: mcpGetenv, sandboxManager: sandboxManager,
+		securityController: securityController, db: db, settingsWriteMu: settingsWriteMu,
+	}, builtinRuntimeModules())
+}
+
+func builtinRuntimeModules() []RuntimeModule {
+	return []RuntimeModule{
+		{"models", nil, initModels},
+		{"memory", []string{"models"}, initMemory},
+		{"tools", []string{"models"}, initTools},
+		{"stickers", []string{"models"}, initStickers},
+		{"agent", []string{"models", "memory", "tools"}, initAgent},
+		{"agent-tools", []string{"agent"}, initAgentTools},
+		{"management", []string{"agent", "stickers"}, initManagement},
+		{"platform", []string{"agent", "stickers"}, initPlatform},
+		// Stop the independent usage collector before closing connections,
+		// then stop compactor timers before waiting for the canceled scope.
+		{"storage-usage", []string{"platform"}, initStorageUsage},
+	}
+}
+
+func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtime, error) {
+	if host.config == nil || host.logger == nil || host.db == nil {
+		return nil, fmt.Errorf("runtime requires configuration, logger and database")
+	}
+	dir, config, logger, enabled := host.dir, host.config, host.logger, host.enabled
 	if err := safeTree(dir); err != nil {
 		return nil, err
 	}
@@ -78,449 +96,50 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 		return nil, config.Error()
 	}
 	onebotConnection, onebotError := wsclient.Load(config.Get, "ONEBOT")
-	if enabled {
-		if onebotError != nil {
-			return nil, fmt.Errorf("OneBot connection: %w", onebotError)
-		}
+	if enabled && onebotError != nil {
+		return nil, fmt.Errorf("OneBot connection: %w", onebotError)
 	}
-	scope := runtimescope.New(config, global, logger)
-	if db != nil {
-		logger.SetSessionImageBackend(sqlSessionImages{db: db, instanceID: instanceID, quota: SessionImageQuotaBytes})
-	}
-	scope.SetInstanceID(instanceID)
+	scope := runtimescope.New(config, host.global, logger)
+	logger.SetSessionImageBackend(sqlSessionImages{db: host.db, instanceID: host.instanceID, quota: SessionImageQuotaBytes})
+	scope.SetInstanceID(host.instanceID)
 	if !enabled {
 		scope.Cancel()
 	}
-	success := false
-	defer func() {
-		if !success {
-			scope.Cancel()
-			scope.Wait()
-		}
-	}()
-	routerManager := modelrouter.NewSQL(db, instanceID, scope)
-	routerManager.EnableRuntimeFallback()
-	if err := routerManager.LoadError(); err != nil {
-		if enabled {
-			return nil, err
-		}
-		scope.Log().Error(logs.SYSTEM, fmt.Sprintf("模型路由配置不可用，已进入未配置状态: %v", err))
-	}
-	tokenUsage, usageErr := tokenusage.New(db, instanceID, "")
-	if usageErr != nil {
-		scope.Log().Error(logs.SYSTEM, fmt.Sprintf("Token 用量无法读取，统计暂不可用: %v", usageErr))
-	}
-	routerManager.SetUsageStore(tokenUsage)
-	foregroundProvider := routerManager.Provider(modelrouter.WorkloadDialogue, false, 120*time.Second)
-	visionProvider := routerManager.Provider(modelrouter.WorkloadVision, false, 120*time.Second)
-	mediaProvider := routerManager.Provider(modelrouter.WorkloadMedia, false, 180*time.Second)
-	subagentProvider := routerManager.Provider(modelrouter.WorkloadSubagent, false, 120*time.Second)
-	memoryProvider := routerManager.Provider(modelrouter.WorkloadMemoryExtract, false, 120*time.Second)
-	memoryConfig := memory.DefaultConfig()
-	memoryConfig.ReflectTimeout = durationFromEnv(scope,
-		"MEMORY_REFLECTION_TIMEOUT",
-		memoryConfig.ReflectTimeout,
-	)
-	reflectionProvider := routerManager.Provider(modelrouter.WorkloadReflection, false, memoryConfig.ReflectTimeout)
-	securityTimeout := resolveSecurityGatewayTimeout(scope, security.DefaultClassifierTimeout)
-	securityProvider := routerManager.Provider(modelrouter.WorkloadDialogue, false, securityTimeout)
-	if securityController != nil {
-		if enabled {
-			securityController.SetInstanceProviderWithTimeout(instanceID, securityProvider, "model-router-security-gateway", securityTimeout)
-		} else {
-			securityController.RemoveInstanceProvider(instanceID)
-		}
-	}
-
-	// Initialize memory system
-	store := memory.NewSQLStore(db, instanceID)
-	groupManager := memory.NewSQLGroupManager(db, instanceID, scope)
-	reader := memory.NewReader(store, 20)
-	writer := memory.NewWriter(store)
-	writer.Scope = scope
-	writer.SetGroupManager(groupManager)
-	writer.SetLLM(memoryProvider, "model-router-memory-extract")
-	groupSummaryStore, err := groupsummary.NewSQLStore(db, instanceID)
-	if err != nil {
+	a := new(runtimeAssembly)
+	deps := RuntimeDependencies{runtimeHost: host, scope: scope, connection: onebotConnection}
+	if err := a.init(deps, modules); err != nil {
 		return nil, err
 	}
-	sessionManager := llm.NewSessionManager(scope)
-	sessionManager.SetGroupSummaryStore(groupSummaryStore)
-	checkpoints := sessionstate.New(db, instanceID, filepath.Join(dir, "session-checkpoints"),
-		func(message string) { scope.Log().Warn(logs.SYSTEM, message) })
-	if err := sessionManager.EnablePersistence(checkpoints); err != nil {
-		scope.Log().Warn(logs.SYSTEM, "会话快照恢复不完整，已恢复可读取的记录；请检查存储状态")
+	s := a.services
+	if s.models == nil || s.memory == nil || s.features == nil || s.stickers == nil || s.dispatcher == nil || s.platform == nil || s.usage == nil {
+		_ = a.Close()
+		return nil, fmt.Errorf("incomplete runtime services")
 	}
-	groupCompactBufferSize := positiveIntFromEnv(scope, "GROUP_COMPACT_BUFFER_SIZE", 20)
-	groupCompactMaxBufferSize := positiveIntFromEnv(scope, "GROUP_COMPACT_MAX_BUFFER_SIZE", 0)
-	groupCompactMinInterval := durationFromEnv(scope, "GROUP_COMPACT_MIN_INTERVAL", 30*time.Second)
-	groupCompactor := llm.NewGroupCompactor(
-		routerManager.Provider(modelrouter.WorkloadGroupCompact, false, 120*time.Second),
-		groupSummaryStore,
-		"model-router-group-compact",
-		groupCompactBufferSize,
-		groupCompactMinInterval,
-	)
-	groupCompactor.Scope = scope
-	groupCompactor.SetGroupManager(groupManager)
-	groupCompactor.SetMemoryWriter(writer)
-	if groupCompactMaxBufferSize > 0 {
-		if groupCompactMaxBufferSize < groupCompactBufferSize {
-			scope.Log().Warn(
-				logs.SYSTEM,
-				fmt.Sprintf(
-					"GROUP_COMPACT_MAX_BUFFER_SIZE (%d) < GROUP_COMPACT_BUFFER_SIZE (%d)，已自动修正为 %d 以确保压缩能正常触发",
-					groupCompactMaxBufferSize,
-					groupCompactBufferSize,
-					groupCompactBufferSize,
-				),
-			)
-		}
-		groupCompactor.SetMaxBufferSize(groupCompactMaxBufferSize)
-	}
-	// Gateway: conversation scope filtering
-	gateway := memory.NewGateway()
-	// Reflection: background, owner-isolated topic catalog generation
-	catalog := memory.NewSQLCatalogStore(db, instanceID, memory.ScopePrivate, "", "")
-	reflector := memory.NewReflector(
-		store,
-		catalog,
-		reflectionProvider,
-		"model-router-reflection",
-		memoryConfig,
-	)
-	reflectionSummary := fmt.Sprintf("✓ 记忆反思独立超时: %s", memoryConfig.ReflectTimeout)
-	scope.Log().InfoWithConsoleSummary(
-		logs.SYSTEM,
-		reflectionSummary,
-		reflectionSummary,
-	)
-	reflector.Scope = scope
-	reflections := memory.NewReflectionManager(reflector)
-	reflections.Scope = scope
-
-	skillStore := skills.NewStore(db, instanceID)
-
-	// Preserve duplicate names until the registry can reject them.
-	var builtins, childTools []llm.ToolExecutor
-	balanceTool := tools.BalanceQueryTool(config.Get, func(endpointID string) (balancequery.ProviderCredential, error) {
-		credential, err := routerManager.EndpointCredential(endpointID)
-		return balancequery.ProviderCredential{APIKey: credential.APIKey, BaseURL: credential.BaseURL}, err
-	})
-	builtins = append(builtins, balanceTool)
-	sendMsgTool := tools.SendMsgTool()
-	builtins = append(builtins, sendMsgTool)
-	qqTool := tools.QQTool()
-	builtins = append(builtins, qqTool)
-	richImageTool := tools.SendRichImageTool(config.Get)
-	builtins = append(builtins, richImageTool)
-	staySilentTool := tools.StaySilentTool()
-	builtins = append(builtins, staySilentTool)
-	timeSleepTool := tools.TimeSleepTool(config.Get)
-	builtins = append(builtins, timeSleepTool)
-	if securityController != nil {
-		banUserTool := tools.NewBanUserTool(securityController)
-		builtins = append(builtins, banUserTool)
-	}
-
-	var dynamicSandbox *sandbox.DynamicBackend
-	if sandboxManager != nil {
-		dynamicSandbox = sandbox.NewDynamicBackend(func() sandbox.Config {
-			cfg := sandboxManager.Get()
-			cfg.PolicyOwner = cfg.Owner()
-			cfg.SessionNamespace = strings.TrimRight(cfg.SessionNamespace, "/") + "/" + instanceID
-			return cfg
-		}, func(cfg sandbox.Config) sandbox.Backend {
-			return codeinterpreter.New(cfg, codeinterpreter.WithLogger(logger),
-				codeinterpreter.WithNetworkPolicy(func() bool { return sandboxManager.Get().AllowNetwork }))
-		})
-		commandTool := tools.ExecuteCommandTool(dynamicSandbox)
-		builtins = append(builtins, commandTool)
-	}
-	// Always registered: the adapter reports a disabled or unhealthy sandbox
-	// for each import instead of the model seeing an unknown tool.
-	importFileTool := tools.ImportReceivedFileTool()
-	builtins = append(builtins, importFileTool)
-
-	// Initialize ActionsCat client & tools
-	actionsCatClient := actionscat.New(scope.Getenv)
-	actionsCatTool := tools.ActionsCatTool(actionsCatClient, scope)
-	builtins = append(builtins, actionsCatTool)
-
-	// Initialize sticker subsystem
-	stickerVision := &sticker.LLMVisionCaller{Scope: scope,
-		Provider:  visionProvider,
-		ModelName: "model-router-vision",
-	}
-	var summarizer *sticker.Summarizer
-	var stealer *sticker.Stealer
-	stickerStore, err2 := sticker.NewSQLStore(db, instanceID, filepath.Join(dir, "sticker"))
-	if err2 != nil {
-		return nil, err2
-	} else {
-		summarizer = sticker.NewSummarizer(stickerStore, stickerVision, scope)
-		stealer = sticker.NewStealer(stickerStore, summarizer)
-		stickerTool := tools.SendStickerTool(stickerStore, prefix)
-		builtins = append(builtins, stickerTool)
-		stealStickerTool := tools.StealStickerTool(stealer)
-		builtins = append(builtins, stealStickerTool)
-		scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 表情包摘取子系统已初始化", "✓ 表情包摘取子系统已初始化")
-		if enabled {
-			summarizer.EnqueueUnsummarized()
-		}
-	}
-
-	var skillBackend sandbox.Backend
-	if dynamicSandbox != nil {
-		skillBackend = dynamicSandbox
-	}
-	for _, tool := range tools.SkillTools(skillStore, skillBackend, sessionManager) {
-		builtins = append(builtins, tool)
-	}
-
-	billingCfg := billing.LoadConfig(scope.Getenv)
-	dispatcher := core.NewDefaultDispatcher()
-
-	dialoguePrompt, err := dialogue.LoadPromptSQL(db, instanceID)
-	if err != nil {
-		scope.Log().Warn(logs.SYSTEM, fmt.Sprintf("加载人设预设对话失败: %v", err))
-	}
-
-	maxIterations := positiveIntFromEnv(scope, "AGENT_MAX_ITERATIONS", llm.DefaultMaxIterations)
-	version := buildinfo.DisplayVersion()
-	engine := &llm.Engine{Scope: scope,
-		MaxIterations:  maxIterations,
-		Provider:       foregroundProvider,
-		VisionProvider: visionProvider,
-		MediaProvider:  mediaProvider,
-		TokenUsage:     tokenUsage,
-		StorageUsage:   storageusage.New(db, instanceID, filepath.Join(dir, "sticker"), filepath.Join(dir, "logs"), filepath.Join(dir, "session-checkpoints")),
-		ModelRouter:    routerManager,
-		ModelName:      "model-router",
-		SessionManager: sessionManager,
-		Dispatcher:     dispatcher,
-		StartedAt:      time.Now(),
-		Version:        version,
-		MCPManager:     mcpManager,
-		Skills:         skillStore,
-		SandboxBackend: sandboxBackend(dynamicSandbox),
-		// Subagent components
-		SubagentProvider:      subagentProvider,
-		SubagentMaxIterations: positiveIntFromEnv(scope, "SUBAGENT_MAX_ITERATIONS", 0),
-		SubagentRunTimeout:    durationFromEnv(scope, "SUBAGENT_RUN_TIMEOUT", llm.DefaultSubagentRunTimeout),
-		Security:              securityController,
-		InstanceID:            instanceID,
-		// Billing components
-		BillingClient: billingClient,
-		BillingConfig: billingCfg,
-		// Memory components
-		MemoryReader:      reader,
-		MemoryWriter:      writer,
-		MemoryGateway:     gateway,
-		MemoryCatalog:     catalog,
-		MemoryReflections: reflections,
-		GroupManager:      groupManager,
-		GroupCompactor:    groupCompactor,
-		GroupSummaryStore: groupSummaryStore,
-		// Persona dialogue prompt
-		DialoguePrompt: dialoguePrompt,
-	}
-	if strings.EqualFold(scope.Getenv("ENABLE_EMBEDDING"), "true") {
-		embeddings, err := memory.NewEmbeddings(scope, store, groupManager, routerManager, reflector)
-		if err != nil {
-			return nil, err
-		}
-		engine.MemoryEmbeddings = embeddings
-		embeddings.BindWriter(writer)
-
-	}
-	compactSummary := fmt.Sprintf(
-		"✓ 群聊 running compact 已启用 (buffer: %d, min interval: %s)",
-		groupCompactBufferSize,
-		groupCompactMinInterval,
-	)
-	scope.Log().InfoWithConsoleSummary(logs.SYSTEM, compactSummary, compactSummary)
-
-	scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 智能体引擎初始化完成", "✓ 智能体引擎初始化完成")
-	// Register memory tool (must be after engine assignment)
-	engine.ToolHistory = toolhistory.NewStore(db, instanceID)
-	engine.ChatHistory = chathistory.NewRecorder(chathistory.NewStore(db, instanceID), scope.Getenv,
-		func(message string) { scope.Log().Warn(logs.SYSTEM, message) })
-	historyTool := tools.NewChatHistoryTool(engine)
-	builtins = append(builtins, historyTool)
-	toolHistoryTool := tools.NewToolHistoryTool(engine)
-	builtins = append(builtins, toolHistoryTool)
-	memTool := tools.NewMemoryTool(engine)
-	builtins = append(builtins, memTool)
-	overrideConfigTool := tools.OverrideFrostAgentConfigTool(engine, settingsWriteMu)
-	builtins = append(builtins, overrideConfigTool)
-	// Register the context-image inspection tool after the engine so it can use
-	// the routed vision/dialogue providers and the shared security controller.
-	inspectImageTool := tools.InspectMessageImageTool(engine)
-	builtins = append(builtins, inspectImageTool)
-	// use_subagent runs its loop on the engine (billing, security, sandbox).
-	// The sandbox file tools are subagent-only and never reach the main model.
-	if dynamicSandbox != nil {
-		for _, tool := range []tools.Tool{tools.SandboxReadFileTool(dynamicSandbox), tools.SandboxWriteFileTool(dynamicSandbox)} {
-			childTools = append(childTools, tool)
-		}
-	}
-	subAgentTool := tools.SubAgentTool(engine)
-	builtins = append(builtins, subAgentTool)
-	mux := http.NewServeMux()
-	if skillStore != nil {
-		mux.Handle("/api/skills", skillservice.New(skillStore, mcpGetenv))
-		mux.Handle("/api/skills/", skillservice.New(skillStore, mcpGetenv))
-	}
-	// ConnectRPC 服务注册
-	botPath, botHandler := pbconnect.NewBotStatusServiceHandler(botstatus.New(engine, version, wsListenAddr))
-	mux.Handle(botPath, botHandler)
-
-	settingsService := settings.NewScoped(config, global, sandboxManager)
-	backend := string(db.Backend)
-	settingsService.SetEmbeddingStorage(backend, func(ctx context.Context) error {
-		if _, err := routerManager.Snapshot().Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{}); err != nil {
-			return fmt.Errorf("请先配置可用的 Embedding 模型路由: %w", err)
-		}
-		_, err := db.EnsureEmbeddingStorage(ctx)
-		return err
-	}, func(ctx context.Context) error {
-		if _, err := routerManager.Snapshot().Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{}); err != nil {
-			return fmt.Errorf("embedding route is unavailable: %w", err)
-		}
-		return db.CheckEmbeddingPrerequisites(ctx)
-	})
-	mux.HandleFunc("/api/persistence", func(w http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		var checkpointStatus sessionstate.Status
-		if sessionManager.Checkpoints != nil {
-			checkpointStatus = sessionManager.Checkpoints.Status()
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"logs": logger.PersistenceStatus(), "sessions": checkpointStatus})
-	})
-	settingsPath, settingsHandler := pbconnect.NewSettingsServiceHandler(settingsService)
-	mux.Handle(settingsPath, settingsHandler)
-
-	routerPath, routerHandler := pbconnect.NewModelRouterServiceHandler(routersvc.New(engine.ModelRouter))
-	mux.Handle(routerPath, routerHandler)
-
-	logsPath, logsHandler := pbconnect.NewLogServiceHandler(logsvc.New(logger))
-	mux.Handle(logsPath, logsHandler)
-	mux.HandleFunc(logs.LogImagePathPrefix, logger.ImageHandler)
-
-	mcpPath, mcpHandler := pbconnect.NewMCPServiceHandler(mcpsvc.NewScoped(mcpManager, mcpGetenv))
-	mux.Handle(mcpPath, mcpHandler)
-
-	memoryService := memsvc.New(store, groupManager, engine.MemoryReflections)
-	memoryService.SetEmbeddings(engine.MemoryEmbeddings)
-	memoryPath, memoryHandler := pbconnect.NewMemoryServiceHandler(memoryService)
-	mux.Handle(memoryPath, memoryHandler)
-
-	dialogueSvc := dialogue.NewSQL(db, instanceID, engine, dialogue.WithLogger(logger))
-	dialogueServicePath, dialogueHandler := pbconnect.NewDialogueServiceHandler(
-		dialogueSvc,
-	)
-	mux.Handle(dialogueServicePath, dialogueHandler)
-
-	if stickerStore != nil {
-		stickerSvc := stickersvc.New(stickerStore, summarizer)
-		stickerPath, stickerHandler := pbconnect.NewStickerServiceHandler(stickerSvc)
-		mux.Handle(stickerPath, stickerHandler)
-		mux.HandleFunc("/api/sticker/", stickerSvc.ImageHandler())
-	}
-
-	msgSvc := messages.New(dispatcher, instanceID, scope.Getenv)
-	mux.Handle("/api/v1/messages/send", msgSvc)
-
-	actionsCatSvc := actionscatsvc.NewScoped(actionsCatClient, instanceID, mcpGetenv)
-	mux.Handle("/api/actionscat/", actionsCatSvc)
-	mux.Handle("/api/actionscat", actionsCatSvc)
-	mux.Handle("/api/v1/actionscat/", actionsCatSvc)
-	mux.Handle("/api/v1/actionscat", actionsCatSvc)
-
-	ob := onebot.NewAdapter(engine)
-	ob.ConfigureConnection(onebotConnection)
-	ob.SetIncomingDispatcher(actionsCatClient)
-	ob.SetStealer(stealer)
-	dispatcher.RegisterAdapter(ob)
-	scheduled := newScheduledTasks(db, instanceID, engine, mcpManager, dispatcher, scope)
-	scheduledHandler := scheduledTasksHandler(scheduled, scope, mcpGetenv)
-	mux.Handle(scheduledtasks.Path, scheduledHandler)
-	mux.Handle(scheduledtasks.Path+"/", scheduledHandler)
-	scheduleTool := tools.ScheduleTaskTool(scheduled, scope)
-	builtins = append(builtins, scheduleTool)
-	engine.Awareness = &llm.AwarenessService{Engine: engine, Resolve: func(target llm.AwarenessTarget) (llm.AwarenessSender, bool) {
-		if (target.AdapterID != "" && target.AdapterID != "onebot") || !memory.IsQQPlatform(target.Platform) {
-			return nil, false
-		}
-		return ob.SendAwareness, ob.AwarenessReady()
-	}}
-	// Read-only self-description. Registered after the adapters so it can report
-	// live platform connections; every value is read at call time.
-	frostInfoTool := tools.FrostAgentInfoTool(tools.FrostAgentInfoSource{
-		BotName: func() string { return engine.Getenv("BOT_NAME") },
-		Aliases: func() []string { return strings.Split(engine.Getenv("BOT_ALIASES"), ",") },
-		Version: func() string { return engine.Version },
-		// /tempchat -np ignores the persona, so it must not learn the bot's name
-		// from this tool either.
-		HideIdentity: func(ctx context.Context) bool {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			return ok && runContext.TempChat != nil && runContext.TempChat.NoPersonality
-		},
-		StartedAt: func() time.Time {
-			return engine.StartedAt
-		},
-		Platforms: func() []string {
-			var platforms []string
-			if ob.ConnectionCount() > 0 {
-				platforms = append(platforms, "onebot")
-			}
-			return platforms
-		},
-		DialogueModel: func(ctx context.Context) (upstreamModel, displayName string, err error) {
-			return llm.DialogueModelForRun(ctx, engine.ModelRouter)
-		},
-		Features: func() map[string]bool {
-			sandboxEnabled := dynamicSandbox != nil && sandboxManager != nil && sandboxManager.Get().Enabled
-			mcpConnected := false
-			if mcpManager != nil {
-				for _, server := range mcpManager.ListServers() {
-					if server.Status() == mcp.StatusConnected {
-						mcpConnected = true
-						break
-					}
-				}
-			}
-			return map[string]bool{
-				tools.FeatureMemory:          engine.MemoryReader != nil,
-				tools.FeatureVectorRetrieval: engine.MemoryEmbeddings != nil,
-				tools.FeatureSandbox:         sandboxEnabled,
-				tools.FeatureMCP:             mcpConnected,
-				tools.FeatureActionsCat:      actionsCatClient.IsEnabled() && actionsCatClient.IsConfigured(),
-				tools.FeatureSticker:         stickerStore != nil,
-			}
-		},
-	})
-	builtins = append(builtins, frostInfoTool)
-	if err := engine.InstallTools(builtins, childTools); err != nil {
-		return nil, fmt.Errorf("register instance tools: %w", err)
-	}
-	// Keep OneBot available for reverse connections and browser mock sessions.
-	// The adapter rejects real inbound connections in forward mode.
-	mux.HandleFunc("/ws/onebot", ob.Handler())
-	if !enabled {
-		engine.StartedAt = time.Time{}
-	}
-	success = true
+	// Final host wiring: modules only contribute services. Nothing is visible
+	// to a caller until all constructors, routes and tool schemas succeeded.
+	s.engine.StorageUsage = s.usage
+	s.engine.Awareness = s.platform.awareness
+	s.dispatcher.RegisterAdapter(s.platform.adapter)
 	return &Runtime{
-		Scope: scope, Engine: engine, Handler: mux, Onebot: ob, scheduledTasks: scheduled,
+		Scope: scope, Engine: s.engine, Handler: a.mux, Onebot: s.platform.adapter,
+		scheduledTasks: s.platform.scheduled, assembly: a,
 		onebotClient: !onebotConnection.Disabled && onebotConnection.Mode == wsclient.Forward,
 	}, nil
+}
+
+// publish installs the instance classifier under the Manager's publication
+// lock, before the adapter can admit a reverse connection. It starts no work.
+func (r *Runtime) publish() {
+	r.publishOnce.Do(func() {
+		done, ok := r.Scope.Enter()
+		if !ok {
+			return
+		}
+		defer done()
+		if classifier := r.assembly.services.models.classifier; classifier != nil {
+			r.Engine.Security.SetInstanceClassifier(r.Engine.InstanceID, classifier)
+		}
+	})
 }
 
 // StartBackground starts activation-owned workers only after the runtime is
@@ -530,6 +149,15 @@ func (r *Runtime) StartBackground() {
 		return
 	}
 	r.backgroundOnce.Do(func() {
+		done, ok := r.Scope.Enter()
+		if !ok {
+			return
+		}
+		defer done()
+		r.publish()
+		summarizer := r.assembly.services.stickers.summarizer
+		summarizer.Start()
+		summarizer.EnqueueUnsummarized()
 		if r.Engine.SessionManager.Checkpoints != nil {
 			r.Scope.Go(func() { r.Engine.SessionManager.Checkpoints.Run(r.Scope.Context()) })
 		}
@@ -555,13 +183,12 @@ func (r *Runtime) StartEmbeddings() {
 }
 
 func (r *Runtime) Stop() {
-	r.Scope.Cancel()
-	if r.Engine != nil {
-		r.Engine.StorageUsage.Close()
+	_ = r.assembly.Close()
+	// Keep security available through drain. A failed or unpublished candidate
+	// cannot remove a provider installed by another generation.
+	if security := r.Engine.Security; security != nil {
+		security.Watchdog.ReleaseInstanceClassifier(r.Engine.InstanceID, r.assembly.services.models.classifier)
 	}
-	r.Onebot.CloseConnections()
-	r.Engine.GroupCompactor.StopTimers()
-	r.Scope.Wait()
 }
 
 func resolveSecurityGatewayTimeout(scope *runtimescope.Scope, fallback time.Duration) time.Duration {

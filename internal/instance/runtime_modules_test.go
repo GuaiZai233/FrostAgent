@@ -158,3 +158,48 @@ func TestRuntimeModuleRollbackIncludesFailingOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeModuleFailureWithCleanRollback(t *testing.T) {
+	for _, failure := range []string{"init", "typed nil tool", "typed nil child", "typed nil handler", "nil closer"} {
+		t.Run(failure, func(t *testing.T) {
+			var a runtimeAssembly
+			d := moduleFixture()
+			var released []int
+			engine := &llm.Engine{Scope: d.scope}
+			first := RuntimeModule{Name: "first", Init: func(RuntimeDependencies) (RuntimeContribution, error) {
+				var c RuntimeContribution
+				c.services.engine = engine
+				c.onClose(func() { released = append(released, 1) })
+				return c, nil
+			}}
+			last := RuntimeModule{Name: "last", Init: func(RuntimeDependencies) (RuntimeContribution, error) {
+				var c RuntimeContribution
+				c.onClose(func() { released = append(released, 2) })
+				var err error
+				switch failure {
+				case "init":
+					err = errors.New("injected init error")
+				case "typed nil tool":
+					c.tools = []llm.ToolExecutor{(*tools.Tool)(nil)}
+				case "typed nil child":
+					c.childTools = []llm.ToolExecutor{(*tools.Tool)(nil)}
+				case "typed nil handler":
+					c.handle("/invalid", (*http.ServeMux)(nil))
+				case "nil closer":
+					c.onClose(nil)
+				}
+				c.onClose(func() { released = append(released, 3) })
+				return c, err
+			}}
+			if err := a.init(d, []RuntimeModule{first, last}); err == nil || !strings.Contains(err.Error(), "last") {
+				t.Fatalf("expected module rejection: %v", err)
+			}
+			if a.mux != nil || engine.ToolRegistry != nil || a.modules[1].state != moduleFailed || d.scope.Context().Err() == nil {
+				t.Fatalf("unexpected failed generation: %v", a.modules)
+			}
+			if err := a.Close(); err != nil || !slices.Equal(released, []int{3, 2, 1}) {
+				t.Fatalf("rollback: err=%v released=%v", err, released)
+			}
+		})
+	}
+}
