@@ -84,35 +84,67 @@ func (p *pluginSet) retire(id string) {
 	}
 }
 
-// The cache has no authority. Never execute or deserialize files from it.
-// Fixed IDs were authenticated before this operation; confine every write
-// to the instance root and refuse pre-existing links even within that root.
+// Pin a direct child of a trusted handle. Lstat alone is not sufficient:
+// OpenRoot follows links within its parent, including a sibling instance.
+func cacheChild(parent *os.Root, name string) (*os.Root, error) {
+	before, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
+		return nil, plugins.ErrCommand
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := child.Stat(".")
+	after, checkErr := parent.Lstat(name)
+	if err != nil || checkErr != nil || !after.IsDir() || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, opened) || !os.SameFile(after, opened) {
+		child.Close()
+		return nil, plugins.ErrCommand
+	}
+	return child, nil
+}
+
+// Start at the manager's data root even when a broken instance has no
+// Runtime. Cache files never confer authority and are never executed.
 func pluginCache(dir, id string, remove bool) error {
-	root, err := os.OpenRoot(dir)
+	data, err := os.OpenRoot(filepath.Dir(dir))
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	path := filepath.Join("plugins", id)
-	for _, part := range []string{"plugins", path} {
-		info, err := root.Lstat(part)
-		if os.IsNotExist(err) {
-			if remove {
-				return nil
-			}
-			if err := root.Mkdir(part, 0700); err != nil {
-				return err
-			}
-			continue
-		}
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return plugins.ErrCommand
+	defer data.Close()
+	instance, err := cacheChild(data, filepath.Base(dir))
+	if err != nil {
+		return err
+	}
+	defer instance.Close()
+	if !remove {
+		if err := instance.Mkdir("plugins", 0700); err != nil && !os.IsExist(err) {
+			return err
 		}
 	}
+	cache, err := cacheChild(instance, "plugins")
+	if remove && os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer cache.Close()
 	if remove {
-		return root.RemoveAll(path)
+		// RemoveAll never traverses a link at its final component.
+		return cache.RemoveAll(id)
 	}
-	return nil
+	if err := cache.Mkdir(id, 0700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	leaf, err := cacheChild(cache, id)
+	if err != nil {
+		return err
+	}
+	return leaf.Close()
 }
 
 func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry *plugins.Entry) (*atomic.Bool, error) {
