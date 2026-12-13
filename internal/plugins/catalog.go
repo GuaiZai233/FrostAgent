@@ -15,6 +15,12 @@ import (
 //go:embed artifacts/bundled.json
 var bundled string
 
+//go:embed artifacts/sticker.json
+var stickerDefault string
+
+//go:embed artifacts/sticker-upgrade.json
+var stickerAlternative string
+
 //go:embed artifacts/trust.json
 var trust []byte
 

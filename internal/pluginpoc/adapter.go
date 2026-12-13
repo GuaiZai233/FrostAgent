@@ -68,8 +68,10 @@ func safeError(ctx context.Context, err error) error {
 	return ErrRuntime
 }
 
-func wireValue(v moejs.Value) string {
-	if !v.IsString() || v.AsString().Len() > maxWire {
+func wireValue(v moejs.Value) string { return boundedWireValue(v, maxWire) }
+
+func boundedWireValue(v moejs.Value, limit int) string {
+	if !v.IsString() || v.AsString().Len() > limit {
 		return ""
 	}
 	return v.String()
@@ -79,7 +81,11 @@ type service func(context.Context, request) (string, error)
 
 // Native functions are minted per invocation. Retaining an old JS closure
 // cannot route a later request through a mutable "current call" global.
-func (v *vm) call(parent context.Context, req request, serve service) (out string, err error) {
+func (v *vm) call(parent context.Context, req request, serve service) (string, error) {
+	return v.callBounded(parent, req, serve, maxWire, maxText)
+}
+
+func (v *vm) callBounded(parent context.Context, req request, serve service, wireLimit, resultLimit int) (out string, err error) {
 	defer func() {
 		if recover() != nil {
 			out = ""
@@ -138,7 +144,7 @@ func (v *vm) call(parent context.Context, req request, serve service) (out strin
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		if state != moejs.PromiseFulfilled || !decode(wireValue(value), &res) || res.Version != 1 || res.ID != req.ID || !res.OK || res.Error != nil || res.Data == nil || len(*res.Data) > maxText {
+		if state != moejs.PromiseFulfilled || !decodeBounded(boundedWireValue(value, wireLimit), &res, wireLimit) || res.Version != 1 || res.ID != req.ID || !res.OK || res.Error != nil || res.Data == nil || len(*res.Data) > resultLimit {
 			return ErrRuntime
 		}
 		return nil

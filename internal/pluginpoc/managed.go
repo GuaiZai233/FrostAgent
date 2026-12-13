@@ -23,7 +23,7 @@ type Managed struct {
 // StartVerified does not accept raw source. The zero value of Verified and
 // partial/extra grants fail closed even if accidentally passed by the caller.
 func StartVerified(ctx context.Context, registry *toolruntime.Registry, pkg plugins.Verified, cfg Managed) (*Runtime, error) {
-	if pkg.ID() == "" || cfg.Allowed == nil || !slices.Equal(pkg.Permissions(), cfg.GrantsForPackage) {
+	if (pkg.ID() != plugins.Bundled && pkg.ID() != plugins.Local) || cfg.Allowed == nil || !slices.Equal(pkg.Permissions(), cfg.GrantsForPackage) {
 		return nil, ErrDenied
 	}
 	b := binding{id: pkg.ID(), allowed: cfg.Allowed}

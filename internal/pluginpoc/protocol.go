@@ -50,7 +50,11 @@ func encode(v any) string {
 }
 
 func decode(s string, dst any) bool {
-	if len(s) > maxWire || !utf8.ValidString(s) {
+	return decodeBounded(s, dst, maxWire)
+}
+
+func decodeBounded(s string, dst any, limit int) bool {
+	if len(s) > limit || !utf8.ValidString(s) {
 		return false
 	}
 	d := json.NewDecoder(bytes.NewBufferString(s))

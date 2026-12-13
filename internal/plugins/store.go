@@ -17,7 +17,11 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
-const moduleID = "frostagent.plugins"
+const (
+	moduleID   = "frostagent.plugins"
+	GoMode     = "go"
+	PluginMode = "plugin"
+)
 
 var (
 	ErrCommand  = errors.New("invalid plugin operation or missing confirmation")
@@ -38,6 +42,9 @@ func (a Access) valid(pkg Verified) bool {
 	if len(a.Grants) == 0 {
 		return !a.AllSessions && len(a.Sessions) == 0
 	}
+	if pkg.ID() == Sticker && (!a.AllSessions || len(a.Grants) != len(pkg.permissions)) {
+		return false
+	}
 	if a.AllSessions != (len(a.Sessions) == 0) {
 		return false
 	}
@@ -56,6 +63,7 @@ func (a Access) valid(pkg Verified) bool {
 
 type Command struct {
 	Action   string `json:"action"`
+	Version  string `json:"version"`
 	ID       string `json:"id"`
 	Revision string `json:"revision"`
 	Artifact string `json:"artifact"`
@@ -66,6 +74,7 @@ type Command struct {
 // The package, its approval, and the demo's business data share one CAS.
 // Changes to business data advance the SQL revision but not the approval ID.
 type record struct {
+	StickerMode    string `json:"stickerMode,omitempty"`
 	Revision       string `json:"revision"`
 	Artifact       string `json:"artifact"`
 	ApprovedDigest string `json:"approvedDigest"`
@@ -77,6 +86,7 @@ type record struct {
 }
 
 type Status struct {
+	StickerMode    string   `json:"stickerMode,omitempty"`
 	ID             string   `json:"id"`
 	Source         string   `json:"source"`
 	Version        string   `json:"version"`
@@ -107,7 +117,7 @@ func Read(ctx context.Context, db *storage.DB, instance string) ([]Entry, error)
 	if err != nil {
 		return nil, err
 	}
-	entries := []Entry{{id: Bundled}, {id: Local}}
+	entries := []Entry{{id: Bundled}, {id: Local}, {id: Sticker, data: record{StickerMode: GoMode}}}
 	for i := range entries {
 		e := &entries[i]
 		e.data.Revision = "new"
@@ -122,11 +132,24 @@ func Read(ctx context.Context, db *storage.DB, instance string) ([]Entry, error)
 				e.problem = ErrRecord
 				break
 			}
+			if e.id == Sticker {
+				if data.StickerMode != PluginMode && data.StickerMode != GoMode || (data.Enabled && data.StickerMode != PluginMode) {
+					e.problem = ErrRecord
+					break
+				}
+			} else if data.StickerMode != "" {
+				e.problem = ErrRecord
+				break
+			}
 			e.data = data
 			if p.RequiresRebind {
 				// An archive cannot convey authority, even if its own payload
 				// claims to be a valid, enabled installation.
 				e.data = record{Revision: "restore-" + p.SHA256, Count: data.Count, Audit: data.Audit}
+				if e.id == Sticker {
+					// Never let an imported record implicitly reactivate the legacy provider.
+					e.data.StickerMode = PluginMode
+				}
 				break
 			}
 			if data.Artifact != "" {
@@ -149,7 +172,13 @@ func (e Entry) Status() Status {
 	s := Status{ID: e.id, Source: "local", Version: e.pkg.Version(), Installed: d.Artifact != "", Enabled: d.Enabled, Revision: d.Revision,
 		RequiresRebind: e.previous != nil && e.previous.RequiresRebind, Count: d.Count, Audit: append([]string{}, d.Audit...),
 		Permissions: append([]string{}, e.pkg.permissions...), Access: Access{Grants: append([]string{}, d.Grants...), Sessions: append([]string{}, d.Sessions...), AllSessions: d.AllSessions}}
-	if e.id == Bundled {
+	if e.id == Sticker {
+		s.StickerMode = d.StickerMode
+		if e.problem == ErrRecord {
+			s.StickerMode = PluginMode
+		}
+	}
+	if e.id == Bundled || e.id == Sticker {
 		s.Source = "bundled"
 	}
 	if e.problem != nil {
@@ -188,6 +217,9 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 	if cmd.Revision != e.data.Revision {
 		return Entry{}, ErrConflict
 	}
+	if cmd.Version != "" && (e.id != Sticker || (cmd.Action != "install" && cmd.Action != "upgrade")) {
+		return Entry{}, ErrCommand
+	}
 	if cmd.Action != "install" && cmd.Action != "upgrade" && cmd.Artifact != "" {
 		return Entry{}, ErrCommand
 	}
@@ -209,14 +241,27 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 			}
 			raw = bundled
 		}
+		if e.id == Sticker {
+			if raw != "" || (installed && cmd.Version == e.pkg.Version()) {
+				return Entry{}, ErrCommand
+			}
+			switch cmd.Version {
+			case "1.0.0":
+				raw = stickerDefault
+			case "1.1.0":
+				raw = stickerAlternative
+			default:
+				return Entry{}, ErrCommand
+			}
+		}
 		pkg, err := Verify(e.id, raw)
 		if err != nil {
 			return Entry{}, err
 		}
-		if installed && !pkg.NewerThan(e.pkg.Version()) {
+		if (e.id == Sticker && pkg.Version() != cmd.Version) || (e.id != Sticker && installed && !pkg.NewerThan(e.pkg.Version())) {
 			return Entry{}, ErrCommand
 		}
-		e.data = record{Artifact: raw, Count: e.data.Count, Audit: e.data.Audit}
+		e.data = record{StickerMode: e.data.StickerMode, Artifact: raw, Count: e.data.Count, Audit: e.data.Audit}
 		e.pkg = pkg
 		detail += " " + pkg.Version()
 	case "grant":
@@ -237,7 +282,21 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 		if e.problem != nil || !e.approved() || e.data.Enabled {
 			return Entry{}, ErrCommand
 		}
+		if e.id == Sticker {
+			if !cmd.Confirm {
+				return Entry{}, ErrCommand
+			}
+			e.data.StickerMode = PluginMode
+		}
 		e.data.Enabled = true
+	case "rollback":
+		if e.id != Sticker || e.data.StickerMode != PluginMode || !cmd.Confirm {
+			return Entry{}, ErrCommand
+		}
+		e.data.StickerMode = GoMode
+		e.data.Enabled = false
+		e.data.Access = Access{}
+		e.data.ApprovedDigest = ""
 	case "disable":
 		if !installed {
 			return Entry{}, ErrCommand
@@ -247,10 +306,10 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 		if !installed {
 			return Entry{}, ErrCommand
 		}
-		e.data = record{Count: e.data.Count, Audit: e.data.Audit}
+		e.data = record{StickerMode: e.data.StickerMode, Count: e.data.Count, Audit: e.data.Audit}
 		e.pkg = Verified{}
 	case "purge":
-		if installed || !cmd.Confirm {
+		if e.id == Sticker || installed || !cmd.Confirm {
 			return Entry{}, ErrCommand
 		}
 		e.data.Count = 0
@@ -267,6 +326,9 @@ func (e *Entry) Save(ctx context.Context, db *storage.DB, instance string) error
 	// modules may fill the aggregate instance quota after activation. Each
 	// step releases more than its bounded audit line without truncating one.
 	reserve := 0
+	if e.data.StickerMode == PluginMode {
+		reserve += 256 // explicit rollback remains possible after uninstall
+	}
 	if e.data.Enabled {
 		reserve += 256
 	}
@@ -283,8 +345,8 @@ func (e *Entry) Save(ctx context.Context, db *storage.DB, instance string) error
 	if err := db.SaveModulePayload(ctx, instance, p, e.previous); err != nil {
 		return err
 	}
-	if p.RequiresRebind && e.data.Artifact != "" {
-		// Only a fresh, verified, disabled installation reaches this point.
+	if p.RequiresRebind && (e.data.Artifact != "" || e.data.StickerMode == GoMode) {
+		// Only a verified disabled installation or explicit Go rollback can rebind.
 		// A failed second CAS leaves an inert record and never imports grants.
 		if err := db.RebindModulePayload(ctx, instance, moduleID, e.id, p.Revision()); err != nil {
 			return err

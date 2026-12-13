@@ -54,7 +54,7 @@ func (a pluginAdmin) do(body map[string]any, want int) plugins.Status {
 	var res struct {
 		Plugins []plugins.Status `json:"plugins"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Plugins) != 2 || strings.Contains(w.Body.String(), "main.js") {
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Plugins) != 3 || strings.Contains(w.Body.String(), "main.js") {
 		a.t.Fatal("bad response", err)
 	}
 	for _, status := range res.Plugins {

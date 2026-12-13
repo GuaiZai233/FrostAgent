@@ -15,17 +15,19 @@ import (
 )
 
 const (
-	APIVersion  = "1.0.0"
+	APIVersion  = "1.1.0"
 	MaxArtifact = 1 << 20
 	Bundled     = "builtin"
 	Local       = "localdemo"
+	Sticker     = "sticker"
 	Echo        = "demo.echo"
 	Count       = "demo.count"
 )
 
 var (
-	ErrArtifact = errors.New("untrusted or invalid plugin artifact")
-	ErrVersion  = errors.New("incompatible plugin API or Host version")
+	stickerPermissions = []string{"agent.tools.register", "agent.plugin_context.modify", "stickers.read", "stickers.collect", "stickers.summarize", "messages.send"}
+	ErrArtifact        = errors.New("untrusted or invalid plugin artifact")
+	ErrVersion         = errors.New("incompatible plugin API or Host version")
 )
 
 type manifest struct {
@@ -65,6 +67,10 @@ func verify(id, raw, host string, pins map[string]string) (Verified, error) {
 		if pins["bundled.json"] != digest {
 			return Verified{}, ErrArtifact
 		}
+	case Sticker:
+		if pins["sticker.json"] != digest && pins["sticker-upgrade.json"] != digest {
+			return Verified{}, ErrArtifact
+		}
 	case Local:
 		if pins["local.json"] != digest && pins["local-upgrade.json"] != digest {
 			return Verified{}, ErrArtifact
@@ -81,8 +87,12 @@ func verify(id, raw, host string, pins map[string]string) (Verified, error) {
 		return Verified{}, ErrArtifact
 	}
 	m := pkg.Metadata
+	validPermissions := slices.Equal(pkg.Permissions, []string{Echo}) || slices.Equal(pkg.Permissions, []string{Echo, Count})
+	if id == Sticker {
+		validPermissions = slices.Equal(pkg.Permissions, stickerPermissions)
+	}
 	if m.Name != id || !fullVersion(m.Version) || m.Main != "main.js" || strings.TrimSpace(pkg.Script) == "" ||
-		(!slices.Equal(pkg.Permissions, []string{Echo}) && !slices.Equal(pkg.Permissions, []string{Echo, Count})) {
+		!validPermissions {
 		return Verified{}, ErrArtifact
 	}
 	// Only omission means unconstrained; explicit null and empty values
