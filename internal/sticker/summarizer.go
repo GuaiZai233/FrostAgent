@@ -1,6 +1,7 @@
 package sticker
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,14 +15,21 @@ import (
 )
 
 type VisionCaller interface {
-	Describe(imageBase64, mimeType string) (description string, keywords []string, suspectedInappropriate bool, err error)
+	DescribeContext(ctx context.Context, imageBase64, mimeType string) (description string, keywords []string, suspectedInappropriate bool, err error)
+}
+
+type summaryJob struct {
+	id  string
+	gen *collectionGeneration
 }
 
 type Summarizer struct {
 	*runtimescope.Scope
 	store     *Store
 	vision    VisionCaller
-	queue     chan string
+	queue     chan summaryJob
+	gate      collectionGate
+	started   bool // protected by gate.mu
 	wg        sync.WaitGroup
 	stop      chan struct{}
 	startOnce sync.Once
@@ -41,40 +49,55 @@ func NewInactiveSummarizer(store *Store, vision VisionCaller, scope *runtimescop
 		Scope:  scope,
 		store:  store,
 		vision: vision,
-		queue:  make(chan string, 256),
+		queue:  make(chan summaryJob, 256),
+		gate:   collectionGate{current: newCollectionGeneration(scope.Context(), nil)},
 		stop:   make(chan struct{}),
 	}
 }
 
 func (s *Summarizer) Start() {
 	s.startOnce.Do(func() {
+		s.gate.mu.Lock()
+		defer s.gate.mu.Unlock()
 		s.wg.Add(1)
-		if !s.Go(s.worker) {
+		s.started = s.Go(s.worker)
+		if !s.started {
 			s.wg.Done()
 		}
 	})
 }
 
 func (s *Summarizer) Enqueue(id string) {
-	if s.Context().Err() != nil {
-		return
+	s.gate.mu.RLock()
+	defer s.gate.mu.RUnlock()
+	if s.gate.current.resumes() {
+		s.enqueueLocked(id)
 	}
+}
+
+func (s *Summarizer) enqueueLocked(id string) {
 	select {
-	case s.queue <- id:
+	case s.queue <- summaryJob{id, s.gate.current}:
 	default:
-		s.Log().Warn(logs.SYSTEM, fmt.Sprintf("sticker summarizer: queue full, dropping %s", id[:12]))
+		s.Log().Warn(logs.SYSTEM, fmt.Sprintf("sticker summarizer: queue full, dropping %.12s", id))
 	}
 }
 
 func (s *Summarizer) EnqueueUnsummarized() int {
-	if s.Context().Err() != nil {
+	s.gate.mu.RLock()
+	defer s.gate.mu.RUnlock()
+	return s.enqueueUnsummarizedLocked()
+}
+
+func (s *Summarizer) enqueueUnsummarizedLocked() int {
+	if !s.gate.current.resumes() {
 		return 0
 	}
 	entries := s.store.Unsummarized()
 	count := 0
 	for _, e := range entries {
 		select {
-		case s.queue <- e.ID:
+		case s.queue <- summaryJob{e.ID, s.gate.current}:
 			count++
 		default:
 		}
@@ -96,14 +119,15 @@ func (s *Summarizer) worker() {
 			return
 		case <-s.stop:
 			return
-		case id := <-s.queue:
-			s.process(id)
+		case job := <-s.queue:
+			s.process(job)
 		}
 	}
 }
 
-func (s *Summarizer) process(id string) {
-	if s.vision == nil {
+func (s *Summarizer) process(job summaryJob) {
+	id, gen := job.id, job.gen
+	if s.vision == nil || !gen.active() {
 		return
 	}
 
@@ -125,7 +149,11 @@ func (s *Summarizer) process(id string) {
 	mime := guessMimeType(entry.FileName)
 	b64 := base64.StdEncoding.EncodeToString(data)
 
-	desc, keywords, suspectedInappropriate, err := s.vision.Describe(b64, mime)
+	// Admission, not the potentially slow provider call, holds the grant lock.
+	if s.gate.commit(gen, nil, gen.ctx.Err) != nil {
+		return
+	}
+	desc, keywords, suspectedInappropriate, err := s.vision.DescribeContext(gen.ctx, b64, mime)
 	if err != nil {
 		if errors.Is(err, modelrouter.ErrDisabled) {
 			return
@@ -134,7 +162,9 @@ func (s *Summarizer) process(id string) {
 		return
 	}
 
-	if err := s.store.UpdateSummary(id, desc, keywords, suspectedInappropriate); err != nil {
+	if err := s.gate.commit(gen, nil, func() error {
+		return s.store.UpdateSummary(id, desc, keywords, suspectedInappropriate)
+	}); err != nil {
 		s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker summarizer: update %s: %v", id[:12], err))
 	} else {
 		s.Log().Info(logs.SYSTEM, fmt.Sprintf("sticker summarizer: %s => %q %v", id[:12], desc, keywords))

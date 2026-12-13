@@ -311,10 +311,32 @@ func (s *Store) Exists(id string) bool {
 	return ok
 }
 
+// collect serializes automatic, explicit and management writes. Duplicate
+// weighting is a caller decision; quarantine remains enforced inside the store.
+func (s *Store) collect(id, fileName string, data []byte, increment bool) (StealResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.index[id]; exists {
+		if increment {
+			if err := s.incrementWeightLocked(id); err != nil {
+				return StealResult{}, fmt.Errorf("increment sticker weight: %w", err)
+			}
+		}
+		return StealResult{ID: id, Duplicate: true}, nil
+	}
+	if err := s.addLocked(id, fileName, data); err != nil {
+		return StealResult{}, fmt.Errorf("add sticker: %w", err)
+	}
+	return StealResult{ID: id}, nil
+}
+
 func (s *Store) Add(id, fileName string, fileData []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addLocked(id, fileName, fileData)
+}
 
+func (s *Store) addLocked(id, fileName string, fileData []byte) error {
 	if _, ok := s.index[id]; ok {
 		return fmt.Errorf("sticker %s already exists", id)
 	}
@@ -345,7 +367,10 @@ func (s *Store) Add(id, fileName string, fileData []byte) error {
 func (s *Store) IncrementWeight(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.incrementWeightLocked(id)
+}
 
+func (s *Store) incrementWeightLocked(id string) error {
 	_, ok := s.index[id]
 	if !ok {
 		return fmt.Errorf("sticker %s not found", id)
