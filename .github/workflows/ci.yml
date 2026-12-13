@@ -170,6 +170,14 @@ jobs:
       - name: Run checks
         run: make ci
 
+      - name: Build and test the controlled plugin example
+        timeout-minutes: 10
+        run: |
+          pnpm --filter @frostagent/plugin-poc run typecheck
+          pnpm --filter @frostagent/plugin-poc run build
+          go test -race -tags pluginpoc -count=1 -timeout 120s ./internal/pluginpoc ./internal/toolruntime
+          go test -race -tags pluginpoc -count=1 -timeout 120s -run '^TestPluginPoC' ./internal/llm
+
       - name: Upload Go coverage to Codecov
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

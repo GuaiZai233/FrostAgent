@@ -196,6 +196,11 @@ func (i *Invocation) execute(ctx context.Context, start func() error, observer E
 		complete := observer.StartTool(i.entry.owner.Source != Builtin)
 		defer func() { complete(failed) }()
 	}
+	if i.entry.owner.Source == Plugin {
+		call := &pluginCall{invocation: i}
+		defer call.finished.Store(true)
+		ctx = context.WithValue(ctx, pluginCallKey{}, call)
+	}
 	result, err := i.entry.execute(ctx, i.call)
 	failed = err != nil
 	if i.entry.owner.Source != Builtin {
@@ -206,6 +211,32 @@ func (i *Invocation) execute(ctx context.Context, start func() error, observer E
 		i.pending.Store(true)
 	}
 	return result, err
+}
+
+type pluginCallKey struct{}
+type pluginCall struct {
+	invocation *Invocation
+	finished   atomic.Bool
+}
+
+// CheckPluginCall revalidates the actual executing plugin, including the
+// original request policy. A handle or model-provided call ID alone is inert.
+func (h Handle) CheckPluginCall(ctx context.Context) error {
+	call, _ := ctx.Value(pluginCallKey{}).(*pluginCall)
+	if call == nil || call.finished.Load() {
+		return ErrUnavailable
+	}
+	i := call.invocation
+	if i.snapshot.registry != h.registry || i.entry.id != h.id || i.entry.name != h.name {
+		return ErrUnavailable
+	}
+	if err := i.check(ctx); err != nil {
+		return err
+	}
+	if call.finished.Load() {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // AdmitDelivery consumes the one pending delivery attempt. Invoke immediately
