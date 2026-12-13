@@ -35,6 +35,7 @@ func newVM(ctx context.Context, source string) (v *vm, err error) {
 	}
 	rt := moejs.NewRuntime(moejs.Options{DisableDynamicCode: true, MemoryLimit: jsBudget})
 	v = &vm{rt: rt}
+	base := rt.Stats().AllocatedBytes
 	err = rt.RunContext(ctx, func(rt *moejs.Runtime) error {
 		var e error
 		v.dispatch, e = rt.RunScript(program)
@@ -43,7 +44,17 @@ func newVM(ctx context.Context, source string) (v *vm, err error) {
 	if err != nil {
 		return nil, safeError(ctx, err)
 	}
-	rt.ReleaseCallData()
+	if rt.Stats().AllocatedBytes-base > jsBudget {
+		return nil, ErrQuota
+	}
+	// The returned function can be the sole root of a closure between calls.
+	// Register it for both paced and allocation-triggered live measurements.
+	dispatch := v.dispatch
+	rt.AddLiveRoots(func(add func(moejs.Value)) { add(dispatch) })
+	rt.Realm().ReleaseScratch()
+	if err := rt.RebaseAllocation(nil); err != nil {
+		return nil, safeError(ctx, err)
+	}
 	return v, nil
 }
 
@@ -78,8 +89,16 @@ func (v *vm) call(parent context.Context, req request, serve service) (out strin
 	ctx, cancel := context.WithTimeout(parent, callLimit)
 	defer cancel()
 	rt := v.rt
-	defer rt.ReleaseCallData()
-	defer rt.ClearInterrupt()
+	// This VM only exchanges strings, not FromGo graphs. ReleaseCallData
+	// would also reset charges between paced measurements, losing the
+	// contribution of small requests. Drop scratch without erasing the budget.
+	defer func() {
+		rt.ClearInterrupt()
+		rt.Realm().ReleaseScratch()
+		if e := rt.RebaseAllocation(nil); e != nil && err == nil {
+			out, err = "", safeError(ctx, e)
+		}
+	}()
 	// MemoryLimit can remeasure live data. Also check cumulative charges at
 	// every host entry and completion, even for short-lived JS allocations.
 	base := rt.Stats().AllocatedBytes
