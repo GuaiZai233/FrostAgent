@@ -787,7 +787,7 @@ Plugin Manager 校验插件包、版本和授权后，由 Runtime Adapter 在 Co
 
 ### 9.2 MoeJS 选型验证
 
-MoeJS 是候选方案，不在 PoC 通过之前视为冻结选型。PoC 必须验证：
+P6 仅对受信仓库示例评估进程内 MoeJS v0.1.1 纯 Go 解释器（无 JIT）。首轮累计分配硬中止未达标；Maintainer 后续批准的 [Option A](p6_acceptance_a.md) 区分每 VM 32 MiB 引擎存活量额度和每请求 32 MiB 累计分配的 Host 能力入口、输出门禁。后者不是即时中止，也不是 RSS 或 OS 隔离；[第二轮评估](p6_runtime_evaluation.md#第二轮option-a-重新验收) 仅在受控 PoC 范围通过，不批准生产装配、外部代码或 P7。此处 A 与 §8.4 进程执行选项无关。PoC 必须验证：
 
 - Go 与 JS 的调用及 Promise 行为；
 - Go context deadline 和取消能否传递；
@@ -1107,8 +1107,8 @@ P0–P7 稳定后可独立评估以下能力，P8 不依赖它们：
 | Tool 命名 | 内置工具和第三方工具命名空间 | 内置保留名；第三方使用稳定 plugin namespace |
 | Event 语义 | 同步/异步、顺序、重复、失败传播 | 首期只实现确有需要的语义 |
 | Runtime Module | 是否允许第三方 Go Module 动态装载 | 首期不允许，第三方扩展走 JS Bridge |
-| MoeJS | 死循环中断、内存限制和崩溃隔离是否达标 | PoC 通过后冻结 |
-| Cordis | vendor 或锁定版本及补丁策略 | 固定版本并记录上游 commit |
+| MoeJS | 死循环中断、内存限制和崩溃隔离是否达标 | 受信示例按 §9.2 的 A 验收；不据此冻结生产选型或声称进程隔离 |
+| Cordis | vendor 或锁定版本及补丁策略 | 受控 PoC 精确锁定 `4.0.0-rc.15`，不 vendor；来源与补丁策略见 [评估](p6_runtime_evaluation.md) |
 | 插件信任 | 第三方插件安装来源、签名和信任等级 | 未验证来源不自动执行 |
 | 进程执行 | 是否批准 `process.exec` 的无 OS 沙箱方案（Option A） | 未获批准，保持禁用。P6 低风险 PoC 可独立进行（§8.4） |
 | 网络 | 内网、回环、云元数据、重定向及 listen 策略 | 默认拒绝敏感目标，连接前后复核 |
