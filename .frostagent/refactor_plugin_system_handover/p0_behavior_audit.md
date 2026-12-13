@@ -202,3 +202,21 @@ P0 回滚只涉及本文、索引链接及新增/强化的回归用例。跨实�
 **复验。** 生成 Go/Web protobuf 并构建 Web 嵌入资源后，运行 `go test -count=1 ./...`、`go test -race -count=1 ./internal/instance ./internal/runtimescope ./internal/llm ./internal/security ./internal/sticker`。快速复验用 `go test -race -count=2 ./internal/instance -run '^TestRuntimeModule'`。构建与静态检查另跑 `go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l` 和 `git diff --check`。
 
 **风险与回滚。** 未模拟真实厂商、远程沙箱进程、生产数据库或每种磁盘/网络中断。回退时暂停入口，取消或排空在途操作，核对计费、未确认 ACK 和外部任务，不自动重放。部署 P2 `32edcae3` 并重建实例；代码按 P3 提交逆序回退，保留 P1/P2。无需转换持久化数据。旧版本会恢复构造期登记 classifier、启动会话清理及贴纸摘要的时机。
+
+## 10. P4 前台同步能力与异步观察
+
+**边界。** 以 P3 `f387e138` 为基线。按已批准的 Option A，`bd25f728` 新增[进程内观察服务](../../internal/observation/bus.go)，`f3c20750` 将无宿主值的取消链连接到 Scope，`73d8c881` 接入 [Builder](../../internal/instance/runtime_modules.go) 和[前台服务](../../internal/llm/tool_execution.go)。工具调用和消息交付仍由每次 Run 的 `dialogueServices` 同步请求；策略、结算、截断、批次预检、入参/结果审查、受限归档、取消、epoch 和授权复查均沿用 P1/P2。事件无回复、不能授权或触发交付、重试、归档、计费。`llm.Engine` 兼容入口保留，未装配观察能力的独立 Engine 不启动后台工作。`internal/agent` 非标准库依赖仍仅 `internal/core` 和自身。无 P5 Adapter 重构、JS、Bridge、外部订阅入口、权限系统、进程能力或数据迁移。
+
+| 事件 | 触发点与限制 |
+| --- | --- |
+| `agent.run.started` / `agent.run.completed` | 进入 [runLoopWithResult](../../internal/llm/dialogue_run.go) 及其收尾末尾（私有检查点、适用的账务等待、最终取消复核后）。包含循环内的路由失败、静默、封禁、耗尽和取消；进入循环前的拒绝不算 Run。完成不是平台送达或整轮业务成功。 |
+| `tool.invoked` / `tool.completed` | [P1 Invocation](../../internal/toolruntime/dispatch.go) 在执行 worker 内通过最后一次检查后、注册执行器实际调用前及退出时。覆盖前台模型工具、配对两项、后端强制等待；未获准调用、仅返回可用性诊断或门禁阻止的批次不报执行。观察的是宿主执行器，不代表下游 RPC、持久化或交付成功。 |
+| `message.sent` | 仅当前台工具经一次性许可进入非 mock `SendHook`，由 Hook 按平台确认契约返回 nil 后发一次；贴纸配对合并后也只有一次。拒绝、超时、失败和仅生成 payload 均不发。Hook 仍独占发送、引用和历史；不推断 `PlatformActionHook`、Adapter 最终文本、其他独立发送或部分成功。 |
+
+**数据与顺序。** [v1 DTO](../../internal/observation/event.go) 按值复制，只含事件 ID、类型、Scope 实例、Unix 毫秒、版本、Host 随机生成的 Run 关联 ID、固定来源类别和最小 payload（工具调用关联 ID、可选 `returnedError`）。错误位描述本地返回错误或工具异常退出，不解析原始结果判定业务成功。调用者自述的 ID、工具名、正文、参数、原始结果、Actor、会话、密钥、授权句柄均不传播。每代随机前缀加单调序号构成事件 ID；同次广播对各订阅 ID 相同。每订阅按成功入队顺序串行，回调前推进已消费序号，重复或更早的同代投递跳过，失败也不重试。不同订阅不互等，不承诺全局完成顺序。Run 取消时已经准入的执行器或交付可晚于 Run 收尾返回，不因此重放；旧代关闭后不再投递。
+
+**所有权与失败。** 每实例每代独立 Bus，Builder 按编译期模块名绑定只订阅的 `Feed`，发布能力单独交给 Host。没有默认业务监听器或后台空转消费者。候选仅登记，成功激活 `StartBackground` 后才通过 `Scope.Go` 运行；激活前不投递，禁用与失败候选不启动。每代最多 64 个订阅 worker（含退出中），每订阅缓冲 64 条，满则丢新，`Handle.Dropped()` 即时可查，消费时汇总告警。错误与 panic 仅通过窄 `Logger.Warn` 记录模块和固定故障类别、事件类型，不格式化异常值。事件不持久化、无补发，不可用作审计账本。`Dispose` 精确幂等，可自撤销；与 Close 一样不等待自身。仅已准入的回调可继续，待处理队列丢弃。回调上下文仅继承生命周期取消，不带 Scope 或请求权限。直接取消 Scope、回滚和 Stop 均能通知回调，P3 最终等待 worker 退出。受信 Go 回调必须配合取消；无法抢占忽略取消的代码。子代理内部循环、计划任务、入站贴纸专用处理不在本次范围。
+
+**复验。** [队列并发与幂等](../../internal/observation/bus_test.go)、[前台授权与重放](../../internal/llm/dialogue_observation_test.go)、[组合门禁](../../internal/llm/dialogue_gates_test.go)、[真实构建和换代](../../internal/instance/runtime_observation_test.go)、[本地 OneBot WebSocket ACK](../../internal/adapter/onebot/chat_history_test.go) 覆盖慢监听、脱敏、撤销、仅 Scope 取消、隔离、伪造、MCP 热撤销、配对和成功/拒绝/超时确认。生成 protobuf、离线安装依赖并构建 Web 后，执行 `go test -count=1 ./...`、`go test -race -count=1 ./internal/observation/... ./internal/runtimescope ./internal/toolruntime ./internal/agent ./internal/mcp ./internal/llm ./internal/instance ./internal/adapter/onebot -timeout 300s`，并重复关键 `-race` 用例。另执行 `go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l`、`git diff --check`。未对接真实厂商、生产数据库和线上平台。
+
+**回滚。** 暂停入口，取消或排空前台工作，核对未决计费与未知 ACK，不从观察数据重放操作。部署 P3 `f387e138` 并重建实例。代码可先撤销前台和 Builder 接入，再逆序撤销订阅生命周期、并发门禁增量和观察服务。队列随代释放，无事件存储、配置或 Schema 需要转换。
