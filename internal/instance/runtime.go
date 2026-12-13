@@ -121,12 +121,14 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 	s.engine.StorageUsage = s.usage
 	s.engine.Awareness = s.platform.awareness
 	s.dispatcher.RegisterAdapter(s.platform.adapter)
-	return &Runtime{
+	rt := &Runtime{
 		Scope: scope, Engine: s.engine, Handler: a.mux, Onebot: s.platform.adapter,
 		scheduledTasks: s.platform.scheduled, assembly: a,
 		plugins:      newPluginSet(host),
 		onebotClient: !onebotConnection.Disabled && onebotConnection.Mode == wsclient.Forward,
-	}, nil
+	}
+	rt.plugins.initialize(rt)
+	return rt, nil
 }
 
 // publish installs the instance classifier under the Manager's publication

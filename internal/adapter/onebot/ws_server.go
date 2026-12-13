@@ -264,6 +264,10 @@ func (c *wsConnection) Close() error {
 	if wasOpen && c.cancel != nil {
 		c.cancel()
 	}
+	if wasOpen && c.stealer != nil && c.generation != "" {
+		// Invalidate loading handles now, not after a slow in-flight turn.
+		c.stealer.ClearObservedScope(c.generation)
+	}
 	if c.conn == nil {
 		return nil
 	}
@@ -442,14 +446,14 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	validDelivery := func() bool {
 		return wake == nil || (wake.ctx.Err() == nil && wake.destination.allowed(turn.Context()))
 	}
-	sendAction := func(action model.OneBotAction) (oneBotAPIResponse, error) {
+	sendAction := func(action model.OneBotAction, recheck ...func() error) (oneBotAPIResponse, error) {
 		if !validDelivery() {
 			return oneBotAPIResponse{}, context.Canceled
 		}
 		if wake != nil {
-			return conn.sendActionAndWaitContext(action, actionACKTimeout(conn.Scope), turn, wake.ctx)
+			return conn.sendActionAndWaitContext(action, actionACKTimeout(conn.Scope), turn, wake.ctx, recheck...)
 		}
-		return conn.sendActionAndWaitTurn(action, actionACKTimeout(conn.Scope), turn)
+		return conn.sendActionAndWaitTurn(action, actionACKTimeout(conn.Scope), turn, recheck...)
 	}
 	// Error and notice replies of a temporary conversation stay out of the archive too.
 	sendDirectReply := func(action, type1, id, echo string, event model.OneBotEvent, conn *wsConnection, text string, turns ...*llm.SessionTurn) {
@@ -1196,7 +1200,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				})
 			}
 		}
-		sendHook := func(toolResultJSON string) error {
+		// Both tool paths share one wire action and one ACK accounting path.
+		// Revocable authority must be rechecked after acquiring the socket lock.
+		sendHook := func(toolResultJSON string, recheck func() error) error {
 			var toolOutput struct {
 				Messages                []tools.Msg `json:"messages"`
 				SuppressAutoMention     bool        `json:"suppress_auto_mention"`
@@ -1237,7 +1243,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if turn.Interrupted() || (session != nil && session.Epoch() != startEpoch) {
 				return errors.New("会话已重置，取消发送中间消息")
 			}
-			ackResp, err := sendAction(botAction)
+			ackResp, err := sendAction(botAction, recheck)
 			if (err != nil && turn.Interrupted()) || (session != nil && session.Epoch() != startEpoch) {
 				return errors.New("会话已重置，取消发送中间消息")
 			}
@@ -1409,7 +1415,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			IncomingUserMessage: wake == nil && !conn.mock,
 			AdapterID:           "onebot",
 			InstanceID:          engine.InstanceID,
-			SendHook:            sendHook,
+			SendHook:            func(payload string) error { return sendHook(payload, nil) },
+			CheckedSendHook:     sendHook,
 			RefreshPrompt:       refreshPrompt,
 			DialogueAttachments: nativeParts,
 			PlatformActionHook:  conn.qqActionHookSent(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),

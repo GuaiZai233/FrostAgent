@@ -24,18 +24,19 @@ import (
 // backup and removal. The set lock also covers independent activation/stop.
 // Execution never takes either lock: retirement waits for the exact VM gate.
 type pluginSet struct {
-	mu            sync.Mutex
-	db            *storage.DB
-	instance, dir string
-	stopped       bool
-	live          map[string]*pluginpoc.Runtime
-	failures      map[string]string
+	mu                    sync.Mutex
+	db                    *storage.DB
+	instance, dir, prefix string
+	sticker               *stickerHost
+	stopped               bool
+	live                  map[string]*pluginpoc.Runtime
+	failures              map[string]string
 }
 
 var pluginGeneration atomic.Uint64
 
 func newPluginSet(h runtimeHost) pluginSet {
-	return pluginSet{db: h.db, instance: h.instanceID, dir: h.dir, live: make(map[string]*pluginpoc.Runtime), failures: make(map[string]string)}
+	return pluginSet{db: h.db, instance: h.instanceID, dir: h.dir, prefix: h.prefix, live: make(map[string]*pluginpoc.Runtime), failures: make(map[string]string)}
 }
 
 func (p *pluginSet) start(r *Runtime) {
@@ -55,6 +56,10 @@ func (p *pluginSet) start(r *Runtime) {
 		if !s.Enabled || s.Error != "" {
 			continue
 		}
+		if s.ID == plugins.Sticker {
+			p.activateSticker(ctx, r, entry)
+			continue
+		}
 		ready, err := p.prepare(ctx, r, &entry)
 		if err != nil {
 			p.failures[s.ID] = "plugin activation failed"
@@ -68,6 +73,7 @@ func (p *pluginSet) stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stopped = true
+	p.retireSticker()
 	for id := range p.live {
 		p.retire(id)
 	}
@@ -196,6 +202,9 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 			return err
 		}
 		delete(p.failures, cmd.ID)
+		if cmd.ID == plugins.Sticker {
+			return p.changeSticker(ctx, r, next, cmd)
+		}
 		if p.live[cmd.ID] != nil {
 			p.retire(cmd.ID)
 			fresh, err := plugins.Read(ctx, p.db, p.instance)
@@ -323,6 +332,9 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 	for _, entry := range entries {
 		s := entry.Status()
 		s.Active = p.live[s.ID] != nil
+		if s.ID == plugins.Sticker {
+			s.Active = p.sticker != nil && p.sticker.active.Load()
+		}
 		if s.Error == "" {
 			s.Error = p.failures[s.ID]
 		}
