@@ -71,8 +71,9 @@ type record struct {
 	ApprovedDigest string `json:"approvedDigest"`
 	Enabled        bool   `json:"enabled"`
 	Access
-	Count uint64   `json:"count"`
-	Audit []string `json:"audit"`
+	Count   uint64   `json:"count"`
+	Audit   []string `json:"audit"`
+	Reserve string   `json:"revocationReserve"`
 }
 
 type Status struct {
@@ -262,6 +263,17 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 }
 
 func (e *Entry) Save(ctx context.Context, db *storage.DB, instance string) error {
+	// Reserve actual bytes, not only a per-record soft limit: unrelated
+	// modules may fill the aggregate instance quota after activation. Each
+	// step releases more than its bounded audit line without truncating one.
+	reserve := 0
+	if e.data.Enabled {
+		reserve += 256
+	}
+	if len(e.data.Grants) > 0 {
+		reserve += 256
+	}
+	e.data.Reserve = strings.Repeat(" ", reserve)
 	raw, err := json.Marshal(e.data)
 	if err != nil {
 		return err

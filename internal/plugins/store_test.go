@@ -3,13 +3,73 @@
 package plugins
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
+
+func TestFullRecordCanStillRetire(t *testing.T) {
+	if testing.Short() {
+		t.Skip("32 MiB record boundary")
+	}
+	ctx := t.Context()
+	db, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateInstance(ctx, storage.InstanceRecord{ID: "full", Name: "full"}, 2); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("artifacts/local-upgrade.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := Entry{id: Local}
+	change := func(cmd Command) {
+		t.Helper()
+		cmd.ID = Local
+		cmd.Revision = e.data.Revision
+		e, err = e.Change(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Save(ctx, db, "full"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	change(Command{Action: "install", Artifact: string(raw)})
+	change(Command{Action: "grant", Confirm: true, Access: Access{[]string{Echo, Count}, []string{}, true}})
+	change(Command{Action: "enable"})
+	e.data.Audit = append(e.data.Audit, "")
+	base, err := json.Marshal(e.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := strings.Repeat("x", storage.MaxModulePayloadBytes-len(base)-1)
+	e.data.Audit[len(e.data.Audit)-1] = padding
+	if err := e.Save(ctx, db, "full"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Increment(ctx, db, "full", "session"); err == nil || e.data.Count != 0 {
+		t.Fatal("counter admitted at quota")
+	}
+	change(Command{Action: "disable"})
+	change(Command{Action: "grant", Confirm: true, Access: Access{[]string{}, []string{}, false}})
+	change(Command{Action: "uninstall"})
+	list, err := Read(ctx, db, "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := list[1].Status(); s.Installed || s.Enabled || s.Count != 0 || len(s.Grants) > 0 || !slices.Contains(s.Audit, padding) {
+		t.Fatal("retirement or audit lost")
+	}
+}
 
 func TestModuleAuthorizationAndRecovery(t *testing.T) {
 	ctx := t.Context()
