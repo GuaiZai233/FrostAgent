@@ -14,6 +14,6 @@ func (e *Engine) PluginHost() (*toolruntime.Registry, func(context.Context) (Run
 	return e.toolRegistry, func(ctx context.Context) (RunContext, bool) {
 		run, ok := RunContextFromContext(ctx)
 		child, _ := ctx.Value(subagentCatalogKey{}).(bool)
-		return run, ok && !child && !run.Proactive && run.TempChat == nil && run.InstanceID == e.InstanceID && e.validToolRun(ctx, run)
+		return run, ok && !child && !run.Mock && !run.Proactive && run.TempChat == nil && run.InstanceID == e.InstanceID && e.validToolRun(ctx, run)
 	}
 }

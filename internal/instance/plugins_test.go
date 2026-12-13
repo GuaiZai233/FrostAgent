@@ -275,6 +275,37 @@ func TestPluginActivationRollbackAndReadLock(t *testing.T) {
 	a.do(map[string]any{"action": "enable"}, 400)
 }
 
+func TestPluginMockCannotIncrement(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "mock").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	a := pluginAdmin{t, m, id, plugins.Local}
+	a.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+	a.do(map[string]any{"action": "grant", "grants": []string{plugins.Echo, plugins.Count}, "sessions": []string{}, "allSessions": true, "confirm": true}, 200)
+	before := a.action("enable")
+	e := m.instances[id].runtime.Engine
+	e.ModelRouter = nil
+	var exposed bool
+	e.Provider = &stepSecurityLLMProvider{onCall: func(n int, req core.ChatRequest) (*core.ChatResponse, error) {
+		if n == 1 {
+			const name = "plugin__localdemo__echo"
+			exposed = slices.ContainsFunc(req.Tools, func(tool core.Tool) bool { return tool.Name == name })
+			// Even a provider returning the known tool name cannot invoke it.
+			call := core.ToolCall{ID: "mock-call", Type: "function", Function: core.ToolCallFunction{Name: name, Arguments: `{"text":"fixture"}`}}
+			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{call}}}, nil
+		}
+		return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "done"}}, nil
+	}}
+	result := e.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "fixture"}}, llm.RunContext{ActorPlatform: "fixture", ActorUserID: "synthetic-actor", InstanceID: id, SessionID: "allowed", Mock: true})
+	after := a.do(nil, 200)
+	if result.Error != nil || result.Content != "done" || exposed || after.Count != 0 || !slices.Equal(before.Audit, after.Audit) {
+		t.Fatal(result, exposed, after.Count)
+	}
+	a.checkDialogue("allowed", "fixture-echo #1", nil)
+}
+
 func TestPluginManagementAuthorization(t *testing.T) {
 	m := testManager(t)
 	id := create(t, m, "management").ID
