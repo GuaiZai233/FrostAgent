@@ -178,8 +178,8 @@ jobs:
           go test -race -tags pluginpoc,purego -count=1 -timeout 120s ./internal/pluginpoc ./internal/toolruntime
           go test -race -tags pluginpoc,purego -count=1 -timeout 120s -run '^TestPluginPoC' ./internal/llm
 
-      - name: Verify trusted package management and instance execution
-        timeout-minutes: 10
+      - name: Verify trusted packages, sticker migration and instance execution
+        timeout-minutes: 15
         run: |
           pnpm --filter frostagent_core typecheck
           pnpm --filter frostagent_core build
@@ -189,10 +189,11 @@ jobs:
             exit 1
           fi
           go build -tags plugins,purego ./...
-          go vet -tags plugins,purego ./internal/plugins ./internal/pluginpoc ./internal/instance ./internal/llm
+          go vet -tags plugins,purego ./internal/plugins ./internal/pluginpoc ./internal/instance ./internal/llm ./internal/toolruntime ./internal/sticker ./internal/adapter/onebot ./internal/tools
           go test -tags plugins,purego -count=1 -timeout 180s ./internal/plugins
-          go test -race -short -tags plugins,purego -count=1 -timeout 180s ./internal/plugins ./internal/pluginpoc ./internal/toolruntime
+          go test -race -short -tags plugins,purego -count=1 -timeout 180s ./internal/plugins ./internal/pluginpoc ./internal/toolruntime ./internal/sticker
           go test -race -tags plugins,purego -count=1 -timeout 180s -run '^TestPlugin' ./internal/instance
+          go test -race -tags plugins,purego -count=1 -timeout 180s -run 'Sticker|Steal|Summarizer|PluginPolicy|SendMsgToolReplacesOnlyActivePolicyGuidance' ./internal/adapter/onebot ./internal/llm ./internal/tools ./internal/service/sticker
 
       - name: Upload Go coverage to Codecov
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
