@@ -250,3 +250,13 @@ P0 回滚只涉及本文、索引链接及新增/强化的回归用例。跨实�
 生成 Go/Web protobuf 并构建 Web 资源后，运行 `go test -count=1 ./...`，相关包运行 `go test -race -count=1 ./internal/agent ./internal/core ./internal/llm ./internal/instance ./internal/adapter/onebot ./internal/observation/... ./internal/toolruntime ./internal/tools ./internal/toolhistory ./internal/sandbox/... ./internal/mcp ./internal/scheduledtasks ./internal/modelrouter ./internal/provider/llm/... -timeout 300s`，关键用例另跑三轮随机顺序 race。构建与静态检查另跑 `go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l`、`git diff --check`，以 `go list -deps` 核对 Agent 闭包。
 
 **回滚。** 暂停新入口，排空或取消在途 Run，核对未决预留、未知 ACK、工具归档和远程作业，不按事件或历史重放。部署 P4 `08cb4fd0` 并重建实例；代码先撤销 Host 归档与沙箱接线，再撤销确认能力命名与相应回归。无配置、Schema 或持久化数据迁移，P1–P4 的安全与交付边界不变。
+
+## 12. P6 受控 JS 实验与回滚
+
+以 P5 `be52eed5` 为基线。`6e76d78e` 在实验前记录[验收标准](p6_acceptance.md)，`7f30ac94` 引入固定解释器、Bridge v1 和真实 Cordis 示例，`b2c129c8` 接入 P1 调用与 Host 验证，`36b80daf` 区分 VM 中止与 Host 事后拒绝。**P6 未全部达标，不冻结选型。** 详细来源、复现命令、分段数据和限制见 [PoC 评估](p6_runtime_evaluation.md)。
+
+**边界。** 仅 `pnpm --filter @frostagent/plugin-poc run build` 后以 `-tags pluginpoc,purego` 显式测试嵌入的仓库样例。Go 运行不依赖 Node。生产程序不装配该 Runtime，P2 不依赖 JS；没有新增插件配置、安装器、持久化、授权默认值或业务迁移。P1 只给 Plugin 执行器增加有时限的调用上下文，按原始注册、请求和策略重查；内置、MCP 及原有归档、计费与交付路径不变。JS 只接触受限 SDK，`demo.echo` 仅返回数据。额外无敏感效果的内存回执只在测试夹具声明，不开放任何进程、网络、文件或消息接口。
+
+**复验。** 测试覆盖同源并发、实例、会话与 Actor 隔离，声明、授权、scope、generation 和实际调用检查，取消、epoch、权限或注册失效后不得追加回执，重复注册、关闭、旧快照及下一轮模型工具刷新。Host 在关闭、未启用或启动取消时可独立对话，异常实例不影响邻居。同步循环和 Promise 取消均在 1 秒内，100 次完整卸载与 10,000 次调用未见持续泄漏。但短命分配累计约 40 MiB 时解释器仍执行到尾，Host 拒绝输出不能视作 32 MiB 累计硬中止。相关 Go 测试、race、全仓测试、构建、vet、TS 构建和类型检查成功不改变该结论。
+
+**回滚。** 停止受控测试并关闭实例，等待撤销和清理；不复放测试回执或工具结果。默认生产路径本来就未装配 JS。代码回滚至 P5 时先移除实验、CI 与 Host 接入，再撤销 Plugin 调用上下文及示例、依赖和锁增量；本地忽略的 `internal/pluginpoc/bundle.js` 不参与默认构建。无配置、Schema 或数据回滚。
