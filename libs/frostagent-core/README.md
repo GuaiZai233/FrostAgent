@@ -16,6 +16,7 @@ export default definePlugin((core) =>
 
 - `definePlugin` 接收同步激活函数。通过 `core.tool('echo', handler)` 注册一个工具，把返回的清理函数交回运行时。启用时 Cordis 注入服务；停用时释放 Effect 和服务。Host 负责撤销注册、旧代调用和授权。
 - `handler` 接收只读 `{ text: string }` 和本次请求的 `call`，返回 `Promise<string>`。每次成功调用只允许一次 Bridge 操作。不要缓存 `call`，不要对不确定是否已提交的操作自动重试。
+- 输入按 UTF-8 字节数校验，不按字符数。普通回显最多 4096 字节；计数版最多 4078 字节，为 ` #` 和最多 16 位十进制计数预留空间。Host 在调用前拒绝超长输入，不会增加计数。
 - `call.echo(text)` 请求 `demo.echo`，返回 Host 回显的字符串。`call.count()` 请求 `demo.count`，由 Host 对本实例、本插件的持久计数加一，返回正十进制字符串。拒绝、协议不匹配或响应异常会让调用失败；不能用本地结果伪造成功。JS 返回通用失败，不泄露底层异常；权限与提交结果以 Host 为准。
 
 ## 清单与升级

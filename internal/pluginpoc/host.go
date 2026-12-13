@@ -38,6 +38,15 @@ type binding struct {
 	count   func(context.Context, Scope) (string, error)
 }
 
+// Count commits before JS formats the result. Reserve the longest suffix
+// (2^53-1) at admission, including when this call crosses a decimal boundary.
+func (b binding) inputLimit() int {
+	if b.count != nil {
+		return maxText - len(" #9007199254740991")
+	}
+	return maxText
+}
+
 type receipt struct {
 	Scope        Scope
 	Registration uint64
@@ -96,12 +105,12 @@ func startBound(ctx context.Context, registry *toolruntime.Registry, cfg Config,
 		Name: "plugin__" + b.id + "__echo", Description: "Return the supplied text as data (up to 4096 UTF-8 bytes).",
 		Parameters: map[string]any{
 			"type":       "object",
-			"properties": map[string]any{"text": map[string]any{"type": "string", "maxLength": maxText}},
+			"properties": map[string]any{"text": map[string]any{"type": "string", "maxLength": b.inputLimit()}},
 			"required":   []string{"text"}, "additionalProperties": false,
 		},
 	}
 	if b.count != nil {
-		definition.Description = "Increment this instance's demo counter and return the supplied text with the new count."
+		definition.Description = "Increment this instance's demo counter and return the supplied text (up to 4078 UTF-8 bytes) with the new count."
 	}
 	// Block concurrent visibility checks until the exact handle is installed.
 	r.mu.Lock()
@@ -145,7 +154,7 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall) (core.ToolEx
 	var args struct {
 		Text *string `json:"text"`
 	}
-	if !decode(input.Function.Arguments, &args) || args.Text == nil || len(*args.Text) > maxText {
+	if !decode(input.Function.Arguments, &args) || args.Text == nil || len(*args.Text) > r.binding.inputLimit() {
 		return empty, ErrInvalid
 	}
 	r.mu.Lock()

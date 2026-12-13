@@ -6,12 +6,66 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
+	for _, file := range []string{"local", "local-upgrade"} {
+		raw, err := os.ReadFile("../plugins/artifacts/" + file + ".json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkg, err := plugins.Verify(plugins.Local, string(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reg toolruntime.Registry
+		s := Scope{"instance", "actor", "session", 1}
+		counter := uint64(8)
+		cfg := Managed{Config: config(s), GrantsForPackage: pkg.Permissions(), Allowed: func(scope Scope) bool { return s == scope }, Count: func(context.Context, Scope) (string, error) { counter++; return strconv.FormatUint(counter, 10), nil }}
+		r, err := StartVerified(t.Context(), &reg, pkg, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		invoke := func(input string) (string, error) {
+			ctx, snapshot := reg.Snapshot(scopeContext(t.Context(), s), nil)
+			call, ok := snapshot.Bind(core.ToolCall{ID: "call", Function: core.ToolCallFunction{Name: "plugin__localdemo__echo", Arguments: encode(map[string]string{"text": input})}})
+			if !ok {
+				t.Fatal("missing tool")
+			}
+			out, err := call.Execute(ctx)
+			return out.Content, err
+		}
+		if file == "local" {
+			text := strings.Repeat("a", 4096)
+			if out, err := invoke(text); err != nil || out != text || counter != 8 {
+				t.Fatal(len(out), err, counter)
+			}
+			continue
+		}
+		for _, input := range []string{strings.Repeat("a", 4079), strings.Repeat("界", 1359) + "ab", strings.Repeat("a", 4096)} {
+			if _, err := invoke(input); err == nil || counter != 8 {
+				t.Fatal("counter changed on rejected input", len(input), counter)
+			}
+		}
+		for i, input := range []string{strings.Repeat("a", 4078), strings.Repeat("界", 1359) + "a", strings.Repeat("z", 4078)} {
+			if i == 2 {
+				counter = 1<<53 - 2
+			}
+			want := input + " #" + strconv.FormatUint(counter+1, 10)
+			if out, err := invoke(input); err != nil || out != want || len(out) > 4096 {
+				t.Fatal(len(out), len(want), err, counter)
+			}
+		}
+	}
+}
 
 func TestManagedCordis(t *testing.T) {
 	for _, tc := range []struct {
