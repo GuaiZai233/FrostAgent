@@ -1,0 +1,346 @@
+import assert from 'node:assert/strict';
+import { createTestDOM, query, settle } from './dom-fixture';
+import { setControlToken } from '../src/api/control-auth';
+import { createPluginsAPI, type Plugin } from '../src/api/plugins';
+import { mountPluginNavigation } from '../src/components/plugin-navigation';
+import { instanceState } from '../src/instance-state';
+import { mountPluginsPage } from '../src/pages/plugins';
+
+const dom = createTestDOM();
+try {
+  const a = { id: 'fixture-a', name: 'A', enabled: true, created_at: '' };
+  const b = { ...a, id: 'fixture-b', name: 'B' };
+  const nav = dom.root();
+  nav.innerHTML =
+    '<a class="nav-item" data-path="/skills"></a><a class="nav-item mobile-nav-link" data-path="/skills"></a>';
+  const links = () => nav.querySelectorAll('[data-path="/plugins"]');
+  const calls: {
+    url: string;
+    auth: string | null;
+    signal: AbortSignal;
+    body?: unknown;
+  }[] = [];
+  const initial: Plugin = {
+    id: 'test-bundled',
+    source: 'bundled',
+    version: '',
+    permissions: ['test.read', 'test.write'],
+    installed: false,
+    enabled: false,
+    active: false,
+    requiresRebind: false,
+    grants: [],
+    sessions: [],
+    allSessions: false,
+    revision: 'opaque:1',
+    count: 2,
+    audit: ['<img src=x>'],
+  };
+  let plugin = initial;
+  const success = () => Response.json({ plugins: [plugin] });
+  let respond: () => Response | Promise<Response> = () =>
+    new Response('not found', { status: 404 });
+  globalThis.fetch = async (input, init) => {
+    calls.push({
+      url: String(input),
+      auth: new Headers(init?.headers).get('Authorization'),
+      signal: init!.signal!,
+      body: init?.method === 'POST' ? JSON.parse(String(init.body)) : undefined,
+    });
+    return respond();
+  };
+  let closed = false;
+  mountPluginNavigation(() => {
+    closed = true;
+  });
+  assert.equal(calls.length, 0, 'must not probe without an instance');
+  instanceState.select(a);
+  await settle();
+  assert.equal(
+    links().length,
+    0,
+    'ordinary builds must not offer plugin management',
+  );
+  respond = () => new Response(null, { status: 401 });
+  setControlToken('rejected');
+  await settle();
+  assert.equal(links().length, 0);
+  let resolveProbe!: (response: Response) => void;
+  respond = () =>
+    new Promise((resolve) => {
+      resolveProbe = resolve;
+    });
+  setControlToken('synthetic-token');
+  const probe = calls.at(-1)!;
+  respond = () => Response.json({ unrelated: true });
+  instanceState.select(b);
+  assert.ok(probe.signal.aborted);
+  resolveProbe(success());
+  await settle();
+  assert.equal(
+    links().length,
+    0,
+    'late response from the previous instance must not expose navigation',
+  );
+  respond = success;
+  instanceState.select(a);
+  await settle();
+  assert.equal(links().length, 2);
+  assert.equal(calls.at(-1)!.url, '/api/instances/fixture-a/plugins');
+  assert.equal(calls.at(-1)!.auth, 'Bearer synthetic-token');
+  query(nav, '.mobile-nav-link[data-path="/plugins"]').click();
+  assert.ok(closed);
+
+  const root = dom.root();
+  const dispose = mountPluginsPage(root);
+  const action = (name: string) =>
+    query<HTMLButtonElement>(root, `[data-action="${name}"]`);
+  const click = (name: string) => action(name).click();
+  const confirm = (ok = true) =>
+    query(document, ok ? '#confirm-ok-btn' : '#confirm-cancel-btn').click();
+  const posts = () => calls.filter((call) => call.body);
+  const lastBody = () => posts().at(-1)!.body;
+  const refresh = async () => {
+    query(root, '#plugins-refresh').click();
+    await settle();
+  };
+  const upload = (file: Partial<File>) => {
+    Object.defineProperty(query(root, '[name="artifact"]'), 'files', {
+      configurable: true,
+      value: [file],
+    });
+  };
+  await settle();
+  assert.equal(root.querySelector('img'), null, 'audit text must be escaped');
+  assert.match(root.textContent!, /随程序分发/);
+  assert.equal(root.querySelector('input[type="file"]'), null);
+  plugin = {
+    ...initial,
+    version: '1.0.0',
+    installed: true,
+    revision: 'opaque:2',
+  };
+  click('install');
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'install',
+    id: initial.id,
+    revision: initial.revision,
+  });
+  assert.equal(posts().at(-1)!.auth, 'Bearer synthetic-token');
+  assert.match(root.textContent!, /安装时已通过校验/);
+  assert.ok(action('enable').disabled);
+  assert.equal(root.querySelector('[data-action="purge"]'), null);
+  query(root, '[name="permission"]').click();
+  click('grant');
+  await settle();
+  assert.match(root.textContent!, /填写至少一个会话/);
+  assert.equal(document.querySelector('dialog'), null);
+  query(root, 'textarea').value = 'group-1\n\ngroup-2';
+  click('grant');
+  assert.match(
+    query(document, 'dialog').textContent!,
+    /test.read.*group-1.*group-2/,
+  );
+  confirm(false);
+  await settle();
+  assert.equal(posts().length, 1);
+  click('grant');
+  const grant = {
+    grants: ['test.read'],
+    sessions: ['group-1', 'group-2'],
+    allSessions: false,
+  };
+  plugin = { ...plugin, ...grant, revision: 'opaque:3' };
+  confirm();
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'grant',
+    id: initial.id,
+    revision: 'opaque:2',
+    ...grant,
+    confirm: true,
+  });
+  assert.ok(
+    action('enable').disabled,
+    'partial grants must not enable the plugin',
+  );
+  query(root, '[value="test.write"]').click();
+  query(root, '[name="allSessions"]').click();
+  assert.ok(query(root, 'textarea').disabled);
+  click('grant');
+  assert.match(query(document, 'dialog').textContent!, /全部合法会话/);
+  const all = { grants: initial.permissions, sessions: [], allSessions: true };
+  plugin = { ...plugin, ...all, revision: 'opaque:4' };
+  confirm();
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'grant',
+    id: initial.id,
+    revision: 'opaque:3',
+    ...all,
+    confirm: true,
+  });
+  plugin = { ...plugin, enabled: true };
+  click('enable');
+  await settle();
+  assert.match(root.textContent!, /尚未运行/);
+  assert.deepEqual(lastBody(), {
+    action: 'enable',
+    id: initial.id,
+    revision: 'opaque:4',
+  });
+  plugin = { ...plugin, enabled: false };
+  click('disable');
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'disable',
+    id: initial.id,
+    revision: 'opaque:4',
+  });
+  root
+    .querySelectorAll<HTMLInputElement>('[name="permission"]')
+    .forEach((box) => box.click());
+  click('grant');
+  assert.match(query(document, 'dialog').textContent!, /撤销/);
+  confirm();
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'grant',
+    id: initial.id,
+    revision: 'opaque:4',
+    grants: [],
+    sessions: [],
+    allSessions: false,
+    confirm: true,
+  });
+  assert.equal(action('uninstall').textContent, '解除绑定');
+  click('uninstall');
+  assert.match(
+    query(document, 'dialog').textContent!,
+    /业务数据和审计记录将保留/,
+  );
+  plugin = initial;
+  confirm();
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'uninstall',
+    id: initial.id,
+    revision: 'opaque:4',
+  });
+  assert.match(root.textContent!, /业务计数：2/);
+  const beforePurge = posts().length;
+  click('purge');
+  confirm(false);
+  await settle();
+  assert.equal(posts().length, beforePurge);
+  click('purge');
+  confirm();
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'purge',
+    id: initial.id,
+    revision: initial.revision,
+    confirm: true,
+  });
+
+  plugin = {
+    ...initial,
+    id: 'test-local',
+    source: 'local',
+    requiresRebind: true,
+    error: '<img>重新安装',
+  };
+  await refresh();
+  assert.match(root.textContent!, /重新验包/);
+  assert.equal(
+    root.querySelector('img, [data-action="enable"], [data-action="grant"]'),
+    null,
+  );
+  const beforeLocal = posts().length;
+  upload({ size: 1024 * 1024 + 1 });
+  click('install');
+  await settle();
+  assert.equal(posts().length, beforeLocal);
+  const artifact =
+    String.fromCharCode(0xfeff) + '{"metadata":{"name":"test-local"}}\r\n';
+  const bytes = new TextEncoder().encode(artifact);
+  const file = { size: bytes.length, arrayBuffer: async () => bytes.buffer };
+  upload(file);
+  respond = () =>
+    Response.json({ error: 'API 版本不兼容 <img>' }, { status: 400 });
+  click('install');
+  await settle();
+  assert.match(query(root, '[role="alert"]').textContent!, /API 版本不兼容/);
+  assert.equal(root.querySelector('img, [data-action="enable"]'), null);
+  assert.equal(document.activeElement, query(root, '[role="alert"]'));
+  respond = success;
+  plugin = {
+    ...plugin,
+    installed: true,
+    requiresRebind: false,
+    version: '1.0.0',
+    error: undefined,
+  };
+  click('install');
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'install',
+    id: plugin.id,
+    revision: initial.revision,
+    artifact,
+  });
+  assert.ok(action('enable').disabled);
+  upload(file);
+  click('upgrade');
+  assert.match(query(document, 'dialog').textContent!, /原授权将清除/);
+  respond = () => {
+    respond = success;
+    plugin = { ...plugin, revision: 'refresh', version: '2.0.0' };
+    return Response.json({ error: 'revision conflict' }, { status: 409 });
+  };
+  confirm();
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'upgrade',
+    id: plugin.id,
+    revision: initial.revision,
+    artifact,
+  });
+  assert.match(root.textContent!, /revision conflict/);
+  assert.match(root.textContent!, /2\.0\.0/);
+  assert.equal(
+    calls.at(-1)!.body,
+    undefined,
+    'conflicts must reload, not retry the mutation',
+  );
+  let complete!: (data: ArrayBuffer) => void;
+  upload({
+    size: 1,
+    arrayBuffer: () =>
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+  });
+  click('upgrade');
+  confirm();
+  await settle();
+  const beforeSwitch = posts().length;
+  const stale = createPluginsAPI(new AbortController().signal);
+  instanceState.select(null);
+  complete(bytes.buffer);
+  await settle();
+  await assert.rejects(stale.change(plugin, { action: 'enable' }));
+  assert.equal(
+    posts().length,
+    beforeSwitch,
+    'file reads and stale clients must not submit after switching',
+  );
+  assert.equal(links().length, 0);
+  dispose();
+  console.log(
+    'Plugin management, authorization and instance isolation checks passed.',
+  );
+} finally {
+  dom.cleanup();
+}
