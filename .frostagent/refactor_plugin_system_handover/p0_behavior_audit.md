@@ -222,3 +222,31 @@ P0 回滚只涉及本文、索引链接及新增/强化的回归用例。跨实�
 **复验。** [队列并发与幂等](../../internal/observation/bus_test.go)、[前台授权与重放](../../internal/llm/dialogue_observation_test.go)、[组合门禁](../../internal/llm/dialogue_gates_test.go)、[真实构建和换代](../../internal/instance/runtime_observation_test.go)、[本地 OneBot WebSocket ACK](../../internal/adapter/onebot/chat_history_test.go) 覆盖慢监听、脱敏、撤销、仅 Scope 取消、隔离、伪造、MCP 热撤销、配对和成功/拒绝/超时确认；另以 [QQ 工具与原生媒体](../../internal/adapter/onebot/qq_integration_test.go)、[分段最终回复](../../internal/adapter/onebot/segmented_reply_test.go) 和[主动感知](../../internal/adapter/onebot/awareness_segments_test.go) 核对部分成功、撤回、同 Run 关联和不重复。生成 protobuf、离线安装依赖并构建 Web 后，执行 `go test -count=1 ./...`、`go test -race -count=1 ./internal/observation/... ./internal/runtimescope ./internal/toolruntime ./internal/agent ./internal/mcp ./internal/llm ./internal/instance ./internal/adapter/onebot -timeout 300s`，并重复关键 `-race` 用例。另执行 `go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l`、`git diff --check`。未对接真实厂商、生产数据库和线上平台。
 
 **回滚。** 暂停入口，取消或排空前台工作，核对未决计费与未知 ACK，不从观察数据重放操作。部署 P3 `f387e138` 并重建实例。代码先撤销媒体工具和最终回复确认观察及关联值，再撤销前台和 Builder 接入，最后逆序撤销订阅生命周期、并发门禁增量和观察服务。只回退确认观察不会改变投递或历史，但会恢复媒体与最终回复漏报。队列随代释放，无事件存储、配置或 Schema 需要转换。
+
+## 11. P5 Adapter 边界与回滚
+
+以 P4 `08cb4fd0` 为基线。`4864776b` 明确确认投递契约并验证 Provider 和 MCP 现有替换点，`a06fd55c` 将工具归档及沙箱客户端的绑定留在 Go Host。没有第二套工具注册表、供应商协议或运行时开关。`internal/agent` 的非标准库依赖仍只有自身和 `internal/core`。
+
+**平台。** [Dispatcher](../../internal/core/dispatcher.go) 普通 `MessageAdapter.Send` 成功不等于平台确认。`DispatchConfirmed` 只调用可选的 `ConfirmedMessageAdapter` 一次；不支持时拒绝，不降级或重发。[OneBot 独立文本发送](../../internal/adapter/onebot/confirmed_delivery.go) 要求唯一可用连接，明确拒绝与提交后确认不明分开处理；[计划任务](../../internal/instance/scheduled_tasks.go) 仍把 `ErrDeliveryUnconfirmed` 映射为 `ErrDeliveryUnknown`。这条路径没有前台引用和对话历史。
+
+[前台交付](../../internal/llm/tool_execution.go) 不改走独立 Dispatcher。适配器按本次请求绑定 `SendHook` 和可选 `PlatformActionHook`；Host 先审查并复核取消、epoch、一次性交付许可。非 mock 的普通 Hook 仅在确认一条消息后返回成功；平台扩展不可用时不退回普通发送。扩展以 `MessagesSent` 计已确认部分，跨会话消息不冒充当前会话回复。OneBot 仍负责协议、引用、ACK 和历史，P4 事件不是回执，最终回复的确认可晚于 Run 收尾。
+
+**Provider 审计。** 不新增实现。`core.LLMProvider.Chat` 是一次聚合调用，模型选择与能力元数据留在 [Router](../../internal/modelrouter/provider.go)。Host 选择 workload 和本轮快照；按平台、群或全局绑定解析目标，覆盖请求中的模型名并设置协议、凭证、超时和用量观察者。路由、账务和凭证不由工具输入选择。
+
+- [Chat Completions、Legacy、Custom](../../internal/provider/llm/openai/client.go) 使用嵌套函数定义和 `tool_calls`。模型标注 `stream` 时请求 SSE 及 Usage，[解析器](../../internal/provider/llm/openai/stream.go) 聚合增量，未正常结束的流报错，不向 Agent 暴露半个工具调用。`ChatStreamEvent` 类型不表示存在逐 token 回调。
+- [Responses](../../internal/provider/llm/api/responses.go) 使用 `input`、扁平函数定义、`function_call` / `function_call_output` 和 `call_id`，工具 `strict: false`，不支持内联音视频输入。`incomplete` 仍报错，只有显式 `BoundedOutput` 且命中输出上限时返回截断结果和可用 Usage，不回放残缺调用。[协议分派](../../internal/provider/llm/api/client.go) 中 Responses、Anthropic、Gemini 均读完整 JSON，标注 `stream` 也不切换 SSE。结构化能力是工具参数 Schema、调用及消息内容块，不是统一的任意 JSON Schema 输出保证。原生推理/签名状态仅按匹配的来源、协议、模型和消息指纹复用。
+- HTTP 请求继承 Context；实例对话 Provider 超时为 120 秒，其他 workload 各自配置。上述 Chat 路径无通用业务重试或自动改道；截断工具批次不执行，重取请求消耗迭代，扩充预算只由原策略决定。Provider 用量观察、Agent 累计 Usage 和扣费是三件事。[前台网关](../../internal/llm/dialogue_model.go) 仍先预留，[独立 worker](../../internal/llm/inflight.go) 在启用计费时按调用结果结算或释放，包括调用方停止等待后才到达的响应。工具批次遇结算失败不得执行；流中途断开即使见过 Usage 也不是成功结算。
+
+**Storage。** [工具执行归档](../../internal/llm/tool_history.go) 的 `toolRecorder` 仅借用实例绑定的 `Save`、`Read`、`DiscardUnstarted`。Host 从可信 Run 得出会话范围；[Store](../../internal/toolhistory/store.go) 固定实例，读和清理再匹配 scope 与引用，写入按实例和引用冲突检查原范围、源消息和时间。管理检查、备份及原 `Engine.ToolHistory` 兼容入口保留，记录器不持有 SQL 或数据库关闭权。
+
+每次保存是独立语句，不用长事务包住工具或平台 I/O。受限 `running` 写成功才准入；未启动取消可清理，已启动则由 worker 留下受限 `executed` 原文，审查、交付后再读写 `complete`。归档操作继续使用脱离请求取消的独立 3 秒限时；失败沿用暂停实例、保留早先提交、禁止自动重放的语义。临时会话不新增记录。此处只有 Host 记录，**不是插件存储**；未来插件命名空间需独立绑定可信实例与插件身份，不能把归档、SQL 或管理员查询下放。本阶段不定义插件 CRUD、数据格式、保留或卸载策略。
+
+**MCP。** 继续用 P1 [Directory](../../internal/mcp/runtime.go) 和 Registry。可替换 Manager 的 transport，或同名换服务；即使 Schema 一样，旧请求也不能调用新登记。发现与注册沿用 §7 的命名、重复项、Schema 和大小限制；按请求复制定义，执行及 [RPC 准入](../../internal/mcp/server.go) 复查服务器、代际、目录和策略。参数沿用 JSON 对象解码，不把定义校验当作完整的参数 Schema 验证或授权。结果仅作数据，伪造消息或动作字段不触发 Hook。[只读调度](../../internal/mcp/scheduled_tools.go) 仍独立检查任务授权、修订及工具可用性；只读声明不是隔离保证。
+
+**Sandbox。** [实例模块](../../internal/instance/runtime_tools.go) 用已有 `sandbox.BackendFactory` 替换隔离客户端。Host 先保留网络策略 owner，再按实例派生 session namespace；工具只取可信会话 ID。默认仍用远程 Code Interpreter，文件工具保持子代理专用。工具与 Engine 共用原 [DynamicBackend](../../internal/sandbox/dynamic.go)，不套会丢失动态类型的包装器。普通执行按调用解析配置；多步导入和[空闲释放](../../internal/llm/sandbox_session.go) 绑定目的地，凭证更新可重新解析，网关、命名空间或 owner 变化不得误操作新目标。未绑定的 Release 在禁用时仍可尝试缓存后端清理。保留会话占用、取消与释放等待，不承诺取消已提交的远程操作。无宿主执行回退，不启用插件 `process.exec`、JS 或 Bridge。
+
+**复验。** [Dispatcher 替换](../../internal/core/dispatcher_test.go)、[Router 真实 HTTP](../../internal/modelrouter/stream_test.go)、[流式结算](../../internal/llm/stream_billing_test.go)、[MCP 请求中换代](../../internal/llm/agent_mcp_test.go)、[归档故障注入](../../internal/llm/tool_history_test.go) 和[双实例前台执行](../../internal/instance/sandbox_backend_test.go) 分别覆盖确认、取消、失败不重试、用量、旧快照、独立提交和同会话名隔离。使用本地对端、临时 SQLite 和替换后端，未验证真实平台、厂商、生产库、外部 MCP 或远程沙箱。
+
+生成 Go/Web protobuf 并构建 Web 资源后，运行 `go test -count=1 ./...`，相关包运行 `go test -race -count=1 ./internal/agent ./internal/core ./internal/llm ./internal/instance ./internal/adapter/onebot ./internal/observation/... ./internal/toolruntime ./internal/tools ./internal/toolhistory ./internal/sandbox/... ./internal/mcp ./internal/scheduledtasks ./internal/modelrouter ./internal/provider/llm/... -timeout 300s`，关键用例另跑三轮随机顺序 race。构建与静态检查另跑 `go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l`、`git diff --check`，以 `go list -deps` 核对 Agent 闭包。
+
+**回滚。** 暂停新入口，排空或取消在途 Run，核对未决预留、未知 ACK、工具归档和远程作业，不按事件或历史重放。部署 P4 `08cb4fd0` 并重建实例；代码先撤销 Host 归档与沙箱接线，再撤销确认能力命名与相应回归。无配置、Schema 或持久化数据迁移，P1–P4 的安全与交付边界不变。
