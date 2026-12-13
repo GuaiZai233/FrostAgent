@@ -13,6 +13,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/poke"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -119,6 +120,7 @@ type Engine struct {
 	// Once installed, model dispatch never resolves an executor from these maps.
 	ToolRegistry           map[string]ToolExecutor
 	toolRegistry           *toolruntime.Registry
+	observations           observation.Publisher
 	mcpDirectory           *mcp.Directory
 	Provider               core.LLMProvider // LLM 供应商接口
 	BaseURL                string           // API 地址

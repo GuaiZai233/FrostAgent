@@ -157,6 +157,20 @@ func (i *Invocation) Execute(ctx context.Context) (core.ToolExecutionResult, err
 
 // ExecuteWhen marks the start of a subagent call only after final admission.
 func (i *Invocation) ExecuteWhen(ctx context.Context, start func() error) (core.ToolExecutionResult, error) {
+	return i.execute(ctx, start, nil)
+}
+
+// ExecutionObserver is a trusted, nonblocking host emitter, not a listener or
+// policy callback. It never sees request authority, arguments or results.
+type ExecutionObserver interface {
+	StartTool(external bool) func(returnedError bool)
+}
+
+func (i *Invocation) ExecuteObserved(ctx context.Context, observer ExecutionObserver) (core.ToolExecutionResult, error) {
+	return i.execute(ctx, nil, observer)
+}
+
+func (i *Invocation) execute(ctx context.Context, start func() error, observer ExecutionObserver) (core.ToolExecutionResult, error) {
 	if !i.started.CompareAndSwap(false, true) {
 		return core.ToolExecutionResult{}, ErrUnavailable
 	}
@@ -174,7 +188,16 @@ func (i *Invocation) ExecuteWhen(ctx context.Context, start func() error) (core.
 			return core.ToolExecutionResult{}, err
 		}
 	}
+	// Admission is final. Keep completion on this worker even when a canceled
+	// foreground turn has stopped waiting for the executor. Preserve the outer
+	// host's panic recovery and report an abnormal exit as an error.
+	failed := true
+	if observer != nil {
+		complete := observer.StartTool(i.entry.owner.Source != Builtin)
+		defer func() { complete(failed) }()
+	}
 	result, err := i.entry.execute(ctx, i.call)
+	failed = err != nil
 	if i.entry.owner.Source != Builtin {
 		// No audited external grants exist. Preserve data and restrictions only;
 		// history references are assigned by the host archive, never by a tool.

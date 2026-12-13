@@ -9,9 +9,28 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+// InstallObservations is a construction-time binding like InstallTools. A
+// standalone Engine retains the zero publisher (no background work).
+func (e *Engine) InstallObservations(p observation.Publisher) { e.observations = p }
+
+// dialogueServices is local to a single foreground run. Neither synchronous
+// operation accepts an event as authorization. Both use the request's private
+// P1 invocation, including both registrations for a paired delivery.
+type dialogueServices struct {
+	engine *Engine
+	events observation.Run
+}
+
+func (s dialogueServices) invoke(ctx context.Context, invocation *toolruntime.Invocation, call ToolCall) (core.ToolExecutionResult, error) {
+	return s.engine.executeRecordedTool(ctx, recordedTool{execute: func(worker context.Context) (core.ToolExecutionResult, error) {
+		return invocation.ExecuteObserved(worker, s.events)
+	}}, call)
+}
 
 type contextualToolExecutor interface {
 	ExecuteContext(ctx context.Context, args string) (string, error)
@@ -108,7 +127,8 @@ const (
 // Call only after tool-result security inspection permits delivery. The third
 // return value describes fresh adapter text and whether delivery failed, in
 // which case the prepared payload must stay private in tool history.
-func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string, pending ...*toolruntime.Invocation) (string, bool, toolDeliveryStatus) {
+func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string, pending ...*toolruntime.Invocation) (string, bool, toolDeliveryStatus) {
+	e := s.engine
 	admit := func() error {
 		if len(pending) == 0 && e.toolRegistry != nil {
 			return toolruntime.ErrUnavailable
@@ -183,6 +203,7 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		err := run.SendHook(result.MessagePayload)
 		if err == nil && !run.Mock {
 			e.RecordBotMessage(hasStickerImage(result.MessagePayload))
+			s.events.Sent()
 		}
 		return err
 	}); err != nil {

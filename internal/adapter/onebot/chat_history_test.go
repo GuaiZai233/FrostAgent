@@ -16,6 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/gorilla/websocket"
 )
@@ -179,6 +180,19 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var engine *llm.Engine
+			var bus *observation.Bus
+			events := make(chan observation.Kind, 10)
+			expect := func(want observation.Kind) {
+				t.Helper()
+				select {
+				case got := <-events:
+					if got != want {
+						t.Fatalf("event %s, want %s", got, want)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("no %s event", want)
+				}
+			}
 			assertDelivery := func(want int) {
 				t.Helper()
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -224,7 +238,15 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 				finalContent: "",
 				wantSends:    1,
 				acks:         map[int]map[string]any{0: tc.ack},
-				beforeACK:    func(int) { assertDelivery(0) },
+				beforeACK: func(int) {
+					assertDelivery(0)
+					expect(observation.RunStarted)
+					expect(observation.ToolInvoked)
+					expect(observation.ToolCompleted)
+					// A second, host-only start is a FIFO barrier before we ACK.
+					bus.Publisher().StartRun()
+					expect(observation.RunStarted)
+				},
 				prepare: func(e *llm.Engine) {
 					timeout := "5s"
 					if tc.ack == nil {
@@ -232,6 +254,17 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 					}
 					e.Scope = newTestScopeWithEnv(t, map[string]string{"ONEBOT_ACTION_TIMEOUT": timeout})
 					e.Scope.Logger = logs.New("fixture-instance", "Fixture", 200)
+					e.Scope.SetInstanceID("fixture-instance")
+					bus = observation.New(e.Scope)
+					if _, err := bus.ForOwner("fixture").Subscribe(func(_ context.Context, ev observation.Event) error {
+						events <- ev.Type
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					e.InstallObservations(bus.Publisher())
+					bus.Start()
+					t.Cleanup(func() { bus.Close(); e.Scope.Cancel(); e.Scope.Wait() })
 					enableHistoryTest(t, e)
 					if err := e.InstallTools([]llm.ToolExecutor{e.ToolRegistry["send_message"], e.ToolRegistry["qq_extend_messages"]}, nil); err != nil {
 						t.Fatal(err)
@@ -242,6 +275,10 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 			if _, sentText := bodyOf(t, got.sent[0]); got.sent[0].Action != "send_private_msg" || sentText != text {
 				t.Errorf("unexpected wire action: %+v", got.sent[0])
 			}
+			if tc.want == 1 {
+				expect(observation.MessageSent)
+			}
+			expect(observation.RunCompleted)
 			assertDelivery(tc.want)
 		})
 	}

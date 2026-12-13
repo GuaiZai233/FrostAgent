@@ -287,9 +287,11 @@ func TestStickerQuotaAllowsOrderedTextAndStickerBatch(t *testing.T) {
 		e.RecordBotTurn()
 	}
 	var delivered []string
+	events := observeDialogue(t, e)
 	e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "hello"}}, RunContext{
 		SendHook: func(payload string) error { delivered = append(delivered, payload); return nil },
 	})
+	events.check(t, 2, 1, false)
 	if len(delivered) != 1 || strings.Index(delivered[0], `"text":"hello"`) < 0 || strings.Index(delivered[0], `"text":"hello"`) >= strings.Index(delivered[0], `"is_sticker":true`) {
 		t.Fatalf("ordered batch dropped a message: %v", delivered)
 	}

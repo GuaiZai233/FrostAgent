@@ -288,7 +288,7 @@ func TestToolHistoryStickerPairReferencesAndStorageFailures(t *testing.T) {
 				return ToolCall{ID: name + "-fixture", Function: ToolCallFunction{Name: name, Arguments: `{}`}}
 			}
 			request, _ := e.dialogueTools(ctx, e.requestRegistry())
-			text, sticker, err := e.deliverStickerPair(request, &run, call("send_message"), call("send_sticker"))
+			text, sticker, err := dialogueServices{engine: e}.deliverStickerPair(request, &run, call("send_message"), call("send_sticker"))
 			switch stage {
 			case "success":
 				if err != nil || calls != 2 || sends != 1 || !toolhistory.ValidRef(text.ToolHistoryRefID) || !toolhistory.ValidRef(sticker.ToolHistoryRefID) || text.ToolHistoryRefID == sticker.ToolHistoryRefID {

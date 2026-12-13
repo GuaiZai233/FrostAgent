@@ -12,6 +12,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
 )
@@ -31,6 +32,7 @@ type RuntimeDependencies struct {
 	runtimeHost
 	scope      *runtimescope.Scope
 	connection wsclient.Config
+	events     observation.Feed
 	runtimeServices
 }
 
@@ -91,6 +93,7 @@ type moduleInstance struct {
 // one writer during construction; after handoff only Close changes module state.
 type runtimeAssembly struct {
 	scope     *runtimescope.Scope
+	events    *observation.Bus
 	modules   []moduleInstance
 	services  runtimeServices
 	mux       *http.ServeMux
@@ -247,6 +250,7 @@ func (c RuntimeContribution) stage(name string, deps *RuntimeDependencies, mux *
 
 func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule) error {
 	a.scope = deps.scope
+	a.events = observation.New(deps.scope)
 	complete := false
 	defer func() {
 		if !complete {
@@ -263,6 +267,7 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 	for i, m := range ordered {
 		owner := &a.modules[i]
 		owner.name, owner.state = m.Name, moduleInitializing
+		deps.events = a.events.ForOwner(m.Name)
 		c, err := m.Init(deps)
 		owner.closers = c.closers // ownership transfers before checking either error
 		if err == nil {
@@ -284,6 +289,7 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 	if err := deps.engine.InstallTools(tools, childTools); err != nil {
 		return fmt.Errorf("register instance tools: %w", err)
 	}
+	deps.engine.InstallObservations(a.events.Publisher())
 	a.services, a.mux = deps.runtimeServices, mux
 	complete = true
 	return nil
@@ -303,6 +309,7 @@ func closeResource(close func() error) (err error) {
 func (a *runtimeAssembly) Close() error {
 	a.closeOnce.Do(func() {
 		a.scope.Cancel()
+		a.events.Close()
 		for i := len(a.modules) - 1; i >= 0; i-- {
 			owner := &a.modules[i]
 			if owner.state == moduleNew {

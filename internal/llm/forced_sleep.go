@@ -24,7 +24,8 @@ const ForcedMentionSleepSeconds = 10
 //
 // The returned guidance describes the outcome using backend-owned text. An
 // empty result means the wait was skipped or the turn must return abort.
-func (e *Engine) runForcedMentionSleep(ctx context.Context) (guidance string, abort *AgentRunResult) {
+func (s dialogueServices) runForcedMentionSleep(ctx context.Context) (guidance string, abort *AgentRunResult) {
+	e := s.engine
 	// Re-check interruption immediately before anything is persisted: an
 	// interrupted turn must not leave a tool record for a wait that never started.
 	if runCanceled(ctx) {
@@ -46,7 +47,7 @@ func (e *Engine) runForcedMentionSleep(ctx context.Context) (guidance string, ab
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, fmt.Sprintf("后端强制挂起 %d 秒：引用 Bot 消息且仅 @Bot", ForcedMentionSleepSeconds), "【后端强制挂起】")
 
-	execution, err := e.executeRecordedTool(request.ctx, recordedTool{execute: invocation.Execute}, call)
+	execution, err := s.invoke(request.ctx, invocation, call)
 	if errors.Is(err, errToolHistoryStorage) {
 		return "", &AgentRunResult{Error: err}
 	}

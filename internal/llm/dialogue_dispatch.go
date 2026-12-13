@@ -56,7 +56,7 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 	if r.enforceStickerActivity() && tc.Function.Name == "send_message" && len(pending) > 1 && pending[1].Function.Name == "send_sticker" && e.stickerNeededBeforeReply() {
 		stickerCall := dialogueToolCall(pending[1])
 		r.startedTools[tc.ID], r.startedTools[stickerCall.ID] = true, true
-		textResult, stickerResult, archiveErr := e.deliverStickerPair(request, &r.runCtx, tc, stickerCall)
+		textResult, stickerResult, archiveErr := r.deliverStickerPair(request, &r.runCtx, tc, stickerCall)
 		if archiveErr != nil {
 			return agent.ToolResult{Control: agent.Control{Decision: agent.Failure, Error: archiveErr}}
 		}
@@ -92,7 +92,7 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 	if exists {
 		var err error
 		r.startedTools[tc.ID] = true
-		execution, err = e.executeRecordedTool(withCurrentSecurityNotice(toolCtx, tc.Function.Name, r.runCtx), recordedTool{execute: invocation.Execute}, tc)
+		execution, err = r.invoke(withCurrentSecurityNotice(toolCtx, tc.Function.Name, r.runCtx), invocation, tc)
 		if errors.Is(err, errToolHistoryStorage) {
 			return agent.ToolResult{Control: agent.Control{Decision: agent.Failure, Error: err}}
 		}
@@ -192,7 +192,7 @@ func (d dialogueDispatcher) commit(ctx context.Context, tc ToolCall, execution c
 		}
 		var delivered bool
 		var deliveryStatus toolDeliveryStatus
-		toolResult, delivered, deliveryStatus = e.deliverToolResult(toolCtx, tc.Function.Name, execution, toolResult, invocation)
+		toolResult, delivered, deliveryStatus = r.deliverToolResult(toolCtx, tc.Function.Name, execution, toolResult, invocation)
 		if delivered && r.hasRunCtx && r.runCtx.Proactive && tc.Function.Name == "send_message" {
 			out.ReplyDelivered = true
 			r.specificReplyEchoes.Record(execution.MessagePayload)

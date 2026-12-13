@@ -15,7 +15,7 @@ import (
 // dialogueRun holds only the host state for this call. No request, transcript,
 // delivery credit or mutable policy state is installed on the shared Engine.
 type dialogueRun struct {
-	engine                            *Engine
+	dialogueServices
 	runCtx                            RunContext
 	hasRunCtx                         bool
 	billingActive                     bool
@@ -31,7 +31,8 @@ type dialogueRun struct {
 
 func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) (result AgentRunResult) {
 	runCtx, hasRunCtx := RunContextFromContext(ctx)
-	r := &dialogueRun{engine: e, runCtx: runCtx, hasRunCtx: hasRunCtx, messages: messages,
+	r := &dialogueRun{dialogueServices: dialogueServices{engine: e, events: e.observations.StartRun()},
+		runCtx: runCtx, hasRunCtx: hasRunCtx, messages: messages,
 		billingActive: e.billingEnabledFor(runCtx, hasRunCtx), startedTools: make(map[string]bool)}
 	memoryWritten := runCtx.Turn.memoryState(false)
 	defer r.finalize(ctx, &result, memoryWritten)
@@ -156,6 +157,7 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		result.Error = context.Canceled
 		result.LLMFailed = false
 	}
+	r.events.Complete(result.Error != nil)
 }
 
 func (r *dialogueRun) epochChanged() bool {

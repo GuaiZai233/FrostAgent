@@ -13,8 +13,8 @@ import (
 
 // deliverStickerPair prepares both tools before any platform send. A single
 // ordered message chain makes a failed sticker selection or send fail the pair.
-func (e *Engine) deliverStickerPair(request toolRequest, run *RunContext, textCall, stickerCall ToolCall) (textResult, stickerResult ChatMessage, historyErr error) {
-	ctx := request.ctx
+func (s dialogueServices) deliverStickerPair(request toolRequest, run *RunContext, textCall, stickerCall ToolCall) (textResult, stickerResult ChatMessage, historyErr error) {
+	e, ctx := s.engine, request.ctx
 	textResult = ChatMessage{Role: "tool", ToolCallID: textCall.ID}
 	stickerResult = ChatMessage{Role: "tool", ToolCallID: stickerCall.ID}
 	finish := func(text, sticker string) (ChatMessage, ChatMessage, error) {
@@ -43,14 +43,14 @@ func (e *Engine) deliverStickerPair(request toolRequest, run *RunContext, textCa
 	var textError, stickerError string
 	textInvocation, _ := request.bind(textCall)
 	stickerInvocation, _ := request.bind(stickerCall)
-	textOutput, textError, historyErr = e.prepareStickerPairTool(ctx, run, textCall, textInvocation)
+	textOutput, textError, historyErr = s.prepareStickerPairTool(ctx, run, textCall, textInvocation)
 	if historyErr != nil {
 		return finish("", "")
 	}
 	if textError != "" {
 		return finish(textError, "配对发送未执行：文字准备失败。")
 	}
-	stickerOutput, stickerError, historyErr = e.prepareStickerPairTool(ctx, run, stickerCall, stickerInvocation)
+	stickerOutput, stickerError, historyErr = s.prepareStickerPairTool(ctx, run, stickerCall, stickerInvocation)
 	if historyErr != nil {
 		return finish("", "")
 	}
@@ -62,14 +62,15 @@ func (e *Engine) deliverStickerPair(request toolRequest, run *RunContext, textCa
 		reply := e.Log().ReportError(logs.TOOL, "配对消息发送失败：消息无效", err, run.SessionID)
 		return finish(reply, reply)
 	}
-	result, _, status := e.deliverToolResult(ctx, textCall.Function.Name, core.ToolExecutionResult{MessagePayload: payload}, payload, textInvocation, stickerInvocation)
+	result, _, status := s.deliverToolResult(ctx, textCall.Function.Name, core.ToolExecutionResult{MessagePayload: payload}, payload, textInvocation, stickerInvocation)
 	if status == deliveryFailed {
 		textOutput.HistoryRestricted, stickerOutput.HistoryRestricted = true, true
 	}
 	return finish(result, result)
 }
 
-func (e *Engine) prepareStickerPairTool(ctx context.Context, run *RunContext, call ToolCall, invocation *toolruntime.Invocation) (core.ToolExecutionResult, string, error) {
+func (s dialogueServices) prepareStickerPairTool(ctx context.Context, run *RunContext, call ToolCall, invocation *toolruntime.Invocation) (core.ToolExecutionResult, string, error) {
+	e := s.engine
 	if err := ctx.Err(); err != nil {
 		return core.ToolExecutionResult{}, fmt.Sprintf("消息发送取消：%v", err), nil
 	}
@@ -85,7 +86,7 @@ func (e *Engine) prepareStickerPairTool(ctx context.Context, run *RunContext, ca
 		return core.ToolExecutionResult{}, e.reportMissingTool(call.Function.Name, run.SessionID), nil
 	}
 	e.Log().InfoWithConsoleSummary(logs.TOOL, formatToolCallLog(call.Function.Name, call.Function.Arguments), "【智能体调用工具】"+call.Function.Name, run.SessionID)
-	output, err := e.executeRecordedTool(ctx, recordedTool{execute: invocation.Execute}, call)
+	output, err := s.invoke(ctx, invocation, call)
 	if errors.Is(err, errToolHistoryStorage) {
 		return output, "", err
 	}

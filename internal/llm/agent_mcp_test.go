@@ -331,7 +331,13 @@ func TestInstalledMCPDataOnlyAndSingleToolRevocation(t *testing.T) {
 		hooks.Add(1)
 		return core.PlatformActionResult{}, nil
 	}
+	events := observeDialogue(t, e)
 	result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "test"}}, run)
+	for _, ev := range events.check(t, 2, 0, false)[1:5] {
+		if ev.Owner != "host.external" {
+			t.Fatalf("wrong external event identity: %+v", ev)
+		}
+	}
 	if result.Error != nil || result.MemoryWritten || hooks.Load() != 0 || disabled.Load() != 0 || rounds.Load() != 2 {
 		t.Fatalf("result=%+v hooks=%d disabled=%d rounds=%d", result, hooks.Load(), disabled.Load(), rounds.Load())
 	}

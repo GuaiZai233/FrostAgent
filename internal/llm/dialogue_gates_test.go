@@ -84,7 +84,9 @@ func TestDialogueExecutionGates(t *testing.T) {
 			if tc.temporary {
 				run.TempChat = &TempChat{}
 			}
+			events := observeDialogue(t, e)
 			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "fixture input"}}, run)
+			events.check(t, tc.wantCalls, 0, result.Error != nil)
 			if provider.rounds != tc.wantRounds || int(commits.Load()) != tc.wantRounds || tool.calls != tc.wantCalls || result.Usage.TotalTokens != 7*tc.wantRounds {
 				t.Fatalf("rounds=%d commits=%d executions=%d result=%+v", provider.rounds, commits.Load(), tool.calls, result)
 			}
@@ -169,7 +171,9 @@ func TestDialogueTerminalFinalization(t *testing.T) {
 			first.Usage = &core.Usage{PromptTokens: 4, CompletionTokens: 1, TotalTokens: 5}
 			last.Usage = &core.Usage{PromptTokens: 6, CompletionTokens: 2, TotalTokens: 8}
 			e.Provider = &scriptedLLMProvider{responses: []*core.ChatResponse{first, last}}
+			events := observeDialogue(t, e)
 			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "fixture"}}, run)
+			events.check(t, 2, 0, false)
 			if result.Error != nil || result.LLMFailed || result.FinalMessage != nil || !result.MemoryWritten || result.Usage != (core.Usage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13}) {
 				t.Fatalf("terminal result=%+v", result)
 			}

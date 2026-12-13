@@ -189,7 +189,9 @@ func TestInstalledToolsNeverFallBackOrTransferPendingDelivery(t *testing.T) {
 			})
 			run := mustRun(ctx)
 			run.SendHook = func(string) error { deliveries.Add(1); return nil }
+			events := observeDialogue(t, e)
 			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "test"}}, run)
+			events.check(t, int(calls.Load()), 0, false)
 			if result.Error != nil || rounds.Load() != 2 || replacement.runs.Load() != 0 || deliveries.Load() != 0 || (calls.Load() == 1) != (phase == "prepared") {
 				t.Fatalf("result=%+v rounds=%d calls=%d replacement=%d deliveries=%d", result, rounds.Load(), calls.Load(), replacement.runs.Load(), deliveries.Load())
 			}

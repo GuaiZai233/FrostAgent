@@ -155,6 +155,7 @@ func (r *Runtime) StartBackground() {
 		}
 		defer done()
 		r.publish()
+		r.assembly.events.Start()
 		summarizer := r.assembly.services.stickers.summarizer
 		r.Scope.Go(r.Engine.SessionManager.RunCleanup)
 		summarizer.Start()

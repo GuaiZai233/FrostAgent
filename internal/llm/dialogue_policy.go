@@ -22,7 +22,7 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 	// after every validity guard above, so an interrupted or stale turn never waits or records it.
 	if i == 0 && r.hasRunCtx && r.runCtx.ReplyToBotMentionOnly {
 		var abort *AgentRunResult
-		r.forcedSleepGuidance, abort = e.runForcedMentionSleep(ctx)
+		r.forcedSleepGuidance, abort = r.runForcedMentionSleep(ctx)
 		if abort != nil {
 			if abort.Silent {
 				return agent.Request{}, agent.Canceled()
