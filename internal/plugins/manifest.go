@@ -5,6 +5,7 @@ package plugins
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"slices"
@@ -28,11 +29,11 @@ var (
 )
 
 type manifest struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	API     string `json:"api_version"`
-	Host    string `json:"frostagent_version"`
-	Main    string `json:"main"`
+	Name    string         `json:"name"`
+	Version string         `json:"version"`
+	API     string         `json:"api_version"`
+	Host    jsontext.Value `json:"frostagent_version"`
+	Main    string         `json:"main"`
 }
 
 // Verified carries immutable, authenticated bytes from the same envelope as
@@ -84,7 +85,10 @@ func verify(id, raw, host string, pins map[string]string) (Verified, error) {
 		(!slices.Equal(pkg.Permissions, []string{Echo}) && !slices.Equal(pkg.Permissions, []string{Echo, Count})) {
 		return Verified{}, ErrArtifact
 	}
-	if !matches(APIVersion, m.API) || (m.Host != "" && !matches(host, m.Host)) {
+	// Only omission means unconstrained; explicit null and empty values
+	// must not turn a malformed constraint into an implicit wildcard.
+	var hostRange string
+	if !matches(APIVersion, m.API) || (m.Host != nil && (json.Unmarshal(m.Host, &hostRange) != nil || !matches(host, hostRange))) {
 		return Verified{}, ErrVersion
 	}
 	return Verified{m, pkg.Permissions, pkg.Script}, nil

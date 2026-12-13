@@ -64,6 +64,12 @@ func TestManifestAndSource(t *testing.T) {
 	if _, err := verify(Local, raw, "1.2.0", pin(raw)); err != nil {
 		t.Fatal(err)
 	}
+	for _, bad := range []string{`null`, `""`, `true`, `[]`} {
+		malformed := strings.Replace(sample, `"main"`, `"frostagent_version":`+bad+`,"main"`, 1)
+		if _, err := verify(Local, malformed, "unknown", pin(malformed)); !errors.Is(err, ErrVersion) {
+			t.Fatal(bad, err)
+		}
+	}
 	raw = strings.Replace(sample, "^1.0.0", "^2.0.0", 1)
 	if _, err := verify(Local, raw, "1.0.0", pin(raw)); !errors.Is(err, ErrVersion) {
 		t.Fatal(err)
