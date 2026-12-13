@@ -30,6 +30,14 @@ type Config struct {
 	Grants     map[Scope]Permissions
 }
 
+// The repository demo uses per-call grants. A managed instance instead
+// supplies a fixed package identity and an immutable authorization snapshot.
+type binding struct {
+	id      string
+	allowed func(Scope) bool
+	count   func(context.Context, Scope) (string, error)
+}
+
 type receipt struct {
 	Scope        Scope
 	Registration uint64
@@ -41,6 +49,7 @@ type receipt struct {
 // against the bounded, in-memory receipt commit under the same lock.
 type Runtime struct {
 	config   Config
+	binding  binding
 	declared Permissions
 	owner    toolruntime.Owner
 	handle   toolruntime.Handle
@@ -58,6 +67,10 @@ type Runtime struct {
 }
 
 func start(ctx context.Context, registry *toolruntime.Registry, cfg Config, declared Permissions, source string) (*Runtime, error) {
+	return startBound(ctx, registry, cfg, declared, source, binding{id: "example"})
+}
+
+func startBound(ctx context.Context, registry *toolruntime.Registry, cfg Config, declared Permissions, source string, b binding) (*Runtime, error) {
 	if registry == nil || cfg.Instance == "" || cfg.Generation == 0 || cfg.Resolve == nil || !declared.Echo {
 		return nil, ErrDenied
 	}
@@ -75,16 +88,20 @@ func start(ctx context.Context, registry *toolruntime.Registry, cfg Config, decl
 	}
 	r := &Runtime{
 		config: cfg, declared: declared, vm: v,
-		owner: toolruntime.Owner{Source: toolruntime.Plugin, ID: "example", Generation: cfg.Generation},
-		gate:  make(chan struct{}, 1), stopped: make(chan struct{}),
+		binding: b,
+		owner:   toolruntime.Owner{Source: toolruntime.Plugin, ID: b.id, Generation: cfg.Generation},
+		gate:    make(chan struct{}, 1), stopped: make(chan struct{}),
 	}
 	definition := core.Tool{
-		Name: ToolName, Description: "Return the supplied text as data (up to 4096 UTF-8 bytes).",
+		Name: "plugin__" + b.id + "__echo", Description: "Return the supplied text as data (up to 4096 UTF-8 bytes).",
 		Parameters: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"text": map[string]any{"type": "string", "maxLength": maxText}},
 			"required":   []string{"text"}, "additionalProperties": false,
 		},
+	}
+	if b.count != nil {
+		definition.Description = "Increment this instance's demo counter and return the supplied text with the new count."
 	}
 	// Block concurrent visibility checks until the exact handle is installed.
 	r.mu.Lock()
@@ -107,7 +124,11 @@ func (r *Runtime) check(ctx context.Context) error {
 
 func (r *Runtime) scopeLocked(ctx context.Context) (Scope, error) {
 	s, ok := r.config.Resolve(ctx)
-	if !ok || !r.active || s.Instance != r.config.Instance || s.Actor == "" || s.Session == "" || !r.declared.Echo || !r.config.Grants[s].Echo || ctx.Err() != nil {
+	granted := r.config.Grants[s].Echo
+	if r.binding.allowed != nil {
+		granted = r.binding.allowed(s)
+	}
+	if !ok || !r.active || s.Instance != r.config.Instance || s.Actor == "" || s.Session == "" || !r.declared.Echo || !granted || ctx.Err() != nil {
 		return Scope{}, toolruntime.ErrUnavailable
 	}
 	return s, nil
@@ -175,6 +196,11 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall) (core.ToolEx
 		switch req.Method {
 		case "demo.echo":
 			return req.Payload, nil
+		case "demo.count":
+			if r.binding.count == nil || req.Payload != "" {
+				return "", ErrDenied
+			}
+			return r.binding.count(ctx, current)
 		case "demo.receipt":
 			// No arbitrary data, I/O, or persistence. Only test fixtures declare this.
 			if !r.declared.Receipt || !r.config.Grants[scope].Receipt {
@@ -191,6 +217,9 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall) (core.ToolEx
 	})
 	if err != nil {
 		return empty, err
+	}
+	if r.binding.allowed != nil && r.handle.CheckPluginCall(ctx) != nil {
+		return empty, ErrDenied
 	}
 	return core.ToolExecutionResult{Content: data}, nil
 }
