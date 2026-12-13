@@ -50,15 +50,20 @@ func TestCordisLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, step := range []struct{ method, want string }{{"start", "echo"}, {"invoke", "ok"}, {"stop", "disposed"}} {
-		got, err := v.call(t.Context(), request{1, "test", step.method, "ok"}, func(_ context.Context, r request) (string, error) {
-			if r.Method != "demo.echo" || r.Payload != "ok" {
+	for _, step := range []struct {
+		method, want string
+		calls        int
+	}{{"start", "echo", 0}, {"invoke", "from-host", 1}, {"stop", "disposed", 0}} {
+		calls := 0
+		got, err := v.call(t.Context(), request{1, "test", step.method, "from-tool"}, func(_ context.Context, r request) (string, error) {
+			calls++
+			if r.Method != "demo.echo" || r.Payload != "from-tool" {
 				t.Fatal("unexpected request")
 			}
-			return r.Payload, nil
+			return "from-host", nil
 		})
-		if err != nil || got != step.want {
-			t.Fatalf("%s: %q %v", step.method, got, err)
+		if err != nil || got != step.want || calls != step.calls {
+			t.Fatalf("%s: %q %v calls=%d", step.method, got, err, calls)
 		}
 	}
 }

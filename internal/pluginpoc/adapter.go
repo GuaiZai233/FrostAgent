@@ -124,11 +124,13 @@ func (v *vm) call(parent context.Context, req request, serve service) (out strin
 		}
 		return nil
 	})
-	if over() {
-		return "", ErrQuota
-	}
+	// Do not relabel a deadline, rejection or interrupt as a cumulative
+	// allocation failure. This last check rejects output, not execution.
 	if err != nil {
 		return "", safeError(ctx, err)
+	}
+	if over() {
+		return "", ErrQuota
 	}
 	return *res.Data, nil
 }
