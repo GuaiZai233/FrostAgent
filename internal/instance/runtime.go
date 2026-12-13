@@ -35,6 +35,7 @@ type Runtime struct {
 	onebotClient   bool
 	publishOnce    sync.Once
 	assembly       *runtimeAssembly
+	plugins        pluginSet
 }
 
 // Manager-owned dependencies are borrowed for a single build. Neither a
@@ -123,6 +124,7 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 	return &Runtime{
 		Scope: scope, Engine: s.engine, Handler: a.mux, Onebot: s.platform.adapter,
 		scheduledTasks: s.platform.scheduled, assembly: a,
+		plugins:      newPluginSet(host),
 		onebotClient: !onebotConnection.Disabled && onebotConnection.Mode == wsclient.Forward,
 	}, nil
 }
@@ -155,6 +157,7 @@ func (r *Runtime) StartBackground() {
 		}
 		defer done()
 		r.publish()
+		r.plugins.start(r)
 		r.assembly.events.Start()
 		summarizer := r.assembly.services.stickers.summarizer
 		r.Scope.Go(r.Engine.SessionManager.RunCleanup)
@@ -185,6 +188,7 @@ func (r *Runtime) StartEmbeddings() {
 }
 
 func (r *Runtime) Stop() {
+	r.plugins.stop()
 	_ = r.assembly.Close()
 	// Keep security available through drain. A failed or unpublished candidate
 	// cannot remove a provider installed by another generation.

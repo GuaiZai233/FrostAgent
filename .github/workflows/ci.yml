@@ -178,6 +178,22 @@ jobs:
           go test -race -tags pluginpoc,purego -count=1 -timeout 120s ./internal/pluginpoc ./internal/toolruntime
           go test -race -tags pluginpoc,purego -count=1 -timeout 120s -run '^TestPluginPoC' ./internal/llm
 
+      - name: Verify trusted package management and instance execution
+        timeout-minutes: 10
+        run: |
+          pnpm --filter frostagent_core typecheck
+          pnpm --filter frostagent_core build
+          pnpm --filter frostagent_core test
+          go list -deps ./cmd/app ./internal/agent > "$RUNNER_TEMP/default-dependencies"
+          if grep -E 'MoeForge/moejs|/internal/pluginpoc$|/internal/plugins$' "$RUNNER_TEMP/default-dependencies"; then
+            exit 1
+          fi
+          go build -tags plugins,purego ./...
+          go vet -tags plugins,purego ./internal/plugins ./internal/pluginpoc ./internal/instance ./internal/llm
+          go test -tags plugins,purego -count=1 -timeout 180s ./internal/plugins
+          go test -race -short -tags plugins,purego -count=1 -timeout 180s ./internal/plugins ./internal/pluginpoc ./internal/toolruntime
+          go test -race -tags plugins,purego -count=1 -timeout 180s -run '^TestPlugin' ./internal/instance
+
       - name: Upload Go coverage to Codecov
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

@@ -1241,6 +1241,10 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(path, "/")
+	if len(parts) == 2 && parts[1] == "plugins" {
+		m.servePlugins(w, r, parts[0])
+		return
+	}
 	if len(parts) == 2 && r.Method == http.MethodGet && (parts[1] == "trace" || parts[1] == "routes") {
 		m.serveInspection(w, r, parts[0], parts[1])
 		return
