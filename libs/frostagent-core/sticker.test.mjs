@@ -340,7 +340,9 @@ test('quota is per activation, counts only the selected ingress, and pairs only 
   for (let i = 0; i < 4; i++) await policy('bot_turns');
   await policy('all_messages');
   await policy('ack');
-  assert.match((await policy('prepare')).prompt, /还剩 1 个 Bot 对话轮次/);
+  const optional = await policy('prepare');
+  assert.match(optional.prompt, /还剩 1 个 Bot 对话轮次/);
+  assert.equal(optional.pair, false);
   assert.equal((await policy('pair', pair)).pair, false);
   await policy('bot_turns');
   assert.match(
@@ -349,6 +351,7 @@ test('quota is per activation, counts only the selected ingress, and pairs only 
   );
   const due = await policy('prepare');
   assert.equal(due.enforcing, true);
+  assert.equal(due.pair, true);
   assert.match(due.enforcement, /ignore_enforce_sticker/);
   assert.equal((await policy('pair', pair)).pair, true);
   assert.equal((await policy('pair', { ...pair, next: '' })).pair, false);
@@ -381,6 +384,7 @@ test('quota is per activation, counts only the selected ingress, and pairs only 
   assert.deepEqual(await policy('prepare', { activity: '0' }), {
     attempts: 0,
     enforcing: false,
+    pair: false,
   });
   await run('stop');
   await run('start');
@@ -407,7 +411,9 @@ test('explicit marker or third failed attempt grants two ordinary ACKs of grace'
     assert.equal(forgiven.enforcing, false);
     assert.match(forgiven.reply, /宽容/);
     await policy('bot_turns');
-    assert.match((await policy('prepare')).prompt, /还剩 2 轮回复/);
+    const grace = await policy('prepare');
+    assert.match(grace.prompt, /还剩 2 轮回复/);
+    assert.equal(grace.pair, false);
     await policy('ack');
     assert.match((await policy('prepare')).prompt, /还剩 1 轮回复/);
     await policy('ack');

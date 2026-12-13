@@ -51,7 +51,7 @@ export function activityPolicy() {
         } else if (grace) grace--;
         return {};
       case 'prepare': {
-        if (!interval) return { attempts, enforcing };
+        if (!interval) return { attempts, enforcing, pair: false };
         if (due) enforcing = true;
         const label =
           mode === 'all_messages' ? '条传入消息' : '个 Bot 对话轮次';
@@ -64,6 +64,9 @@ export function activityPolicy() {
           attempts,
           enforcing,
           prompt,
+          // Keep the pair indivisible if this registration retires while the
+          // model is responding. The snapshot never authorizes a delivery.
+          pair: due,
           enforcement: enforcing ? enforcement : '',
         };
       }
