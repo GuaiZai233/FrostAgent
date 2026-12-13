@@ -8,6 +8,7 @@ import { confirmDialog } from '../components/confirm';
 import { instanceState } from '../instance-state';
 import { router } from '../router';
 import { escapeHtml } from '../utils/formatters';
+import { prepareStickerChange, stickerControls } from './sticker-plugin';
 
 function scope({
   grants,
@@ -50,9 +51,7 @@ function grantEditor(plugin: Plugin) {
 function pluginCard(plugin: Plugin, index: number) {
   const local = plugin.source === 'local';
   const bound = plugin.installed && !plugin.requiresRebind;
-  const fullGrant = plugin.permissions.every((name) =>
-    plugin.grants.includes(name),
-  );
+  const sticker = plugin.id === 'sticker';
   const state = plugin.requiresRebind
     ? '待重新验包'
     : !bound
@@ -67,16 +66,10 @@ function pluginCard(plugin: Plugin, index: number) {
     : bound
       ? '安装时已通过校验'
       : '待验包';
-  const action = bound ? 'upgrade' : 'install';
-  const label = plugin.requiresRebind
-    ? '重新验包并安装'
-    : bound
-      ? '升级'
-      : '安装';
   return `
-    <article class="card p-4 flex flex-col gap-3 text-sm break-words" data-index="${index}">
+    <article class="card p-4 flex flex-col gap-3 text-sm break-words" data-index="${index}" data-plugin="${escapeHtml(plugin.id)}">
       <header class="flex items-center flex-wrap gap-2">
-        <h2 class="font-semibold break-all">${escapeHtml(plugin.id)}</h2>
+        <h2 class="font-semibold break-all">${sticker ? '表情包 · TS 插件' : escapeHtml(plugin.id)}</h2>
         <span class="badge badge-outline">${local ? '本地独立安装' : '随程序分发'}</span>
         <span class="badge badge-outline">${state}</span>
       </header>
@@ -84,10 +77,29 @@ function pluginCard(plugin: Plugin, index: number) {
         <p>版本：${escapeHtml(plugin.version) || '未安装'} · SDK / API 兼容性：${compatibility}</p>
         <p>声明权限：${escapeHtml(plugin.permissions.join('、')) || '无'}</p>
         <p>已授权：${escapeHtml(plugin.grants.join('、')) || '无'} · 会话范围：${escapeHtml(scope(plugin))}</p>
-        <p>业务计数：${escapeHtml(String(plugin.count))}</p>
+        ${sticker ? '' : `<p>业务计数：${escapeHtml(String(plugin.count))}</p>`}
         ${plugin.error ? `<p role="alert" class="text-destructive">${escapeHtml(plugin.error)}</p>` : ''}
         ${plugin.requiresRebind ? '<p>恢复后需重新验包、授权并启用，原授权不再有效。</p>' : ''}
       </div>
+      ${sticker ? stickerControls(plugin, bound) : pluginControls(plugin, bound)}
+      <details><summary class="cursor-pointer">审计记录（${plugin.audit.length}）</summary>
+        <ul class="text-muted mt-2">${plugin.audit.map((event) => `<li>${escapeHtml(event)}</li>`).join('')}</ul>
+      </details>
+    </article>`;
+}
+
+function pluginControls(plugin: Plugin, bound: boolean) {
+  const local = plugin.source === 'local';
+  const fullGrant = plugin.permissions.every((name) =>
+    plugin.grants.includes(name),
+  );
+  const action = bound ? 'upgrade' : 'install';
+  const label = plugin.requiresRebind
+    ? '重新验包并安装'
+    : bound
+      ? '升级'
+      : '安装';
+  return `
       ${bound ? grantEditor(plugin) : ''}
       ${bound && !plugin.enabled && !fullGrant ? '<p class="text-muted">启用前请先授予全部声明权限。</p>' : ''}
       ${
@@ -112,20 +124,19 @@ function pluginCard(plugin: Plugin, index: number) {
             : `
           <button class="btn btn-destructive btn-sm" data-action="purge">删除业务数据</button>`
         }
-      </div>
-      <details><summary class="cursor-pointer">审计记录（${plugin.audit.length}）</summary>
-        <ul class="text-muted mt-2">${plugin.audit.map((event) => `<li>${escapeHtml(event)}</li>`).join('')}</ul>
-      </details>
-    </article>`;
+      </div>`;
 }
 
 async function prepareChange(
   card: HTMLElement,
   plugin: Plugin,
-  action: string,
+  button: HTMLButtonElement,
   signal: AbortSignal,
 ): Promise<PluginChange | undefined> {
-  const target = `实例 ${instanceState.selected!.id} 的 ${plugin.id}`;
+  const target = `实例 ${instanceState.selected!.id} 的 ${plugin.id === 'sticker' ? '表情包' : plugin.id}`;
+  if (plugin.id === 'sticker')
+    return prepareStickerChange(plugin, button, target, signal);
+  const action = button.dataset.action;
   switch (action) {
     case 'grant': {
       const grants = Array.from(
@@ -237,6 +248,7 @@ export function mountPluginsPage(container: HTMLElement): () => void {
     if (signal.aborted || list.disabled) return;
     refresh.disabled = list.disabled = true;
     error.hidden = true;
+    let submittedStickerChange = false;
     try {
       if (!button) {
         render(await api.list());
@@ -244,13 +256,10 @@ export function mountPluginsPage(container: HTMLElement): () => void {
       }
       const card = button.closest<HTMLElement>('article')!;
       const plugin = plugins[Number(card.dataset.index)];
-      const change = await prepareChange(
-        card,
-        plugin,
-        button.dataset.action!,
-        signal,
-      );
-      if (change && !signal.aborted) render(await api.change(plugin, change));
+      const change = await prepareChange(card, plugin, button, signal);
+      if (!change || signal.aborted) return;
+      submittedStickerChange = plugin.id === 'sticker';
+      render(await api.change(plugin, change));
     } catch (reason) {
       if (signal.aborted) return;
       if (
@@ -266,10 +275,13 @@ export function mountPluginsPage(container: HTMLElement): () => void {
         reason instanceof Error ? reason.message : String(reason);
       if (button) error.focus();
       else list.replaceChildren();
+      // A switch may have stopped the old provider before the response failed.
+      // Reconcile from the host without ever retrying a mutation.
       if (
-        button &&
-        reason instanceof PluginRequestError &&
-        reason.status === 409
+        submittedStickerChange ||
+        (button &&
+          reason instanceof PluginRequestError &&
+          reason.status === 409)
       ) {
         list.replaceChildren();
         try {

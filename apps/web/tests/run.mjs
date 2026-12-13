@@ -39,6 +39,7 @@ for (const testFile of [
   'dialogue-page.test.ts',
   'skills.test.ts',
   'plugins-page.test.ts',
+  'sticker-plugin.test.ts',
   'scheduled-tasks-page.test.ts',
   'backend-settings-page.test.ts',
   'group-compact-whitelist-card.test.ts',

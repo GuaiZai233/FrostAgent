@@ -9,6 +9,8 @@ export interface Plugin {
   installed: boolean;
   enabled: boolean;
   active: boolean;
+  // The provider selection survives a stopped or uninstalled TS plugin.
+  stickerMode?: 'go' | 'plugin';
   requiresRebind: boolean;
   grants: string[];
   sessions: string[];
@@ -20,10 +22,11 @@ export interface Plugin {
 }
 
 export type PluginChange =
-  | { action: 'install'; artifact?: string }
-  | { action: 'upgrade'; artifact: string }
+  | { action: 'install' }
+  | { action: 'install' | 'upgrade'; artifact: string }
+  | { action: 'install' | 'upgrade'; version: string }
   | { action: 'enable' | 'disable' | 'uninstall' }
-  | { action: 'purge'; confirm: true }
+  | { action: 'enable' | 'rollback' | 'purge'; confirm: true }
   | {
       action: 'grant';
       grants: string[];
