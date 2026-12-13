@@ -1,6 +1,6 @@
 {
   "name": "frostagent_core",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "exports": "./src/index.ts",
@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node build.mjs",
     "update-trust": "node build.mjs --update-trust",
-    "test": "node --test test.mjs"
+    "test": "node --test test.mjs sticker.test.mjs"
   },
   "dependencies": {
     "cordis": "4.0.0-rc.15"

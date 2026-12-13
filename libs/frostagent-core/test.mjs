@@ -20,6 +20,8 @@ test('full UTF-8 packages match the reviewed digests', () => {
     'bundled.json',
     'local.json',
     'local-upgrade.json',
+    'sticker.json',
+    'sticker-upgrade.json',
   ]);
   for (const [name, bytes] of Object.entries(packages)) {
     assert.equal(createHash('sha256').update(bytes).digest('hex'), trust[name]);
@@ -119,7 +121,7 @@ const failure = {
   },
 };
 
-for (const name of Object.keys(packages)) {
+for (const name of ['bundled.json', 'local.json', 'local-upgrade.json']) {
   test(`${name}: Cordis lifecycle, denied and successful one-shot Bridge calls`, async () => {
     const run = load(name);
     const upgrade = name === 'local-upgrade.json';

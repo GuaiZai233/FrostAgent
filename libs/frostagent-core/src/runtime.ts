@@ -1,9 +1,9 @@
 import { Context, FiberState } from 'cordis';
-import type { FrostAgentCore, Plugin, Tool } from './index';
+import type { FrostAgentCore, Plugin, StickerCore, Tool } from './index';
 
 declare module 'cordis' {
   interface Context {
-    frostagent_core: Readonly<FrostAgentCore>;
+    frostagent_core: Readonly<FrostAgentCore | StickerCore>;
   }
 }
 
@@ -16,7 +16,9 @@ export function createDispatch(activate: Plugin) {
   async function start() {
     const root = new Context();
     const plugin = root.inject(['frostagent_core'], (ctx) => {
-      ctx.effect(() => activate(ctx.frostagent_core));
+      ctx.effect(() =>
+        activate(ctx.frostagent_core as Readonly<FrostAgentCore>),
+      );
     });
     const core: FrostAgentCore = {
       tool(name, run) {

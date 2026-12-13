@@ -15,8 +15,29 @@ export interface FrostAgentCore {
   tool(name: 'echo', run: Tool): () => void;
 }
 
-export type Plugin = (core: Readonly<FrostAgentCore>) => () => void;
+export type * from './stickers';
 
-export function definePlugin(activate: Plugin): Plugin {
+/** UTF-8 size and UTF-16 slice end of the longest prefix within the byte limit.
+ * The interpreter does not require Node Buffer or browser TextEncoder. */
+export function utf8Prefix(text: string, limit = Infinity) {
+  let size = 0;
+  let end = 0;
+  while (end < text.length) {
+    const code = text.codePointAt(end)!;
+    const width = code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4;
+    if (size + width > limit) break;
+    size += width;
+    end += code < 65536 ? 1 : 2;
+  }
+  return { size, end };
+}
+
+export type Plugin<Core = FrostAgentCore> = (
+  core: Readonly<Core>,
+) => () => void;
+
+export function definePlugin<Core = FrostAgentCore>(
+  activate: Plugin<Core>,
+): Plugin<Core> {
   return activate;
 }

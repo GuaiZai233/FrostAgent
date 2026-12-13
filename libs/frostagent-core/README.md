@@ -1,6 +1,6 @@
-# `frostagent_core` 1.0.0：受信示例开发
+# `frostagent_core` 1.1.0：受信插件开发
 
-这个工作区包只用于 [P7 显式实验构建](../../.frostagent/refactor_plugin_system_handover/p7_acceptance_a.md)，不发布到 npm。默认程序不加载 JS。**本地安装**仅指管理员提供仓库已审核的完整制品，不支持任意目录、第三方插件、在线下载或运行安装脚本。随程序分发也不会自动授权。
+这个工作区包只用于 [P7 显式实验构建](../../.frostagent/refactor_plugin_system_handover/p7_acceptance_a.md) 和 [P8 表情包](../../.frostagent/refactor_plugin_system_handover/p8_sticker_acceptance_a.md)，不发布到 npm。默认程序不加载 JS。**本地安装**仅指管理员提供仓库已审核的完整制品，不支持任意目录、第三方插件、在线下载或运行安装脚本。随程序分发也不会自动授权。
 
 ## 写一个工具
 
@@ -19,9 +19,19 @@ export default definePlugin((core) =>
 - 输入按 UTF-8 字节数校验，不按字符数。普通回显最多 4096 字节；计数版最多 4078 字节，为 ` #` 和最多 16 位十进制计数预留空间。Host 在调用前拒绝超长输入，不会增加计数。
 - `call.echo(text)` 请求 `demo.echo`，返回 Host 回显的字符串。`call.count()` 请求 `demo.count`，由 Host 对本实例、本插件的持久计数加一，返回正十进制字符串。拒绝、协议不匹配或响应异常会让调用失败；不能用本地结果伪造成功。JS 返回通用失败，不泄露底层异常；权限与提交结果以 Host 为准。
 
+## 表情包服务（API 1.1）
+
+[随附实现](examples/sticker/plugin.ts) 通过 `definePlugin<StickerCore>` 和 `core.register` 把工具、提示、观察和回执处理作为一个 Cordis Effect 注册。运行时按已核验制品选择服务，不信任插件自报身份。P7 示例仍然只有原有单次 Bridge 操作。表情包的 [公开类型](src/stickers.ts) 仅暴露下列窄接口：
+
+- `call.read(offset)` 分页读取当前实例已批准的图片元数据；`call.send(id)` 仅为当前会话准备一张库内图。调用中可以分页，但只能请求一次发送或采集；Host 仍须检查授权、会话、来源、隔离状态和取消，并在安全检查后通过单次 Hook 交付。空结果不是 ACK。候选查询不发送，最多返回 20 条、32 KiB；`utf8Prefix` 用于按 UTF-8 预算截取完整字符。
+- `observe` 决定群消息自动采集（25%），`call.collect` 请求管理员显式采集。两者均选择重复图加权、新图请求 Host 视觉总结，`resumeSummaries` 请求处理待总结、上传与手动重试。只有 Host 确认采集后才由 `collected` 生成工具回执。没有路径、URL、模型凭据或任意目标接口。
+- `policy` 按实例维护两种计数模式、宽限和提示，按本轮上下文返回重试或配对意图。只有到期且 `send_message` 紧邻 `send_sticker` 时要求联合准备；贴纸 ACK 清零，普通 ACK 消耗宽限。`STICKER_ACTIVITY=0` 只禁发，不禁采集。
+
+管理员必须明确授予全部会话共享旧库的权限，包含群自动采集、跨会话选图和 Host 视觉处理。切换到 TS 后，停用或撤权不会自动恢复 Go。更换已审核版本后重新授权；回滚须显式恢复原包或 Go，不能重放消息或采集请求。
+
 ## 清单与升级
 
-每份示例包含 `main.ts`、[metadata.yml](examples/local/metadata.yml) 和 [permissions.yml](examples/local/permissions.yml)。`metadata.yml` 中的 `main: main.js` 指打包后的入口，不是源码路径。`permissions.yml` 的每项必须显式写 `name` 和非空 `reason`。构建仅接受这三组固定清单，拒绝重复键、额外字段和未经审核的权限；不把未知作用域静默丢弃。部署包为一个 UTF-8 JSON 对象，含 `metadata`、权限名称数组 `permissions` 和 `main.js` 字符串；说明文字留在源码供审查。来源由 Host 判定，不从清单读取。
+每份示例包含 `main.ts`、[metadata.yml](examples/local/metadata.yml) 和 [permissions.yml](examples/local/permissions.yml)。`metadata.yml` 中的 `main: main.js` 指打包后的入口，不是源码路径。`permissions.yml` 的每项必须显式写 `name` 和非空 `reason`。构建仅接受这五组固定清单，拒绝重复键、额外字段和未经审核的权限；不把未知作用域静默丢弃。部署包为一个 UTF-8 JSON 对象，含 `metadata`、权限名称数组 `permissions` 和 `main.js` 字符串；说明文字留在源码供审查。来源由 Host 判定，不从清单读取。
 
 | 源码                               | 制品                 | 插件版本          | 声明                      | 对输入 `hi` 的行为                           |
 | ---------------------------------- | -------------------- | ----------------- | ------------------------- | -------------------------------------------- |
@@ -29,9 +39,11 @@ export default definePlugin((core) =>
 | [本地](examples/local)             | `local.json`         | `localdemo` 1.0.0 | `demo.echo`               | `hi`                                         |
 | [本地升级](examples/local-upgrade) | `local-upgrade.json` | `localdemo` 1.1.0 | `demo.echo`、`demo.count` | 仅调用 `count()`；计数初值为零时返回 `hi #1` |
 
+表情包有两份独立固定摘要的随附制品。`sticker.json`（`sticker` 1.0.0）按权重随机选图，候选按库顺序列出；[替代版本](examples/sticker-upgrade) `sticker-upgrade.json`（`sticker` 1.1.0）从库末尾优先选图，候选逆序。两者均声明 `agent.tools.register`、`agent.plugin_context.modify`、`stickers.read`、`stickers.collect`、`stickers.summarize`、`messages.send`。
+
 各实例初始关闭，管理员在声明范围内显式授权后启用。升级版保留 `demo.echo` 声明是为了演示增量授权；新增 `demo.count` 或扩大范围必须重新确认，旧授权不能代替新授权。卸载撤权但保留业务数据和审计，删除业务数据需要另行确认。恢复备份后需重新验包和授权。
 
-SDK/API 按 SemVer 演进，独立于插件自己的 `version`、Host 版本、数据库版本和内部 Bridge v1。样例固定 `api_version: ^1.0.0`，即兼容稳定 API `>=1.0.0 <2.0.0`。插件升级到 1.1.0 不表示 SDK 也升级。样例未加 `frostagent_version`；若清单显式约束 Host，未知的 Host 版本不能满足它。由 Host 在激活前检查兼容性。Host 接受完整 SemVer 的精确匹配（包括预发布版）；稳定版另支持 `^` 和以空格分隔的 `>=`、`>`、`<`、`<=` 比较条件交集。不支持省略版本段或 `||`。
+SDK/API 按 SemVer 演进，独立于插件自己的 `version`、Host 版本、数据库版本和内部 Bridge v1。P7 样例固定 `api_version: ^1.0.0`，即兼容稳定 API `>=1.0.0 <2.0.0`。表情包两个版本都要求 `^1.1.0`；插件版本号不等于 SDK 版本。样例未加 `frostagent_version`；若清单显式约束 Host，未知的 Host 版本不能满足它。由 Host 在激活前检查兼容性。Host 接受完整 SemVer 的精确匹配（包括预发布版）；稳定版另支持 `^` 和以空格分隔的 `>=`、`>`、`<`、`<=` 比较条件交集。不支持省略版本段或 `||`。
 
 ## 构建与验证
 
@@ -47,8 +59,8 @@ pnpm exec prettier --check libs/frostagent-core
 go test -tags plugins,purego ./internal/plugins
 ```
 
-`build` 用固定版本 Cordis `4.0.0-rc.15` 和 esbuild `0.25.12` 把 SDK、适配器、示例一起打包。输出到 [internal/plugins/artifacts](../../internal/plugins/artifacts)，不提交三个生成包。先核对该目录已提交的 `trust.json` 中的整包 SHA-256，再写入制品；普通构建不更新信任列表。实验 Host 构建前先执行此步。随附包由 Host 嵌入，本地包通过同一实验管理流程安装，不要复制散装 JS 或自行改写 JSON（包括换行）。
+`build` 用固定版本 Cordis `4.0.0-rc.15` 和 esbuild `0.25.12` 把 SDK、适配器、示例一起打包。输出到 [internal/plugins/artifacts](../../internal/plugins/artifacts)，不提交五个生成包。先核对该目录已提交的 `trust.json` 中的整包 SHA-256，再写入制品；普通构建不更新信任列表。实验 Host 构建前先执行此步。随附包由 Host 嵌入，本地包通过同一实验管理流程安装，不要复制散装 JS 或自行改写 JSON（包括换行）。
 
 只有在主动变更并审查示例、SDK 或构建依赖后，才由维护者执行 `pnpm --filter frostagent_core update-trust`，复跑上述验证，并将源码和 `trust.json` 的变更一并审核。摘要不符时先排查输入和工具版本，不要在 CI 中自动刷新。更新本地摘要不能让已构建的 Host 信任新包。
 
-`test` 在 Node 中执行生成的 `P7.dispatch` 并模拟 Bridge，覆盖 Cordis 启停、授权拒绝、异常回复、升级、换目录与 CRLF 重建及篡改拒绝。它不能替代实验 Go Host 的真实实例、权限与持久化测试，也不代表可安全执行不可信代码。
+`test` 在 Node 中执行生成的 `P7.dispatch` 和 `P8.dispatch` 并模拟 Bridge，覆盖 Cordis 启停、授权拒绝、异常回复、策略替换与回滚、候选字节预算、计数与宽限、采集、换目录与 CRLF 重建及篡改拒绝。`go test -tags plugins,purego ./internal/pluginpoc -run '^TestStickerVM'` 用 MoeJS 加载同一批已核验的表情包制品。它不能替代实验 Go Host 的真实实例、权限与持久化测试，也不代表可安全执行不可信代码。
