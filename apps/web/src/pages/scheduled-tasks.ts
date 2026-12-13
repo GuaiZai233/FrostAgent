@@ -103,7 +103,6 @@ export function mountScheduledTasksPage(
     <header class="flex flex-wrap items-center justify-between gap-3 pb-1">
       <div>
         <h1 class="page-title">定时任务</h1>
-        <p class="mt-1 text-sm text-muted wrap-anywhere">在当前实例安排固定消息或独立 Agent 运行，无需等待会话消息。</p>
         <p class="mt-1 text-xs text-muted wrap-anywhere">当前实例：${text(instance.name)}</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">

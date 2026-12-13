@@ -36,16 +36,6 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
           <h1 class="page-title">人格设定</h1>
         </div>
         <div class="flex items-center gap-2 flex-wrap">
-          <div class="tabs">
-            <button class="tab-item active" id="mode-visual-btn">
-              ${icon('chat', 'w-3.5 h-3.5')}
-              <span>可视化管理</span>
-            </button>
-            <button class="tab-item" id="mode-raw-btn">
-              ${icon('code', 'w-3.5 h-3.5')}
-              <span>YAML 编辑</span>
-            </button>
-          </div>
           <button class="btn btn-outline btn-sm" id="dialogue-export-btn">
             ${icon('download', 'w-3.5 h-3.5')}
             <span>导出</span>
@@ -112,30 +102,35 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
         </div>
       </details>
 
-      <!-- Visual Mode Container -->
-      <div id="visual-mode-container" class="flex flex-col gap-4">
-        <div class="flex items-center justify-between gap-3 flex-wrap">
-          <div class="flex items-center gap-2 flex-wrap">
-            <div style="width: 14rem;">
-              <input
-                type="search"
-                id="dialogue-search-input"
-                class="input text-xs"
-                placeholder="搜索示例对话..."
-              />
-            </div>
+      <div class="flex items-center gap-3 flex-wrap">
+        <input
+          type="search"
+          id="dialogue-search-input"
+          class="input max-w-56 text-xs"
+          placeholder="搜索示例对话..."
+        />
+        <div class="ml-auto flex items-center justify-end gap-2 flex-wrap">
+          <div class="tabs">
+            <button class="tab-item active" id="mode-visual-btn">
+              ${icon('chat', 'w-3.5 h-3.5')}
+              <span>可视化管理</span>
+            </button>
+            <button class="tab-item" id="mode-raw-btn">
+              ${icon('code', 'w-3.5 h-3.5')}
+              <span>YAML 编辑</span>
+            </button>
           </div>
           <button class="btn btn-primary btn-sm" id="dialogue-add-btn">
             ${icon('plus', 'w-3.5 h-3.5')}
             <span>添加对话示例</span>
           </button>
         </div>
+      </div>
 
-        <div id="dialogue-cards-container" class="flex flex-col gap-3">
-          <div class="card p-6 text-center text-muted">
-            <span class="spinner"></span>
-            <span style="margin-left: 0.5rem;">加载中...</span>
-          </div>
+      <div id="dialogue-cards-container" class="flex flex-col gap-3">
+        <div class="card p-6 text-center text-muted">
+          <span class="spinner"></span>
+          <span style="margin-left: 0.5rem;">加载中...</span>
         </div>
       </div>
 
@@ -177,7 +172,6 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
   const systemPromptSaveBtn = container.querySelector<HTMLButtonElement>('#system-prompt-save-btn')!;
   const modeVisualBtn = container.querySelector<HTMLButtonElement>('#mode-visual-btn')!;
   const modeRawBtn = container.querySelector<HTMLButtonElement>('#mode-raw-btn')!;
-  const visualContainer = container.querySelector<HTMLElement>('#visual-mode-container')!;
   const rawContainer = container.querySelector<HTMLElement>('#raw-mode-container')!;
   const promptPreviewContent = container.querySelector<HTMLElement>('#prompt-preview-content')!;
   const copyPromptBtn = container.querySelector<HTMLButtonElement>('#copy-prompt-btn')!;
@@ -592,19 +586,15 @@ export function mountDialoguePage(container: HTMLElement, api = createInstanceAP
 
   function setMode(mode: 'visual' | 'raw') {
     viewMode = mode;
-    if (mode === 'visual') {
-      modeVisualBtn.classList.add('active');
-      modeRawBtn.classList.remove('active');
-      visualContainer.style.display = 'flex';
-      rawContainer.style.display = 'none';
-      renderVisual();
-    } else {
-      modeVisualBtn.classList.remove('active');
-      modeRawBtn.classList.add('active');
-      visualContainer.style.display = 'none';
-      rawContainer.style.display = 'flex';
-      void loadRawYaml();
+    const visual = mode === 'visual';
+    modeVisualBtn.classList.toggle('active', visual);
+    modeRawBtn.classList.toggle('active', !visual);
+    for (const element of [searchInput, addBtn, cardsContainer]) {
+      element.style.display = visual ? '' : 'none';
     }
+    rawContainer.style.display = visual ? 'none' : 'flex';
+    if (visual) renderVisual();
+    else void loadRawYaml();
   }
 
   // Event handlers
