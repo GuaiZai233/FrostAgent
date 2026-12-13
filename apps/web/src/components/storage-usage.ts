@@ -59,7 +59,6 @@ export function renderStorageUsage(usage: StorageUsageOverview | undefined): str
         <span class="storage-usage-name">${escapeHtml(item.label)}</span>
         <span class="storage-usage-size">${escapeHtml(formatBytes(item.bytes))} · ${escapeHtml(percent(item.bytes, total))}</span>
       </li>`).join('')}</ul>
-      <p class="text-xs text-muted">按实例统计的数据估算值，不含数据库索引与文件系统开销。</p>
     </div>
   </section>`;
 }

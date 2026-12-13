@@ -41,6 +41,9 @@ try {
       dialogueLoads++;
       return { dialogues: storedDialogues, promptPreview: '', filePath: '' };
     },
+    async getRawDialogueFile() {
+      return { content: 'dialogues: []' };
+    },
     async saveDialogues(items: typeof storedDialogues) {
       savedDialogueLists.push(items);
       storedDialogues = items;
@@ -199,10 +202,26 @@ try {
   search.value = 'no matching example';
   emit(search, 'input');
   assert.match(cards.innerHTML, /暂无匹配/);
+
+  const add = query(root, '#dialogue-add-btn');
+  const tabs = query(root, '.tabs');
+  const raw = query(root, '#raw-mode-container');
+  assert.equal(tabs.nextElementSibling, add);
+  query(tabs, '#mode-raw-btn').click();
+  await settle();
+  assert.notEqual(raw.style.display, 'none');
+  assert.equal(query(raw, '#raw-yaml-textarea').value, 'dialogues: []');
+  assert.equal(tabs.closest('[style*="display: none"]'), null);
+  for (const element of [search, add, cards]) assert.equal(element.style.display, 'none');
+  query(tabs, '#mode-visual-btn').click();
+  assert.equal(raw.style.display, 'none');
+  for (const element of [search, add, cards]) assert.notEqual(element.style.display, 'none');
+  assert.equal(search.value, 'no matching example');
+  assert.match(cards.innerHTML, /暂无匹配/);
   search.value = '';
   emit(search, 'input');
 
-  query(root, '#dialogue-add-btn').click();
+  add.click();
   const modal = dom.dialogs.at(-1)!;
   assert.match(modal.innerHTML, /id="dlg-id"/);
   assert.match(modal.innerHTML, /id="dlg-user"/);
