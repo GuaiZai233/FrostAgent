@@ -42,10 +42,10 @@
 
 ## 复现和验证
 
-从根目录使用仓库要求的 Go、buf、pnpm、Node。先生成 Go protobuf，完整仓库测试另需 Web 资源。下面 `timeout` 指外层看护命令，也可使用带同等超时的执行器。CI 使用已有 Node/Go job 显式构建并跑带标签 race；不改变生产装配。
+在仓库根目录执行，需 Make、Bash、Go、buf、pnpm、Node 和支持 `-race` 的 cgo 工具链。干净环境先使用 [Makefile](../../Makefile) 的 `proto-generate-go` 目标：它通过 `proto-tools` 在 `.tools/bin` 安装缺少的 `protoc-gen-go` 和 `protoc-gen-connect-go`，再调用 buf 生成 Go protobuf。完整仓库测试另需 Web 资源。下面 `timeout` 指外层看护命令，也可使用带同等超时的执行器。CI 使用已有 Node/Go job 显式构建并跑带标签 race；不改变生产装配。
 
 ```sh
-buf generate
+make proto-generate-go
 pnpm install --frozen-lockfile
 pnpm exec buf generate --template buf.gen.web.yaml
 pnpm --filter @frostagent/web run build
@@ -60,6 +60,6 @@ go test -race -tags pluginpoc,purego -count=1 -timeout 120s -run '^TestPluginPoC
 GOMEMLIMIT=256MiB timeout 140s go test -tags pluginpoc,purego -timeout 90s -count=1 -v -run 'Test(Allocation|Cumulative|Interrupt|Exception|CordisLifecycle)' -bench '^BenchmarkCordisRetention$' -benchtime=1x ./internal/pluginpoc
 ```
 
-以上构建与检查通过，Go protobuf 使用已生成的基线。另实际运行 `go test -count=1 -timeout 300s ./...`、`go test -race -tags pluginpoc -count=1 -timeout 300s ./internal/pluginpoc ./internal/toolruntime ./internal/llm ./internal/agent`。构建和静态检查另计：`go build ./...`、`go vet ./...`、带 `pluginpoc,purego` 的上述 PoC、Host、Registry 三包 `go vet`、`CGO_ENABLED=0 go build -tags pluginpoc,purego ./internal/pluginpoc`、`go mod verify`、变更 Go 文件 `gofmt -l` 和 `git diff --check`。诊断 `go mod tidy -diff` 另建议变更 winio 直接性与测试依赖校验和，未执行全量整理，保留最小依赖增量。
+实际验证时，主会话已用本机预装的上述两个插件和 `buf generate` 生成 Go protobuf 基线，未执行 `make proto-generate-go`。其余上述构建与检查通过。另实际运行 `go test -count=1 -timeout 300s ./...`、`go test -race -tags pluginpoc -count=1 -timeout 300s ./internal/pluginpoc ./internal/toolruntime ./internal/llm ./internal/agent`。构建和静态检查另计：`go build ./...`、`go vet ./...`、带 `pluginpoc,purego` 的上述 PoC、Host、Registry 三包 `go vet`、`CGO_ENABLED=0 go build -tags pluginpoc,purego ./internal/pluginpoc`、`go mod verify`、变更 Go 文件 `gofmt -l` 和 `git diff --check`。诊断 `go mod tidy -diff` 另建议变更 winio 直接性与测试依赖校验和，未执行全量整理，保留最小依赖增量。
 
 未运行外部服务、实际平台、第三方插件、生产安装、Docker 镜像构建、破坏性进程实验或 Windows Smoke。回滚见 [审计 §12](p0_behavior_audit.md#12-p6-受控-js-实验与回滚)。
