@@ -17,6 +17,7 @@ import (
 func TestAwarenessOneBotSegmentsFinalReply(t *testing.T) {
 	output := "first\n\n" + replyformat.SegmentMark + "second\n\n" + replyformat.SegmentMark + "third"
 	engine := segmentTestEngine(t, output, true)
+	probe := observeDeliveries(t, engine)
 	if err := engine.Scope.Config.Update(proactive.AwarenessEnabled, "true", false); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +77,7 @@ func TestAwarenessOneBotSegmentsFinalReply(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("trigger did not finish")
 	}
+	probe.check(t, nil, 3)
 	waitSegmentHistory(t, engine, target.SessionID, []string{"first\nsecond\nthird"})
 	client.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
 	if _, _, err := client.ReadMessage(); err == nil {

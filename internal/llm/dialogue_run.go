@@ -157,7 +157,16 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		result.Error = context.Canceled
 		result.LLMFailed = false
 	}
+	if !runCtx.Mock {
+		result.deliveryRef = r.events.DeliveryRef()
+	}
 	r.events.Complete(result.Error != nil)
+}
+
+// ObserveFinalACK is called once per confirmed final platform action, not per
+// content segment. Tool ACKs belong to deliverToolResult instead.
+func (e *Engine) ObserveFinalACK(result *AgentRunResult) {
+	e.observations.Confirm(result.deliveryRef)
 }
 
 func (r *dialogueRun) epochChanged() bool {

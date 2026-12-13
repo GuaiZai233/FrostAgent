@@ -160,8 +160,11 @@ func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string
 			}
 			var err error
 			delivery, err = run.PlatformActionHook(ctx, result.PlatformActionPayload)
+			// The adapter counts confirmed actions, including a delivered prefix
+			// when a later part failed. A recall or rejected send contributes zero.
 			for i := 0; i < delivery.MessagesSent; i++ {
 				e.RecordBotMessage(delivery.StickerSent)
+				s.events.Sent()
 			}
 			return err
 		})

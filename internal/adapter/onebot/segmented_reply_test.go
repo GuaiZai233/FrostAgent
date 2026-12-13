@@ -72,6 +72,7 @@ func TestSegmentedReplyDelivery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine := segmentTestEngine(t, tc.output, tc.enabled)
+			probe := observeDeliveries(t, engine)
 			if err := engine.Scope.Config.Update(replyformat.LimitEnvKey, tc.limit, false); err != nil {
 				t.Fatal(err)
 			}
@@ -161,6 +162,12 @@ func TestSegmentedReplyDelivery(t *testing.T) {
 				history = strings.Join(tc.want, "\n\n")
 			}
 			waitSegmentHistory(t, engine, key, []string{history})
+			waitTurnEnd(t, engine.SessionManager.GetOrCreate(key), event.UserID)
+			sent := len(tc.want)
+			if tc.fail {
+				sent--
+			}
+			probe.check(t, nil, sent)
 			conn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
 			if _, _, err := conn.ReadMessage(); err == nil {
 				t.Fatal("unexpected extra segment")

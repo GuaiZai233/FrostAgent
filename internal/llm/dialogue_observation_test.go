@@ -87,6 +87,35 @@ func (got dialogueEvents) check(t *testing.T, tools, sends int, failed bool) []o
 	return events
 }
 
+func TestFinalACKRefIsPrivateAndGenerationBound(t *testing.T) {
+	provider := injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+		return textResponse("fixture answer"), nil
+	})
+	old, next := &Engine{Provider: provider}, &Engine{Provider: provider}
+	first, second := observeDialogue(t, old), observeDialogue(t, next)
+	messages := []ChatMessage{{Role: "user", Content: "fixture prompt"}}
+	result := old.RunMessagesWithContext(messages, RunContext{})
+	events := first.check(t, 0, 0, false)
+	wire, err := json.Marshal(result)
+	if err != nil || strings.Contains(string(wire), events[0].RequestID) {
+		t.Fatalf("serialized private ref: %s (%v)", wire, err)
+	}
+	var copy AgentRunResult
+	if err := json.Unmarshal(wire, &copy); err != nil {
+		t.Fatal(err)
+	}
+	old.ObserveFinalACK(&copy)
+	next.ObserveFinalACK(&result)
+	mock := old.RunMessagesWithContext(messages, RunContext{Mock: true})
+	first.check(t, 0, 0, false)
+	old.ObserveFinalACK(&mock)
+	// Each following Run is a FIFO barrier against a forged or misrouted ACK.
+	old.RunMessagesWithContext(messages, RunContext{})
+	next.RunMessagesWithContext(messages, RunContext{})
+	first.check(t, 0, 0, false)
+	second.check(t, 0, 0, false)
+}
+
 func TestDialogueEventsExcludeUnconfirmedMessages(t *testing.T) {
 	for _, reason := range []string{"epoch", "cancel", "mock"} {
 		t.Run(reason, func(t *testing.T) {

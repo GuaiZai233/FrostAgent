@@ -65,6 +65,7 @@ func TestQQToolDeliveryAndRecallThroughAdapter(t *testing.T) {
 				return &core.ChatResponse{Message: message}, nil
 			}}
 			engine := newTestEngine(provider)
+			probe := observeDeliveries(t, engine)
 			engine.ToolRegistry["qq_extend_messages"] = tools.QQTool()
 			engine.ToolRegistry["send_message"] = tools.SendMsgTool()
 			srv, address := startReplyWSTestServer(t, engine)
@@ -124,6 +125,13 @@ func TestQQToolDeliveryAndRecallThroughAdapter(t *testing.T) {
 					t.Fatal("missing action")
 				}
 			}
+			waitTurnEnd(t, engine.SessionManager.GetOrCreate(fmt.Sprintf("private:%d", testUserID)), testUserID)
+			if rejectFile {
+				probe.check(t, []int{1}, 0)
+			} else {
+				// Three confirmed sends, followed by a successful non-send recall.
+				probe.check(t, []int{3, 0}, 0)
+			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("actions=%v want=%v", got, want)
 			}
@@ -133,6 +141,7 @@ func TestQQToolDeliveryAndRecallThroughAdapter(t *testing.T) {
 
 func TestQQFinalStructuredMediaUsesNativeUpload(t *testing.T) {
 	engine := newTestEngine(&mockLLMProvider{responses: []*core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, Content: `{"messages":[{"type":"file","url":"https://example.invalid/fixture","name":"shown.txt"}]}`}}}})
+	probe := observeDeliveries(t, engine)
 	srv, address := startReplyWSTestServer(t, engine)
 	defer srv.Close()
 	ws, _, err := websocket.DefaultDialer.Dial(address, nil)
@@ -156,6 +165,8 @@ func TestQQFinalStructuredMediaUsesNativeUpload(t *testing.T) {
 	if err := ws.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": action.Echo, "data": map[string]any{"message_id": 801}}); err != nil {
 		t.Fatal(err)
 	}
+	waitTurnEnd(t, engine.SessionManager.GetOrCreate(fmt.Sprintf("private:%d", testUserID)), testUserID)
+	probe.check(t, nil, 1)
 }
 
 func TestQQCrossSessionToolKeepsSourceAndTargetRepliesSeparate(t *testing.T) {

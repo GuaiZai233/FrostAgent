@@ -332,5 +332,6 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 			return
 		}
 		e.RecordBotMessage(false)
+		e.ObserveFinalACK(&result)
 	}
 }

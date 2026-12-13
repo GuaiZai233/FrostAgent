@@ -79,6 +79,23 @@ func (r Run) StartTool(external bool) func(returnedError bool) {
 
 func (r Run) Sent() { r.emit(MessageSent, "host.messages", Payload{}) }
 
+// DeliveryRef is inert correlation data for final ACKs that arrive after the
+// dialogue returns. It carries no publisher, engine, callback or caller values.
+type DeliveryRef struct{ generation, request string }
+
+func (r Run) DeliveryRef() DeliveryRef {
+	if r.bus == nil {
+		return DeliveryRef{}
+	}
+	return DeliveryRef{r.bus.generation, r.id}
+}
+
+func (p Publisher) Confirm(ref DeliveryRef) {
+	if p.bus != nil && ref.generation == p.bus.generation && ref.request != "" {
+		Run{p.bus, ref.request}.Sent()
+	}
+}
+
 // Sequence assignment and all offers share a single linearization point. A
 // consumer can reject a repeated ID with one high-water mark per generation.
 func (r Run) emit(kind Kind, owner string, payload Payload) {

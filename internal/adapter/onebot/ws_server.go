@@ -1744,6 +1744,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					nativeVisible = append(nativeVisible, *visible)
 				}
 				engine.RecordBotMessage(stickerSent)
+				engine.ObserveFinalACK(&runResult)
 				if wake == nil {
 					deliveries.RecordFinalProgress(qqDeliveredText(acknowledged), turn)
 				} else {
@@ -1906,6 +1907,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if !conn.mock && (strings.TrimSpace(replyText) != "" || receiptText != "") {
 				engine.RecordBotMessage(finalSticker)
+				engine.ObserveFinalACK(&runResult)
 			}
 		}
 		if (err != nil && turn.Interrupted()) || (session != nil && session.Epoch() != startEpoch) {

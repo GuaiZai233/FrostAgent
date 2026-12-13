@@ -4756,6 +4756,7 @@ func TestWS_MockConnection_DoesNotEnqueueExtraction(t *testing.T) {
 		},
 	}
 	engine := newTestEngine(mockLLM)
+	probe := observeDeliveries(t, engine)
 	tmpDir := t.TempDir()
 	storePath := filepath.Join(tmpDir, "brain.json")
 	store := memory.NewStore(storePath)
@@ -4825,6 +4826,7 @@ func TestWS_MockConnection_DoesNotEnqueueExtraction(t *testing.T) {
 	conn.Close()
 	time.Sleep(100 * time.Millisecond)
 
+	probe.check(t, nil, 0)
 	if finalCount := engine.SessionManager.Count(); finalCount != 0 {
 		t.Fatalf("mock 连接关闭后应完全清理 mock session，实际剩余 session 数量=%d", finalCount)
 	}

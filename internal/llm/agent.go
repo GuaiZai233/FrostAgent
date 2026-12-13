@@ -76,6 +76,7 @@ func truncateRunes(value string, limit int) string {
 // autonomous ban action (ban_user tool). OutputBlocked is true when the final
 // answer was blocked or failed-closed by the security watchdog.
 type AgentRunResult struct {
+	deliveryRef      observation.DeliveryRef // Host-only correlation, never serialized or supplied by the model.
 	Content          string
 	FinalMessage     *core.ChatMessage // Original terminal response; state is reusable only for identical confirmed text.
 	MemoryWritten    bool

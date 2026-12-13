@@ -17,6 +17,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/gorilla/websocket"
 )
@@ -164,6 +165,131 @@ func TestOneBotHistoryACKAndFailure(t *testing.T) {
 	}
 }
 
+type deliveryProbe struct {
+	bus     *observation.Bus
+	events  chan observation.Event
+	request string
+}
+
+func observeDeliveries(t *testing.T, e *llm.Engine) *deliveryProbe {
+	t.Helper()
+	scope := runtimescope.New(nil, nil, nil)
+	scope.SetInstanceID("fixture-instance")
+	p := &deliveryProbe{bus: observation.New(scope), events: make(chan observation.Event, 32)}
+	if _, err := p.bus.ForOwner("fixture").Subscribe(func(ctx context.Context, ev observation.Event) error {
+		select {
+		case p.events <- ev:
+		case <-ctx.Done():
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.InstallObservations(p.bus.Publisher())
+	p.bus.Start()
+	t.Cleanup(func() { scope.Cancel(); p.bus.Close(); scope.Wait() })
+	return p
+}
+
+func (p *deliveryProbe) expect(t *testing.T, want observation.Kind) {
+	t.Helper()
+	select {
+	case got := <-p.events:
+		if p.request == "" {
+			p.request = got.RequestID
+		}
+		if got.Type != want || got.RequestID == "" || got.RequestID != p.request {
+			t.Fatalf("event %+v, want %s for %s", got, want, p.request)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("no %s event", want)
+	}
+}
+
+// A distinct, host-only Run is a FIFO barrier. No extra event from the turn
+// may precede it, including an early success or a duplicate confirmation.
+func (p *deliveryProbe) barrier(t *testing.T) {
+	t.Helper()
+	previous := p.request
+	p.bus.Publisher().StartRun()
+	p.request = ""
+	p.expect(t, observation.RunStarted)
+	if p.request == previous {
+		t.Fatal("request ID reused")
+	}
+	p.request = previous
+}
+
+func (p *deliveryProbe) check(t *testing.T, toolSends []int, finalSends int) {
+	t.Helper()
+	p.expect(t, observation.RunStarted)
+	for _, count := range toolSends {
+		p.expect(t, observation.ToolInvoked)
+		p.expect(t, observation.ToolCompleted)
+		for range count {
+			p.expect(t, observation.MessageSent)
+		}
+	}
+	p.expect(t, observation.RunCompleted)
+	for range finalSends {
+		p.expect(t, observation.MessageSent)
+	}
+	p.barrier(t)
+}
+
+func TestOneBotMediaThenFinalACKEvents(t *testing.T) {
+	for _, rejected := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rejected=%v", rejected), func(t *testing.T) {
+			var probe *deliveryProbe
+			ack, sent := okACK, 1
+			if rejected {
+				ack, sent = map[string]any{"status": "failed", "retcode": 100, "wording": "permission denied"}, 0
+			}
+			got := runScriptedTurn(t, scriptedTurn{
+				event:        model.OneBotEvent{SelfID: testBotID, UserID: testUserID, MessageID: 1, MessageType: "private", Message: json.RawMessage(`[{"type":"text","data":{"text":"start"}}]`)},
+				toolCalls:    []core.ToolCall{toolCall("media", "send_message", map[string]any{"messages": []map[string]any{{"type": "file", "url": "https://example.invalid/fixture"}}})},
+				finalContent: "fixture final", wantSends: 2, acks: map[int]map[string]any{0: ack},
+				prepare: func(e *llm.Engine) { probe = observeDeliveries(t, e) },
+			})
+			if got.sent[0].Action != "upload_private_file" || got.sent[1].Action != "send_private_msg" {
+				t.Fatalf("unexpected sends: %+v", got.sent)
+			}
+			probe.check(t, []int{sent}, 1)
+		})
+	}
+}
+
+func TestOneBotFinalACKEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ack  map[string]any
+		want int
+	}{
+		{"success", okACK, 1},
+		{"rejection", map[string]any{"status": "failed", "retcode": 1400}, 0},
+		{"timeout", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probe *deliveryProbe
+			runScriptedTurn(t, scriptedTurn{
+				event:        model.OneBotEvent{SelfID: testBotID, UserID: testUserID, MessageID: 1, MessageType: "private", Message: json.RawMessage(`[{"type":"text","data":{"text":"start"}}]`)},
+				finalContent: "fixture final", wantSends: 1, acks: map[int]map[string]any{0: tc.ack},
+				prepare: func(e *llm.Engine) {
+					if tc.ack == nil {
+						e.Scope = newTestScopeWithEnv(t, map[string]string{"ONEBOT_ACTION_TIMEOUT": "500ms"})
+					}
+					probe = observeDeliveries(t, e)
+				},
+				beforeACK: func(int) { probe.check(t, nil, 0) },
+			})
+			for range tc.want {
+				probe.expect(t, observation.MessageSent)
+			}
+			probe.barrier(t)
+		})
+	}
+}
+
 func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 	const userID int64 = 42
 	const sessionKey = "private:42"
@@ -180,19 +306,7 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var engine *llm.Engine
-			var bus *observation.Bus
-			events := make(chan observation.Kind, 10)
-			expect := func(want observation.Kind) {
-				t.Helper()
-				select {
-				case got := <-events:
-					if got != want {
-						t.Fatalf("event %s, want %s", got, want)
-					}
-				case <-time.After(3 * time.Second):
-					t.Fatalf("no %s event", want)
-				}
-			}
+			var probe *deliveryProbe
 			assertDelivery := func(want int) {
 				t.Helper()
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -240,12 +354,11 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 				acks:         map[int]map[string]any{0: tc.ack},
 				beforeACK: func(int) {
 					assertDelivery(0)
-					expect(observation.RunStarted)
-					expect(observation.ToolInvoked)
-					expect(observation.ToolCompleted)
+					probe.expect(t, observation.RunStarted)
+					probe.expect(t, observation.ToolInvoked)
+					probe.expect(t, observation.ToolCompleted)
 					// A second, host-only start is a FIFO barrier before we ACK.
-					bus.Publisher().StartRun()
-					expect(observation.RunStarted)
+					probe.barrier(t)
 				},
 				prepare: func(e *llm.Engine) {
 					timeout := "5s"
@@ -254,17 +367,7 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 					}
 					e.Scope = newTestScopeWithEnv(t, map[string]string{"ONEBOT_ACTION_TIMEOUT": timeout})
 					e.Scope.Logger = logs.New("fixture-instance", "Fixture", 200)
-					e.Scope.SetInstanceID("fixture-instance")
-					bus = observation.New(e.Scope)
-					if _, err := bus.ForOwner("fixture").Subscribe(func(_ context.Context, ev observation.Event) error {
-						events <- ev.Type
-						return nil
-					}); err != nil {
-						t.Fatal(err)
-					}
-					e.InstallObservations(bus.Publisher())
-					bus.Start()
-					t.Cleanup(func() { bus.Close(); e.Scope.Cancel(); e.Scope.Wait() })
+					probe = observeDeliveries(t, e)
 					enableHistoryTest(t, e)
 					if err := e.InstallTools([]llm.ToolExecutor{e.ToolRegistry["send_message"], e.ToolRegistry["qq_extend_messages"]}, nil); err != nil {
 						t.Fatal(err)
@@ -276,9 +379,9 @@ func TestOneBotSendHookCommitsOnceAfterACK(t *testing.T) {
 				t.Errorf("unexpected wire action: %+v", got.sent[0])
 			}
 			if tc.want == 1 {
-				expect(observation.MessageSent)
+				probe.expect(t, observation.MessageSent)
 			}
-			expect(observation.RunCompleted)
+			probe.expect(t, observation.RunCompleted)
 			assertDelivery(tc.want)
 		})
 	}
