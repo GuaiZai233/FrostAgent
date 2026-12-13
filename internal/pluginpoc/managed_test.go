@@ -8,12 +8,89 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
+	raw, err := os.ReadFile("../plugins/artifacts/local-upgrade.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := plugins.Verify(plugins.Local, string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg toolruntime.Registry
+	s := Scope{"instance", "actor", "session", 1}
+	var commits atomic.Int32
+	cfg := Managed{Config: config(s), GrantsForPackage: pkg.Permissions(), Allowed: func(scope Scope) bool { return scope == s }, Count: func(context.Context, Scope) (string, error) { commits.Add(1); return "1", nil }}
+	r, err := StartVerified(t.Context(), &reg, pkg, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	// Pause an actual Cordis request during P1's Bridge recheck, after VM
+	// admission but before the one allowed count operation is committed.
+	pause := func(context.Context, string) bool {
+		r.mu.Lock()
+		running := r.cancel != nil
+		r.mu.Unlock()
+		if running {
+			close(entered)
+			<-resume
+		}
+		return true
+	}
+	call := core.ToolCall{ID: "call", Function: core.ToolCallFunction{Name: "plugin__localdemo__echo", Arguments: `{"text":"hello"}`}}
+	invoke := func(policy toolruntime.Policy) <-chan error {
+		ctx, snapshot := reg.Snapshot(scopeContext(t.Context(), s), policy)
+		inv, ok := snapshot.Bind(call)
+		if !ok {
+			t.Fatal("missing tool")
+		}
+		done := make(chan error, 1)
+		go func() { _, err := inv.Execute(ctx); done <- err }()
+		return done
+	}
+	first := invoke(pause)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("call never entered bridge")
+	}
+	queued := invoke(nil)
+	go r.Close()
+	select {
+	case <-r.stopped:
+	case <-time.After(time.Second):
+		t.Fatal("retirement blocked behind VM")
+	}
+	select {
+	case err := <-queued:
+		if err == nil {
+			t.Fatal("queued call succeeded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued call not canceled")
+	}
+	release()
+	if err := <-first; err == nil || commits.Load() != 0 {
+		t.Fatal("in-flight count committed after retirement", err, commits.Load())
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
 	for _, file := range []string{"local", "local-upgrade"} {
