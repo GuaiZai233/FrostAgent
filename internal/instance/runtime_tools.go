@@ -22,8 +22,19 @@ type runtimeFeatures struct {
 }
 
 func initTools(d RuntimeDependencies) (RuntimeContribution, error) {
+	manager, logger := d.sandboxManager, d.logger
+	return initToolsWithSandbox(d, func(cfg sandbox.Config) sandbox.Backend {
+		return codeinterpreter.New(cfg, codeinterpreter.WithLogger(logger),
+			codeinterpreter.WithNetworkPolicy(func() bool { return manager.Get().AllowNetwork }))
+	})
+}
+
+// Only the isolated client is replaceable. Host assembly always scopes the
+// namespace, preserves the policy owner and shares the same DynamicBackend
+// with the engine (including destination-bound imports and releases).
+func initToolsWithSandbox(d RuntimeDependencies, factory sandbox.BackendFactory) (RuntimeContribution, error) {
 	var c RuntimeContribution
-	config, sandboxManager, instanceID, logger := d.config, d.sandboxManager, d.instanceID, d.logger
+	config, sandboxManager, instanceID := d.config, d.sandboxManager, d.instanceID
 	balanceTool := tools.BalanceQueryTool(config.Get, func(endpointID string) (balancequery.ProviderCredential, error) {
 		credential, err := d.models.router.EndpointCredential(endpointID)
 		return balancequery.ProviderCredential{APIKey: credential.APIKey, BaseURL: credential.BaseURL}, err
@@ -43,10 +54,7 @@ func initTools(d RuntimeDependencies) (RuntimeContribution, error) {
 			cfg.PolicyOwner = cfg.Owner()
 			cfg.SessionNamespace = strings.TrimRight(cfg.SessionNamespace, "/") + "/" + instanceID
 			return cfg
-		}, func(cfg sandbox.Config) sandbox.Backend {
-			return codeinterpreter.New(cfg, codeinterpreter.WithLogger(logger),
-				codeinterpreter.WithNetworkPolicy(func() bool { return sandboxManager.Get().AllowNetwork }))
-		})
+		}, factory)
 		c.tools = append(c.tools, tools.ExecuteCommandTool(dynamicSandbox))
 		// Sandbox file tools are subagent-only and never reach the main model.
 		c.childTools = []llm.ToolExecutor{tools.SandboxReadFileTool(dynamicSandbox), tools.SandboxWriteFileTool(dynamicSandbox)}
