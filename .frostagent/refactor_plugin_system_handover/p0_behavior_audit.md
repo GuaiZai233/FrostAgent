@@ -186,3 +186,19 @@ P0 回滚只涉及本文、索引链接及新增/强化的回归用例。跨实�
 生成 Go/Web protobuf、构建 Web 嵌入资源后，`go test -count=1 ./...` 通过；`go test -race -count=1` 分包覆盖 `internal/{agent,core,llm,tools,adapter/onebot,toolruntime,mcp}`，包括原 OneBot ACK、MCP 热禁用、会话注入和晚到结算回归。`go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l` 和 `git diff --check` 通过。未接真实厂商、平台或生产数据库。
 
 **回滚。** 暂停新入口，排空或取消在途 Run，核对未决预留和未知 ACK，不自动重放。部署 `ea6b80ba` 的 P1 二进制、重建 Runtime 后恢复入口；代码回退可单独撤销 P2 生产切换，保留先行回归测试和 P1 的注册/授权边界。无需转换数据或回退 P1 的 MCP 安全行为。
+
+## 9. P3 内置 Runtime 模块与换代
+
+**边界。** 以 `32edcae3` 为 P2 基线。`86464985` 先引入[构造与回滚契约](../../internal/instance/runtime_modules.go)，`e04beb9d` 将 [buildRuntime](../../internal/instance/runtime.go) 切换到 Host 显式列出的编译期 Go 模块。按已选 Option A，不动态装载原生模块，不引入 DI 容器、事件总线或 JS。P1 `InstallTools` 和 P2 前台执行入口不变；不增改配置、Schema、存储格式或迁移。
+
+- **构造。** 按声明顺序遍历依赖，预检重名、缺项和环；每代独立的 `RuntimeDependencies` 传入借用的 Manager 资源、Scope 和已校验的服务。模块只返回 `RuntimeContribution`，不往既有 Engine 上写字段。服务槽位唯一，HTTP 路由在私有 mux 检查冲突；普通与子代理工具合并后交 P1 一次校验、安装。Host 最后连接 StorageUsage、Awareness 和实例 dispatcher。参见[路由、记忆、会话和引擎](../../internal/instance/runtime_agent.go)、[工具和贴纸](../../internal/instance/runtime_tools.go)、[管理 API、平台和计划任务](../../internal/instance/runtime_handlers.go)。
+- **发布。** 模块 Active 只表示已装配，不能启动 worker。Manager 仍持有实例操作锁、SQL 设置、发布和 MCP 激活；逆向 WebSocket 可读该代前在发布锁内登记 classifier。成功后 `StartBackground` 每代一次，通过 Scope 启动会话清理、贴纸摘要与启动积压扫描、检查点、历史、Embeddings、Awareness、计划任务和正向连接。禁用实例保留管理接口、零 StartedAt 和已取消 Scope。设置热写、会话移交及失败恢复沿用 [SQL 换代逻辑](../../internal/instance/sql_settings.go)。
+- **释放。** 构造失败也必须返回本模块已取得的清理项。失败与 Stop 共用一次性 Close：先取消准入，再逆序释放各模块及其资源（usage → OneBot → compactor 定时器），记录单项失败并继续，最后等待 Scope。Runtime 在排空后按 classifier 指针撤销本代登记，不能按实例 ID 误删后继。DB、MCP、日志、共享安全控制器和沙箱配置不归候选关闭；不把会话检查点销毁或外部沙箱清扫塞入 Stop。
+
+**故障验证。** [模块测试](../../internal/instance/runtime_modules_test.go) 覆盖预检、顺序、状态、重复服务/工具、冲突路由、带类型 nil、清理错误及并发 Close。[真实换代测试](../../internal/instance/runtime_generation_test.go) 在每个内置构造完成后逐一注入错误，并使最终 P1 安装失败；验证逆序释放、共享资源和当前代不受影响。候选上等待空闲 Scope 的断言还发现旧 `NewSessionManager` 隐式启动清理协程，现与贴纸一样使用惰性构造，原独立调用方仍沿用即时启动。另覆盖首次启动与 Stop 竞争、旧代延迟排空、MCP 激活失败撤销已发布 classifier、待摘要贴纸只在成功发布后处理。
+
+§6 D 的自动化路径使用临时 SQLite 和两个本地正向 OneBot 对端。A 暂缓 ACK，在合法草稿触发的真实构造末尾注入失败；B 同时完成一次确认发送。检查旧调用终止、失败代取消、实例及全局设置复原、A 新代唯一存活连接可收 ACK，B 无重拨。现有两级回滚可能短暂发布中间 fallback，不把“最终唯一连接”误解成“期间只允许一次拨号”。
+
+**复验。** 生成 Go/Web protobuf 并构建 Web 嵌入资源后，运行 `go test -count=1 ./...`、`go test -race -count=1 ./internal/instance ./internal/runtimescope ./internal/llm ./internal/security ./internal/sticker`。快速复验用 `go test -race -count=2 ./internal/instance -run '^TestRuntimeModule'`。构建与静态检查另跑 `go build ./...`、`go vet ./...`、变更 Go 文件 `gofmt -l` 和 `git diff --check`。
+
+**风险与回滚。** 未模拟真实厂商、远程沙箱进程、生产数据库或每种磁盘/网络中断。回退时暂停入口，取消或排空在途操作，核对计费、未确认 ACK 和外部任务，不自动重放。部署 P2 `32edcae3` 并重建实例；代码按 P3 提交逆序回退，保留 P1/P2。无需转换持久化数据。旧版本会恢复构造期登记 classifier、启动会话清理及贴纸摘要的时机。

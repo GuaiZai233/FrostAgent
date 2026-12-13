@@ -91,7 +91,7 @@ func initMemory(d RuntimeDependencies) (RuntimeContribution, error) {
 	if err != nil {
 		return c, err
 	}
-	sessionManager := llm.NewSessionManager(scope)
+	sessionManager := llm.NewInactiveSessionManager(scope)
 	sessionManager.SetGroupSummaryStore(groupSummaryStore)
 	checkpoints := sessionstate.New(db, instanceID, filepath.Join(dir, "session-checkpoints"),
 		func(message string) { scope.Log().Warn(logs.SYSTEM, message) })

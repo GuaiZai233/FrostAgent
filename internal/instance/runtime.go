@@ -156,6 +156,7 @@ func (r *Runtime) StartBackground() {
 		defer done()
 		r.publish()
 		summarizer := r.assembly.services.stickers.summarizer
+		r.Scope.Go(r.Engine.SessionManager.RunCleanup)
 		summarizer.Start()
 		summarizer.EnqueueUnsummarized()
 		if r.Engine.SessionManager.Checkpoints != nil {
