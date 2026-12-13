@@ -4,6 +4,7 @@ package instance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
@@ -275,6 +277,105 @@ func TestPluginActivationRollbackAndReadLock(t *testing.T) {
 	a.do(map[string]any{"action": "grant", "grants": []string{}, "sessions": []string{}, "allSessions": false, "confirm": true}, 200)
 	a.checkDialogue("allowed", "", nil)
 	a.do(map[string]any{"action": "enable"}, 400)
+}
+
+func TestPluginSQLRetirementBarrier(t *testing.T) {
+	for _, postCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%v", postCommit), func(t *testing.T) {
+			m := testManager(t)
+			id := create(t, m, "drain").ID
+			if err := m.Enable(id, true); err != nil {
+				t.Fatal(err)
+			}
+			a := pluginAdmin{t, m, id, plugins.Local}
+			a.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+			a.grant(plugins.Echo, plugins.Count)
+			before := a.action("enable")
+			item := m.instances[id]
+			rt := item.runtime
+			set := &rt.plugins
+			reg, _ := rt.Engine.PluginHost()
+			// Hold the same administrative locks and capture the same first
+			// SQL read as servePlugins. Calls do not take either lock.
+			item.op.Lock()
+			defer item.op.Unlock()
+			set.mu.Lock()
+			defer set.mu.Unlock()
+			entries, err := plugins.Read(t.Context(), m.db, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{})
+			bridgeSeen, paused := false, false
+			const name = "plugin__localdemo__echo"
+			policy := func(ctx context.Context, tool string) bool {
+				if tool != name {
+					return false
+				}
+				// The VM supplies its own deadline only during the native
+				// callback. The next check is the final output admission.
+				_, inBridge := ctx.Deadline()
+				if inBridge {
+					bridgeSeen = true
+				}
+				if !paused && bridgeSeen && inBridge != postCommit {
+					paused = true
+					close(entered)
+					select {
+					case <-ctx.Done():
+					case <-time.After(2 * time.Second):
+						t.Error("retirement did not cancel the active call")
+					}
+				}
+				return true
+			}
+			run := llm.RunContext{InstanceID: id, ActorUserID: "synthetic-actor", SessionID: "allowed"}
+			ctx, snap := reg.Snapshot(llm.WithRunContext(context.Background(), run), policy)
+			call := core.ToolCall{ID: "count", Function: core.ToolCallFunction{Name: name, Arguments: `{"text":"test"}`}}
+			inv, ok := snap.Bind(call)
+			if !ok {
+				t.Fatal("missing tool")
+			}
+			old, ok := snap.Bind(call)
+			if !ok {
+				t.Fatal("missing old tool")
+			}
+			finished := make(chan error, 1)
+			go func() { _, err := inv.Execute(ctx); finished <- err }()
+			select {
+			case <-entered:
+			case err := <-finished:
+				t.Fatal("missed barrier", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("timeout")
+			}
+			cmd := plugins.Command{Action: "grant", ID: plugins.Local, Revision: before.Revision, Confirm: true, Access: plugins.Access{Grants: []string{}, Sessions: []string{}}}
+			if err := set.change(t.Context(), rt, entries, cmd); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-finished; err == nil {
+				t.Fatal("retired request delivered output")
+			}
+			fresh, err := plugins.Read(t.Context(), m.db, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := fresh[1].Status()
+			want := uint64(0)
+			if postCommit {
+				want = 1
+			}
+			if after.Enabled || len(after.Grants) != 0 || after.Count != want || len(after.Audit) != len(before.Audit)+1+int(want) || strings.Count(strings.Join(after.Audit[len(before.Audit):], "\n"), " demo.count") != int(want) {
+				t.Fatal("lost or repeated committed data", after)
+			}
+			if snap.Available(ctx, name) {
+				t.Fatal("retired registration still visible")
+			}
+			if _, err := old.Execute(ctx); err == nil {
+				t.Fatal("old call survived revocation")
+			}
+		})
+	}
 }
 
 func TestPluginBrokenInstanceDoesNotFollowCacheLink(t *testing.T) {
