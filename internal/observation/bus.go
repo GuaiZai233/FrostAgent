@@ -40,7 +40,7 @@ type Bus struct {
 
 func New(scope *runtimescope.Scope) *Bus {
 	return &Bus{
-		goWorker: scope.Go, log: scope.Log(), ctx: scope.Context(),
+		goWorker: scope.Go, log: scope.Log(), ctx: scope.Lifetime(),
 		instance: scope.InstanceID(), generation: uuid.NewString(), subs: make(map[*subscription]struct{}),
 	}
 }
@@ -89,7 +89,7 @@ func (f Feed) Subscribe(fn Handler) (Handle, error) {
 	}
 	// Scope.Context carries instance settings and credentials. Give observers
 	// only independent cancellation, never the scope or a request ancestor.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(b.ctx)
 	s := &subscription{feed: f, ctx: ctx, cancel: cancel, queue: make(chan delivery, queueSize), handle: fn}
 	if b.started && !b.launch(s) {
 		cancel()
@@ -145,6 +145,7 @@ func (b *Bus) launch(s *subscription) bool {
 			delete(b.subs, s)
 			b.mu.Unlock()
 		}()
+		defer s.cancel()
 		s.listen()
 	}) {
 		return false

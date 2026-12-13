@@ -167,6 +167,39 @@ func TestSelfDisposeReentrantAndExact(t *testing.T) {
 	}
 }
 
+func TestScopeCancelAloneDrainsObservers(t *testing.T) {
+	b, scope := testBus(t)
+	f := b.ForOwner("fixture")
+	active := make(chan struct{})
+	idle := make(chan context.Context, 1)
+	subscribe(t, f, func(ctx context.Context, _ Event) error {
+		close(active)
+		<-ctx.Done()
+		return nil
+	})
+	subscribe(t, f, func(ctx context.Context, _ Event) error {
+		idle <- ctx
+		return nil
+	})
+	b.Start()
+	b.Publisher().StartRun()
+	receive(t, active)
+	retained := receive(t, idle)
+	if runtimescope.FromContext(retained) != nil || retained.Err() != nil {
+		t.Fatal("observer inherited scope access or premature cancellation")
+	}
+	// A storage failure cancels the scope without first calling Runtime.Stop.
+	// Neither an active callback nor a previously returned one can depend on
+	// Bus.Close, which is deliberately deferred to cleanup here.
+	scope.Cancel()
+	drained := make(chan struct{})
+	go func() { scope.Wait(); close(drained) }()
+	receive(t, drained)
+	if retained.Err() == nil || b.workers != 0 || len(b.subs) != 0 {
+		t.Fatal("scope cancellation left an observer or its context alive")
+	}
+}
+
 func TestConcurrentCloseAndAdmission(t *testing.T) {
 	b, scope := testBus(t)
 	f := b.ForOwner("module")

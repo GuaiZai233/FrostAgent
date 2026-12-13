@@ -53,6 +53,15 @@ func (s *Scope) SetInstanceID(id string) {
 	s.mu.Unlock()
 }
 
+// Lifetime carries cancellation only, without the privileged Scope value.
+// Use it as the parent of work that must not inherit runtime capabilities.
+func (s *Scope) Lifetime() context.Context {
+	if s == nil {
+		return context.Background()
+	}
+	return s.ctx
+}
+
 func (s *Scope) Context() context.Context {
 	if s == nil {
 		return context.Background()
