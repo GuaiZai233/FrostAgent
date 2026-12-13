@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	connectrpc.com/connect v1.20.0
+	github.com/MoeForge/moejs v0.1.1
 	github.com/alecthomas/chroma/v2 v2.23.1
 	github.com/danieljoos/wincred v1.2.3
 	github.com/google/jsonschema-go v0.4.3
@@ -27,6 +28,7 @@ require (
 
 require (
 	github.com/Microsoft/go-winio v0.6.2 // indirect
+	github.com/MoeForge/moego v0.1.0-alpha.3 // indirect
 	github.com/dlclark/regexp2 v1.11.5 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect

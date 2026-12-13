@@ -1,0 +1,14 @@
+{
+  "name": "@frostagent/plugin-poc",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit --strict --target es2022 --module esnext --moduleResolution bundler --lib es2022,dom index.ts",
+    "build": "esbuild index.ts --bundle --format=iife --global-name=P6 --platform=neutral --target=es2022 --outfile=../../internal/pluginpoc/bundle.js"
+  },
+  "dependencies": {
+    "cordis": "4.0.0-rc.15"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}
