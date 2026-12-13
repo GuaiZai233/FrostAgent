@@ -79,6 +79,16 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 
 	// Build transient constraints from current availability so a disabled
 	// tool cannot leave an impossible instruction in later model requests.
+	r.bindPolicy(request)
+	decision := r.decide(PolicyEvent{Event: "prepare"})
+	r.requestedPair = nil
+	if decision.Pair {
+		r.requestedPair = r.policy.provider
+	}
+	if !r.runCtx.Proactive {
+		e.applyToolGuidance(modelTools, r.policy.provider)
+	}
+	requestMessages = r.withoutRetiredNotes(requestMessages)
 	coreMsgs := convertToCoreMessages(requestMessages)
 	if len(r.runCtx.DialogueAttachments) > 0 {
 		for j, message := range requestMessages {
@@ -90,7 +100,7 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 			}
 		}
 	}
-	coreMsgs = r.withStickerGuidance(coreMsgs)
+	coreMsgs = withPolicyGuidance(coreMsgs, decision)
 	if r.hasRunCtx && r.runCtx.SecurityNotice != "" {
 		noticeMsg := core.ChatMessage{
 			Role:    core.RoleSystem,
@@ -145,68 +155,41 @@ func (r *dialogueRun) tracePrompt(ctx context.Context, requestMessages []ChatMes
 	}
 }
 
-func (r *dialogueRun) withStickerGuidance(coreMsgs []core.ChatMessage) []core.ChatMessage {
-	e := r.engine
-	if r.enforceStickerActivity() {
-		if notice := e.stickerActivityPrompt(); notice != "" {
-			for j := len(coreMsgs) - 1; j >= 0; j-- {
-				if coreMsgs[j].Role == core.RoleUser {
-					switch content := coreMsgs[j].Content.(type) {
-					case string:
-						coreMsgs[j].Content = notice + "\n\n" + content
-					case []core.ContentPart:
-						parts := append([]core.ContentPart(nil), content...)
-						textIndex := -1
-						for k, part := range parts {
-							if part.Type == string(core.ContentPartTypeText) {
-								textIndex = k
-								break
-							}
+func withPolicyGuidance(coreMsgs []core.ChatMessage, d PolicyDecision) []core.ChatMessage {
+	if notice := d.Prompt; notice != "" {
+		for j := len(coreMsgs) - 1; j >= 0; j-- {
+			if coreMsgs[j].Role == core.RoleUser {
+				switch content := coreMsgs[j].Content.(type) {
+				case string:
+					coreMsgs[j].Content = notice + "\n\n" + content
+				case []core.ContentPart:
+					parts := append([]core.ContentPart(nil), content...)
+					textIndex := -1
+					for k, part := range parts {
+						if part.Type == string(core.ContentPartTypeText) {
+							textIndex = k
+							break
 						}
-						if textIndex >= 0 {
-							parts[textIndex].Text = notice + "\n\n" + parts[textIndex].Text
-						} else {
-							parts = append([]core.ContentPart{{Type: string(core.ContentPartTypeText), Text: notice}}, parts...)
-						}
-						coreMsgs[j].Content = parts
 					}
-					break
+					if textIndex >= 0 {
+						parts[textIndex].Text = notice + "\n\n" + parts[textIndex].Text
+					} else {
+						parts = append([]core.ContentPart{{Type: string(core.ContentPartTypeText), Text: notice}}, parts...)
+					}
+					coreMsgs[j].Content = parts
 				}
+				break
 			}
 		}
-		if interval, remaining, grace := e.stickerActivitySnapshot(); interval == 0 || grace > 0 || remaining == interval {
-			r.stickerEnforcing = false
-			r.stickerAttempts = 0
-		} else if remaining == 0 {
-			r.stickerEnforcing = true
-		}
-		if r.stickerEnforcing {
-			coreMsgs = append(coreMsgs, core.ChatMessage{Role: core.RoleUser, Content: stickerEnforcementPrompt})
-		}
-	} else {
-		r.stickerEnforcing = false
-		r.stickerAttempts = 0
+	}
+	if d.Enforcement != "" {
+		coreMsgs = append(coreMsgs, core.ChatMessage{Role: core.RoleUser, Content: d.Enforcement})
 	}
 	return coreMsgs
 }
 
-func (r *dialogueRun) enforceStickerActivity() bool {
-	return r.hasRunCtx && !r.runCtx.Mock && !r.runCtx.Proactive && r.engine.stickerToolAvailable()
-}
-
-func (r *dialogueRun) beginResponse() {
-	e := r.engine
-	clear(r.startedTools)
-	if r.stickerEnforcing {
-		if interval, remaining, grace := e.stickerActivitySnapshot(); !r.enforceStickerActivity() || interval == 0 || grace > 0 || remaining == interval {
-			r.stickerEnforcing = false
-			r.stickerAttempts = 0
-		}
-	}
-}
-
 func (r *dialogueRun) reviewReply(ctx context.Context, i int, contentStr string) agent.Control {
-	r.beginResponse()
+	clear(r.startedTools)
 	e := r.engine
 	outputBlocked := false
 	if blocked, decision := e.securityEvaluate(r.runCtx, security.StageModelOutput, security.SourceModelOutput, contentStr, ""); blocked || decision.Action == security.WatchdogFilter {
@@ -240,72 +223,26 @@ func (r *dialogueRun) reviewReply(ctx context.Context, i int, contentStr string)
 		r.messages = r.messages[:len(r.messages)-1]
 		return agent.Canceled()
 	}
-	if isStandaloneAssistantSilentMarker(contentStr) {
-		if r.stickerEnforcing && r.enforceStickerActivity() {
-			// Treat an internal silence marker like any other missed enforcement attempt.
-			contentStr = ""
-		} else {
-			e.Log().WarnWithConsoleSummary(logs.SYSTEM, "模型以纯文本返回内部静默标记，已按保持沉默处理", "模型以纯文本返回内部静默标记，已按保持沉默处理")
-			return agent.Control{Decision: agent.Silent, Reason: "provider_fallback"}
-		}
+	silent := isStandaloneAssistantSilentMarker(contentStr)
+	willSend := contentStr != "" || (r.hasRunCtx && r.runCtx.Billing != nil && r.runCtx.Billing.BillingActive)
+	if !outputBlocked && r.retryReply(i, contentStr, silent, willSend) {
+		return agent.Control{}
 	}
-	finalSticker := r.hasRunCtx && r.runCtx.AdapterID == "onebot" && hasStickerImage(contentStr)
-	willSendFinalMessage := contentStr != "" || (r.hasRunCtx && r.runCtx.Billing != nil && r.runCtx.Billing.BillingActive)
-	if r.enforceStickerActivity() && !outputBlocked {
-		if strings.TrimSpace(contentStr) == ignoreEnforceStickerMarker && (r.stickerEnforcing || e.stickerNeededBeforeReply()) {
-			r.messages = r.messages[:len(r.messages)-1]
-			r.forgiveSticker(i)
-			return agent.Control{}
-		}
-		if !finalSticker && (r.stickerEnforcing || (willSendFinalMessage && e.stickerNeededBeforeReply())) {
-			r.stickerEnforcing = true
-			r.stickerAttempts++
-			if r.stickerAttempts >= 3 {
-				r.messages = r.messages[:len(r.messages)-1]
-				r.forgiveSticker(i)
-			}
-			return agent.Control{}
-		}
+	if silent {
+		e.Log().WarnWithConsoleSummary(logs.SYSTEM, "模型以纯文本返回内部静默标记，已按保持沉默处理", "模型以纯文本返回内部静默标记，已按保持沉默处理")
+		return agent.Control{Decision: agent.Silent, Reason: "provider_fallback"}
 	}
 	e.Log().InfoWithConsoleSummary(logs.SYSTEM, "【智能体给出最终答案】", "【智能体给出最终答案】")
 	return agent.Control{Decision: agent.Finish, Content: contentStr, OutputBlocked: outputBlocked}
 }
 
 func (r *dialogueRun) afterBatch(i int, conflict string) bool {
-	e := r.engine
 	if conflict != "" {
-		e.Log().WarnWithConsoleSummary(logs.TOOL, conflict, "工具调用冲突")
-		if r.stickerEnforcing && r.enforceStickerActivity() {
-			r.stickerAttempts++
-			if r.stickerAttempts >= 3 {
-				r.forgiveSticker(i)
-			}
-			return true
-		}
-		return false
+		r.engine.Log().WarnWithConsoleSummary(logs.TOOL, conflict, "工具调用冲突")
 	}
-	if r.enforceStickerActivity() && (r.stickerEnforcing || e.stickerNeededBeforeReply()) {
-		if interval, remaining, grace := e.stickerActivitySnapshot(); interval > 0 && grace == 0 && (remaining == 0 || r.stickerEnforcing) {
-			if remaining == interval {
-				// A sticker was sent in this batch; the quota is satisfied.
-				r.stickerEnforcing = false
-				r.stickerAttempts = 0
-			} else if grace == 0 {
-				r.stickerEnforcing = true
-				r.stickerAttempts++
-				if r.stickerAttempts >= 3 {
-					r.forgiveSticker(i)
-				}
-				return true
-			}
-		}
+	d := r.decide(PolicyEvent{Event: "batch", Conflict: conflict != ""})
+	if d.Retry && d.Reply != "" {
+		r.acknowledgePolicy(i, d.Reply)
 	}
-	return false
-}
-
-func (r *dialogueRun) forgiveSticker(i int) {
-	r.messages = appendStickerForgiveness(r.messages, i)
-	r.engine.grantStickerGrace()
-	r.stickerEnforcing = false
-	r.stickerAttempts = 0
+	return d.Retry
 }

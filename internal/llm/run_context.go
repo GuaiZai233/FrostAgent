@@ -51,6 +51,9 @@ type RunContext struct {
 	// SendHook belongs to this turn. Outside mock runs, nil error means the
 	// adapter confirmed one message. Ordinary MessageAdapter.Send is not an ACK.
 	SendHook func(toolResultJSON string) error
+	// CheckedSendHook is the same adapter delivery path with a mandatory
+	// one-shot capability check immediately before committing the write.
+	CheckedSendHook func(payload string, recheck func() error) error
 	// RefreshPrompt rebuilds the current adapter-owned input after time_sleep.
 	// DialogueAttachments are transient native parts for the current user prompt.
 	DialogueAttachments []core.ContentPart

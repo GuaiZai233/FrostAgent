@@ -41,7 +41,7 @@ func (e *Engine) registerGoTool(r *toolruntime.Registry, tool ToolExecutor, suba
 		},
 		Check: func(ctx context.Context) error {
 			subagent, _ := ctx.Value(subagentCatalogKey{}).(bool)
-			if (subagentOnly && !subagent) || !e.ToolEnabled(name) {
+			if (subagentOnly && !subagent) || !e.ToolEnabled(name) || (stickerTool(name) && e.policyProvider().legacy == nil) {
 				return toolruntime.ErrUnavailable
 			}
 			run, _ := RunContextFromContext(ctx)
@@ -83,8 +83,12 @@ func (e *Engine) validToolRun(ctx context.Context, run RunContext) bool {
 func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (toolRequest, []core.Tool) {
 	run, _ := RunContextFromContext(ctx)
 	ctx = context.WithValue(ctx, subagentCatalogKey{}, false)
+	provider := e.policyProvider()
 	ctx, snapshot := r.Snapshot(ctx, func(ctx context.Context, name string) bool {
 		if !e.validToolRun(ctx, run) || tempChatToolBlocked(name, run.TempChat) {
+			return false
+		}
+		if stickerTool(name) && (provider != e.policyProvider() || provider.decide == nil || !e.ToolEnabled(name)) {
 			return false
 		}
 		if run.Proactive && (strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "plugin__")) {
@@ -119,6 +123,7 @@ func (e *Engine) childTools(ctx context.Context, r *toolruntime.Registry, names 
 	})
 	// Keep the profile's order and deduplicate repeated grants.
 	tools := snapshot.Tools()
+	e.applyToolGuidance(tools, nil)
 	slices.SortFunc(tools, func(a, b core.Tool) int { return slices.Index(names, a.Name) - slices.Index(names, b.Name) })
 	return toolRequest{context.WithValue(ctx, turnToolCatalogKey{}, snapshot), snapshot}, tools
 }
@@ -132,9 +137,14 @@ func (q toolRequest) bind(call ToolCall) (*toolruntime.Invocation, bool) {
 func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
 	r := new(toolruntime.Registry)
 	mainTools, childTools := make(map[string]ToolExecutor), make(map[string]ToolExecutor)
+	var native []toolruntime.Handle
 	for _, tool := range builtins {
-		if _, err := e.RegisterBuiltin(r, tool, false); err != nil {
+		h, err := e.RegisterBuiltin(r, tool, false)
+		if err != nil {
 			return err
+		}
+		if stickerTool(tool.Name()) {
+			native = append(native, h)
 		}
 		mainTools[tool.Name()] = tool
 	}
@@ -143,6 +153,10 @@ func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
 			return err
 		}
 		childTools[tool.Name()] = tool
+	}
+	e.policy.native = native
+	if tool, ok := mainTools["send_message"].(interface{ DescriptionWithoutPolicy() string }); ok {
+		e.policy.companionBase = tool.DescriptionWithoutPolicy()
 	}
 	e.ToolRegistry, e.SubagentTools = mainTools, childTools
 	e.toolRegistry = r

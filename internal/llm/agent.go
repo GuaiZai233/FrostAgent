@@ -175,9 +175,9 @@ type Engine struct {
 	subagentJobs          subagentScheduler
 
 	// Security is shared by every runtime owned by the Control Plane.
-	Security        *security.Controller
-	InstanceID      string
-	stickerActivity stickerActivityState
+	Security   *security.Controller
+	InstanceID string
+	policy     dialoguePolicySlot
 }
 
 // DropRejectedGroupMessage keeps a failed SQL purge from being ignored by the
@@ -961,7 +961,9 @@ func (e *Engine) EffectiveTools() []core.Tool {
 		return nil
 	}
 	_, snapshot := e.requestRegistry().Snapshot(context.Background(), nil)
-	return snapshot.Tools()
+	tools := snapshot.Tools()
+	e.applyToolGuidance(tools, nil)
+	return tools
 }
 
 // ModelTools returns the current effective tools sorted by name.

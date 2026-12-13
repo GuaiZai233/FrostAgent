@@ -20,6 +20,9 @@ type ChatMessage struct {
 	systemTrigger bool
 	// Request-local identity of the user message that owns the turn's attachments.
 	dialogueAttachmentOrigin bool
+	// Policy annotations are local to a provider generation, never wire input.
+	policyOwner     *byte
+	policySynthetic bool
 	// Inspection metadata; checkpointed separately, never sent to a model.
 	RecordedAt time.Time `json:"-"`
 	// ImageKeys lists console preview keys per image placeholder in Content

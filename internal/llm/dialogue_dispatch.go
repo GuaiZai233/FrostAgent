@@ -23,7 +23,7 @@ type dialogueDispatcher struct {
 
 func (d dialogueDispatcher) Preflight(calls []core.ToolCall, specificReplyDelivered bool) bool {
 	r, request := d.run, d.request
-	r.beginResponse()
+	clear(r.startedTools)
 	e, toolCtx := r.engine, request.ctx
 	// Check the entire batch before any executor can persist data or send
 	// messages. A later forbidden call must not leave an earlier partial send.
@@ -53,7 +53,10 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 	if r.epochChanged() {
 		return agent.ToolResult{Control: agent.Control{Decision: agent.Cancel, Reason: "epoch_changed", Error: errors.New("session epoch invalidated")}}
 	}
-	if r.enforceStickerActivity() && tc.Function.Name == "send_message" && len(pending) > 1 && pending[1].Function.Name == "send_sticker" && e.stickerNeededBeforeReply() {
+	if r.pairRequested(pending) {
+		if r.policy.provider == nil {
+			return agent.ToolResult{Replies: []agent.ToolReply{{Content: "配对发送取消：工具不可用。"}, {Content: "配对发送取消：工具不可用。"}}}
+		}
 		stickerCall := dialogueToolCall(pending[1])
 		r.startedTools[tc.ID], r.startedTools[stickerCall.ID] = true, true
 		textResult, stickerResult, archiveErr := r.deliverStickerPair(request, &r.runCtx, tc, stickerCall)
@@ -118,8 +121,9 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 			toolSucceeded = true
 			toolResult = execution.Content
 			if IsStaySilentTool(tc.Function.Name) {
-				if r.stickerEnforcing && r.enforceStickerActivity() {
-					toolResult = stickerEnforcementPrompt
+				if decision := r.decide(PolicyEvent{Event: "silence"}); decision.Block != "" {
+					toolResult = decision.Block
+					r.policyReply = r.policy.provider.identity
 				} else {
 					e.Log().InfoWithConsoleSummary(logs.SYSTEM, "【智能体选择保持沉默】", "【智能体选择保持沉默】")
 					if _, archiveErr := e.finishToolHistory(ctx, execution, toolResult, false); archiveErr != nil {
@@ -179,15 +183,14 @@ func (d dialogueDispatcher) commit(ctx context.Context, tc ToolCall, execution c
 	e.Log().InfoWithConsoleSummary(logs.TOOL, toolResultLog, "【工具执行结果】...")
 
 	if toolSucceeded {
-		stickerPayload := execution.MessagePayload
+		payload := execution.MessagePayload
 		if execution.PlatformActionPayload != "" {
-			stickerPayload = platformActionMessagePayload(execution.PlatformActionPayload)
+			payload = platformActionMessagePayload(execution.PlatformActionPayload)
 		}
-		deliverySticker := hasStickerImage(stickerPayload)
-		if r.enforceStickerActivity() && stickerPayload != "" && !deliverySticker {
-			if e.stickerNeededBeforeReply() {
-				toolResult = WrapRuntimeGuidance("表情包额度已到期，请先发送表情包或输出 <ignore_enforce_sticker /> 请求宽容。")
-				return finishDialogueTool(ctx, e, execution, toolResult, historyRestricted, out)
+		if payload != "" {
+			if d := r.decide(PolicyEvent{Event: "delivery", Sticker: hasStickerImage(payload)}); d.Block != "" {
+				r.policyReply = r.policy.provider.identity
+				return finishDialogueTool(ctx, e, execution, d.Block, historyRestricted, out)
 			}
 		}
 		var delivered bool

@@ -25,8 +25,9 @@ type dialogueRun struct {
 	specificReplyEchoes               proactive.ReplyEchoGuard
 	refreshPromptPending              bool
 	forcedSleepGuidance, toolActivity string
-	stickerEnforcing                  bool
-	stickerAttempts                   int
+	policy                            policyTurn
+	requestedPair                     *policyProvider
+	policyReply                       *byte
 }
 
 func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) (result AgentRunResult) {
@@ -76,7 +77,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 	r.modelName = modelName
 	loop := agent.Engine{
 		MaxIterations:         e.EffectiveMaxIterations(),
-		MaxExtraIterations:    4, // Bounded sticker-policy retries.
+		MaxExtraIterations:    4, // Bounded policy retries.
 		ContinueAfterDelivery: runCtx.Awareness,
 		Model:                 r.callModel,
 		Hooks: agent.Hooks{
@@ -95,6 +96,7 @@ func (r *dialogueRun) appendMessage(msg core.ChatMessage, historyRef string) {
 	m := ChatMessage{Role: string(msg.Role), Content: msg.Content, ProviderState: msg.ProviderState, ToolHistoryRefID: historyRef}
 	if msg.Role == core.RoleTool {
 		m.ToolCallID = msg.ToolCallID
+		m.policyOwner, r.policyReply = r.policyReply, nil
 	}
 	for _, call := range msg.ToolCalls {
 		m.ToolCalls = append(m.ToolCalls, dialogueToolCall(call))

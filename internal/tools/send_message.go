@@ -48,6 +48,16 @@ const NativeMentionGuidance = "需要真正艾特用户时，必须调用 send_m
 
 const nativeMentionExample = `{"messages":[{"type":"mention_user","mention_user_id":"10001"},{"type":"plain","text":" 你好"}]}`
 
+// DescriptionWithoutPolicy keeps the native definition intact for compatible
+// callers while allowing the request builder to replace optional guidance.
+func (t Tool) DescriptionWithoutPolicy() string {
+	if t.name != "send_message" {
+		return t.description
+	}
+	base := strings.TrimSuffix(t.description, " "+stickerDeliveryGuidance)
+	return strings.Replace(base, "specific reply, native mention or sticker delivery", "specific reply or native mention", 1)
+}
+
 func SendMsgTool() Tool {
 	return Tool{
 		name:             "send_message",

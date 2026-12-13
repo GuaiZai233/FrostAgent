@@ -28,7 +28,11 @@ type dialogueServices struct {
 
 func (s dialogueServices) invoke(ctx context.Context, invocation *toolruntime.Invocation, call ToolCall) (core.ToolExecutionResult, error) {
 	return s.engine.executeRecordedTool(ctx, recordedTool{execute: func(worker context.Context) (core.ToolExecutionResult, error) {
-		return invocation.ExecuteObserved(worker, s.events)
+		result, err := invocation.ExecuteObserved(worker, s.events)
+		if payload := invocation.StagedMessage(); err == nil && payload != "" {
+			result.MessagePayload = payload
+		}
+		return result, err
 	}}, call)
 }
 
@@ -179,7 +183,15 @@ func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string
 		}
 		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent, status
 	}
-	if !ok || run.SendHook == nil || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
+	// A native sender may also be retired while waiting for the adapter's
+	// write lock. Legacy callers without a checked hook keep their old path;
+	// a staged plugin message never falls back to that path.
+	checked := len(pending) != 0 && pending[len(pending)-1].IsStickerSender() &&
+		(pending[len(pending)-1].StagedMessage() != "" || (run.CheckedSendHook != nil && !run.Mock && result.MessagePayload != ""))
+	if checked && (!ok || run.CheckedSendHook == nil || run.Proactive || run.Mock || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes) {
+		return "消息发送取消：受控交付不可用", false, deliveryFailed
+	}
+	if !ok || (!checked && run.SendHook == nil) || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
 		return content, false, deliveryUnchanged
 	}
 	if runCanceled(ctx) {
@@ -200,10 +212,19 @@ func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string
 		}
 	}
 	if err := awaitDelivery(ctx, func() error {
-		if err := admit(); err != nil {
-			return err
+		var err error
+		if checked {
+			recheck, denied := pending[0].AdmitStickerDelivery(ctx, pending[1:]...)
+			if denied != nil {
+				return denied
+			}
+			err = run.CheckedSendHook(result.MessagePayload, recheck)
+		} else {
+			if err := admit(); err != nil {
+				return err
+			}
+			err = run.SendHook(result.MessagePayload)
 		}
-		err := run.SendHook(result.MessagePayload)
 		if err == nil && !run.Mock {
 			e.RecordBotMessage(hasStickerImage(result.MessagePayload))
 			s.events.Sent()

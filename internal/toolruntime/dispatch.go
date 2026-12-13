@@ -97,6 +97,7 @@ type Invocation struct {
 	call     core.ToolCall
 	started  atomic.Bool
 	pending  atomic.Bool
+	sticker  atomic.Pointer[stagedSticker]
 }
 
 func (s *Snapshot) Bind(call core.ToolCall) (*Invocation, bool) {
@@ -196,16 +197,24 @@ func (i *Invocation) execute(ctx context.Context, start func() error, observer E
 		complete := observer.StartTool(i.entry.owner.Source != Builtin)
 		defer func() { complete(failed) }()
 	}
+	var call *pluginCall
 	if i.entry.owner.Source == Plugin {
-		call := &pluginCall{invocation: i}
+		call = &pluginCall{invocation: i}
 		defer call.finished.Store(true)
 		ctx = context.WithValue(ctx, pluginCallKey{}, call)
 	}
 	result, err := i.entry.execute(ctx, i.call)
 	failed = err != nil
+	if call != nil {
+		call.finished.Store(true)
+		if staged := call.sticker.Swap(&closedStage); err == nil && staged != nil {
+			i.sticker.Store(staged)
+			i.pending.Store(true)
+		}
+	}
 	if i.entry.owner.Source != Builtin {
-		// No audited external grants exist. Preserve data and restrictions only;
-		// history references are assigned by the host archive, never by a tool.
+		// External results are always data. Even an authorized delivery comes
+		// from the distinct host-only capability, never from these fields.
 		result = core.ToolExecutionResult{Content: result.Content, RawResult: result.RawResult, HistoryRestricted: result.HistoryRestricted}
 	} else if err == nil && (result.MessagePayload != "" || result.PlatformActionPayload != "") {
 		i.pending.Store(true)
@@ -217,6 +226,7 @@ type pluginCallKey struct{}
 type pluginCall struct {
 	invocation *Invocation
 	finished   atomic.Bool
+	sticker    atomic.Pointer[stagedSticker]
 }
 
 // CheckPluginCall revalidates the actual executing plugin, including the
@@ -242,9 +252,25 @@ func (h Handle) CheckPluginCall(ctx context.Context) error {
 // AdmitDelivery consumes the one pending delivery attempt. Invoke immediately
 // before the host hook, after output inspection. A rejection is not retryable.
 func (i *Invocation) AdmitDelivery(ctx context.Context, paired ...*Invocation) error {
+	if i.StagedMessage() != "" || slices.ContainsFunc(paired, func(other *Invocation) bool { return other.StagedMessage() != "" }) {
+		return ErrUnavailable
+	}
+	return i.admit(ctx, paired)
+}
+
+func (i *Invocation) admit(ctx context.Context, paired []*Invocation) error {
 	if !i.pending.CompareAndSwap(true, false) {
 		return ErrUnavailable
 	}
+	for _, other := range paired {
+		if other.snapshot != i.snapshot || !other.pending.CompareAndSwap(true, false) {
+			return ErrUnavailable
+		}
+	}
+	return i.checkDelivery(ctx, paired)
+}
+
+func (i *Invocation) checkDelivery(ctx context.Context, paired []*Invocation) error {
 	if err := i.check(ctx); err != nil {
 		return err
 	}
@@ -252,9 +278,6 @@ func (i *Invocation) AdmitDelivery(ctx context.Context, paired ...*Invocation) e
 		return nil
 	}
 	for _, other := range paired {
-		if other.snapshot != i.snapshot || !other.pending.CompareAndSwap(true, false) {
-			return ErrUnavailable
-		}
 		if err := other.check(ctx); err != nil {
 			return err
 		}
