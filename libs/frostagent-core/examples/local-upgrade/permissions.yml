@@ -1,0 +1,5 @@
+permissions:
+  - name: demo.echo
+    reason: Retain the original echo permission to demonstrate an additive upgrade.
+  - name: demo.count
+    reason: Increment this plugin's instance counter for each invocation.

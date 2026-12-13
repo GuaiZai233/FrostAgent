@@ -1,0 +1,53 @@
+# `frostagent_core` 1.0.0：受信示例开发
+
+这个工作区包只用于 [P7 显式实验构建](../../.frostagent/refactor_plugin_system_handover/p7_acceptance_a.md)，不发布到 npm。默认程序不加载 JS。**本地安装**仅指管理员提供仓库已审核的完整制品，不支持任意目录、第三方插件、在线下载或运行安装脚本。随程序分发也不会自动授权。
+
+## 写一个工具
+
+以 [本地示例](examples/local/main.ts) 为例。插件只导入包的公开入口，不接触 Cordis、运行时、Go 对象或授权身份。
+
+```ts
+import { definePlugin } from 'frostagent_core';
+
+export default definePlugin((core) =>
+  core.tool('echo', async ({ text }, call) => call.echo(text)),
+);
+```
+
+- `definePlugin` 接收同步激活函数。通过 `core.tool('echo', handler)` 注册一个工具，把返回的清理函数交回运行时。启用时 Cordis 注入服务；停用时释放 Effect 和服务。Host 负责撤销注册、旧代调用和授权。
+- `handler` 接收只读 `{ text: string }` 和本次请求的 `call`，返回 `Promise<string>`。每次成功调用只允许一次 Bridge 操作。不要缓存 `call`，不要对不确定是否已提交的操作自动重试。
+- `call.echo(text)` 请求 `demo.echo`，返回 Host 回显的字符串。`call.count()` 请求 `demo.count`，由 Host 对本实例、本插件的持久计数加一，返回正十进制字符串。拒绝、协议不匹配或响应异常会让调用失败；不能用本地结果伪造成功。JS 返回通用失败，不泄露底层异常；权限与提交结果以 Host 为准。
+
+## 清单与升级
+
+每份示例包含 `main.ts`、[metadata.yml](examples/local/metadata.yml) 和 [permissions.yml](examples/local/permissions.yml)。`metadata.yml` 中的 `main: main.js` 指打包后的入口，不是源码路径。`permissions.yml` 的每项必须显式写 `name` 和非空 `reason`。构建仅接受这三组固定清单，拒绝重复键、额外字段和未经审核的权限；不把未知作用域静默丢弃。部署包为一个 UTF-8 JSON 对象，含 `metadata`、权限名称数组 `permissions` 和 `main.js` 字符串；说明文字留在源码供审查。来源由 Host 判定，不从清单读取。
+
+| 源码                               | 制品                 | 插件版本          | 声明                      | 对输入 `hi` 的行为                           |
+| ---------------------------------- | -------------------- | ----------------- | ------------------------- | -------------------------------------------- |
+| [随附](examples/bundled)           | `bundled.json`       | `builtin` 1.0.0   | `demo.echo`               | `hi`                                         |
+| [本地](examples/local)             | `local.json`         | `localdemo` 1.0.0 | `demo.echo`               | `hi`                                         |
+| [本地升级](examples/local-upgrade) | `local-upgrade.json` | `localdemo` 1.1.0 | `demo.echo`、`demo.count` | 仅调用 `count()`；计数初值为零时返回 `hi #1` |
+
+各实例初始关闭，管理员在声明范围内显式授权后启用。升级版保留 `demo.echo` 声明是为了演示增量授权；新增 `demo.count` 或扩大范围必须重新确认，旧授权不能代替新授权。卸载撤权但保留业务数据和审计，删除业务数据需要另行确认。恢复备份后需重新验包和授权。
+
+SDK/API 按 SemVer 演进，独立于插件自己的 `version`、Host 版本、数据库版本和内部 Bridge v1。样例固定 `api_version: ^1.0.0`，即兼容稳定 API `>=1.0.0 <2.0.0`。插件升级到 1.1.0 不表示 SDK 也升级。样例未加 `frostagent_version`；若清单显式约束 Host，未知的 Host 版本不能满足它。由 Host 在激活前检查兼容性。Host 接受完整 SemVer 的精确匹配（包括预发布版）；稳定版另支持 `^` 和以空格分隔的 `>=`、`>`、`<`、`<=` 比较条件交集。不支持省略版本段或 `||`。
+
+## 构建与验证
+
+在仓库根目录使用 Node.js 22 和根 `package.json` 锁定的 pnpm：
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --filter frostagent_core typecheck
+pnpm --filter frostagent_core build
+pnpm --filter frostagent_core test
+pnpm exec eslint libs/frostagent-core
+pnpm exec prettier --check libs/frostagent-core
+go test -tags plugins,purego ./internal/plugins
+```
+
+`build` 用固定版本 Cordis `4.0.0-rc.15` 和 esbuild `0.25.12` 把 SDK、适配器、示例一起打包。输出到 [internal/plugins/artifacts](../../internal/plugins/artifacts)，不提交三个生成包。先核对该目录已提交的 `trust.json` 中的整包 SHA-256，再写入制品；普通构建不更新信任列表。实验 Host 构建前先执行此步。随附包由 Host 嵌入，本地包通过同一实验管理流程安装，不要复制散装 JS 或自行改写 JSON（包括换行）。
+
+只有在主动变更并审查示例、SDK 或构建依赖后，才由维护者执行 `pnpm --filter frostagent_core update-trust`，复跑上述验证，并将源码和 `trust.json` 的变更一并审核。摘要不符时先排查输入和工具版本，不要在 CI 中自动刷新。更新本地摘要不能让已构建的 Host 信任新包。
+
+`test` 在 Node 中执行生成的 `P7.dispatch` 并模拟 Bridge，覆盖 Cordis 启停、授权拒绝、异常回复、升级、换目录与 CRLF 重建及篡改拒绝。它不能替代实验 Go Host 的真实实例、权限与持久化测试，也不代表可安全执行不可信代码。
