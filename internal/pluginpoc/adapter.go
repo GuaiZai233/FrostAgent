@@ -88,16 +88,13 @@ func (v *vm) call(parent context.Context, req request, serve service) (string, e
 
 func (v *vm) callBounded(parent context.Context, req request, serve service, wireLimit, resultLimit int) (out string, err error) {
 	var started time.Time
-	if req.Method != "start" && req.Method != "stop" {
-		started = v.begin()
-	}
 	defer func() {
 		if recover() != nil {
 			out = ""
 			err = ErrRuntime
 		}
 		// Sample only after rebase and panic mapping, still under the VM gate.
-		if req.Method != "stop" {
+		if !started.IsZero() || req.Method == "start" {
 			v.finish(started, err, v.rt.Stats())
 		}
 	}()
@@ -121,6 +118,10 @@ func (v *vm) callBounded(parent context.Context, req request, serve service, wir
 	defer func() { serve = nil }()
 	var res response
 	err = rt.RunContext(ctx, func(rt *moejs.Runtime) error {
+		// A canceled context or pending interrupt can prevent callback entry.
+		if req.Method != "start" && req.Method != "stop" {
+			started = v.begin()
+		}
 		send := rt.Function("bridge", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			var r request
 			var data string

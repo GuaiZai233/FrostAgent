@@ -249,6 +249,39 @@ func TestPluginReloadManagement(t *testing.T) {
 	check(admin, body, "", 400)
 }
 
+func TestPluginStickerResourcesBeforeVMAdmission(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "sticker-admission").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	a := enableStickerPlugin(t, m, id)
+	h := m.instances[id].runtime.plugins.sticker
+	event := llm.PolicyEvent{Event: "prepare", Activity: "10", Mode: "bot_turns"}
+	if _, err := h.policy(t.Context(), event); err != nil {
+		t.Fatal(err)
+	}
+	before := a.status(nil, 200).Resources
+	if before == nil || before.Calls != 1 || before.Failures != 0 {
+		t.Fatalf("initial policy snapshot: %+v", before)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, ctx := range []context.Context{canceled, expired} {
+		// Either the ready VM gate or ctx.Done may win the queue select.
+		for range 64 {
+			if _, err := h.policy(ctx, event); err != ctx.Err() {
+				t.Fatalf("got %v, want %v", err, ctx.Err())
+			}
+		}
+		if after := a.status(nil, 200).Resources; after == nil || *after != *before {
+			t.Errorf("%v changed sticker snapshot: %+v -> %+v", ctx.Err(), before, after)
+		}
+	}
+}
+
 func TestPluginResourcesDuringReload(t *testing.T) {
 	m := testManager(t)
 	id := create(t, m, "resources").ID

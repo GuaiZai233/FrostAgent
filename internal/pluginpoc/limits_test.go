@@ -96,6 +96,28 @@ func TestCumulativeOverageDoesNotMaskDeadline(t *testing.T) {
 	}
 }
 
+func TestResourceSnapshotBeforeVMAdmission(t *testing.T) {
+	v := controlledVM(t, `(async()=>{`+completed+`})`)
+	req := request{1, "test", "invoke", ""}
+	if _, err := v.call(t.Context(), req, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := *v.Resources()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	// Bypass the outer queue: RunContext must reject both before calling JS.
+	for _, ctx := range []context.Context{canceled, expired} {
+		if _, err := v.call(ctx, req, nil); err != ctx.Err() {
+			t.Fatalf("got %v, want %v", err, ctx.Err())
+		}
+		if after := *v.Resources(); after != before {
+			t.Errorf("%v changed snapshot before admission: %+v -> %+v", ctx.Err(), before, after)
+		}
+	}
+}
+
 func TestResourceSnapshotsDuringExecution(t *testing.T) {
 	v := controlledVM(t, `(async wire=>{if(JSON.parse(wire).payload) throw Error();`+completed+`})`)
 	if _, err := v.call(t.Context(), request{1, "test", "start", ""}, nil); err != nil {
