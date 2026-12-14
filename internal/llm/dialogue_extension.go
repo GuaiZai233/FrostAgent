@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -176,6 +177,28 @@ func (r *dialogueRun) retryReply(i int, text string, silent, willSend bool) bool
 	return d.Retry
 }
 
+// Confirmation previews include instructions valid only for the provider
+// that produced them. This marks data for removal, never for execution. Bind
+// by position, not by a potentially duplicated model-supplied tool call ID.
+func (r *dialogueRun) markPolicyPreview(index int, name, result string) {
+	p := r.policy.provider
+	if p == nil || name != p.tool {
+		return
+	}
+	if isPolicyPreview(result) {
+		r.policyReplies[index] = p.identity
+	}
+}
+
+func isPolicyPreview(result string) bool {
+	body, _, _ := strings.Cut(result, "\n(ref_id: ")
+	var preview struct {
+		Hint       string     `json:"hint"`
+		Candidates []struct{} `json:"candidates"`
+	}
+	return json.Unmarshal([]byte(body), &preview) == nil && preview.Hint != "" && preview.Candidates != nil
+}
+
 // Remove retired instructions from the model view, not the audit trail.
 // Real calls still need their replies; only a synthetic pair can disappear.
 func (r *dialogueRun) withoutRetiredNotes(messages []ChatMessage) []ChatMessage {
@@ -193,7 +216,11 @@ func (r *dialogueRun) withoutRetiredNotes(messages []ChatMessage) []ChatMessage 
 			if m.policySynthetic {
 				continue
 			}
-			m.Content = "本次操作未执行。"
+			if isPolicyPreview(contentToText(m.Content)) {
+				m.Content = "先前工具提示已失效。"
+			} else {
+				m.Content = "本次操作未执行。"
+			}
 		}
 		if filtered != nil {
 			filtered = append(filtered, m)

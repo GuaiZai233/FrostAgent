@@ -27,7 +27,7 @@ type dialogueRun struct {
 	forcedSleepGuidance, toolActivity string
 	policy                            policyTurn
 	requestedPair                     *policyProvider
-	policyReply                       *byte
+	policyReplies                     [2]*byte // ordered annotations for a single or paired dispatch
 }
 
 func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) (result AgentRunResult) {
@@ -96,7 +96,7 @@ func (r *dialogueRun) appendMessage(msg core.ChatMessage, historyRef string) {
 	m := ChatMessage{Role: string(msg.Role), Content: msg.Content, ProviderState: msg.ProviderState, ToolHistoryRefID: historyRef}
 	if msg.Role == core.RoleTool {
 		m.ToolCallID = msg.ToolCallID
-		m.policyOwner, r.policyReply = r.policyReply, nil
+		m.policyOwner, r.policyReplies[0], r.policyReplies[1] = r.policyReplies[0], r.policyReplies[1], nil
 	}
 	for _, call := range msg.ToolCalls {
 		m.ToolCalls = append(m.ToolCalls, dialogueToolCall(call))

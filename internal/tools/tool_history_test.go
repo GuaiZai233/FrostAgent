@@ -362,6 +362,97 @@ func TestToolHistoryReferencesDiscoverableFromChatSearch(t *testing.T) {
 	}
 }
 
+func TestToolHistoryStickerSelectionProjection(t *testing.T) {
+	engine, run := toolHistoryFixture(t)
+	scope, _ := llm.ToolHistoryScope(run)
+	ctx := t.Context()
+	reader := NewToolHistoryTool(engine)
+	archive := func(tool, args, result, model string) toolhistory.Record {
+		t.Helper()
+		r := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+			Tool: tool, ArgumentsRaw: args, ResultRaw: result, State: "complete", OccurredAt: time.Now().UTC()}
+		r.ModelResultRaw = model + "\n(ref_id: " + r.RefID + ")"
+		if err := engine.ToolHistory.Save(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	const image = `{"type":"image","path":"/fixture/private-library/image.gif","is_sticker":true}`
+	const payload = `{"messages":[` + image + `]}`
+	const args = `{"query":"fixture"}`
+	original := archive("send_sticker", args, payload, "消息已发送")
+	visible := readFixtureRecord(t, engine, run, original.RefID)
+	if !visible.Restricted || visible.ResultRaw != "" || visible.ArgumentsRaw != "" || visible.ModelResultRaw != original.ModelResultRaw {
+		t.Fatalf("expected only the original receipt and reference: %+v", visible)
+	}
+	// Old copies can contain the entire record or just a fragment of its path.
+	data, _ := json.Marshal(original)
+	prefix, _, _ := strings.Cut(string(data), "private-library")
+	for _, offset := range []int{0, 9} {
+		page := toolhistory.ReadArgs{Ref: original.RefID, Offset: offset}
+		if offset != 0 {
+			limit := len([]rune(prefix)) + len("private-library") - offset
+			page.Limit = &limit
+		}
+		body, err := page.EncodePage(original)
+		if err != nil || !strings.Contains(body, "private-library") {
+			t.Fatal("invalid old page fixture", err)
+		}
+		readArgs, _ := json.Marshal(page)
+		copy := archive(reader.Name(), string(readArgs), body, body)
+		got := readFixtureRecord(t, engine, run, copy.RefID)
+		if !got.Restricted || got.ResultRaw != "" || strings.Contains(got.ModelResultRaw, "private-library") {
+			t.Fatalf("old page remained readable: %+v", got)
+		}
+		safe, err := page.EncodePage(visible)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh := archive(reader.Name(), string(readArgs), safe, safe)
+		if got := readFixtureRecord(t, engine, run, fresh.RefID); got.Restricted || got.ResultRaw != safe {
+			t.Fatal("a verified safe page was lost")
+		}
+	}
+	const text = `{"messages":[{"type":"plain","text":"fixture"}]}`
+	const pair = `{"messages":[{"type":"plain","text":"fixture"},` + image + `]}`
+	for _, old := range []toolhistory.Record{
+		archive("send_sticker", args, payload, payload),
+		archive("send_sticker", args, payload, pair),
+		archive("send_message", text, text, pair),
+	} {
+		got := readFixtureRecord(t, engine, run, old.RefID)
+		if !got.Restricted || got.ResultRaw != "" || strings.Contains(got.ModelResultRaw, "private-library") || strings.Contains(got.ModelResultRaw, "已发送") || !strings.HasSuffix(got.ModelResultRaw, "(ref_id: "+old.RefID+")") {
+			t.Fatalf("unsafe or misleading legacy delivery reply: %+v", got)
+		}
+	}
+	const preview = `{"candidates":[{"id":"fixture","description":"image.gif"}],"hint":"choose"}`
+	for _, safe := range []toolhistory.Record{
+		archive("send_sticker", args, preview, preview),
+		archive("send_message", payload, payload, "消息已发送"),
+		archive("fixture_other", args, payload, payload),
+	} {
+		if got := readFixtureRecord(t, engine, run, safe.RefID); got != safe {
+			t.Fatalf("unrelated record changed: %+v", got)
+		}
+	}
+	foreign, mock := run, run
+	foreign.RouteScope.GroupID = "fixture-other-group"
+	mock.Mock = true
+	for _, other := range []llm.RunContext{foreign, mock} {
+		body, err := reader.ExecuteContext(llm.WithRunContext(ctx, other), fmt.Sprintf(`{"read_target_ref_id":%q}`, original.RefID))
+		if err != nil || strings.Contains(body, original.RefID) || strings.Contains(body, "private-library") || strings.Contains(body, "已发送") {
+			t.Fatalf("unauthorized read: %s %v", body, err)
+		}
+	}
+	panel, err := botstatus.New(engine, "test", "").GetToolHistoryEntry(ctx, connect.NewRequest(&v1.GetToolHistoryEntryRequest{RefId: original.RefID, IncludeResult: true}))
+	if err != nil || !panel.Msg.Restricted || panel.Msg.ResultRaw != payload || panel.Msg.ModelResultRaw != original.ModelResultRaw {
+		t.Fatal("inspector lost the original selection or receipt", err)
+	}
+	if stored, err := engine.ToolHistory.Read(ctx, scope, original.RefID); err != nil || stored != original {
+		t.Fatal("model read changed the persisted selection", err)
+	}
+}
+
 func TestToolHistoryOversizedStickerPairReadStaysQuarantined(t *testing.T) {
 	for _, toolName := range []string{"send_message", "send_sticker"} {
 		for _, field := range []string{"content", "payload"} {

@@ -70,6 +70,15 @@ func (r Record) ForModel() Record {
 		refSuffix = ""
 	}
 	switch {
+	// A selection contains a host path, unlike a confirmation preview. Old
+	// calls without an adapter could also return that payload as the reply
+	// (for both halves of a pair). Never infer an ACK from a selection.
+	case r.Tool == "send_sticker" && hasStickerPath(body, false),
+		r.Tool == "send_message" && body != r.ResultRaw && hasStickerPath(body, true):
+		r.Restricted = true
+		r.ModelResultRaw = "表情包交付数据已隐藏。" + refSuffix
+	case r.Tool == "send_sticker" && hasStickerPath(r.ResultRaw, false):
+		r.Restricted = true
 	case r.Tool == "send_rich_image" && (r.Error != "" && strings.HasPrefix(r.ModelResultRaw, "工具执行失败：") ||
 		strings.HasPrefix(r.ModelResultRaw, "QQ 操作失败：") || strings.HasPrefix(r.ModelResultRaw, "消息发送失败：")):
 		r.Restricted = true
@@ -87,6 +96,22 @@ func (r Record) ForModel() Record {
 		r.ArgumentsRaw, r.ResultRaw, r.MCPResultRaw, r.Error = "", "", "", ""
 	}
 	return r
+}
+
+func hasStickerPath(content string, pairedOnly bool) bool {
+	var payload struct {
+		Messages []struct {
+			Type      string `json:"type"`
+			IsSticker bool   `json:"is_sticker"`
+			Path      string `json:"path"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal([]byte(content), &payload) != nil || len(payload.Messages) == 0 || (pairedOnly && len(payload.Messages) < 2) {
+		return false
+	}
+	// The host appends exactly one selected image after the text messages.
+	last := payload.Messages[len(payload.Messages)-1]
+	return last.Type == "image" && last.IsSticker && last.Path != ""
 }
 
 // QQ receipts archived before failures were marked Restricted could hold

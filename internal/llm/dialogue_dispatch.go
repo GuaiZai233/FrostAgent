@@ -66,6 +66,7 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 		if runCanceled(ctx) {
 			return agent.ToolResult{Control: agent.Canceled()}
 		}
+		r.markPolicyPreview(1, stickerCall.Function.Name, contentToText(stickerResult.Content))
 		return agent.ToolResult{Replies: []agent.ToolReply{
 			{Content: contentToText(textResult.Content), HistoryRefID: textResult.ToolHistoryRefID},
 			{Content: contentToText(stickerResult.Content), HistoryRefID: stickerResult.ToolHistoryRefID},
@@ -123,7 +124,7 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 			if IsStaySilentTool(tc.Function.Name) {
 				if decision := r.decide(PolicyEvent{Event: "silence"}); decision.Block != "" {
 					toolResult = decision.Block
-					r.policyReply = r.policy.provider.identity
+					r.policyReplies[0] = r.policy.provider.identity
 				} else {
 					e.Log().InfoWithConsoleSummary(logs.SYSTEM, "【智能体选择保持沉默】", "【智能体选择保持沉默】")
 					if _, archiveErr := e.finishToolHistory(ctx, execution, toolResult, false); archiveErr != nil {
@@ -189,7 +190,7 @@ func (d dialogueDispatcher) commit(ctx context.Context, tc ToolCall, execution c
 		}
 		if payload != "" {
 			if d := r.decide(PolicyEvent{Event: "delivery", Sticker: hasStickerImage(payload)}); d.Block != "" {
-				r.policyReply = r.policy.provider.identity
+				r.policyReplies[0] = r.policy.provider.identity
 				return finishDialogueTool(ctx, e, execution, d.Block, historyRestricted, out)
 			}
 		}
@@ -219,6 +220,7 @@ func (d dialogueDispatcher) commit(ctx context.Context, tc ToolCall, execution c
 		out.Control = agent.Canceled()
 		return out
 	}
+	r.markPolicyPreview(0, tc.Function.Name, toolResult)
 	return finishDialogueTool(ctx, e, execution, toolResult, historyRestricted, out)
 }
 

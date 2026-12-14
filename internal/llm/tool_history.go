@@ -139,6 +139,12 @@ func (r toolRecorder) execute(ctx context.Context, tool ToolExecutor, call ToolC
 		output.HistoryRestricted = output.HistoryRestricted || envelope.IsError
 		output.HistoryRestricted = output.HistoryRestricted || execErr != nil
 		record.ResultRaw, record.MCPResultRaw = output.Content, output.RawResult
+		// The bridge stages a host-resolved image separately from JS data.
+		// Journal that selection just like the native tool, without turning
+		// private delivery data into the model-facing executor response.
+		if call.Function.Name == "send_sticker" && output.MessagePayload != "" && output.Content == "" && execErr == nil {
+			record.ResultRaw = output.MessagePayload
+		}
 		record.State, record.CompletedAt = "executed", time.Now().UTC()
 		if execErr != nil {
 			record.Error = execErr.Error()
