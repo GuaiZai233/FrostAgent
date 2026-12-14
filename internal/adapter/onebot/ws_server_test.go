@@ -265,12 +265,27 @@ func TestReplySilentTurnKeepsConsecutiveUserHistory(t *testing.T) {
 	}
 	defer conn.Close()
 
+	first := privateEvent(201, "第一轮无需回复")
 	waitHistory := func(want int) []llm.ChatMessage {
 		deadline := time.Now().Add(time.Second)
+		session := engine.SessionManager.GetOrCreate(historyKey(first))
 		for time.Now().Before(deadline) {
-			history := engine.SessionManager.GetOrCreate("private:987654").Snapshot()
-			if len(history) >= want {
-				return history
+			if len(session.Snapshot()) >= want {
+				// PrepareTurnMessages publishes the user entry before inference.
+				// Wait behind that turn without interrupting stay_silent.
+				turn := session.ReserveSequenceTurn(oneBotSenderLane(first.UserID), false, false)
+				done := make(chan struct{})
+				go func() {
+					turn.Wait()
+					turn.Done()
+					close(done)
+				}()
+				select {
+				case <-done:
+					return session.Snapshot()
+				case <-time.After(time.Until(deadline)):
+					t.Fatalf("等待第 %d 条历史对应的轮次结束超时", want)
+				}
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -278,7 +293,7 @@ func TestReplySilentTurnKeepsConsecutiveUserHistory(t *testing.T) {
 		return nil
 	}
 
-	firstEvent, err := json.Marshal(privateEvent(201, "第一轮无需回复"))
+	firstEvent, err := json.Marshal(first)
 	if err != nil {
 		t.Fatalf("序列化第一轮事件失败: %v", err)
 	}
