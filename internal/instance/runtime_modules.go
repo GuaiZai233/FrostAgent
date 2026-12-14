@@ -14,6 +14,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
 )
 
@@ -40,6 +41,7 @@ type runtimeServices struct {
 	models     *runtimeModels
 	memory     *runtimeMemory
 	features   *runtimeFeatures
+	skills     *skills.Module
 	stickers   *runtimeStickers
 	engine     *llm.Engine
 	dispatcher *core.DefaultDispatcher
@@ -174,6 +176,7 @@ func (s *runtimeServices) merge(next runtimeServices) error {
 		registerService(&s.models, next.models, "models"),
 		registerService(&s.memory, next.memory, "memory"),
 		registerService(&s.features, next.features, "features"),
+		registerService(&s.skills, next.skills, "skills"),
 		registerService(&s.stickers, next.stickers, "stickers"),
 		registerService(&s.engine, next.engine, "engine"),
 		registerService(&s.dispatcher, next.dispatcher, "dispatcher"),
@@ -205,7 +208,9 @@ func (s runtimeServices) validateOutput(name string) error {
 	case "memory":
 		missing = s.memory == nil || s.memory.Module == nil || s.memory.sessions == nil || s.memory.compactor == nil || s.memory.store == nil || s.memory.Groups == nil
 	case "tools":
-		missing = s.features == nil || s.features.skills == nil || s.features.actions == nil
+		missing = s.features == nil || s.features.actions == nil
+	case "skills":
+		missing = s.skills == nil || s.skills.Store == nil
 	case "stickers":
 		missing = s.stickers == nil || s.stickers.store == nil || s.stickers.summarizer == nil || s.stickers.stealer == nil
 	case "agent":

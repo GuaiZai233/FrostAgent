@@ -24,7 +24,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/service/messages"
 	routersvc "github.com/GuaiZai233/FrostAgent/internal/service/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/service/settings"
-	skillservice "github.com/GuaiZai233/FrostAgent/internal/service/skills"
 	stickersvc "github.com/GuaiZai233/FrostAgent/internal/service/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -33,13 +32,9 @@ import (
 func initManagement(d RuntimeDependencies) (RuntimeContribution, error) {
 	var c RuntimeContribution
 	engine, scope, logger, db, instanceID := d.engine, d.scope, d.logger, d.db, d.instanceID
-	skillStore, mcpGetenv := d.features.skills, d.mcpGetenv
+	mcpGetenv := d.mcpGetenv
 	sessionManager, routerManager := d.memory.sessions, d.models.router
 	stickerStore, summarizer := d.stickers.store, d.stickers.summarizer
-	if skillStore != nil {
-		c.handle("/api/skills", skillservice.New(skillStore, mcpGetenv))
-		c.handle("/api/skills/", skillservice.New(skillStore, mcpGetenv))
-	}
 	// ConnectRPC 服务注册
 	botPath, botHandler := pbconnect.NewBotStatusServiceHandler(botstatus.New(engine, engine.Version, d.wsListenAddr))
 	c.handle(botPath, botHandler)

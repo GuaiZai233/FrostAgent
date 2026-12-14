@@ -10,13 +10,13 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox/codeinterpreter"
+	skillservice "github.com/GuaiZai233/FrostAgent/internal/service/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
 type runtimeFeatures struct {
-	skills  *skills.Store
 	sandbox sandbox.Backend
 	actions *actionscat.Client
 }
@@ -63,7 +63,7 @@ func initToolsWithSandbox(d RuntimeDependencies, factory sandbox.BackendFactory)
 	// for each import instead of the model seeing an unknown tool.
 	actions := actionscat.New(d.scope.Getenv)
 	c.tools = append(c.tools, tools.ImportReceivedFileTool(), tools.ActionsCatTool(actions, d.scope))
-	c.services.features = &runtimeFeatures{skills: skills.NewStore(d.db, instanceID), sandbox: sandboxBackend(dynamicSandbox), actions: actions}
+	c.services.features = &runtimeFeatures{sandbox: sandboxBackend(dynamicSandbox), actions: actions}
 	return c, nil
 }
 
@@ -88,12 +88,21 @@ func initStickers(d RuntimeDependencies) (RuntimeContribution, error) {
 	}, nil
 }
 
+func initSkills(d RuntimeDependencies) (RuntimeContribution, error) {
+	module := &skills.Module{Store: skills.NewStore(d.db, d.instanceID)}
+	c := RuntimeContribution{services: runtimeServices{skills: module}}
+	for _, tool := range tools.NativeSkillTools(module, d.features.sandbox, d.memory.sessions) {
+		c.tools = append(c.tools, tool)
+	}
+	handler := skillservice.New(module.Store, d.mcpGetenv)
+	c.handle("/api/skills", handler)
+	c.handle("/api/skills/", handler)
+	return c, nil
+}
+
 func initAgentTools(d RuntimeDependencies) (RuntimeContribution, error) {
 	var c RuntimeContribution
 	engine := d.engine
-	for _, tool := range tools.SkillTools(d.features.skills, d.features.sandbox, d.memory.sessions) {
-		c.tools = append(c.tools, tool)
-	}
 	c.tools = append(c.tools, tools.NewChatHistoryTool(engine), tools.NewToolHistoryTool(engine),
 		tools.OverrideFrostAgentConfigTool(engine, d.settingsWriteMu),
 		tools.InspectMessageImageTool(engine), tools.SubAgentTool(engine))

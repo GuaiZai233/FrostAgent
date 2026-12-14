@@ -69,7 +69,8 @@ func builtinRuntimeModules() []RuntimeModule {
 		{"memory", []string{"models"}, initMemory},
 		{"tools", []string{"models"}, initTools},
 		{"stickers", []string{"models"}, initStickers},
-		{"agent", []string{"models", "memory", "tools"}, initAgent},
+		{"skills", []string{"memory", "tools"}, initSkills},
+		{"agent", []string{"models", "memory", "tools", "skills"}, initAgent},
 		{"agent-tools", []string{"agent"}, initAgentTools},
 		{"management", []string{"agent", "stickers"}, initManagement},
 		{"platform", []string{"agent", "stickers"}, initPlatform},
@@ -112,7 +113,7 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 		return nil, err
 	}
 	s := a.services
-	if s.models == nil || s.memory == nil || s.features == nil || s.stickers == nil || s.dispatcher == nil || s.platform == nil || s.usage == nil {
+	if s.models == nil || s.memory == nil || s.features == nil || s.stickers == nil || s.skills == nil || s.dispatcher == nil || s.platform == nil || s.usage == nil {
 		_ = a.Close()
 		return nil, fmt.Errorf("incomplete runtime services")
 	}

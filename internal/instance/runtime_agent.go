@@ -81,7 +81,7 @@ func initAgent(d RuntimeDependencies) (RuntimeContribution, error) {
 		StartedAt:      startedAt,
 		Version:        version,
 		MCPManager:     d.mcpManager,
-		Skills:         d.features.skills,
+		SkillPolicy:    d.skills,
 		SandboxBackend: d.features.sandbox,
 		// Subagent components
 		SubagentProvider:      router.Provider(modelrouter.WorkloadSubagent, false, 120*time.Second),

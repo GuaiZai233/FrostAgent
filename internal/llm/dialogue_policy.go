@@ -55,14 +55,11 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 	e.Log().InfoWithConsoleSummary(logs.SYSTEM, iterationSummary, iterationSummary)
 
 	r.messages = frostAgentSystemMessages(r.messages)
-	// 每一轮刷新当前有效工具集合（包含运行时热开关的 MCP 工具）
-	if e.Skills != nil {
-		skillMessages, skillErr := e.skillMessages(ctx, r.messages)
-		if skillErr != nil {
-			return agent.Request{}, agent.Control{Decision: agent.Failure, Error: skillErr, Content: e.Log().ReportError(logs.SYSTEM, "技能上下文读取失败", skillErr, r.runCtx.SessionID)}
-		}
-		r.messages = skillMessages
+	skillMessages, skillErr := e.skillMessages(ctx, r.messages)
+	if skillErr != nil {
+		return agent.Request{}, agent.Control{Decision: agent.Failure, Error: skillErr, Content: e.Log().ReportError(logs.SYSTEM, "技能上下文读取失败", skillErr, r.runCtx.SessionID)}
 	}
+	r.messages = skillMessages
 	r.messages = e.messageGuidanceMessagesFor(r.messages, !(r.hasRunCtx && (r.runCtx.Proactive || r.runCtx.Awareness)))
 	compactArchivedToolMessages(r.messages)
 	// Attach trusted metadata only to the provider request and its trace.

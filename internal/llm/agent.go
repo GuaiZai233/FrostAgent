@@ -158,8 +158,9 @@ type Engine struct {
 	dialogueMu     sync.RWMutex
 
 	// MCP Manager (optional, nil = MCP disabled)
-	MCPManager *mcp.Manager
-	Skills     *skills.Store
+	MCPManager  *mcp.Manager
+	SkillPolicy SkillPolicy
+	Skills      *skills.Store // Legacy direct constructors only.
 
 	// Sandbox integration (optional, nil = sandbox disabled)
 	SandboxBackend  sandbox.Backend
