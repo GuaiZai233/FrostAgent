@@ -13,6 +13,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
+	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
@@ -42,6 +43,7 @@ type runtimeServices struct {
 	memory     *runtimeMemory
 	features   *runtimeFeatures
 	skills     *skills.Module
+	awareness  *proactive.AwarenessModule
 	stickers   *runtimeStickers
 	engine     *llm.Engine
 	dispatcher *core.DefaultDispatcher
@@ -177,6 +179,7 @@ func (s *runtimeServices) merge(next runtimeServices) error {
 		registerService(&s.memory, next.memory, "memory"),
 		registerService(&s.features, next.features, "features"),
 		registerService(&s.skills, next.skills, "skills"),
+		registerService(&s.awareness, next.awareness, "awareness"),
 		registerService(&s.stickers, next.stickers, "stickers"),
 		registerService(&s.engine, next.engine, "engine"),
 		registerService(&s.dispatcher, next.dispatcher, "dispatcher"),
@@ -211,12 +214,14 @@ func (s runtimeServices) validateOutput(name string) error {
 		missing = s.features == nil || s.features.actions == nil
 	case "skills":
 		missing = s.skills == nil || s.skills.Store == nil
+	case "awareness":
+		missing = s.awareness == nil
 	case "stickers":
 		missing = s.stickers == nil || s.stickers.store == nil || s.stickers.summarizer == nil || s.stickers.stealer == nil
 	case "agent":
 		missing = s.engine == nil || s.dispatcher == nil
 	case "platform":
-		missing = s.platform == nil || s.platform.adapter == nil || s.platform.scheduled == nil || s.platform.awareness == nil
+		missing = s.platform == nil || s.platform.adapter == nil || s.platform.scheduled == nil
 	case "storage-usage":
 		missing = s.usage == nil
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
+	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
@@ -70,6 +71,7 @@ func builtinRuntimeModules() []RuntimeModule {
 		{"tools", []string{"models"}, initTools},
 		{"stickers", []string{"models"}, initStickers},
 		{"skills", []string{"memory", "tools"}, initSkills},
+		{"awareness", nil, initAwareness},
 		{"agent", []string{"models", "memory", "tools", "skills"}, initAgent},
 		{"agent-tools", []string{"agent"}, initAgentTools},
 		{"management", []string{"agent", "stickers"}, initManagement},
@@ -78,6 +80,12 @@ func builtinRuntimeModules() []RuntimeModule {
 		// then stop compactor timers before waiting for the canceled scope.
 		{"storage-usage", []string{"platform"}, initStorageUsage},
 	}
+}
+
+func initAwareness(d RuntimeDependencies) (RuntimeContribution, error) {
+	var c RuntimeContribution
+	c.services.awareness = proactive.NewAwarenessModule(d.scope.Getenv)
+	return c, nil
 }
 
 func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtime, error) {
@@ -113,14 +121,14 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 		return nil, err
 	}
 	s := a.services
-	if s.models == nil || s.memory == nil || s.features == nil || s.stickers == nil || s.skills == nil || s.dispatcher == nil || s.platform == nil || s.usage == nil {
+	if s.models == nil || s.memory == nil || s.features == nil || s.stickers == nil || s.skills == nil || s.awareness == nil || s.dispatcher == nil || s.platform == nil || s.usage == nil {
 		_ = a.Close()
 		return nil, fmt.Errorf("incomplete runtime services")
 	}
 	// Final host wiring: modules only contribute services. Nothing is visible
 	// to a caller until all constructors, routes and tool schemas succeeded.
 	s.engine.StorageUsage = s.usage
-	s.engine.Awareness = s.platform.awareness
+	s.engine.Awareness = &llm.AwarenessService{Engine: s.engine, Module: s.awareness, Resolve: s.platform.resolveAwareness}
 	s.dispatcher.RegisterAdapter(s.platform.adapter)
 	rt := &Runtime{
 		Scope: scope, Engine: s.engine, Handler: a.mux, Onebot: s.platform.adapter,

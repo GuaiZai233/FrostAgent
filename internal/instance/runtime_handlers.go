@@ -106,7 +106,6 @@ func initManagement(d RuntimeDependencies) (RuntimeContribution, error) {
 type runtimePlatform struct {
 	adapter   *onebot.Adapter
 	scheduled *scheduledtasks.Service
-	awareness *llm.AwarenessService
 }
 
 func initPlatform(d RuntimeDependencies) (RuntimeContribution, error) {
@@ -124,15 +123,16 @@ func initPlatform(d RuntimeDependencies) (RuntimeContribution, error) {
 	// Keep reverse connections and browser mock sessions available. The adapter
 	// rejects real inbound connections in forward mode.
 	c.handle("/ws/onebot", http.HandlerFunc(ob.Handler()))
-	awareness := &llm.AwarenessService{Engine: engine, Resolve: func(target llm.AwarenessTarget) (llm.AwarenessSender, bool) {
-		if (target.AdapterID != "" && target.AdapterID != "onebot") || !memory.IsQQPlatform(target.Platform) {
-			return nil, false
-		}
-		return ob.SendAwareness, ob.AwarenessReady()
-	}}
-	c.services.platform = &runtimePlatform{adapter: ob, scheduled: scheduled, awareness: awareness}
+	c.services.platform = &runtimePlatform{adapter: ob, scheduled: scheduled}
 	c.tools = []llm.ToolExecutor{tools.ScheduleTaskTool(scheduled, scope), runtimeInfoTool(d, ob)}
 	return c, nil
+}
+
+func (p *runtimePlatform) resolveAwareness(target llm.AwarenessTarget) (llm.AwarenessSender, bool) {
+	if (target.AdapterID != "" && target.AdapterID != "onebot") || !memory.IsQQPlatform(target.Platform) {
+		return nil, false
+	}
+	return p.adapter.SendAwareness, p.adapter.AwarenessReady()
 }
 
 func runtimeInfoTool(d RuntimeDependencies, ob *onebot.Adapter) llm.ToolExecutor {

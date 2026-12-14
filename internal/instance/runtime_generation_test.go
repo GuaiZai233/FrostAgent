@@ -46,7 +46,7 @@ func TestRuntimeModuleRealCandidateRollback(t *testing.T) {
 		t.Fatal("missing active classifier")
 	}
 	injected := errors.New("candidate fault")
-	for _, boundary := range []string{"models", "memory", "tools", "stickers", "skills", "agent", "agent-tools", "management", "platform", "storage-usage", "duplicate tool", "missing service"} {
+	for _, boundary := range []string{"models", "memory", "tools", "stickers", "skills", "awareness", "agent", "agent-tools", "management", "platform", "storage-usage", "duplicate tool", "missing service"} {
 		t.Run(boundary, func(t *testing.T) {
 			var initialized, closed []string
 			var candidate *runtimescope.Scope
