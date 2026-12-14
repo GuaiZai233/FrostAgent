@@ -359,5 +359,25 @@ func (c *stickerCall) collectObserved(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("偷取表情包失败: %w", err)
 	}
-	return c.call(ctx, "collected", map[string]any{"id": result.ID, "message_id": message, "duplicate": result.Duplicate}, nil)
+	return c.collectionReceipt(ctx, result, message), nil
+}
+
+// Only formatting remains after the store commits. A retired or failed VM
+// cannot undo that commit, and reporting failure could prompt a second steal.
+func (c *stickerCall) collectionReceipt(ctx context.Context, result sticker.StealResult, message string) string {
+	out, err := c.call(ctx, "collected", map[string]any{"id": result.ID, "message_id": message, "duplicate": result.Duplicate}, nil)
+	type receipt struct {
+		Success   bool   `json:"success"`
+		StickerID string `json:"sticker_id"`
+		MessageID string `json:"message_id"`
+		Duplicate bool   `json:"duplicate"`
+		Message   string `json:"message"`
+	}
+	var formatted receipt
+	if err == nil && json.Unmarshal([]byte(out), &formatted) == nil && formatted.Success &&
+		formatted.StickerID == result.ID && formatted.MessageID == message && formatted.Duplicate == result.Duplicate {
+		return out
+	}
+	data, _ := json.Marshal(receipt{true, result.ID, message, result.Duplicate, "sticker collection committed"}, jsontext.AllowInvalidUTF8(true))
+	return string(data)
 }
