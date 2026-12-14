@@ -338,6 +338,158 @@ try {
   );
   assert.equal(links().length, 0);
   dispose();
+
+  const running: Plugin = {
+    ...initial,
+    ...all,
+    id: 'builtin',
+    version: '1.0.0',
+    installed: true,
+    enabled: true,
+    active: true,
+  };
+  plugin = running;
+  respond = success;
+  instanceState.select(a);
+  const leave = mountPluginsPage(root);
+  await settle();
+  for (const invalid of [
+    { active: false },
+    { enabled: false },
+    { installed: false },
+    { requiresRebind: true },
+    { error: 'VM failed' },
+    { revision: '' },
+    { grants: [] },
+    { allSessions: false },
+    { id: 'unknown' },
+    { id: 'localdemo' },
+    { id: 'sticker', stickerMode: 'go' as const },
+  ]) {
+    plugin = { ...running, ...invalid };
+    await refresh();
+    assert.equal(root.querySelector('[data-action="reload"]'), null);
+  }
+  plugin = running;
+  await refresh();
+  const beforeReload = posts().length;
+  click('reload');
+  assert.match(
+    query(document, 'dialog').textContent!,
+    /fixture-a.*builtin.*1\.0\.0.*重置.*内存.*未提交.*授权.*持久数据/,
+  );
+  confirm(false);
+  await settle();
+  assert.equal(posts().length, beforeReload);
+  click('reload');
+  confirm();
+  plugin = { ...running, count: 7 };
+  await settle();
+  assert.deepEqual(lastBody(), {
+    action: 'reload',
+    id: running.id,
+    revision: running.revision,
+    confirm: true,
+  });
+  assert.match(query(root, '[role="status"]').textContent!, /已热重载/);
+  assert.match(root.textContent!, /业务计数：7/);
+
+  const local: Plugin = {
+    ...running,
+    id: 'localdemo',
+    source: 'local',
+    allSessions: false,
+    sessions: ['allowed'],
+  };
+  plugin = local;
+  await refresh();
+  for (const failure of [
+    () => Response.json({ error: 'conflict' }, { status: 409 }),
+    () => Response.json({ error: 'status unavailable' }, { status: 500 }),
+    () => Response.json({ plugins: [] }),
+    () => {
+      throw new Error('lost response');
+    },
+  ]) {
+    const start = calls.length;
+    upload(file);
+    click('reload');
+    assert.match(query(document, 'dialog').textContent!, /localdemo/);
+    respond = () => {
+      respond = success;
+      plugin = { ...local, count: plugin.count + 1 };
+      return failure();
+    };
+    confirm();
+    await settle();
+    assert.deepEqual(
+      calls.slice(start).map((call) => call.body),
+      [
+        {
+          action: 'reload',
+          id: local.id,
+          revision: local.revision,
+          confirm: true,
+        },
+        undefined,
+      ],
+    );
+    assert.equal(query(root, '[role="status"]').textContent, '');
+    assert.ok(!query(root, '[role="alert"]').hidden);
+    assert.ok(root.textContent!.includes(`业务计数：${plugin.count}`));
+  }
+  const published = posts().length;
+  respond = () => {
+    respond = () => new Response(null, { status: 503 });
+    return Response.json({ state: 'reloaded' }, { status: 500 });
+  };
+  click('reload');
+  confirm();
+  await settle();
+  assert.equal(posts().length, published + 1);
+  assert.match(
+    query(root, '[role="alert"]').textContent!,
+    /已完成.*请勿重复提交.*手动刷新/,
+  );
+  assert.equal(root.querySelector('article'), null);
+  respond = success;
+  await refresh();
+  click('reload');
+  const beforeLeave = posts().length;
+  leave();
+  await settle();
+  assert.equal(document.querySelector('dialog'), null);
+  assert.equal(posts().length, beforeLeave);
+
+  for (const switchInstance of [false, true]) {
+    respond = success;
+    const unmount = mountPluginsPage(root);
+    await settle();
+    const before = posts().length;
+    let finish!: (response: Response) => void;
+    respond = () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      });
+    click('reload');
+    confirm();
+    await settle();
+    click('reload');
+    assert.equal(document.querySelector('dialog'), null);
+    assert.equal(posts().length, before + 1);
+    const request = posts().at(-1)!;
+    respond = success;
+    if (switchInstance) instanceState.select(b);
+    else unmount();
+    assert.ok(request.signal.aborted);
+    const start = calls.length;
+    finish(switchInstance ? new Response(null, { status: 500 }) : success());
+    await settle();
+    assert.equal(calls.length, start, 'no reconciliation after leaving');
+    assert.equal(query(root, '[role="status"]').textContent, '');
+    assert.ok(query(root, '[role="alert"]').hidden);
+    unmount();
+  }
   console.log(
     'Plugin management, authorization and instance isolation checks passed.',
   );

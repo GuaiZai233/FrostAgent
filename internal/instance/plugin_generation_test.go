@@ -4,15 +4,22 @@ package instance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 )
 
@@ -67,15 +74,17 @@ func TestPluginGenerationIsolationAndRollback(t *testing.T) {
 		if err := os.WriteFile(cache, []byte("broken cache"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if r.reloadPlugin(t.Context(), plugin) == nil || !view.Available(ctx, name) || r.plugins.live[plugin] != old || r.plugins.sticker != oldSticker {
+		cmd := map[string]any{"action": "reload", "confirm": true, "revision": before.Revision}
+		a.do(cmd, 400)
+		if !view.Available(ctx, name) || r.plugins.live[plugin] != old || r.plugins.sticker != oldSticker {
 			t.Fatal("candidate failure retired active generation", plugin)
 		}
 		if err := os.Remove(cache); err != nil {
 			t.Fatal(err)
 		}
 		reload := func() {
-			if err := r.reloadPlugin(t.Context(), plugin); err != nil {
-				t.Error(err)
+			if after := a.do(cmd, 200); !reflect.DeepEqual(after, before) {
+				t.Error("reload changed plugin state", after)
 			}
 		}
 		if plugin == plugins.Sticker {
@@ -115,6 +124,257 @@ func TestPluginGenerationIsolationAndRollback(t *testing.T) {
 	}
 	if r.reloadPlugin(t.Context(), plugins.Bundled) == nil || r.reloadPlugin(t.Context(), plugins.Sticker) == nil {
 		t.Fatal("stopped runtime resurrected")
+	}
+}
+
+func (a pluginAdmin) post(ctx context.Context, body, token string) *httptest.ResponseRecorder {
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/instances/"+a.instance+"/plugins", strings.NewReader(body))
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	a.m.ServeHTTP(w, r)
+	return w
+}
+
+func reloadCommand(s plugins.Status) string {
+	return fmt.Sprintf(`{"action":"reload","id":%q,"revision":%q,"confirm":true}`, s.ID, s.Revision)
+}
+
+func TestPluginReloadManagement(t *testing.T) {
+	m := testManagerWithGlobal(t, map[string]string{"CONTROL_TOKEN": "fixture-token"})
+	id := create(t, m, "manual").ID
+	a := pluginAdmin{t, m, id, plugins.Local}
+	a.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+	a.grant(plugins.Echo, plugins.Count)
+	s := a.action("enable")
+	body := reloadCommand(s)
+	admin := managementauth.WithLocalAdmin(t.Context())
+	check := func(ctx context.Context, raw, token string, status int) {
+		t.Helper()
+		w := a.post(ctx, raw, token)
+		if w.Code != status || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), m.root) {
+			t.Fatalf("status %d want %d: %.200s", w.Code, status, w.Body.String())
+		}
+	}
+	check(admin, body, "", 400) // Enabled in SQL, instance stopped.
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	p := &m.instances[id].runtime.plugins
+	old := p.live[a.id]
+	check(t.Context(), body, "", 401)
+	check(t.Context(), body, "invalid", 401)
+	check(admin, strings.Replace(body, s.Revision, "outdated", 1), "", 409)
+	for _, extra := range []string{`"artifact":""`, `"version":null`, `"grants":[]`, `"sessions":null`, `"allSessions":false`, `"generation":1`, `"confirm":true`} {
+		check(admin, strings.TrimSuffix(body, "}")+","+extra+"}", "", 400)
+	}
+	for _, invalid := range []string{
+		strings.Replace(body, "true", "false", 1), strings.Replace(body, `,"confirm":true`, "", 1),
+		strings.Replace(body, s.Revision, "", 1), strings.Replace(body, a.id, "unknown", 1), body + "{}",
+	} {
+		check(admin, invalid, "", 400)
+	}
+	check(admin, reloadCommand(plugins.Status{ID: plugins.Sticker, Revision: "new"}), "", 400)
+	if p.live[a.id] != old || !reflect.DeepEqual(a.do(nil, 200).Audit, s.Audit) {
+		t.Fatal("rejected request disturbed live generation")
+	}
+	a.checkDialogue("allowed", "fixture-echo #1", nil)
+	before := a.do(nil, 200)
+	// A counter commit advanced the SQL CAS since the card was read.
+	check(t.Context(), body, "fixture-token", 200)
+	if p.live[a.id] == old || !reflect.DeepEqual(before, a.do(nil, 200)) {
+		t.Fatal("wrong generation or durable state changed")
+	}
+	a.checkDialogue("allowed", "fixture-echo #2", nil)
+	disabled := a.action("disable")
+	check(admin, body, "", 409)
+	check(admin, reloadCommand(disabled), "", 400)
+	if err := m.PrepareDeletion(id); err != nil {
+		t.Fatal(err)
+	}
+	check(admin, body, "", 400)
+}
+
+func TestPluginReloadResponseAfterPublication(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "status").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	a := pluginAdmin{t, m, id, plugins.Local}
+	a.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+	a.grant(plugins.Echo, plugins.Count)
+	before := a.action("enable")
+	p := &m.instances[id].runtime.plugins
+	for _, failRead := range []bool{false, true} {
+		old := p.live[a.id]
+		tx, err := m.db.SQL.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		finished := make(chan *httptest.ResponseRecorder, 1)
+		go func() { finished <- a.post(managementauth.WithLocalAdmin(t.Context()), reloadCommand(before), "") }()
+		waitForGeneration(t, func() bool {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return p.preparing[a.id] != nil
+		})
+		func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			generation := pluginGeneration.Load()
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			waitForGeneration(t, func() bool { return pluginGeneration.Load() > generation })
+			// The candidate has read the approval, but cannot yet publish.
+			if failRead {
+				if _, err := m.db.SQL.Exec(`ALTER TABLE module_payloads RENAME TO unavailable_payloads`); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				a.checkDialogue("allowed", "fixture-echo #1", nil)
+			}
+		}()
+		w := <-finished
+		if p.live[a.id] == old {
+			t.Fatal("expected publication")
+		}
+		if failRead {
+			if w.Code != 500 || !strings.Contains(w.Body.String(), `"state":"reloaded"`) || strings.Contains(w.Body.String(), "module_payloads") {
+				t.Fatal("misreported a committed swap", w.Code, w.Body)
+			}
+			if _, err := m.db.SQL.Exec(`ALTER TABLE unavailable_payloads RENAME TO module_payloads`); err != nil {
+				t.Fatal(err)
+			}
+		} else if w.Code != 200 || !strings.Contains(w.Body.String(), `"count":1`) {
+			t.Fatal("stale response", w.Code, w.Body)
+		}
+	}
+	a.checkDialogue("allowed", "fixture-echo #2", nil)
+}
+
+func TestPluginReloadPreparationRace(t *testing.T) {
+	for _, action := range []string{"disable", "grant", "uninstall", "stop", "restart", "close", "cancel", "backup", "rotate"} {
+		t.Run(action, func(t *testing.T) {
+			m := testManager(t)
+			var rotated atomic.Bool
+			m.mcpGetenv = func(k string) string {
+				if k == "CONTROL_TOKEN" && !rotated.Load() {
+					return "fixture-token"
+				}
+				return m.global.Get(k)
+			}
+			id := create(t, m, "pending").ID
+			if err := m.Enable(id, true); err != nil {
+				t.Fatal(err)
+			}
+			i := m.instances[id]
+			p := &i.runtime.plugins
+			a := pluginAdmin{t, m, id, plugins.Bundled}
+			if action == "grant" || action == "stop" {
+				a = enableStickerPlugin(t, m, id)
+			} else {
+				a.action("install")
+				a.grant(plugins.Echo)
+				a.action("enable")
+			}
+			before := a.do(nil, 200)
+			old := p.live[a.id]
+			body := reloadCommand(before)
+			tx, err := m.db.SQL.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			finished := make(chan int, 1)
+			go func() { finished <- a.post(ctx, body, "fixture-token").Code }()
+			waitForGeneration(t, func() bool {
+				if !p.mu.TryLock() {
+					return false
+				}
+				defer p.mu.Unlock()
+				return p.preparing[a.id] != nil
+			})
+			if !i.op.TryLock() {
+				t.Fatal("preparation held the instance lock")
+			}
+			i.op.Unlock()
+			if code := a.post(ctx, body, "fixture-token").Code; code != 409 {
+				t.Fatal("duplicate admitted", code)
+			}
+			want := 409
+			operation := make(chan error, 1)
+			switch action {
+			case "cancel":
+				cancel()
+			case "backup":
+				i.op.RLock()
+				defer i.op.RUnlock()
+			case "rotate":
+				rotated.Store(true)
+				want = 401
+			default:
+				go func() {
+					switch action {
+					case "stop":
+						operation <- m.Enable(id, false)
+					case "restart":
+						operation <- m.Restart(id)
+					case "close":
+						m.Close()
+						operation <- nil
+					default:
+						cmd := map[string]any{"id": a.id, "action": action, "revision": before.Revision}
+						if action == "grant" {
+							cmd["confirm"], cmd["grants"], cmd["sessions"] = true, []string{}, []string{}
+						}
+						raw, _ := json.Marshal(cmd)
+						w := a.post(managementauth.WithLocalAdmin(t.Context()), string(raw), "")
+						if w.Code != 200 {
+							operation <- fmt.Errorf("%s failed: %s", action, w.Body)
+							return
+						}
+						operation <- nil
+					}
+				}()
+				waitForGeneration(t, func() bool {
+					if m.shutdown.Err() != nil || !i.op.TryRLock() {
+						return true
+					}
+					i.op.RUnlock()
+					return false
+				})
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case code := <-finished:
+				if code != want {
+					t.Fatalf("reload status %d want %d", code, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("reload did not drain")
+			}
+			switch action {
+			case "cancel", "backup", "rotate":
+				if p.live[a.id] != old {
+					t.Fatal("unexpected replacement")
+				}
+			default:
+				if err := <-operation; err != nil {
+					t.Fatal(err)
+				}
+				if p.live[a.id] != nil || p.sticker != nil {
+					t.Fatal("retired generation survived")
+				}
+			}
+		})
 	}
 }
 

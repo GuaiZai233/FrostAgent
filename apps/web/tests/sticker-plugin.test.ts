@@ -88,7 +88,10 @@ try {
   async function submit(change: PluginChange, next: Plugin) {
     const previous = status.revision;
     const before = posts.length;
-    status = { ...next, revision: `rev-${before}` };
+    status = {
+      ...next,
+      revision: change.action === 'reload' ? previous : `rev-${before}`,
+    };
     query(document, '#confirm-ok-btn').click();
     await settle();
     assert.equal(posts.length, before + 1);
@@ -148,6 +151,15 @@ try {
   action('enable').click();
   await submit({ action: 'enable', confirm: true }, active);
   assert.match(card().textContent!, /提供方：TS 插件 · 运行中/);
+  action('reload').click();
+  assert.match(
+    dialog(),
+    /fixture-a.*表情包.*1\.0\.0.*内存.*未提交.*授权.*持久数据/,
+  );
+  await cancel();
+  action('reload').click();
+  await submit({ action: 'reload', confirm: true }, active);
+  assert.match(query(root, '[role="status"]').textContent!, /已热重载/);
   action('disable').click();
   assert.match(dialog(), /保留授权.*不会自动恢复.*图片/);
   await submit({ action: 'disable' }, { ...stopped, ...authorized });

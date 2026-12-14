@@ -19,7 +19,11 @@ function hasFullAccess(plugin: Plugin) {
   );
 }
 
-export function stickerControls(plugin: Plugin, bound: boolean) {
+export function stickerControls(
+  plugin: Plugin,
+  bound: boolean,
+  reload: string,
+) {
   if (
     plugin.source !== 'bundled' ||
     (plugin.stickerMode !== 'go' && plugin.stickerMode !== 'plugin')
@@ -63,6 +67,7 @@ export function stickerControls(plugin: Plugin, bound: boolean) {
             ? '<button class="btn btn-outline btn-sm" data-action="disable">停用 TS 插件</button>'
             : `<button class="btn btn-primary btn-sm" data-action="enable" ${authorized && strategy ? '' : 'disabled'}>${go ? '切换到 TS 插件' : '启用 TS 插件'}</button>`
         }
+        ${strategy ? reload : ''}
         <button class="btn btn-outline btn-sm" data-action="uninstall">解除绑定</button>`
           : ''
       }

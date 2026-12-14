@@ -31,6 +31,7 @@ type pluginSet struct {
 	stopped               bool
 	live                  map[string]*managedPlugin
 	preparing             map[string]context.CancelFunc
+	changes               atomic.Uint64 // detect administrative writes during an unlocked status read
 	failures              map[string]string
 }
 
@@ -225,6 +226,7 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		if err != nil {
 			return err
 		}
+		defer p.changes.Add(1)
 		delete(p.failures, cmd.ID)
 		if cmd.ID == plugins.Sticker {
 			return p.changeSticker(ctx, r, next, cmd)
@@ -282,7 +284,8 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 	switch r.Method {
 	case http.MethodPost:
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2*plugins.MaxArtifact))
-		if err != nil || json.Unmarshal(body, &cmd, json.RejectUnknownMembers(true)) != nil || cmd.Action == "" {
+		if err != nil || json.Unmarshal(body, &cmd, json.RejectUnknownMembers(true)) != nil || cmd.Action == "" ||
+			(cmd.Action == "reload" && !validReload(body)) {
 			writeError(w, plugins.ErrCommand)
 			return
 		}
@@ -294,6 +297,10 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 	i, err := m.lookup(id)
 	if err != nil {
 		writeError(w, err)
+		return
+	}
+	if cmd.Action == "reload" {
+		m.servePluginReload(w, r, i, cmd)
 		return
 	}
 	lock, unlock := i.op.TryRLock, i.op.RUnlock
@@ -352,6 +359,11 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 		}
 		return
 	}
+	writeJSON(w, map[string]any{"plugins": p.statuses(entries)})
+}
+
+// Called with the set lock held.
+func (p *pluginSet) statuses(entries []plugins.Entry) []plugins.Status {
 	statuses := make([]plugins.Status, 0, len(entries))
 	for _, entry := range entries {
 		s := entry.Status()
@@ -364,5 +376,123 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 		}
 		statuses = append(statuses, s)
 	}
-	writeJSON(w, map[string]any{"plugins": statuses})
+	return statuses
+}
+
+// Reject even zero-valued or null fields from the other management commands.
+func validReload(body []byte) bool {
+	var c struct {
+		Action   string `json:"action"`
+		ID       string `json:"id"`
+		Revision string `json:"revision"`
+		Confirm  bool   `json:"confirm"`
+	}
+	return json.Unmarshal(body, &c, json.RejectUnknownMembers(true)) == nil &&
+		c.Action == "reload" && c.Confirm && c.Revision != "" &&
+		(c.ID == plugins.Bundled || c.ID == plugins.Local || c.ID == plugins.Sticker)
+}
+
+var errReloadUnauthorized = errors.New("unauthorized")
+
+// The caller owns i.op. A listener's token may have rotated while the VM was
+// being prepared. Recheck it and the exact published runtime before swapping.
+func (m *Manager) checkReload(r *http.Request, i *managed, rt *Runtime) error {
+	if _, err := managementauth.Authenticate(r.Context(), r.Header, m.mcpGetenv); err != nil {
+		return errReloadUnauthorized
+	}
+	if m.shutdown.Err() != nil {
+		return ErrClosing
+	}
+	i.mu.RLock()
+	current := i.runtime
+	i.mu.RUnlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if current != rt || m.instances[i.id] != i {
+		return ErrBusy
+	}
+	for _, info := range m.registry.Instances {
+		if info.ID == i.id {
+			if info.Deleting {
+				return ErrDeleting
+			}
+			if !info.Enabled || rt == nil || rt.Engine.InstanceID != i.id || rt.plugins.db != m.db {
+				return plugins.ErrCommand
+			}
+			return nil
+		}
+	}
+	return ErrBusy
+}
+
+func (m *Manager) servePluginReload(w http.ResponseWriter, r *http.Request, i *managed, cmd plugins.Command) {
+	if !i.mu.TryRLock() {
+		writeError(w, ErrBusy)
+		return
+	}
+	rt := i.runtime
+	i.mu.RUnlock()
+	if rt == nil {
+		writeError(w, plugins.ErrCommand)
+		return
+	}
+	guard := func() (func(), error) {
+		if !i.op.TryLock() {
+			return nil, ErrBusy
+		}
+		if err := m.checkReload(r, i, rt); err != nil {
+			i.op.Unlock()
+			return nil, err
+		}
+		return i.op.Unlock, nil
+	}
+	if err := rt.reloadApproved(r.Context(), cmd.ID, cmd.Revision, guard); err != nil {
+		switch {
+		case errors.Is(err, errReloadUnauthorized):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			writeJSON(w, map[string]string{"error": "unauthorized"})
+		case errors.Is(err, ErrBusy), errors.Is(err, plugins.ErrConflict):
+			writeError(w, ErrBusy)
+		case errors.Is(err, ErrClosing):
+			writeError(w, ErrClosing)
+		case errors.Is(err, ErrDeleting):
+			writeError(w, ErrDeleting)
+		case errors.Is(err, plugins.ErrCommand):
+			writeError(w, plugins.ErrCommand)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": "plugin reload failed"})
+		}
+		return
+	}
+
+	if statuses := rt.plugins.reloadStatuses(r.Context(), guard); statuses != nil {
+		writeJSON(w, map[string]any{"plugins": statuses})
+		return
+	}
+	// Publication is irreversible even when the response cannot be assembled.
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusInternalServerError)
+	writeJSON(w, map[string]string{"error": "plugin reloaded; refresh to read current status", "state": "reloaded"})
+}
+
+// Include commits made during preparation, without keeping stop or revocation
+// waiting for SQL. Never combine stale SQL with a new administrative state.
+func (p *pluginSet) reloadStatuses(ctx context.Context, guard reloadGuard) []plugins.Status {
+	changes := p.changes.Load()
+	entries, err := plugins.Read(ctx, p.db, p.instance)
+	if err != nil {
+		return nil
+	}
+	unlock, err := p.lockReload(guard)
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	if p.changes.Load() != changes || p.stopped {
+		return nil
+	}
+	return p.statuses(entries)
 }

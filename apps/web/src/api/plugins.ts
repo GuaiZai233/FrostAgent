@@ -26,7 +26,7 @@ export type PluginChange =
   | { action: 'install' | 'upgrade'; artifact: string }
   | { action: 'install' | 'upgrade'; version: string }
   | { action: 'enable' | 'disable' | 'uninstall' }
-  | { action: 'enable' | 'rollback' | 'purge'; confirm: true }
+  | { action: 'enable' | 'rollback' | 'purge' | 'reload'; confirm: true }
   | {
       action: 'grant';
       grants: string[];
@@ -69,7 +69,9 @@ export function createPluginsAPI(lifecycle: AbortSignal) {
     if (!response.ok) {
       throw new PluginRequestError(
         response.status,
-        result?.error || `HTTP ${response.status}`,
+        body?.action === 'reload' && result?.state === 'reloaded'
+          ? '热重载已完成，但宿主未能返回最新状态。请勿重复提交。'
+          : result?.error || `HTTP ${response.status}`,
       );
     }
     if (!Array.isArray(result?.plugins)) throw new Error('无法读取插件列表');

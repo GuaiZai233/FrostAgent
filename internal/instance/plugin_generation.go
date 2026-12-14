@@ -19,10 +19,33 @@ type pluginReload struct {
 	sticker  *stickerHost
 }
 
-func (r *Runtime) beginReload(ctx context.Context, id string, cancel context.CancelFunc) (*pluginReload, error) {
-	p := &r.plugins
+// Management must take the instance operation lock before the set lock and
+// never wait for an operation that might itself be draining the runtime scope.
+type reloadGuard func() (unlock func(), err error)
+
+func (p *pluginSet) lockReload(guard reloadGuard) (func(), error) {
+	if guard == nil {
+		p.mu.Lock()
+		return p.mu.Unlock, nil
+	}
+	release, err := guard()
+	if err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	return func() {
+		p.mu.Unlock()
+		release()
+	}, nil
+}
+
+func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel context.CancelFunc, guard reloadGuard) (*pluginReload, error) {
+	p := &r.plugins
+	unlock, err := p.lockReload(guard)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -39,7 +62,12 @@ func (r *Runtime) beginReload(ctx context.Context, id string, cancel context.Can
 	case p.live[id] != nil:
 		reload.approval, reload.live = p.live[id].approval, p.live[id]
 	default:
-		return nil, plugins.ErrCommand
+		// No reservation. An outdated card still needs a conflict response
+		// after disable, revocation or uninstall.
+		return nil, nil
+	}
+	if revision != "" && reload.approval.Status().Revision != revision {
+		return nil, plugins.ErrConflict
 	}
 	// Serialize cache creation with uninstall. Compilation below never
 	// creates files or reopens a potentially removed directory.
@@ -50,27 +78,39 @@ func (r *Runtime) beginReload(ctx context.Context, id string, cancel context.Can
 	return &reload, nil
 }
 
-// reloadPlugin rebuilds exactly one active approval. It is not a management
-// command: no package changes, approvals, SQL writes or fallback are permitted.
 func (r *Runtime) reloadPlugin(ctx context.Context, id string) error {
+	return r.reloadApproved(ctx, id, "", nil)
+}
+
+// reloadApproved rebuilds exactly one active approval. No package changes,
+// approvals, SQL writes or fallback are permitted.
+func (r *Runtime) reloadApproved(ctx context.Context, id, revision string, guard reloadGuard) (err error) {
 	done, ok := r.Scope.Enter()
 	if !ok {
-		return context.Canceled
+		return plugins.ErrCommand
 	}
 	defer done()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(r.Scope.Context(), cancel)()
-	old, err := r.beginReload(ctx, id, cancel)
+	old, err := r.beginReload(ctx, id, revision, cancel, guard)
 	if err != nil {
 		return err
 	}
 	p := &r.plugins
-	defer func() {
-		p.mu.Lock()
-		delete(p.preparing, id)
-		p.mu.Unlock()
-	}()
+	if old != nil {
+		defer func() {
+			p.mu.Lock()
+			delete(p.preparing, id)
+			p.mu.Unlock()
+			// VM initialization may wrap or discard its cancellation error.
+			if err != nil && ctx.Err() != nil {
+				err = plugins.ErrConflict
+			}
+		}()
+	} else if revision == "" {
+		return plugins.ErrCommand
+	}
 
 	// Do not block revocation or shutdown during SQL reads or VM startup.
 	entries, err := plugins.Read(ctx, p.db, p.instance)
@@ -78,59 +118,61 @@ func (r *Runtime) reloadPlugin(ctx context.Context, id string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if !old.approval.SameApproval(entry) {
+		if old == nil {
+			if s := entry.Status(); s.ID == id && s.Revision == revision {
+				return plugins.ErrCommand
+			}
 			continue
 		}
-		if old.sticker != nil {
-			return r.replaceSticker(ctx, entry, old.sticker)
+		if old.approval.SameApproval(entry) {
+			return r.replacePlugin(ctx, id, entry, old, guard)
 		}
-		return r.replaceManaged(ctx, id, entry, old.live)
 	}
 	return plugins.ErrConflict
 }
 
-func (r *Runtime) replaceSticker(ctx context.Context, entry plugins.Entry, old *stickerHost) error {
+func (r *Runtime) replacePlugin(ctx context.Context, id string, entry plugins.Entry, old *pluginReload, guard reloadGuard) error {
 	p := &r.plugins
-	candidate, err := p.prepareSticker(ctx, r, entry)
-	if err != nil {
-		return err
+	publish := func(swap func() error) error {
+		unlock, err := p.lockReload(guard)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil ||
+			(old.sticker != nil && p.sticker != old.sticker) || (old.live != nil && p.live[id] != old.live) {
+			return plugins.ErrConflict
+		}
+		return swap()
 	}
-	p.mu.Lock()
-	if p.stopped || p.sticker != old || r.Scope.Context().Err() != nil {
-		err = plugins.ErrConflict
-	} else {
-		err = candidate.publish(ctx, old)
+	if old.sticker != nil {
+		candidate, err := p.prepareSticker(ctx, r, entry)
+		if err != nil {
+			return err
+		}
+		if err := publish(func() error { return candidate.publish(ctx, old.sticker) }); err != nil {
+			return errors.Join(err, candidate.close())
+		}
+		r.finishReplacement(old.sticker.close())
+		return nil
 	}
-	p.mu.Unlock()
-	if err != nil {
-		return errors.Join(err, candidate.close())
-	}
-	r.finishReplacement(old.close())
-	return nil
-}
-
-func (r *Runtime) replaceManaged(ctx context.Context, id string, entry plugins.Entry, old *managedPlugin) error {
-	p := &r.plugins
 	var ready atomic.Bool
 	ready.Store(true) // still unpublished; the approval is already durable
-	candidate, err := p.prepareManaged(ctx, r, entry, old.counter, &ready)
+	candidate, err := p.prepareManaged(ctx, r, entry, old.live.counter, &ready)
 	if err != nil {
 		return err
 	}
-	p.mu.Lock()
-	if p.stopped || p.live[id] != old || r.Scope.Context().Err() != nil {
-		p.mu.Unlock()
-		return errors.Join(plugins.ErrConflict, candidate.Close())
-	}
-	next, err := candidate.Publish(ctx, old.Runtime)
-	if err == nil {
-		p.live[id] = &managedPlugin{next, entry, old.counter}
-	}
-	p.mu.Unlock()
-	if err != nil {
+	err = publish(func() error {
+		next, err := candidate.Publish(ctx, old.live.Runtime)
+		if err == nil {
+			p.live[id] = &managedPlugin{next, entry, old.live.counter}
+		}
 		return err
+	})
+	if err != nil {
+		return errors.Join(err, candidate.Close())
 	}
-	r.finishReplacement(old.Close())
+	r.finishReplacement(old.live.Close())
 	return nil
 }
 

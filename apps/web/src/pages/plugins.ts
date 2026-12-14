@@ -48,10 +48,40 @@ function grantEditor(plugin: Plugin) {
     </details>`;
 }
 
+function canReload(plugin: Plugin) {
+  if (
+    !plugin.installed ||
+    plugin.requiresRebind ||
+    !plugin.enabled ||
+    !plugin.active ||
+    plugin.error ||
+    !plugin.version ||
+    !plugin.revision ||
+    !plugin.permissions.length ||
+    plugin.grants.length !== plugin.permissions.length ||
+    !plugin.permissions.every((name) => plugin.grants.includes(name)) ||
+    plugin.allSessions !== (plugin.sessions.length === 0)
+  )
+    return false;
+  if (plugin.id === 'sticker')
+    return (
+      plugin.source === 'bundled' &&
+      plugin.stickerMode === 'plugin' &&
+      plugin.allSessions
+    );
+  return (
+    (plugin.id === 'builtin' && plugin.source === 'bundled') ||
+    (plugin.id === 'localdemo' && plugin.source === 'local')
+  );
+}
+
 function pluginCard(plugin: Plugin, index: number) {
   const local = plugin.source === 'local';
   const bound = plugin.installed && !plugin.requiresRebind;
   const sticker = plugin.id === 'sticker';
+  const reload = canReload(plugin)
+    ? '<button class="btn btn-outline btn-sm" data-action="reload">热重载</button>'
+    : '';
   const state = plugin.requiresRebind
     ? '待重新验包'
     : !bound
@@ -81,14 +111,14 @@ function pluginCard(plugin: Plugin, index: number) {
         ${plugin.error ? `<p role="alert" class="text-destructive">${escapeHtml(plugin.error)}</p>` : ''}
         ${plugin.requiresRebind ? '<p>恢复后需重新验包、授权并启用，原授权不再有效。</p>' : ''}
       </div>
-      ${sticker ? stickerControls(plugin, bound) : pluginControls(plugin, bound)}
+      ${sticker ? stickerControls(plugin, bound, reload) : pluginControls(plugin, bound, reload)}
       <details><summary class="cursor-pointer">审计记录（${plugin.audit.length}）</summary>
         <ul class="text-muted mt-2">${plugin.audit.map((event) => `<li>${escapeHtml(event)}</li>`).join('')}</ul>
       </details>
     </article>`;
 }
 
-function pluginControls(plugin: Plugin, bound: boolean) {
+function pluginControls(plugin: Plugin, bound: boolean, reload: string) {
   const local = plugin.source === 'local';
   const fullGrant = plugin.permissions.every((name) =>
     plugin.grants.includes(name),
@@ -120,6 +150,7 @@ function pluginControls(plugin: Plugin, bound: boolean) {
               ? '<button class="btn btn-outline btn-sm" data-action="disable">停用</button>'
               : `<button class="btn btn-primary btn-sm" data-action="enable" ${fullGrant ? '' : 'disabled'}>启用</button>`
           }
+          ${reload}
           <button class="btn btn-outline btn-sm" data-action="uninstall">${local ? '卸载' : '解除绑定'}</button>`
             : `
           <button class="btn btn-destructive btn-sm" data-action="purge">删除业务数据</button>`
@@ -134,9 +165,22 @@ async function prepareChange(
   signal: AbortSignal,
 ): Promise<PluginChange | undefined> {
   const target = `实例 ${instanceState.selected!.id} 的 ${plugin.id === 'sticker' ? '表情包' : plugin.id}`;
+  const action = button.dataset.action;
+  if (action === 'reload') {
+    if (
+      canReload(plugin) &&
+      (await confirmDialog({
+        title: '确认热重载',
+        confirmLabel: '热重载',
+        message: `热重载${target}（${plugin.version}）将重置插件内存状态，中断尚未提交的调用。保留当前版本、授权和持久数据。`,
+        signal,
+      }))
+    )
+      return { action, confirm: true };
+    return;
+  }
   if (plugin.id === 'sticker')
     return prepareStickerChange(plugin, button, target, signal);
-  const action = button.dataset.action;
   switch (action) {
     case 'grant': {
       const grants = Array.from(
@@ -230,10 +274,12 @@ export function mountPluginsPage(container: HTMLElement): () => void {
         <button class="btn btn-outline btn-sm" id="plugins-refresh">刷新</button>
       </header>
       <p class="text-sm text-muted">实验功能 · 仅接受宿主预置信任摘要的仓库制品。安装或升级后默认停用，需重新授权。卸载保留业务数据和审计记录。</p>
+      <p role="status" class="text-sm break-words"></p>
       <p role="alert" class="text-sm text-destructive break-words" tabindex="-1" hidden></p>
       <fieldset class="flex flex-col gap-4 min-w-0" aria-live="polite">加载中…</fieldset>
     </div>`;
   const list = container.querySelector('fieldset')!;
+  const notice = container.querySelector<HTMLElement>('[role="status"]')!;
   const error = container.querySelector<HTMLElement>('[role="alert"]')!;
   const refresh =
     container.querySelector<HTMLButtonElement>('#plugins-refresh')!;
@@ -248,7 +294,8 @@ export function mountPluginsPage(container: HTMLElement): () => void {
     if (signal.aborted || list.disabled) return;
     refresh.disabled = list.disabled = true;
     error.hidden = true;
-    let submittedStickerChange = false;
+    notice.textContent = '';
+    let reconcile = false;
     try {
       if (!button) {
         render(await api.list());
@@ -258,8 +305,15 @@ export function mountPluginsPage(container: HTMLElement): () => void {
       const plugin = plugins[Number(card.dataset.index)];
       const change = await prepareChange(card, plugin, button, signal);
       if (!change || signal.aborted) return;
-      submittedStickerChange = plugin.id === 'sticker';
-      render(await api.change(plugin, change));
+      const reload = change.action === 'reload';
+      reconcile = reload || plugin.id === 'sticker';
+      const items = await api.change(plugin, change);
+      if (signal.aborted) return;
+      if (reload && !items.some((item) => item.id === plugin.id))
+        throw new Error('热重载响应不完整，无法确认操作结果。');
+      render(items);
+      if (reload)
+        notice.textContent = `${plugin.id}（${plugin.version}）已热重载。`;
     } catch (reason) {
       if (signal.aborted) return;
       if (
@@ -275,10 +329,10 @@ export function mountPluginsPage(container: HTMLElement): () => void {
         reason instanceof Error ? reason.message : String(reason);
       if (button) error.focus();
       else list.replaceChildren();
-      // A switch may have stopped the old provider before the response failed.
-      // Reconcile from the host without ever retrying a mutation.
+      // The host may already have switched providers or generations.
+      // Read current state without retrying the mutation or inferring success.
       if (
-        submittedStickerChange ||
+        reconcile ||
         (button &&
           reason instanceof PluginRequestError &&
           reason.status === 409)
@@ -288,7 +342,10 @@ export function mountPluginsPage(container: HTMLElement): () => void {
           render(await api.list());
         } catch {
           if (!signal.aborted)
-            error.textContent += ' 无法重新获取状态，请刷新后重试。';
+            error.textContent +=
+              button?.dataset.action === 'reload'
+                ? ' 无法重新获取状态，请手动刷新列表。'
+                : ' 无法重新获取状态，请刷新后重试。';
         }
       }
     } finally {
