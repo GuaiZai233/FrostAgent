@@ -296,3 +296,10 @@ OneBot 非临时群入站按贴纸抽样 25%，私聊与同会话引用仅观察
 **换版与回滚。** 同一二进制可改选 `1.1.0`，也可再切回 `1.0.0`。`1.1.0` 在直接检索发送时选库顺序中最后一个匹配项，确认时从库末尾向前列出匹配候选，不按时间戳排序。每次 `upgrade` 都撤旧代并清授权，须再次确认和启用。`rollback` 需 `confirm:true`，停掉插件、清授权并恢复 Go；已卸载也可使用，不清库。切回旧程序前先隔离入站、显式回滚、核查交付与备份、停止实例，再切换程序和 Web 资源。旧程序不理解新插件记录，不要修改或丢弃未知模块；默认构建本身不是持久撤权操作。
 
 **复验入口。** 依 §13 生成 Go/Web 资源和受信制品后，按 CI 的受信插件步骤运行；`TestStickerProviderAuthorityAndRestore` 覆盖授权、换版和恢复，`TestStickerVM*` 直接执行两份 MoeJS 制品，`TestPluginSticker*` 对照真实实例工具目录、长确认结果、临时会话、旧请求交错、备份及 OneBot 模拟对端 ACK。`TestPluginPolicy*` 检查交付、历史和旧策略退出后的配对处理，`TestSendMsgToolReplacesOnlyActivePolicyGuidance` 检查 `send_message` 只替换当前策略的提示。平台确认采用本地合成数据，不代表线上厂商验证。
+
+**复审补充与复验入口。** 更新受信摘要后，即使版本号相同，旧制品的授权也不能直接沿用；须重新核对受信包、授权并启用。以下是行为边界与定向复验入口，不是最终 CI 结论：
+
+- OneBot 每连接由读帧协程直接分派 ACK，普通入站由单个消费者按序处理，最多排队 32 个。队列满时读帧背压仍可能延后后续 ACK，不承诺无限积压时的确认时延（`TestOneBotACKDuringPausedIntake`）。
+- 采集等到写锁后及持久化提交前复核取消、会话代与权限；取消不留新图、不加权、不排总结。已提交后回执格式化失效则保留成功事实和素材 ID，不重放（`TestCollectionRechecksStoreAndSQLCommit`、`TestPluginStickerCollectionCommitAuthority`、`TestPluginStickerCommittedCollectionSurvivesFormatterLoss`）。
+- 模型回查隐藏贴纸交付路径，包括旧记录、截断结果及其回查副本；管理员检查器和持久化保留原文。退役策略不再提示旧候选，管理端按当前实现显示工具状态（`TestToolHistoryStickerSelectionProjection`、`TestToolHistoryHidesTruncatedStickerSelectionAndArchivedPage`、`TestPluginStickerRetiredPreviewOnlyRemovedFromModelView`、`TestPluginPolicyRetiredReplyConsumesOnlyRequestedMarker`、`TestOverviewFollowsStickerProviderAndKeepsSwitches`）。
+- 旧库长描述、关键词分块检索；超长 ID 不阻断后续素材，确认候选仍按 20 项、32 KiB 截断。直接确认长 ID 只引用本次工具参数，不跨调用复用位置，不放宽 4 KiB Bridge 限制（`TestPluginStickerLargeLibraryMetadata`、`TestPluginStickerOversizedImportedIDs`、`TestPluginStickerConfirmLongID`）。短 ID 的总结、失败和取消见 `TestSummarizerShortImportedID`。
