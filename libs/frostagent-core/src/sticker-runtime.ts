@@ -29,13 +29,16 @@ function invoke(
 
   const tooLong = Error();
   let available = true;
+  function fitsBridge(payload: string) {
+    return utf8Prefix(payload, 4096).end === payload.length;
+  }
   function bridge(method: string, value: object) {
     if (!available) throw Error();
     if (method !== 'stickers.read') available = false;
     const payload = JSON.stringify(value);
     // Model-supplied IDs may exceed the native Bridge's 4 KiB limit even
     // when the original tool input fits. Reject before issuing any request.
-    if (utf8Prefix(payload, 4096).end !== payload.length) throw tooLong;
+    if (!fitsBridge(payload)) throw tooLong;
     const reply = JSON.parse(
       send(JSON.stringify({ protocolVersion: 1, requestId, method, payload })),
     );
@@ -62,6 +65,7 @@ function invoke(
         typeof page.more !== 'boolean' ||
         (page.large
           ? page.entries.length ||
+            (page.large.id !== null && typeof page.large.id !== 'string') ||
             !Number.isSafeInteger(page.large.keywords) ||
             page.large.keywords < 0
           : page.more && !page.entries.length)
@@ -90,8 +94,16 @@ function invoke(
         throw Error();
       return chunk;
     },
-    send(id) {
-      if (tool.name !== 'send_sticker' || !id) throw Error();
+    send(id, offset) {
+      if (tool.name !== 'send_sticker') throw Error();
+      if (
+        offset !== undefined &&
+        (id === null || !fitsBridge(JSON.stringify({ id })))
+      ) {
+        if (!Number.isSafeInteger(offset) || offset < 0) throw Error();
+        return bridge('messages.send', { offset });
+      }
+      if (!id) throw Error();
       return bridge('messages.send', { id });
     },
     collect(message_id, sticker_index, { increment, summarize }) {

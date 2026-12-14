@@ -118,17 +118,34 @@ func (c *stickerCall) bridge(ctx context.Context, method, raw string) (string, e
 	case "stickers.read":
 		return c.read(raw)
 	case "messages.send":
-		var req struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal([]byte(raw), &req, json.RejectUnknownMembers(true)) != nil || req.ID == "" {
-			return "", pluginpoc.ErrInvalid
+		id, err := c.selectedID(raw)
+		if err != nil {
+			return "", err
 		}
 		c.sent = true
-		return c.stage(ctx, req.ID)
+		return c.stage(ctx, id)
 	default:
 		return "", pluginpoc.ErrDenied
 	}
+}
+
+// Offset references address only fully read entries in this call's approved
+// snapshot. stage still resolves the original ID and rechecks the live entry.
+func (c *stickerCall) selectedID(raw string) (string, error) {
+	var req struct {
+		ID     *string `json:"id"`
+		Offset *int    `json:"offset"`
+	}
+	if json.Unmarshal([]byte(raw), &req, json.RejectUnknownMembers(true)) != nil {
+		return "", pluginpoc.ErrInvalid
+	}
+	if req.ID != nil && *req.ID != "" && req.Offset == nil {
+		return *req.ID, nil
+	}
+	if req.ID == nil && req.Offset != nil && *req.Offset >= 0 && *req.Offset < c.offset {
+		return c.entries[*req.Offset].ID, nil
+	}
+	return "", pluginpoc.ErrInvalid
 }
 
 func usableSticker(e sticker.Entry) bool {
@@ -217,14 +234,21 @@ func (c *stickerCall) read(raw string) (string, error) {
 		end = c.offset + (end-c.offset)/2
 	}
 	e := c.entries[c.offset]
-	if len(e.ID) > stickerPageBytes {
-		return "", pluginpoc.ErrQuota
-	}
 	c.cursor = &stickerCursor{word: -1}
-	return stickerPageJSON(map[string]any{
-		"entries": []stickerMetadata{}, "more": c.offset+1 < len(c.entries),
-		"large": map[string]any{"id": e.ID, "weight": e.Weight, "keywords": len(e.Keywords)},
-	})
+	header := func(id any) (string, error) {
+		return stickerPageJSON(map[string]any{
+			"entries": []stickerMetadata{}, "more": c.offset+1 < len(c.entries),
+			"large": map[string]any{"id": id, "weight": e.Weight, "keywords": len(e.Keywords)},
+		})
+	}
+	if len(e.ID) <= stickerPageBytes {
+		if page, err := header(e.ID); err != pluginpoc.ErrQuota {
+			return page, err
+		}
+	}
+	// The escaped ID alone exceeds even the confirmation budget. Keep its
+	// position in the search stream without forcing the ID through the VM.
+	return header(nil)
 }
 
 func (c *stickerCall) readPart() (string, error) {

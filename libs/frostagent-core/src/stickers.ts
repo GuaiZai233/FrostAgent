@@ -14,7 +14,8 @@ export interface CollectionPolicy {
 }
 
 export interface LargeStickerEntry {
-  id: string;
+  /** null if the escaped ID cannot fit in a page or confirmation. */
+  id: string | null;
   weight: number;
   /** Number of complete keywords, not the number of parts. */
   keywords: number;
@@ -32,8 +33,9 @@ export interface StickerCall {
     offset: number,
     part: number,
   ): { text: string; keywords: string[]; more: boolean; continued: boolean };
-  /** Prepare one library image for the current session. Not a delivery receipt. */
-  send(id: string): string;
+  /** Prepare one library image for the current session. An offset from this
+   * call's read snapshot can stand in for an oversized ID. Not a receipt. */
+  send(id: string | null, offset?: number): string;
   /** Only the current trusted observation can be resolved by the Host. */
   collect(messageID: string, index: number, policy: CollectionPolicy): void;
 }

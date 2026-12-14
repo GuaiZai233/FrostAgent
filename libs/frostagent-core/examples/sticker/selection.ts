@@ -24,11 +24,19 @@ function encode(value: unknown) {
   );
 }
 
-function confirmation(matches: StickerEntry[], truncated: boolean) {
+type Match = Omit<StickerEntry, 'id'> & { id: string | null };
+
+function confirmation(matches: Match[], truncated: boolean) {
   const candidates: string[] = [];
   const suffix = `],"hint":${encode(hint)}`;
   let used = utf8Prefix(`{"candidates":[${suffix},"truncated":true}`).size;
   for (const entry of matches) {
+    // A reference-only ID would overflow the native confirmation envelope.
+    // Stop at its actual position, after applying the selected ordering.
+    if (entry.id === null) {
+      truncated = true;
+      break;
+    }
     const description = compact(entry.description, 2048);
     const all = entry.keywords ?? [];
     const keywords = all.slice(0, 8).map((word) => compact(word, 128));
@@ -116,15 +124,21 @@ export function search(
 ) {
   let offset = 0;
   let total = 0;
-  let selected = '';
+  let selected: { id: string | null; offset: number } | undefined;
   let truncated = false;
-  const matches: StickerEntry[] = [];
+  const matches: Match[] = [];
   for (;;) {
     const page = call.read(offset);
     const largeMatch =
       page.large && matchLarge(call, offset, page.large, query);
-    for (const entry of largeMatch ? [largeMatch] : page.entries) {
-      if (!entry.id || !Number.isSafeInteger(entry.weight) || entry.weight <= 0)
+    const entries = largeMatch ? [largeMatch] : page.entries;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (
+        (!entry.id && !(largeMatch && entry.id === null)) ||
+        !Number.isSafeInteger(entry.weight) ||
+        entry.weight <= 0
+      )
         continue;
       if (
         !largeMatch &&
@@ -149,13 +163,13 @@ export function search(
           !selected ||
           Math.random() * total < entry.weight
         )
-          selected = entry.id;
+          selected = { id: entry.id, offset: offset + i };
       }
     }
     if (!page.more) break;
     offset += page.large ? 1 : page.entries.length;
   }
-  if (selected) return call.send(selected);
+  if (selected) return call.send(selected.id, selected.offset);
   if (!matches.length) return '{"error":"查无此词条"}';
   return confirmation(
     strategy === 'newest' ? matches.reverse() : matches,
