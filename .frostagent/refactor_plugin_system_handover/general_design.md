@@ -1035,9 +1035,10 @@ P9.1 按 [Maintainer 选择的 A 方案](p9_generation_a.md)实现插件运行�
 
 P9.2 通过[管理端手动热重载](p9_manual_reload.md)让管理员重建正在运行的同一份受信插件。管理页确认后按实例调用，不替换制品或继承其他版本的权限。
 
+P9.3 在管理页提供[当前插件运行代的资源快照](p9_resource_observation.md)。复用现有 JS 引擎计量，按实例和插件隔离，换代后重新计量。
+
 后续能力单独评估，P8 不依赖它们：
 
-- 资源观测；
 - 子进程隔离；
 - Python / Lua / WASM 等其他 Runtime Adapter。
 

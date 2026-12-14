@@ -52,6 +52,12 @@ SDK/API 按 SemVer 演进，独立于插件自己的 `version`、Host 版本、�
 
 重载不会读取工作区里的源码、重新打包或替换版本。修改示例代码后仍需经过构建、审核和升级授权。请求中断时先刷新状态，不要自动重复提交。详见[管理接口和回滚步骤](../../.frostagent/refactor_plugin_system_handover/p9_manual_reload.md)。
 
+## 查看运行资源
+
+在「插件管理」页点击「刷新」，查看运行中插件的[资源快照](../../.frostagent/refactor_plugin_system_handover/p9_resource_observation.md)。调用耗时包括同步等待 Host 的时间。累计分配量包含已经释放的分配，超过 32 MiB 也可能正常。判断存活内存压力时请参考引擎最近一次测量和内存限额命中次数。
+
+热重载成功后，新运行代重新统计。以计数版示例为例，重载后插件的调用次数从零开始，已保存的业务计数仍然保留。插件停用后不再提供快照。
+
 ## 构建与验证
 
 在仓库根目录使用 Node.js 22 和根 `package.json` 锁定的 pnpm：
