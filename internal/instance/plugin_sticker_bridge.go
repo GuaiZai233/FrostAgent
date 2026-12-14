@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
@@ -30,6 +31,7 @@ type stickerCall struct {
 	handle  toolruntime.Handle
 	run     llm.RunContext
 	name    string
+	args    string
 	entries []stickerMetadata
 	offset  int
 	cursor  *stickerCursor
@@ -53,7 +55,7 @@ type collectionRequest struct {
 
 func (h *stickerHost) execute(ctx context.Context, input core.ToolCall) (core.ToolExecutionResult, error) {
 	var empty core.ToolExecutionResult
-	c := stickerCall{stickerHost: h, name: input.Function.Name}
+	c := stickerCall{stickerHost: h, name: input.Function.Name, args: input.Function.Arguments}
 	switch c.name {
 	case "send_sticker":
 		c.handle = h.send
@@ -133,11 +135,31 @@ func (c *stickerCall) bridge(ctx context.Context, method, raw string) (string, e
 // snapshot. stage still resolves the original ID and rechecks the live entry.
 func (c *stickerCall) selectedID(raw string) (string, error) {
 	var req struct {
-		ID     *string `json:"id"`
-		Offset *int    `json:"offset"`
+		ID       *string `json:"id"`
+		Offset   *int    `json:"offset"`
+		Argument *bool   `json:"argument"`
 	}
 	if json.Unmarshal([]byte(raw), &req, json.RejectUnknownMembers(true)) != nil {
 		return "", pluginpoc.ErrInvalid
+	}
+	if req.Argument != nil {
+		// Long explicit IDs cannot cross the 4 KiB Bridge. Resolve the current
+		// tool input, never an offset or candidate from an earlier invocation.
+		var input struct {
+			ID    string `json:"id"`
+			Query string `json:"query"`
+		}
+		if !*req.Argument || req.ID != nil || req.Offset != nil || json.Unmarshal([]byte(c.args), &input) != nil {
+			return "", pluginpoc.ErrInvalid
+		}
+		// Match the SDK's String.trim exactly, including the BOM but not NEL.
+		id := strings.TrimFunc(input.ID, func(r rune) bool {
+			return r == '\ufeff' || (r != '\u0085' && unicode.IsSpace(r))
+		})
+		if id == "" {
+			return "", pluginpoc.ErrInvalid
+		}
+		return id, nil
 	}
 	if req.ID != nil && *req.ID != "" && req.Offset == nil {
 		return *req.ID, nil

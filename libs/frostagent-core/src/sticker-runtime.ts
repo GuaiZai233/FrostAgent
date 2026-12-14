@@ -96,15 +96,16 @@ function invoke(
     },
     send(id, offset) {
       if (tool.name !== 'send_sticker') throw Error();
-      if (
-        offset !== undefined &&
-        (id === null || !fitsBridge(JSON.stringify({ id })))
-      ) {
+      if (id && fitsBridge(JSON.stringify({ id })))
+        return bridge('messages.send', { id });
+      if (offset !== undefined) {
         if (!Number.isSafeInteger(offset) || offset < 0) throw Error();
         return bridge('messages.send', { offset });
       }
-      if (!id) throw Error();
-      return bridge('messages.send', { id });
+      // A previous preview's offset is not valid in this call. Only the
+      // exact ID in this invocation may use the Host's argument reference.
+      if (!id || JSON.parse(input.args)?.id?.trim() !== id) throw tooLong;
+      return bridge('messages.send', { argument: true });
     },
     collect(message_id, sticker_index, { increment, summarize }) {
       if (

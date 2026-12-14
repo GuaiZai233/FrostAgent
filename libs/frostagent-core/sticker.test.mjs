@@ -250,6 +250,34 @@ function chunked(parts, keywords, next) {
 }
 
 for (const filename of ['sticker.json', 'sticker-upgrade.json']) {
+  test(`${filename}: confirm a large ID by current argument, never by preview offset`, async () => {
+    const { run, calls } = load(filename);
+    await run('start');
+    for (const id of ['图'.repeat(1400), 'm'.repeat(5000)]) {
+      const preview = await run(
+        'invoke',
+        invocation({ query: '开心' }, { confirm: true }),
+        library([entry(id)]),
+      );
+      const [candidate] = JSON.parse(preview.data).candidates;
+      assert.equal(candidate.id, id);
+      const input = invocation(
+        { id: candidate.id, offset: 0, path: 'ignored' },
+        { confirm: true },
+      );
+      for (const response of [success(''), failure]) {
+        const before = calls.length;
+        assert.deepEqual(await run('invoke', input, () => response), response);
+        assert.equal(calls.length, before + 1);
+        assert.deepEqual(calls.at(-1), {
+          ...header,
+          method: 'messages.send',
+          payload: { argument: true },
+        });
+      }
+    }
+  });
+
   test(`${filename}: stream long fields without losing tail matches or fabricating keyword matches`, async () => {
     const { run, calls } = load(filename);
     await run('start');
@@ -390,15 +418,13 @@ test('invalid, disabled, missing and denied sends do not retry or fabricate succ
     await run('invoke', invocation({ query: ' ' })),
     success('error:query cannot be empty'),
   );
-  for (const input of [
-    invocation({ id: '图'.repeat(1400) }),
-    invocation({ message_id: 'x'.repeat(4050) }, { name: 'steal_sticker' }),
-  ]) {
-    assert.deepEqual(
-      await run('invoke', input),
-      success('error:invalid args: sticker reference is too long'),
-    );
-  }
+  assert.deepEqual(
+    await run(
+      'invoke',
+      invocation({ message_id: 'x'.repeat(4050) }, { name: 'steal_sticker' }),
+    ),
+    success('error:invalid args: sticker reference is too long'),
+  );
   assert.equal(calls.length, 0);
   assert.deepEqual(
     await run('invoke', invocation({ query: 'sad' }), library([])),
