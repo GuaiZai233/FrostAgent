@@ -1037,7 +1037,7 @@ P9.2 通过[管理端手动热重载](p9_manual_reload.md)让管理员重建正�
 
 P9.3 在管理页提供[当前插件运行代的资源快照](p9_resource_observation.md)。复用现有 JS 引擎计量，按实例和插件隔离，换代后重新计量。
 
-P9.4 按[子进程隔离评估标准](p9_isolation_acceptance.md)对比受信示例在同一进程和独立子进程中的执行。评估限于测试程序，现有 Host 装配与插件权限不变。
+P9.4 按[子进程隔离评估标准](p9_isolation_acceptance.md)对比同一受信示例的两种执行方式。[实测结果](p9_isolation_evaluation.md)记录了进程退出对相邻运行代的影响，以及启动、调用、回收与内存成本。评估限于测试程序，现有 Host 装配与插件权限不变。
 
 Python / Lua / WASM 等其他 Runtime Adapter 单独评估，P8 不依赖它们。
 
