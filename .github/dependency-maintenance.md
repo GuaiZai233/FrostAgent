@@ -42,6 +42,19 @@ check that the expected platforms remain present.
 Do not change an Action's major, an image's distribution, or the Go toolchain
 while merely refreshing its immutable reference.
 
+## Go toolchain
+
+`go.mod` sets the minimum Go version for contributors. Keep it separate from
+`.go-version`, which pins the exact `major.minor.patch` release for CI and
+published binaries. After checkout, every `actions/setup-go` step must use
+`go-version-file: .go-version` without a `go-version` override.
+
+When upgrading Go, update `.go-version` and both `golang` tags and index digests
+(`build` and `fonts`) in `Dockerfile` in the same PR. If Dependabot proposes a
+new Go version, add the matching `.go-version` change before merging. A digest-only
+refresh does not require a version change. Raise the `go.mod` minimum only when
+the project or its dependencies require it.
+
 ## Go tools
 
 All remote `go install` commands use explicit module versions, verified through

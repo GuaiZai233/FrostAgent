@@ -26,6 +26,21 @@ def workflows():
                   if path.suffix in {'.yml', '.yaml'})
 
 
+def setup_go_steps(source):
+    # Each job has its own workspace. Fixture checkouts in subdirectories
+    # do not provide the .go-version file at the workspace root.
+    for steps in re.split(r'(?m)^[ \t]*steps:[ \t]*(?:#.*)?$', source):
+        checked_out = False
+        for step in re.split(r'(?m)^[ \t]*-[ \t]+', steps):
+            for ref in ACTION.findall(step):
+                if ref.startswith('actions/checkout@'):
+                    path = re.search(r'''(?m)^\s*path:\s*['"]?([^\s'"#]+)''', step)
+                    if not path or path.group(1) in ('.', './'):
+                        checked_out = True
+                elif ref.startswith('actions/setup-go@'):
+                    yield step, checked_out
+
+
 def external_base_images(source):
     stages = {'scratch'}
     images = []
@@ -61,6 +76,60 @@ class DependencyPinTests(unittest.TestCase):
                     pattern = DIGEST if reference.startswith('docker://') else COMMIT
                     self.assertRegex(reference, pattern)
         self.assertGreater(count, 0, 'no external Actions found')
+
+    def test_go_build_version_meets_module_minimum(self):
+        version = (ROOT / '.go-version').read_text(encoding='utf-8').strip()
+        self.assertRegex(version, r'^\d+\.\d+\.\d+$')
+        module = (ROOT / 'go.mod').read_text(encoding='utf-8')
+        minimum = re.search(r'^go\s+(\d+\.\d+(?:\.\d+)?)\s*$', module, re.MULTILINE)
+        self.assertIsNotNone(minimum, 'missing go directive in go.mod')
+        self.assertGreaterEqual(tuple(map(int, version.split('.'))),
+                                tuple(map(int, minimum.group(1).split('.'))))
+
+    def test_docker_go_stages_match_build_version(self):
+        version = (ROOT / '.go-version').read_text(encoding='utf-8').strip()
+        source = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
+        stages = {alias.lower(): ref for ref, alias in FROM.findall(source)}
+        for stage in ('build', 'fonts'):
+            with self.subTest(stage=stage):
+                self.assertIn(stage, stages)
+                self.assertRegex(stages[stage], rf'^golang:{re.escape(version)}[-@]',
+                                 'update .go-version and both Dockerfile Go images together')
+
+    def test_setup_go_steps_use_shared_version_file(self):
+        count = 0
+        for path in workflows():
+            source = path.read_text(encoding='utf-8')
+            for step, checked_out in setup_go_steps(source):
+                count += 1
+                with self.subTest(file=path.name, step=count):
+                    self.assertTrue(checked_out, 'check out the repository at the workspace root '
+                                    'before setup-go reads .go-version in this job')
+                    self.assertRegex(step, r"(?m)^\s*go-version-file:\s*['\"]?\.go-version['\"]?\s*(?:#.*)?$")
+                    self.assertNotRegex(step, r"(?m)^\s*['\"]?go-version['\"]?\s*:",
+                                        'go-version overrides go-version-file')
+        self.assertGreater(count, 0, 'no setup-go steps found')
+
+    def test_setup_go_requires_prior_root_checkout_in_same_job(self):
+        source = '''
+jobs:
+  first:
+    steps:
+      - uses: actions/checkout@ref
+      - uses: actions/setup-go@ref
+  second:
+    steps:
+      - uses: actions/setup-go@ref
+      - uses: actions/checkout@ref
+        with:
+          path: .compat-v15
+      - uses: actions/setup-go@ref
+      - name: Checkout
+        uses: actions/checkout@ref
+      - uses: actions/setup-go@ref
+'''
+        self.assertEqual([ready for _, ready in setup_go_steps(source)],
+                         [True, False, False, True])
 
     def test_dockerfile_base_images_use_literal_digests(self):
         source = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
