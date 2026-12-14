@@ -402,13 +402,27 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		a.engine.Log().Info(logs.WEBSOCKET, fmt.Sprintf("WebSocket 连接已建立: %s", peer))
 	}
 
+	// Keep the sole socket reader available for ACKs while synchronous intake
+	// (including sticker policy) waits. One FIFO consumer per connection keeps
+	// event order and applies backpressure without dropping events on overflow.
+	inbound := make(chan model.OneBotEvent, 32)
 	reader := heartbeat.Start(wsConn.Context(), conn, wsConn.Close)
 	defer reader.Close()
+	wsConn.inFlight.Go(func() {
+		defer close(inbound)
+		a.readFrames(wsConn, reader, inbound)
+	})
+	// Drain frames received before peer EOF, as the synchronous reader did.
+	// Explicit connection or scope cancellation stops intake immediately.
+	a.processInbound(wsConn, inbound)
+}
+
+func (a *Adapter) readFrames(wsConn *wsConnection, reader *heartbeat.Reader, inbound chan<- model.OneBotEvent) {
 	for {
 		_, message, err := reader.ReadMessage()
 		if err != nil {
 			if a.engine != nil {
-				if a.connectionConfig.Mode == wsclient.Forward && !mock {
+				if a.connectionConfig.Mode == wsclient.Forward && !wsConn.mock {
 					a.engine.Log().Warn(logs.WEBSOCKET, "正向 WebSocket 连接已断开")
 				} else {
 					a.engine.Log().Error(logs.WEBSOCKET, fmt.Sprintf("读取消息失败: %v", err))
@@ -431,6 +445,19 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 
 		if event.MetaEventType == "heartbeat" {
 			continue
+		}
+		select {
+		case inbound <- event:
+		case <-wsConn.Context().Done():
+			return
+		}
+	}
+}
+
+func (a *Adapter) processInbound(wsConn *wsConnection, inbound <-chan model.OneBotEvent) {
+	for event := range inbound {
+		if wsConn.Context().Err() != nil {
+			return
 		}
 		if a.silentlyIgnored(wsConn, event) {
 			continue
