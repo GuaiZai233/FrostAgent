@@ -470,6 +470,11 @@ func TestPluginStickerInFlightSwitch(t *testing.T) {
 	}
 	for _, transition := range []func(){
 		func() { a = enableStickerPlugin(t, m, id) },
+		func() {
+			if err := r.reloadPlugin(t.Context(), plugins.Sticker); err != nil {
+				t.Fatal(err)
+			}
+		},
 		func() { a.action("disable"); a.do(map[string]any{"action": "enable", "confirm": true}, 200) },
 		func() { a.do(map[string]any{"action": "rollback", "confirm": true}, 200) },
 	} {
@@ -512,6 +517,11 @@ func TestPluginStickerRevokedWhileLoading(t *testing.T) {
 	var a pluginAdmin
 	for _, change := range []func(){
 		func() { a = enableStickerPlugin(t, m, id) },
+		func() {
+			if err := r.reloadPlugin(t.Context(), plugins.Sticker); err != nil {
+				t.Fatal(err)
+			}
+		},
 		func() { a.do(map[string]any{"action": "rollback", "confirm": true}, 200) },
 	} {
 		assets.stealer.ObserveScoped(run.SessionID, "observation", 0, run.ObservationScope, nil, false)

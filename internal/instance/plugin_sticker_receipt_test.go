@@ -63,6 +63,10 @@ func TestPluginStickerCommittedCollectionSurvivesFormatterLoss(t *testing.T) {
 				}
 			}
 			verify(stickerDialogue(t, r, call.run, "steal_sticker", `{}`, true))
+			if err := r.reloadPlugin(t.Context(), admin.id); err != nil {
+				t.Fatal(err)
+			}
+			verify(call.collectionReceipt(t.Context(), sticker.StealResult{ID: key, Duplicate: duplicate}, message))
 			admin.action("disable")
 			verify(call.collectionReceipt(t.Context(), sticker.StealResult{ID: key, Duplicate: duplicate}, message))
 		})

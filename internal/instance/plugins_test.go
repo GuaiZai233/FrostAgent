@@ -280,8 +280,9 @@ func TestPluginActivationRollbackAndReadLock(t *testing.T) {
 }
 
 func TestPluginSQLRetirementBarrier(t *testing.T) {
-	for _, postCommit := range []bool{false, true} {
-		t.Run(fmt.Sprintf("committed=%v", postCommit), func(t *testing.T) {
+	for _, tc := range []struct{ postCommit, reload bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		postCommit, reload := tc.postCommit, tc.reload
+		t.Run(fmt.Sprintf("committed=%v/reload=%v", postCommit, reload), func(t *testing.T) {
 			m := testManager(t)
 			id := create(t, m, "drain").ID
 			if err := m.Enable(id, true); err != nil {
@@ -299,8 +300,10 @@ func TestPluginSQLRetirementBarrier(t *testing.T) {
 			// SQL read as servePlugins. Calls do not take either lock.
 			item.op.Lock()
 			defer item.op.Unlock()
-			set.mu.Lock()
-			defer set.mu.Unlock()
+			if !reload {
+				set.mu.Lock()
+				defer set.mu.Unlock()
+			}
 			entries, err := plugins.Read(t.Context(), m.db, id)
 			if err != nil {
 				t.Fatal(err)
@@ -349,8 +352,13 @@ func TestPluginSQLRetirementBarrier(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("timeout")
 			}
-			cmd := plugins.Command{Action: "grant", ID: plugins.Local, Revision: before.Revision, Confirm: true, Access: plugins.Access{Grants: []string{}, Sessions: []string{}}}
-			if err := set.change(t.Context(), rt, entries, cmd); err != nil {
+			if reload {
+				err = rt.reloadPlugin(t.Context(), plugins.Local)
+			} else {
+				cmd := plugins.Command{Action: "grant", ID: plugins.Local, Revision: before.Revision, Confirm: true, Access: plugins.Access{Grants: []string{}, Sessions: []string{}}}
+				err = set.change(t.Context(), rt, entries, cmd)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if err := <-finished; err == nil {
@@ -365,7 +373,17 @@ func TestPluginSQLRetirementBarrier(t *testing.T) {
 			if postCommit {
 				want = 1
 			}
-			if after.Enabled || len(after.Grants) != 0 || after.Count != want || len(after.Audit) != len(before.Audit)+1+int(want) || strings.Count(strings.Join(after.Audit[len(before.Audit):], "\n"), " demo.count") != int(want) {
+			changes := 1
+			if reload {
+				changes = 0
+				if after.Revision != before.Revision || !slices.Equal(after.Grants, before.Grants) {
+					t.Fatal("reload changed approval", after)
+				}
+				a.checkDialogue("allowed", fmt.Sprintf("fixture-echo #%d", want+1), nil)
+			} else if len(after.Grants) != 0 {
+				t.Fatal("grant survived revocation", after)
+			}
+			if after.Enabled != reload || after.Count != want || len(after.Audit) != len(before.Audit)+changes+int(want) || strings.Count(strings.Join(after.Audit[len(before.Audit):], "\n"), " demo.count") != int(want) {
 				t.Fatal("lost or repeated committed data", after)
 			}
 			if snap.Available(ctx, name) {

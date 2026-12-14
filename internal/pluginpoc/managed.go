@@ -23,6 +23,14 @@ type Managed struct {
 // StartVerified does not accept raw source. The zero value of Verified and
 // partial/extra grants fail closed even if accidentally passed by the caller.
 func StartVerified(ctx context.Context, registry *toolruntime.Registry, pkg plugins.Verified, cfg Managed) (*Runtime, error) {
+	candidate, err := PrepareVerified(ctx, registry, pkg, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return candidate.Publish(ctx, nil)
+}
+
+func PrepareVerified(ctx context.Context, registry *toolruntime.Registry, pkg plugins.Verified, cfg Managed) (*Candidate, error) {
 	if (pkg.ID() != plugins.Bundled && pkg.ID() != plugins.Local) || cfg.Allowed == nil || !slices.Equal(pkg.Permissions(), cfg.GrantsForPackage) {
 		return nil, ErrDenied
 	}
@@ -34,5 +42,5 @@ func StartVerified(ctx context.Context, registry *toolruntime.Registry, pkg plug
 		b.count = cfg.Count
 	}
 	cfg.Grants = nil
-	return startBound(ctx, registry, cfg.Config, Permissions{Echo: true}, pkg.Script()+"\nP7.dispatch;", b)
+	return prepareBound(ctx, registry, cfg.Config, Permissions{Echo: true}, pkg.Script()+"\nP7.dispatch;", b)
 }

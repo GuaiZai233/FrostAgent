@@ -200,6 +200,16 @@ func (e Entry) Activation() (Verified, error) {
 	return Verify(e.id, e.data.Artifact)
 }
 
+// SameApproval compares the immutable activation, not the SQL CAS revision:
+// successful counter commits advance that revision without changing authority.
+func (e Entry) SameApproval(other Entry) bool {
+	a, b := e.data, other.data
+	return e.problem == nil && other.problem == nil && e.id == other.id && a.Enabled && b.Enabled &&
+		a.Revision == b.Revision && a.Artifact == b.Artifact && a.ApprovedDigest == b.ApprovedDigest &&
+		a.StickerMode == b.StickerMode && a.AllSessions == b.AllSessions &&
+		slices.Equal(a.Grants, b.Grants) && slices.Equal(a.Sessions, b.Sessions)
+}
+
 func (e Entry) Allows(session string) bool {
 	return session != "" && e.problem == nil && e.data.Enabled && e.approved() && (e.data.AllSessions || slices.Contains(e.data.Sessions, session))
 }

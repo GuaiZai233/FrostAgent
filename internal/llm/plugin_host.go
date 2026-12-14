@@ -53,6 +53,26 @@ func (e *Engine) EnableStickerPlugin(send toolruntime.Handle, guidance string, p
 	return nil
 }
 
+// PublishStickerPlugin binds the dialogue provider to the exact alias group
+// at publication. activate is the host's nonblocking admission-bit swap.
+func (e *Engine) PublishStickerPlugin(ctx context.Context, group *toolruntime.PluginGroup, previous []toolruntime.Handle, guidance string, policy DialoguePolicy, activate func()) error {
+	e.policy.mu.Lock()
+	defer e.policy.mu.Unlock()
+	current := e.policyProvider()
+	if policy == nil || activate == nil || guidance == "" || len(guidance) > 64<<10 || e.toolRegistry == nil ||
+		group == nil || !group.IsStickerGroup(e.toolRegistry) ||
+		(len(previous) == 0 && current.decide != nil) ||
+		(len(previous) != 0 && (len(previous) != 2 || current.handle != previous[0])) {
+		return toolruntime.ErrUnavailable
+	}
+	p := e.stickerProvider(policy)
+	p.handle, p.guidance = group.Handle("send_sticker"), guidance
+	return group.Publish(ctx, previous, func() {
+		activate()
+		e.policy.current.Store(p)
+	})
+}
+
 // RestoreGoStickerProvider is the explicit rollback. Keep registrations hidden
 // until every original tool is restored. Failed rollback leaves the slot off.
 func (e *Engine) RestoreGoStickerProvider() error {

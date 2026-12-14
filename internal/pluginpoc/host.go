@@ -76,10 +76,62 @@ type Runtime struct {
 }
 
 func start(ctx context.Context, registry *toolruntime.Registry, cfg Config, declared Permissions, source string) (*Runtime, error) {
-	return startBound(ctx, registry, cfg, declared, source, binding{id: "example"})
+	candidate, err := prepareBound(ctx, registry, cfg, declared, source, binding{id: "example"})
+	if err != nil {
+		return nil, err
+	}
+	return candidate.Publish(ctx, nil)
 }
 
-func startBound(ctx context.Context, registry *toolruntime.Registry, cfg Config, declared Permissions, source string, b binding) (*Runtime, error) {
+// Candidate is owned by one host operation until Publish consumes it. A
+// failed publication closes only the unpublished VM, never the previous one.
+type Candidate struct {
+	live  *Runtime
+	group *toolruntime.PluginGroup
+}
+
+func (c *Candidate) Close() error {
+	if c.live == nil {
+		return nil
+	}
+	r := c.live
+	c.live = nil
+	return r.Close()
+}
+
+func (c *Candidate) Publish(ctx context.Context, old *Runtime) (*Runtime, error) {
+	if c.live == nil {
+		return nil, ErrDenied
+	}
+	if err := c.publish(ctx, old); err != nil {
+		return nil, errors.Join(err, c.Close())
+	}
+	live := c.live
+	c.live = nil
+	return live, nil
+}
+
+func (c *Candidate) publish(ctx context.Context, old *Runtime) error {
+	var previous []toolruntime.Handle
+	if old != nil {
+		// A count already inside the commit gate finishes first. The old
+		// bridge cannot enter again after the registration pointer changes.
+		old.mu.Lock()
+		defer old.mu.Unlock()
+		if !old.active || old.config.Instance != c.live.config.Instance {
+			return ErrDenied
+		}
+		previous = []toolruntime.Handle{old.handle}
+	}
+	return c.group.Publish(ctx, previous, func() {
+		if old != nil {
+			old.active = false
+		}
+		c.live.active = true
+	})
+}
+
+func prepareBound(ctx context.Context, registry *toolruntime.Registry, cfg Config, declared Permissions, source string, b binding) (*Candidate, error) {
 	if registry == nil || cfg.Instance == "" || cfg.Generation == 0 || cfg.Resolve == nil || !declared.Echo {
 		return nil, ErrDenied
 	}
@@ -112,16 +164,12 @@ func startBound(ctx context.Context, registry *toolruntime.Registry, cfg Config,
 	if b.count != nil {
 		definition.Description = "Increment this instance's demo counter and return the supplied text (up to 4078 UTF-8 bytes) with the new count."
 	}
-	// Block concurrent visibility checks until the exact handle is installed.
-	r.mu.Lock()
-	r.handle, err = registry.Register(toolruntime.Registration{Owner: r.owner, Tool: core.ToolBinding{Definition: definition, Execute: r.execute}, Check: r.check})
-	err = errors.Join(err, ctx.Err())
-	r.active = err == nil
-	r.mu.Unlock()
+	group, err := registry.PreparePlugin(toolruntime.Registration{Owner: r.owner, Tool: core.ToolBinding{Definition: definition, Execute: r.execute}, Check: r.check})
 	if err != nil {
 		return nil, errors.Join(err, r.Close())
 	}
-	return r, nil
+	r.handle = group.Handle(definition.Name)
+	return &Candidate{live: r, group: group}, nil
 }
 
 func (r *Runtime) check(ctx context.Context) error {

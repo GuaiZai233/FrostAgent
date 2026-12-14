@@ -1,0 +1,76 @@
+package toolruntime
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+)
+
+func TestPluginGroupReplacement(t *testing.T) {
+	var registry, foreign Registry
+	const send, steal = "send_sticker", "steal_sticker"
+	var retired atomic.Bool
+	prepare := func(generation uint64) *PluginGroup {
+		t.Helper()
+		a, b := aliasRegistration(send), aliasRegistration(steal)
+		a.Owner.Generation, b.Owner.Generation = generation, generation
+		check := func(context.Context) error {
+			if generation == 1 && retired.Load() {
+				return ErrUnavailable
+			}
+			return nil
+		}
+		a.Check, b.Check = check, check
+		g, err := registry.PrepareSticker(a, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	old := prepare(1)
+	if err := old.Publish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	oldCtx, oldView := registry.Snapshot(t.Context(), nil)
+	previous := []Handle{old.Handle(send), old.Handle(steal)}
+	next := prepare(2)
+	other, err := foreign.RegisterStickerAlias(aliasRegistration(steal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unexpected := func() { t.Error("published a conflicting or canceled group") }
+	for _, handles := range [][]Handle{nil, previous[:1], {previous[0], previous[0]}, {previous[0], other}} {
+		if !errors.Is(next.Publish(t.Context(), handles, unexpected), ErrConflict) {
+			t.Fatal("accepted incomplete replacement")
+		}
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if !errors.Is(next.Publish(canceled, previous, unexpected), context.Canceled) || !oldView.Available(oldCtx, send) || !oldView.Available(oldCtx, steal) {
+		t.Fatal("cancellation disturbed the previous group")
+	}
+	// Switch between the two live visibility checks. The registry must not
+	// hold a lock over policy code or return a half-retired view.
+	checks := 0
+	ctx, view := registry.Snapshot(t.Context(), func(context.Context, string) bool {
+		checks++
+		if checks == 2 {
+			if err := next.Publish(t.Context(), previous, func() { retired.Store(true) }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true
+	})
+	for _, handle := range previous {
+		handle.Dispose()
+	}
+	if err := prepare(3).Publish(t.Context(), previous, unexpected); !errors.Is(err, ErrConflict) {
+		t.Fatal("stale handles replaced a successor")
+	}
+	for _, name := range []string{send, steal} {
+		if !oldView.Owns(old.Handle(name), name) || oldView.Available(oldCtx, name) || !view.Owns(next.Handle(name), name) || !view.Available(ctx, name) {
+			t.Fatalf("mixed or unavailable group: %s", name)
+		}
+	}
+}

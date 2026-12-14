@@ -68,23 +68,12 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 		requestMessages = slices.Insert(requestMessages, 1, ChatMessage{Role: "system", Content: r.forcedSleepGuidance})
 	}
 	r.tracePrompt(ctx, requestMessages)
-	request, modelTools := e.dialogueTools(ctx, e.requestRegistry())
+	request, modelTools, decision := r.prepareCatalog(ctx)
 	toolCtx := request.ctx
 	if r.hasRunCtx && r.runCtx.Proactive && !r.runCtx.Awareness && TurnHasTool(toolCtx, "inspect_message_image") {
 		requestMessages = slices.Insert(requestMessages, 1, ChatMessage{Role: "system", Content: WrapRuntimeGuidance(proactive.ImageInspectionGuidance)})
 	}
 
-	// Build transient constraints from current availability so a disabled
-	// tool cannot leave an impossible instruction in later model requests.
-	r.bindPolicy(request)
-	decision := r.decide(PolicyEvent{Event: "prepare"})
-	r.requestedPair = nil
-	if decision.Pair {
-		r.requestedPair = r.policy.provider
-	}
-	if !r.runCtx.Proactive {
-		e.applyToolGuidance(modelTools, r.policy.provider)
-	}
 	requestMessages = r.withoutRetiredNotes(requestMessages)
 	coreMsgs := convertToCoreMessages(requestMessages)
 	if len(r.runCtx.DialogueAttachments) > 0 {
@@ -122,6 +111,30 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 		TraceID: r.runCtx.SessionID,
 	}
 	return agent.Request{Chat: chatReq, Tools: dialogueDispatcher{run: r, request: request}}, agent.Control{}
+}
+
+// A switch may happen after catalog filtering, even during the synchronous
+// prepare policy. Retry only request construction, never dispatch or delivery.
+func (r *dialogueRun) prepareCatalog(ctx context.Context) (toolRequest, []core.Tool, PolicyDecision) {
+	e := r.engine
+	registry := e.requestRegistry()
+	for {
+		provider := e.policyProvider()
+		request, tools := e.dialogueTools(ctx, registry)
+		r.bindPolicy(request)
+		decision := r.decide(PolicyEvent{Event: "prepare"})
+		if !r.runCtx.Proactive {
+			e.applyToolGuidance(tools, r.policy.provider)
+		}
+		if ctx.Err() == nil && provider != e.publishedPolicy() {
+			continue
+		}
+		r.requestedPair = nil
+		if decision.Pair {
+			r.requestedPair = r.policy.provider
+		}
+		return request, tools, decision
+	}
 }
 
 func (r *dialogueRun) tracePrompt(ctx context.Context, requestMessages []ChatMessage) {

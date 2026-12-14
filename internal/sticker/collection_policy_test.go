@@ -174,14 +174,56 @@ func TestCollectionPolicyRetiresPendingLoads(t *testing.T) {
 	}
 }
 
+func TestCollectionGenerationDoesNotReplaySummary(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("GIF89a generation fixture")
+	id := HashBytes(data)
+	if err := store.Add(id, id+".gif", data); err != nil {
+		t.Fatal(err)
+	}
+	vision := &blockingStickerVision{started: make(chan struct{}), release: make(chan struct{})}
+	worker := NewInactiveSummarizer(store, vision, nil)
+	s := NewStealer(store, worker)
+	old, next := &CollectionPolicy{Commit: allowCollection, ResumeSummaries: true}, &CollectionPolicy{Commit: allowCollection, ResumeSummaries: true}
+	s.SetPolicy(old)
+	gen := s.gate.snapshot()
+	worker.Start()
+	defer worker.Stop()
+	defer s.SetPolicy(&CollectionPolicy{})
+	defer close(vision.release)
+	worker.Enqueue(id)
+	select {
+	case <-vision.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("vision call never started")
+	}
+	worker.Enqueue(id)
+	if err := s.PublishPolicy(old, next, func() error { return context.Canceled }); err == nil || !gen.active() || len(worker.queue) != 1 {
+		t.Fatal("failed publication canceled or discarded old work")
+	}
+	if err := s.PublishPolicy(old, next, func() error { return nil }); err != nil || gen.active() || len(worker.queue) != 0 || s.gate.snapshot().policy != next {
+		t.Fatal("replacement retained or replayed old summary work", err)
+	}
+	if err := s.PublishPolicy(old, next, func() error { t.Error("stale generation published"); return nil }); err == nil {
+		t.Fatal("accepted stale collection owner")
+	}
+}
+
 type blockingStickerVision struct {
 	started chan struct{}
+	release chan struct{}
 	once    sync.Once
 }
 
 func (v *blockingStickerVision) DescribeContext(ctx context.Context, _, _ string) (string, []string, bool, error) {
 	v.once.Do(func() { close(v.started) })
 	<-ctx.Done()
+	if v.release != nil {
+		<-v.release
+	}
 	return "late result", nil, false, nil
 }
 

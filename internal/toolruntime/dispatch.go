@@ -39,10 +39,25 @@ type Snapshot struct {
 // Snapshot returns a request-private catalog and a matching context. Derive
 // dispatch contexts from it; a sibling request cannot spend this authority.
 func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context, *Snapshot) {
-	r.mu.RLock()
-	entries := maps.Clone(r.entries)
-	r.mu.RUnlock()
-	s := &Snapshot{registry: r, entries: entries, allow: allow, requestErr: ctx.Err}
+	for {
+		r.mu.RLock()
+		version, entries := r.replacements, maps.Clone(r.entries)
+		r.mu.RUnlock()
+		s := &Snapshot{registry: r, entries: entries, allow: allow, requestErr: ctx.Err}
+		s.filter(ctx)
+		// Checks cannot run under the registry lock. A replacement during
+		// filtering may have retired only some already cloned siblings.
+		r.mu.RLock()
+		stable := version == r.replacements
+		r.mu.RUnlock()
+		if stable || ctx.Err() != nil {
+			return context.WithValue(ctx, requestKey{}, s), s
+		}
+	}
+}
+
+func (s *Snapshot) filter(ctx context.Context) {
+	entries, allow := s.entries, s.allow
 	for name, e := range entries {
 		if ctx.Err() != nil || (allow != nil && !allow(ctx, name)) {
 			delete(entries, name)
@@ -64,7 +79,6 @@ func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context,
 			delete(entries, name)
 		}
 	}
-	return context.WithValue(ctx, requestKey{}, s), s
 }
 
 // Rejection returns an inert host diagnosis, never an executor or grant.

@@ -83,19 +83,26 @@ func (e *Engine) validToolRun(ctx context.Context, run RunContext) bool {
 func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (toolRequest, []core.Tool) {
 	run, _ := RunContextFromContext(ctx)
 	ctx = context.WithValue(ctx, subagentCatalogKey{}, false)
-	provider := e.policyProvider()
-	ctx, snapshot := r.Snapshot(ctx, func(ctx context.Context, name string) bool {
-		if !e.validToolRun(ctx, run) || tempChatToolBlocked(name, run.TempChat) {
-			return false
+	var snapshot *toolruntime.Snapshot
+	for {
+		provider := e.policyProvider()
+		requestCtx, current := r.Snapshot(ctx, func(ctx context.Context, name string) bool {
+			if !e.validToolRun(ctx, run) || tempChatToolBlocked(name, run.TempChat) {
+				return false
+			}
+			if stickerTool(name) && (provider != e.policyProvider() || provider.decide == nil || !e.ToolEnabled(name)) {
+				return false
+			}
+			if run.Proactive && (strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "plugin__")) {
+				return false
+			}
+			return name != SubagentToolName || (run.SubagentCompletion != nil && e.SubagentRouteError(run) == nil)
+		})
+		if provider == e.policyProvider() || ctx.Err() != nil {
+			ctx, snapshot = requestCtx, current
+			break
 		}
-		if stickerTool(name) && (provider != e.policyProvider() || provider.decide == nil || !e.ToolEnabled(name)) {
-			return false
-		}
-		if run.Proactive && (strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "plugin__")) {
-			return false
-		}
-		return name != SubagentToolName || (run.SubagentCompletion != nil && e.SubagentRouteError(run) == nil)
-	})
+	}
 	tools := snapshot.Tools()
 	if run.Proactive {
 		for i := range tools {

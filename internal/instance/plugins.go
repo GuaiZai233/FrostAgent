@@ -29,14 +29,18 @@ type pluginSet struct {
 	instance, dir, prefix string
 	sticker               *stickerHost
 	stopped               bool
-	live                  map[string]*pluginpoc.Runtime
+	live                  map[string]*managedPlugin
+	preparing             map[string]context.CancelFunc
 	failures              map[string]string
 }
 
 var pluginGeneration atomic.Uint64
 
 func newPluginSet(h runtimeHost) pluginSet {
-	return pluginSet{db: h.db, instance: h.instanceID, dir: h.dir, prefix: h.prefix, live: make(map[string]*pluginpoc.Runtime), failures: make(map[string]string)}
+	return pluginSet{
+		db: h.db, instance: h.instanceID, dir: h.dir, prefix: h.prefix,
+		live: make(map[string]*managedPlugin), preparing: make(map[string]context.CancelFunc), failures: make(map[string]string),
+	}
 }
 
 func (p *pluginSet) start(r *Runtime) {
@@ -82,6 +86,9 @@ func (p *pluginSet) stop() {
 func (p *pluginSet) retire(id string) {
 	if live := p.live[id]; live != nil {
 		delete(p.live, id)
+		if cancel := p.preparing[id]; cancel != nil {
+			cancel()
+		}
 		// Close revokes authority and cancels the in-flight VM even when
 		// Cordis disposal itself fails. Never replay the invocation.
 		if live.Close() != nil {
@@ -153,17 +160,39 @@ func pluginCache(dir, id string, remove bool) error {
 	return leaf.Close()
 }
 
+// The immutable approval can be read during candidate construction. The
+// mutable SQL cursor is handed off under the retiring VM's commit gate, so
+// increments during preparation are never lost or overwritten by a stale CAS.
+type managedPlugin struct {
+	*pluginpoc.Runtime
+	approval plugins.Entry
+	counter  *plugins.Entry
+}
+
 func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry *plugins.Entry) (*atomic.Bool, error) {
+	if err := pluginCache(p.dir, entry.Status().ID, false); err != nil {
+		return nil, err
+	}
+	ready := new(atomic.Bool)
+	candidate, err := p.prepareManaged(ctx, r, *entry, entry, ready)
+	if err != nil {
+		return nil, err
+	}
+	live, err := candidate.Publish(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	p.live[entry.Status().ID] = &managedPlugin{live, *entry, entry}
+	return ready, nil
+}
+
+func (p *pluginSet) prepareManaged(ctx context.Context, r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool) (*pluginpoc.Candidate, error) {
 	pkg, err := entry.Activation()
 	if err != nil {
 		return nil, err
 	}
-	if err := pluginCache(p.dir, pkg.ID(), false); err != nil {
-		return nil, err
-	}
 	registry, resolve := r.Engine.PluginHost()
 	life := r.Scope.Context()
-	ready := new(atomic.Bool)
 	cfg := pluginpoc.Managed{
 		Config: pluginpoc.Config{Instance: p.instance, Generation: pluginGeneration.Add(1), Resolve: func(ctx context.Context) (pluginpoc.Scope, bool) {
 			run, ok := resolve(ctx)
@@ -179,15 +208,10 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry *plugins.Entr
 			if life.Err() != nil {
 				return "", pluginpoc.ErrDenied
 			}
-			return entry.Increment(commit, p.db, p.instance, s.Session)
+			return counter.Increment(commit, p.db, p.instance, s.Session)
 		},
 	}
-	live, err := pluginpoc.StartVerified(ctx, registry, pkg, cfg)
-	if err != nil {
-		return nil, err
-	}
-	p.live[pkg.ID()] = live
-	return ready, nil
+	return pluginpoc.PrepareVerified(ctx, registry, pkg, cfg)
 }
 
 // change holds the set lock. Re-read after draining so an already committed

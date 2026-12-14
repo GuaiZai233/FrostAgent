@@ -18,11 +18,13 @@ type ManagedTool struct {
 
 // ManagedTools lists each switch once, preferring dialogue tools on name clashes.
 func (e *Engine) ManagedTools() []ManagedTool {
+	e.policy.mu.Lock()
 	p := e.policyProvider()
 	// The sticker host publishes both aliases under one full-instance grant.
 	// A model snapshot would require a real session and conflate the switch
 	// with availability. Check the published generation without invoking it.
 	plugin := p.handle.ID() != 0 && e.toolRegistry.HasStickerSender(p.handle)
+	e.policy.mu.Unlock()
 	var guidance string
 	if plugin && e.ToolEnabled(p.tool) {
 		guidance = p.guidance

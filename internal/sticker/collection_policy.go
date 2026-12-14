@@ -78,6 +78,27 @@ func (g *collectionGate) commit(gen *collectionGeneration, admission func(func()
 func (s *Stealer) SetPolicy(policy *CollectionPolicy) {
 	s.gate.mu.Lock()
 	defer s.gate.mu.Unlock()
+	s.setPolicyLocked(policy, true)
+}
+
+// PublishPolicy holds observation admission across the host's atomic switch.
+// A failed switch leaves observations, pending jobs and the old context intact.
+// A replacement cancels old work without replaying an in-flight vision request.
+func (s *Stealer) PublishPolicy(previous, next *CollectionPolicy, publish func() error) error {
+	s.gate.mu.Lock()
+	defer s.gate.mu.Unlock()
+	current := s.gate.current
+	if previous == nil && current.active() || previous != nil && (current.policy != previous || !current.active()) {
+		return context.Canceled
+	}
+	if err := publish(); err != nil {
+		return err
+	}
+	s.setPolicyLocked(next, previous == nil)
+	return nil
+}
+
+func (s *Stealer) setPolicyLocked(policy *CollectionPolicy, resume bool) {
 	s.gate.current.cancel()
 	s.gate.current = newCollectionGeneration(s.Context(), policy)
 	s.clearObservedScope("")
@@ -90,7 +111,7 @@ func (s *Stealer) SetPolicy(policy *CollectionPolicy) {
 			default:
 			}
 		}
-		if worker.started {
+		if resume && worker.started {
 			worker.enqueueUnsummarizedLocked()
 		}
 	}

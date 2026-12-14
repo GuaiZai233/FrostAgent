@@ -95,13 +95,23 @@ func (p *pluginSet) retireSticker() {
 		return
 	}
 	p.sticker = nil
+	if cancel := p.preparing[plugins.Sticker]; cancel != nil {
+		cancel()
+	}
 	h.revoke()
 	disableStickers(h.runtime)
-	h.send.Dispose()
-	h.steal.Dispose()
-	if h.vm.Close() != nil {
+	if h.close() != nil {
 		p.failures[plugins.Sticker] = "sticker disposal failed"
 	}
+}
+
+// Never disable a provider by name from generation cleanup. Its slot may
+// already belong to the successor, including after an unsuccessful candidate.
+func (h *stickerHost) close() error {
+	h.cancel()
+	h.send.Dispose()
+	h.steal.Dispose()
+	return h.vm.Close()
 }
 
 func (h *stickerHost) revoke() {
@@ -124,32 +134,55 @@ func (h *stickerHost) commit(fn func() error) error {
 	return fn()
 }
 
+type stickerCandidate struct {
+	*stickerHost
+	group    *toolruntime.PluginGroup
+	guidance string
+}
+
 func (p *pluginSet) activateSticker(ctx context.Context, r *Runtime, entry plugins.Entry) {
-	pkg, err := entry.Activation()
-	s := entry.Status()
-	if err != nil || !s.AllSessions || s.StickerMode != plugins.PluginMode || pluginCache(p.dir, plugins.Sticker, false) != nil {
+	if pluginCache(p.dir, plugins.Sticker, false) != nil {
 		p.failures[plugins.Sticker] = "sticker activation unavailable"
 		return
 	}
+	candidate, err := p.prepareSticker(ctx, r, entry)
+	if err != nil {
+		p.failures[plugins.Sticker] = err.Error()
+		return
+	}
+	if err := candidate.publish(ctx, nil); err != nil {
+		p.failures[plugins.Sticker] = "sticker registration failed"
+		if candidate.close() != nil {
+			p.failures[plugins.Sticker] = "sticker disposal failed"
+		}
+	}
+}
+
+func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugins.Entry) (*stickerCandidate, error) {
+	pkg, err := entry.Activation()
+	s := entry.Status()
+	if err != nil || !s.AllSessions || s.StickerMode != plugins.PluginMode {
+		return nil, errors.New("sticker activation unavailable")
+	}
 	vm, raw, err := pluginpoc.OpenSticker(ctx, pkg, s.Grants)
 	if err != nil {
-		p.failures[plugins.Sticker] = "sticker runtime unavailable"
-		return
+		return nil, errors.New("sticker runtime unavailable")
 	}
 	registry, resolve := r.Engine.StickerPluginHost()
 	life, cancel := context.WithCancel(r.Scope.Context())
 	h := &stickerHost{set: p, runtime: r, resolve: resolve, vm: vm, entry: entry, life: life, cancel: cancel}
-	p.sticker = h
-	if err := h.register(registry, raw); err != nil {
-		p.retireSticker()
-		p.failures[plugins.Sticker] = "sticker registration failed"
-		return
+	candidate := &stickerCandidate{stickerHost: h}
+	if err := candidate.prepare(registry, raw); err != nil {
+		if h.close() != nil {
+			return nil, errors.New("sticker disposal failed")
+		}
+		return nil, errors.New("sticker registration failed")
 	}
-	h.active.Store(true)
-	r.assembly.services.stickers.stealer.SetPolicy(h.collection)
+	return candidate, nil
 }
 
-func (h *stickerHost) register(registry *toolruntime.Registry, raw string) error {
+func (c *stickerCandidate) prepare(registry *toolruntime.Registry, raw string) error {
+	h := c.stickerHost
 	var start struct {
 		Tools           []core.Tool `json:"tools"`
 		Guidance        string      `json:"guidance"`
@@ -160,27 +193,51 @@ func (h *stickerHost) register(registry *toolruntime.Registry, raw string) error
 	}
 	owner := toolruntime.Owner{Source: toolruntime.Plugin, ID: plugins.Sticker, Generation: pluginGeneration.Add(1)}
 	h.collection = &sticker.CollectionPolicy{Auto: h.observe, Commit: h.commit, ResumeSummaries: start.ResumeSummaries}
-	for _, tool := range start.Tools {
-		var dst *toolruntime.Handle
-		switch tool.Name {
-		case "send_sticker":
-			dst = &h.send
-		case "steal_sticker":
-			dst = &h.steal
-		default:
-			return pluginpoc.ErrInvalid
-		}
-		handle, err := registry.RegisterStickerAlias(toolruntime.Registration{
+	reg := func(tool core.Tool) toolruntime.Registration {
+		return toolruntime.Registration{
 			Owner: owner,
 			Tool:  core.ToolBinding{Definition: tool, Execute: h.execute},
 			Check: func(ctx context.Context) error { return h.check(ctx, tool.Name) },
-		})
-		if err != nil {
-			return err
 		}
-		*dst = handle
 	}
-	return h.runtime.Engine.EnableStickerPlugin(h.send, start.Guidance, h.policy)
+	group, err := registry.PrepareSticker(reg(start.Tools[0]), reg(start.Tools[1]))
+	if err != nil {
+		return err
+	}
+	c.group, c.guidance = group, start.Guidance
+	h.send, h.steal = group.Handle("send_sticker"), group.Handle("steal_sticker")
+	return nil
+}
+
+// Called with the set lock. Match collection commits' lock order: host
+// admission -> collection -> policy -> registry. Neither JS nor disposal runs
+// inside publication. Failed publication cannot disturb the previous gate.
+func (c *stickerCandidate) publish(ctx context.Context, old *stickerHost) error {
+	h := c.stickerHost
+	var previous []toolruntime.Handle
+	var collection *sticker.CollectionPolicy
+	if old != nil {
+		old.commitMu.Lock()
+		defer old.commitMu.Unlock()
+		if !old.valid() {
+			return pluginpoc.ErrDenied
+		}
+		previous = []toolruntime.Handle{old.send, old.steal}
+		collection = old.collection
+	}
+	stealer := h.runtime.assembly.services.stickers.stealer
+	err := stealer.PublishPolicy(collection, h.collection, func() error {
+		return h.runtime.Engine.PublishStickerPlugin(ctx, c.group, previous, c.guidance, h.policy, func() {
+			if old != nil {
+				old.active.Store(false)
+			}
+			h.active.Store(true)
+		})
+	})
+	if err == nil {
+		h.set.sticker = h
+	}
+	return err
 }
 
 func (h *stickerHost) check(ctx context.Context, name string) error {

@@ -71,11 +71,19 @@ func (e *Engine) policyProvider() *policyProvider {
 	return e.policy.current.Load()
 }
 
+// Read outside the switch's admission-bit updates. Never hold the slot lock
+// over a policy call, settings access or any other live check.
+func (e *Engine) publishedPolicy() *policyProvider {
+	e.policy.mu.Lock()
+	defer e.policy.mu.Unlock()
+	return e.policyProvider()
+}
+
 func (e *Engine) observePolicy(event PolicyEvent) {
 	if e == nil {
 		return
 	}
-	if p := e.policyProvider(); p.decide != nil {
+	if p := e.publishedPolicy(); p.decide != nil {
 		_, _ = p.decide(context.Background(), event)
 	}
 }

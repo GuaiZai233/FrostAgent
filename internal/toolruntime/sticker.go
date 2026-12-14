@@ -11,19 +11,27 @@ import (
 // in an SDK registration. The manager must verify the trusted package and its
 // grants first. Normal Register still requires the plugin namespace.
 func (r *Registry) RegisterStickerAlias(reg Registration) (Handle, error) {
+	e, err := prepareStickerAlias(reg)
+	if err != nil {
+		return Handle{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.registerLocked(e)
+}
+
+func prepareStickerAlias(reg Registration) (*entry, error) {
 	alias := reg.Tool.Definition.Name
 	if reg.Owner.Source != Plugin || reg.Owner.ID != "sticker" || (alias != "send_sticker" && alias != "steal_sticker") {
-		return Handle{}, ErrInvalid
+		return nil, ErrInvalid
 	}
 	reg.Tool.Definition.Name = "plugin__sticker__" + alias
 	e, err := prepare(reg)
 	if err != nil {
-		return Handle{}, err
+		return nil, err
 	}
 	e.name = alias
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.registerLocked(e)
+	return e, nil
 }
 
 // HasStickerSender verifies the host is installing a policy for this registry

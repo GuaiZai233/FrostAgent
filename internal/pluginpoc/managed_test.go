@@ -92,6 +92,45 @@ func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
 	}
 }
 
+func TestManagedCanceledCandidateDisposesOnlyItsVM(t *testing.T) {
+	raw, err := os.ReadFile("../plugins/artifacts/bundled.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := plugins.Verify(plugins.Bundled, string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registry toolruntime.Registry
+	s := Scope{"instance", "actor", "session", 1}
+	cfg := Managed{Config: config(s), GrantsForPackage: pkg.Permissions(), Allowed: func(scope Scope) bool { return scope == s }}
+	old, err := StartVerified(t.Context(), &registry, pkg, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	cfg.Generation++
+	candidate, err := PrepareVerified(t.Context(), &registry, pkg, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidate.Close()
+	unpublished := candidate.live
+	ctx, view := registry.Snapshot(scopeContext(t.Context(), s), nil)
+	name := "plugin__" + pkg.ID() + "__echo"
+	if unpublished.active || unpublished.vm == nil || !view.Owns(old.handle, name) || view.Owns(unpublished.handle, name) {
+		t.Fatal("candidate acquired authority before publication")
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := candidate.Publish(canceled, old); !errors.Is(err, context.Canceled) {
+		t.Fatal("published canceled VM", err)
+	}
+	if unpublished.vm != nil || unpublished.active || !view.Available(ctx, name) {
+		t.Fatal("candidate cleanup leaked its VM or disturbed the live one")
+	}
+}
+
 func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
 	for _, file := range []string{"local", "local-upgrade"} {
 		raw, err := os.ReadFile("../plugins/artifacts/" + file + ".json")
