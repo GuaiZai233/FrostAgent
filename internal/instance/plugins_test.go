@@ -32,6 +32,11 @@ type pluginAdmin struct {
 
 func (a pluginAdmin) do(body map[string]any, want int) plugins.Status {
 	a.t.Helper()
+	return a.status(body, want).Status
+}
+
+func (a pluginAdmin) status(body map[string]any, want int) pluginStatus {
+	a.t.Helper()
 	method := http.MethodGet
 	var raw []byte
 	if body != nil {
@@ -49,12 +54,12 @@ func (a pluginAdmin) do(body map[string]any, want int) plugins.Status {
 		a.t.Fatalf("%s: %v status %d want %d: %.300s", a.id, body["action"], w.Code, want, w.Body.String())
 	}
 	if want != 200 {
-		return plugins.Status{}
+		return pluginStatus{}
 	}
 	var res struct {
-		Plugins []plugins.Status `json:"plugins"`
+		Plugins []pluginStatus `json:"plugins"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Plugins) != 3 || strings.Contains(w.Body.String(), "main.js") {
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || len(res.Plugins) != 3 || strings.Contains(w.Body.String(), "main.js") || strings.Contains(w.Body.String(), `"resources":null`) {
 		a.t.Fatal("bad response", err)
 	}
 	for _, status := range res.Plugins {
@@ -62,11 +67,15 @@ func (a pluginAdmin) do(body map[string]any, want int) plugins.Status {
 			if status.Sessions == nil || status.Grants == nil || status.Permissions == nil || status.Audit == nil {
 				a.t.Fatal("nil array")
 			}
+			live := status.Active && status.Enabled && status.Installed && !status.RequiresRebind && status.Error == "" && status.StickerMode != plugins.GoMode
+			if (status.Resources != nil) != live {
+				a.t.Fatalf("unexpected resource availability: %+v", status)
+			}
 			return status
 		}
 	}
 	a.t.Fatal("missing status")
-	return plugins.Status{}
+	return pluginStatus{}
 }
 func (a pluginAdmin) action(name string) plugins.Status {
 	a.t.Helper()

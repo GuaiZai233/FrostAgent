@@ -16,6 +16,7 @@ const (
 // A VM has one exclusive caller. There is no event loop, timer, importer or
 // Node compatibility layer. CallFunction drains the synchronous Promise jobs.
 type vm struct {
+	*resourceMonitor
 	rt       *moejs.Runtime
 	dispatch moejs.Value
 }
@@ -34,7 +35,7 @@ func newVM(ctx context.Context, source string) (v *vm, err error) {
 		return nil, safeError(ctx, err)
 	}
 	rt := moejs.NewRuntime(moejs.Options{DisableDynamicCode: true, MemoryLimit: jsBudget})
-	v = &vm{rt: rt}
+	v = &vm{resourceMonitor: new(resourceMonitor), rt: rt}
 	base := rt.Stats().AllocatedBytes
 	err = rt.RunContext(ctx, func(rt *moejs.Runtime) error {
 		var e error
@@ -86,10 +87,18 @@ func (v *vm) call(parent context.Context, req request, serve service) (string, e
 }
 
 func (v *vm) callBounded(parent context.Context, req request, serve service, wireLimit, resultLimit int) (out string, err error) {
+	var started time.Time
+	if req.Method != "start" && req.Method != "stop" {
+		started = v.begin()
+	}
 	defer func() {
 		if recover() != nil {
 			out = ""
 			err = ErrRuntime
+		}
+		// Sample only after rebase and panic mapping, still under the VM gate.
+		if req.Method != "stop" {
+			v.finish(started, err, v.rt.Stats())
 		}
 	}()
 	ctx, cancel := context.WithTimeout(parent, callLimit)

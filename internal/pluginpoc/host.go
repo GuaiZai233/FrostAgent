@@ -57,6 +57,7 @@ type receipt struct {
 // Runtime owns its registration exclusively. Close and Revoke linearize
 // against the bounded, in-memory receipt commit under the same lock.
 type Runtime struct {
+	*resourceMonitor
 	config   Config
 	binding  binding
 	declared Permissions
@@ -148,7 +149,8 @@ func prepareBound(ctx context.Context, registry *toolruntime.Registry, cfg Confi
 		return nil, ErrRuntime
 	}
 	r := &Runtime{
-		config: cfg, declared: declared, vm: v,
+		resourceMonitor: v.resourceMonitor,
+		config:          cfg, declared: declared, vm: v,
 		binding: b,
 		owner:   toolruntime.Owner{Source: toolruntime.Plugin, ID: b.id, Generation: cfg.Generation},
 		gate:    make(chan struct{}, 1), stopped: make(chan struct{}),

@@ -362,17 +362,31 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 	writeJSON(w, map[string]any{"plugins": p.statuses(entries)})
 }
 
-// Called with the set lock held.
-func (p *pluginSet) statuses(entries []plugins.Entry) []plugins.Status {
-	statuses := make([]plugins.Status, 0, len(entries))
+type pluginStatus struct {
+	plugins.Status
+	Resources *pluginpoc.Resources `json:"resources,omitempty"`
+}
+
+// The set lock pins the published generation. Never attach a VM's counters
+// to a different persisted approval, even if the plugin ID still matches.
+func (p *pluginSet) statuses(entries []plugins.Entry) []pluginStatus {
+	statuses := make([]pluginStatus, 0, len(entries))
 	for _, entry := range entries {
-		s := entry.Status()
-		s.Active = p.live[s.ID] != nil
-		if s.ID == plugins.Sticker {
-			s.Active = p.sticker != nil && p.sticker.active.Load()
-		}
+		s := pluginStatus{Status: entry.Status()}
 		if s.Error == "" {
 			s.Error = p.failures[s.ID]
+		}
+		if s.ID == plugins.Sticker {
+			h := p.sticker
+			s.Active = h != nil && h.active.Load()
+			if s.Active && s.Error == "" && h.valid() && h.entry.SameApproval(entry) {
+				s.Resources = h.vm.Resources()
+			}
+		} else if live := p.live[s.ID]; live != nil {
+			s.Active = true
+			if s.Error == "" && live.approval.SameApproval(entry) {
+				s.Resources = live.Resources()
+			}
 		}
 		statuses = append(statuses, s)
 	}
@@ -480,7 +494,7 @@ func (m *Manager) servePluginReload(w http.ResponseWriter, r *http.Request, i *m
 
 // Include commits made during preparation, without keeping stop or revocation
 // waiting for SQL. Never combine stale SQL with a new administrative state.
-func (p *pluginSet) reloadStatuses(ctx context.Context, guard reloadGuard) []plugins.Status {
+func (p *pluginSet) reloadStatuses(ctx context.Context, guard reloadGuard) []pluginStatus {
 	changes := p.changes.Load()
 	entries, err := plugins.Read(ctx, p.db, p.instance)
 	if err != nil {

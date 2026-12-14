@@ -48,7 +48,7 @@ function grantEditor(plugin: Plugin) {
     </details>`;
 }
 
-function canReload(plugin: Plugin) {
+function isActiveJSPlugin(plugin: Plugin) {
   if (
     !plugin.installed ||
     plugin.requiresRebind ||
@@ -75,11 +75,51 @@ function canReload(plugin: Plugin) {
   );
 }
 
+function resourceDetails(r: Plugin['resources']) {
+  // Treat an incomplete or malformed snapshot like a response from an older host.
+  if (
+    !r ||
+    typeof r.busy !== 'boolean' ||
+    ![
+      r.calls,
+      r.failures,
+      r.timeouts,
+      r.cancellations,
+      r.quotaExceeded,
+      r.lastDurationMicros,
+      r.liveBytes,
+      r.allocatedBytes,
+      r.memoryLimitBytes,
+      r.memoryLimitHits,
+    ].every((value) => Number.isSafeInteger(value) && value >= 0) ||
+    !r.memoryLimitBytes ||
+    r.failures > r.calls ||
+    r.timeouts + r.cancellations + r.quotaExceeded > r.failures
+  )
+    return '';
+
+  const bytes = (n: number) =>
+    n < 1048576 ? `${n} B` : `${Number((n / 1048576).toFixed(2))} MiB`;
+  const duration = r.calls ? `${r.lastDurationMicros} 微秒` : '暂无';
+  return `
+    <details>
+      <summary class="cursor-pointer">当前运行代资源 · ${r.busy ? '执行中' : '空闲'} · 已完成 ${r.calls} 次调用</summary>
+      <div class="mt-2 flex flex-col gap-1">
+        <p>失败 ${r.failures} 次（其中超时 ${r.timeouts}、取消 ${r.cancellations}、超额 ${r.quotaExceeded}）</p>
+        <p>上次调用耗时：${duration}（含同步桥接，非 CPU 时间）</p>
+        <p>引擎最近测得的存活内存：${r.liveBytes ? bytes(r.liveBytes) : '未测量'} · 存活额度：${bytes(r.memoryLimitBytes)} · 引擎命中 ${r.memoryLimitHits} 次</p>
+        <p>累计分配：${bytes(r.allocatedBytes)}（含初始化和已释放的内存）</p>
+        <p class="text-muted">仅统计本代 JS 调用，不代表业务提交或消息送达。热重载后重置，点击「刷新」查看最新状态。</p>
+      </div>
+    </details>`;
+}
+
 function pluginCard(plugin: Plugin, index: number) {
   const local = plugin.source === 'local';
   const bound = plugin.installed && !plugin.requiresRebind;
   const sticker = plugin.id === 'sticker';
-  const reload = canReload(plugin)
+  const activeJS = isActiveJSPlugin(plugin);
+  const reload = activeJS
     ? '<button class="btn btn-outline btn-sm" data-action="reload">热重载</button>'
     : '';
   const state = plugin.requiresRebind
@@ -111,6 +151,7 @@ function pluginCard(plugin: Plugin, index: number) {
         ${plugin.error ? `<p role="alert" class="text-destructive">${escapeHtml(plugin.error)}</p>` : ''}
         ${plugin.requiresRebind ? '<p>恢复后需重新验包、授权并启用，原授权不再有效。</p>' : ''}
       </div>
+      ${activeJS ? resourceDetails(plugin.resources) : ''}
       ${sticker ? stickerControls(plugin, bound, reload) : pluginControls(plugin, bound, reload)}
       <details><summary class="cursor-pointer">审计记录（${plugin.audit.length}）</summary>
         <ul class="text-muted mt-2">${plugin.audit.map((event) => `<li>${escapeHtml(event)}</li>`).join('')}</ul>
@@ -168,7 +209,7 @@ async function prepareChange(
   const action = button.dataset.action;
   if (action === 'reload') {
     if (
-      canReload(plugin) &&
+      isActiveJSPlugin(plugin) &&
       (await confirmDialog({
         title: '确认热重载',
         confirmLabel: '热重载',
@@ -353,6 +394,9 @@ export function mountPluginsPage(container: HTMLElement): () => void {
     }
   }
 
+  signal.addEventListener('abort', () => list.replaceChildren(), {
+    once: true,
+  });
   refresh.addEventListener('click', () => void perform(), { signal });
   list.addEventListener(
     'change',

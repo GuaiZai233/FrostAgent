@@ -15,6 +15,7 @@ import (
 // caller supplies a fresh, invocation-bound bridge; policy calls have none.
 // Network lookups, storage commits and platform delivery happen outside JS.
 type StickerVM struct {
+	*resourceMonitor
 	vm     *vm
 	gate   chan struct{}
 	life   context.Context
@@ -35,7 +36,7 @@ func OpenSticker(ctx context.Context, pkg plugins.Verified, grants []string) (*S
 		return nil, "", err
 	}
 	life, cancel := context.WithCancel(context.Background())
-	s := &StickerVM{vm: v, gate: make(chan struct{}, 1), life: life, cancel: cancel}
+	s := &StickerVM{resourceMonitor: v.resourceMonitor, vm: v, gate: make(chan struct{}, 1), life: life, cancel: cancel}
 	start, err := s.call(ctx, "start", "", nil)
 	if err != nil {
 		cancel()

@@ -59,7 +59,22 @@ func TestPluginGenerationIsolationAndRollback(t *testing.T) {
 			name = "send_sticker"
 		}
 		a := pluginAdmin{t, m, id, plugin}
-		before := a.do(nil, 200)
+		if plugin == plugins.Sticker {
+			if _, err := r.plugins.sticker.observe(t.Context(), run.SessionID); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			a.checkDialogue("allowed", "fixture-echo", nil)
+		}
+		card := a.status(nil, 200)
+		before := card.Status
+		if stats := card.Resources; stats == nil || stats.Busy || stats.Calls == 0 || stats.Failures != 0 || stats.AllocatedBytes <= 0 {
+			t.Fatalf("%s missing completed dispatch: %+v", plugin, stats)
+		}
+		neighbor := pluginAdmin{t, m, otherRun.InstanceID, plugin}
+		if stats := neighbor.status(nil, 200).Resources; stats == nil || stats.Calls != 0 || stats.Busy {
+			t.Fatalf("%s crossed instances: %+v", plugin, stats)
+		}
 		ctx, view := registry.Snapshot(llm.WithRunContext(t.Context(), run), nil)
 		old, oldSticker := r.plugins.live[plugin], r.plugins.sticker
 		canceled, cancel := context.WithCancel(t.Context())
@@ -79,12 +94,19 @@ func TestPluginGenerationIsolationAndRollback(t *testing.T) {
 		if !view.Available(ctx, name) || r.plugins.live[plugin] != old || r.plugins.sticker != oldSticker {
 			t.Fatal("candidate failure retired active generation", plugin)
 		}
+		if !reflect.DeepEqual(a.status(nil, 200), card) {
+			t.Fatal("failed reload changed resource snapshot", plugin)
+		}
 		if err := os.Remove(cache); err != nil {
 			t.Fatal(err)
 		}
 		reload := func() {
-			if after := a.do(cmd, 200); !reflect.DeepEqual(after, before) {
+			after := a.status(cmd, 200)
+			if !reflect.DeepEqual(after.Status, before) {
 				t.Error("reload changed plugin state", after)
+			}
+			if stats := after.Resources; stats == nil || stats.Busy || stats.Calls != 0 || stats.LastDurationMicros != 0 || stats.AllocatedBytes <= 0 {
+				t.Errorf("%s did not start fresh: %+v", plugin, stats)
 			}
 		}
 		if plugin == plugins.Sticker {
@@ -156,6 +178,37 @@ func TestPluginReloadManagement(t *testing.T) {
 		if w.Code != status || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), m.root) {
 			t.Fatalf("status %d want %d: %.200s", w.Code, status, w.Body.String())
 		}
+		if status != 200 {
+			if strings.Contains(w.Body.String(), `"resources"`) {
+				t.Fatal("error response exposed resources")
+			}
+			return
+		}
+		var result struct {
+			Plugins []struct {
+				ID        string         `json:"id"`
+				Resources map[string]any `json:"resources"`
+			} `json:"plugins"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range result.Plugins {
+			if item.ID != a.id {
+				continue
+			}
+			fields := []string{"calls", "failures", "timeouts", "cancellations", "quotaExceeded", "lastDurationMicros", "liveBytes", "allocatedBytes", "memoryLimitBytes", "memoryLimitHits"}
+			if len(item.Resources) != len(fields)+1 || item.Resources["busy"] != false {
+				t.Fatal("unexpected resource fields", item.Resources)
+			}
+			for _, field := range fields {
+				if n, ok := item.Resources[field].(float64); !ok || n < 0 {
+					t.Fatal("invalid resource value", field)
+				}
+			}
+			return
+		}
+		t.Fatal("missing reloaded plugin")
 	}
 	check(admin, body, "", 400) // Enabled in SQL, instance stopped.
 	if err := m.Enable(id, true); err != nil {
@@ -166,7 +219,7 @@ func TestPluginReloadManagement(t *testing.T) {
 	check(t.Context(), body, "", 401)
 	check(t.Context(), body, "invalid", 401)
 	check(admin, strings.Replace(body, s.Revision, "outdated", 1), "", 409)
-	for _, extra := range []string{`"artifact":""`, `"version":null`, `"grants":[]`, `"sessions":null`, `"allSessions":false`, `"generation":1`, `"confirm":true`} {
+	for _, extra := range []string{`"artifact":""`, `"version":null`, `"grants":[]`, `"sessions":null`, `"allSessions":false`, `"generation":1`, `"resources":{}`, `"confirm":true`} {
 		check(admin, strings.TrimSuffix(body, "}")+","+extra+"}", "", 400)
 	}
 	for _, invalid := range []string{
@@ -194,6 +247,74 @@ func TestPluginReloadManagement(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(admin, body, "", 400)
+}
+
+func TestPluginResourcesDuringReload(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "resources").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	a := pluginAdmin{t, m, id, plugins.Local}
+	a.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+	a.grant(plugins.Echo, plugins.Count)
+	a.action("enable")
+	a.checkDialogue("allowed", "fixture-echo #1", nil)
+	before := a.status(nil, 200)
+	if r := before.Resources; r == nil || r.Calls != 1 || r.Failures != 0 || r.LastDurationMicros <= 0 || r.Busy {
+		t.Fatalf("initial dispatch: %+v", r)
+	}
+
+	// Hold a real synchronous bridge before the count commit. A management
+	// read that waits on the VM gate would miss the entire busy interval.
+	rt := m.instances[id].runtime
+	old := rt.plugins.live[a.id]
+	reg, _ := rt.Engine.PluginHost()
+	entered := make(chan struct{})
+	const name = "plugin__localdemo__echo"
+	policy := func(ctx context.Context, tool string) bool {
+		if _, inBridge := ctx.Deadline(); tool == name && inBridge {
+			close(entered)
+			<-ctx.Done()
+		}
+		return tool == name
+	}
+	run := llm.RunContext{InstanceID: id, ActorUserID: "synthetic-actor", SessionID: "allowed"}
+	ctx, cancel := context.WithCancel(llm.WithRunContext(context.Background(), run))
+	defer cancel()
+	ctx, view := reg.Snapshot(ctx, policy)
+	call, ok := view.Bind(core.ToolCall{ID: "fixture", Function: core.ToolCallFunction{Name: name, Arguments: `{"text":"private-input"}`}})
+	if !ok {
+		t.Fatal("missing tool")
+	}
+	done := make(chan error, 1)
+	go func() { _, err := call.Execute(ctx); done <- err }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatal("missed bridge", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("bridge timeout")
+	}
+	busy := a.status(nil, 200)
+	want := *before.Resources
+	want.Busy = true
+	if busy.Resources == nil || *busy.Resources != want || !reflect.DeepEqual(busy.Status, before.Status) {
+		t.Fatalf("busy snapshot: %+v, want %+v", busy.Resources, want)
+	}
+	after := a.status(map[string]any{"action": "reload", "confirm": true, "revision": before.Revision}, 200)
+	if err := <-done; err == nil || old.Resources().Calls != 2 || old.Resources().Cancellations != 1 {
+		t.Fatalf("retired request: %v %+v", err, old.Resources())
+	}
+	if after.Resources == nil || after.Resources.Calls != 0 || after.Resources.Busy || !reflect.DeepEqual(after.Status, before.Status) || !reflect.DeepEqual(a.status(nil, 200), after) {
+		t.Fatalf("old completion escaped its generation: %+v", after)
+	}
+	if err := m.Enable(id, false); err != nil {
+		t.Fatal(err)
+	}
+	if a.status(nil, 200).Resources != nil {
+		t.Fatal("stopped instance exposed resources")
+	}
 }
 
 func TestPluginReloadResponseAfterPublication(t *testing.T) {

@@ -74,11 +74,22 @@ func TestStickerVMReviewedPackages(t *testing.T) {
 					t.Fatal(out, sent)
 				}
 			}
+			call("collected", `{"id":"test","message_id":"fixture","duplicate":false}`, nil)
+			if _, err := s.Call(t.Context(), "invoke", "", nil); !errors.Is(err, ErrDenied) {
+				t.Fatal("missing bridge", err)
+			}
+			resources := s.Resources()
+			if resources.Calls != 7 || resources.Failures != 0 || resources.Busy || resources.AllocatedBytes != s.vm.rt.Stats().AllocatedBytes {
+				t.Fatalf("sticker dispatch snapshot: %+v", resources)
+			}
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := s.Call(t.Context(), "observe", `{}`, nil); !errors.Is(err, ErrDenied) {
 				t.Fatal("retired VM", err)
+			}
+			if *s.Resources() != *resources {
+				t.Fatal("close changed the final dispatch snapshot")
 			}
 		})
 	}

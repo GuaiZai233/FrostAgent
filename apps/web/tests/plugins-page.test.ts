@@ -353,6 +353,35 @@ try {
   instanceState.select(a);
   const leave = mountPluginsPage(root);
   await settle();
+  const noResources = () =>
+    assert.doesNotMatch(root.textContent!, /当前运行代资源/);
+  noResources(); // A running plugin on a host without observation support.
+  const fresh = {
+    busy: false,
+    calls: 0,
+    failures: 0,
+    timeouts: 0,
+    cancellations: 0,
+    quotaExceeded: 0,
+    lastDurationMicros: 0,
+    liveBytes: 0,
+    allocatedBytes: 8192,
+    memoryLimitBytes: 32 << 20,
+    memoryLimitHits: 0,
+  };
+  const resources = {
+    ...fresh,
+    busy: true,
+    calls: 17,
+    failures: 8,
+    timeouts: 2,
+    cancellations: 1,
+    quotaExceeded: 3,
+    lastDurationMicros: 421,
+    liveBytes: 3 << 20,
+    allocatedBytes: 64 << 20,
+    memoryLimitHits: 4,
+  };
   for (const invalid of [
     { active: false },
     { enabled: false },
@@ -366,12 +395,51 @@ try {
     { id: 'localdemo' },
     { id: 'sticker', stickerMode: 'go' as const },
   ]) {
-    plugin = { ...running, ...invalid };
+    plugin = { ...running, resources, ...invalid };
     await refresh();
     assert.equal(root.querySelector('[data-action="reload"]'), null);
+    noResources();
   }
-  plugin = running;
-  await refresh();
+  for (const invalid of [
+    null,
+    { calls: 0 },
+    { ...resources, busy: 'true' },
+    { ...resources, allocatedBytes: '<img src=x>' },
+    { ...resources, liveBytes: -1 },
+    { ...resources, cancellations: 1.5 },
+    { ...resources, memoryLimitBytes: 0 },
+    { ...resources, timeouts: Number.NaN },
+    { ...resources, calls: Number.MAX_SAFE_INTEGER + 1 },
+    { ...resources, failures: 1 },
+  ]) {
+    respond = () =>
+      Response.json({ plugins: [{ ...running, resources: invalid }] });
+    await refresh();
+    noResources();
+    assert.equal(root.querySelector('img'), null);
+    assert.ok(action('reload'));
+  }
+  respond = success;
+  for (const source of [
+    { id: 'sticker', stickerMode: 'plugin' as const },
+    { id: 'localdemo', source: 'local' as const },
+    { id: 'builtin' },
+  ]) {
+    plugin = { ...running, ...source, resources };
+    const start = calls.length;
+    await refresh();
+    assert.equal(calls.length, start + 1);
+    assert.equal(calls.at(-1)!.body, undefined);
+    assert.match(
+      root.textContent!,
+      /当前运行代资源 · 执行中 · 已完成 17 次调用/,
+    );
+    assert.match(root.textContent!, /失败 8.*超时 2、取消 1、超额 3/);
+    assert.match(root.textContent!, /421 微秒.*同步桥接/);
+    assert.match(root.textContent!, /存活内存：3 MiB.*额度：32 MiB.*命中 4 次/);
+    assert.match(root.textContent!, /累计分配：64 MiB.*初始化/);
+    assert.match(root.textContent!, /热重载后重置/);
+  }
   const beforeReload = posts().length;
   click('reload');
   assert.match(
@@ -383,7 +451,7 @@ try {
   assert.equal(posts().length, beforeReload);
   click('reload');
   confirm();
-  plugin = { ...running, count: 7 };
+  plugin = { ...running, count: 7, resources: fresh };
   await settle();
   assert.deepEqual(lastBody(), {
     action: 'reload',
@@ -393,9 +461,14 @@ try {
   });
   assert.match(query(root, '[role="status"]').textContent!, /已热重载/);
   assert.match(root.textContent!, /业务计数：7/);
+  assert.match(root.textContent!, /空闲 · 已完成 0 次调用/);
+  assert.match(root.textContent!, /上次调用耗时：暂无/);
+  assert.match(root.textContent!, /存活内存：未测量/);
+  assert.match(root.textContent!, /累计分配：8192 B/);
 
   const local: Plugin = {
     ...running,
+    resources,
     id: 'localdemo',
     source: 'local',
     allSessions: false,
@@ -486,6 +559,7 @@ try {
     finish(switchInstance ? new Response(null, { status: 500 }) : success());
     await settle();
     assert.equal(calls.length, start, 'no reconciliation after leaving');
+    noResources();
     assert.equal(query(root, '[role="status"]').textContent, '');
     assert.ok(query(root, '[role="alert"]').hidden);
     unmount();

@@ -5,6 +5,7 @@ package pluginpoc
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +73,12 @@ func TestAllocationAccounting(t *testing.T) {
 			if !errors.Is(err, ErrQuota) || out != "" {
 				t.Fatalf("bad quota result %q %v", out, err)
 			}
+			r := v.Resources()
+			if r.Busy || r.Calls != 1 || r.Failures != 1 || r.QuotaExceeded != 1 || r.Timeouts+r.Cancellations != 0 ||
+				r.MemoryLimitHits != stats.MemoryLimitHits || (r.MemoryLimitHits > 0) != probe.interrupt ||
+				r.LiveBytes != stats.LiveBytes || r.AllocatedBytes != stats.AllocatedBytes || r.MemoryLimitBytes != jsBudget {
+				t.Fatalf("quota snapshot: %+v", r)
+			}
 		})
 	}
 }
@@ -83,6 +90,59 @@ func TestCumulativeOverageDoesNotMaskDeadline(t *testing.T) {
 	before := v.rt.Stats().AllocatedBytes
 	if _, err := v.call(ctx, request{1, "test", "invoke", ""}, nil); !errors.Is(err, context.DeadlineExceeded) || v.rt.Stats().AllocatedBytes-before <= jsBudget {
 		t.Fatalf("over-budget deadline: %v", err)
+	}
+	if r := v.Resources(); r.Calls != 1 || r.Timeouts != 1 || r.Failures != 1 || r.QuotaExceeded+r.Cancellations != 0 {
+		t.Fatalf("deadline misclassified: %+v", r)
+	}
+}
+
+func TestResourceSnapshotsDuringExecution(t *testing.T) {
+	v := controlledVM(t, `(async wire=>{if(JSON.parse(wire).payload) throw Error();`+completed+`})`)
+	if _, err := v.call(t.Context(), request{1, "test", "start", ""}, nil); err != nil {
+		t.Fatal(err)
+	}
+	initial := v.Resources()
+	if initial.Calls != 0 || initial.AllocatedBytes != v.rt.Stats().AllocatedBytes || initial.MemoryLimitBytes != jsBudget {
+		t.Fatalf("startup snapshot: %+v", initial)
+	}
+	// Every second dispatch rejects. Readers must never see a partially
+	// updated failure count or a memory sample from an unfinished dispatch.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 64 {
+			_, _ = v.call(t.Context(), request{1, "test", "invoke", ""}, nil)
+			_, _ = v.call(t.Context(), request{1, "test", "invoke", "fail"}, nil)
+		}
+	}()
+	prev := initial
+	for {
+		r := v.Resources()
+		if r.Calls < prev.Calls || r.Failures != r.Calls/2 || r.AllocatedBytes < prev.AllocatedBytes ||
+			(r.Calls == prev.Calls && (r.AllocatedBytes != prev.AllocatedBytes || r.LastDurationMicros != prev.LastDurationMicros)) {
+			t.Fatalf("inconsistent snapshot: %+v -> %+v", prev, r)
+		}
+		prev = r
+		select {
+		case <-done:
+			if final := v.Resources(); final.Busy || final.Calls != 128 || final.Failures != 64 || final.AllocatedBytes != v.rt.Stats().AllocatedBytes {
+				t.Fatalf("final snapshot: %+v", final)
+			}
+			return
+		default:
+			runtime.Gosched()
+		}
+	}
+}
+
+func TestResourceSnapshotAfterPanic(t *testing.T) {
+	v := controlledVM(t, `(async(wire, send)=>{send(wire);`+completed+`})`)
+	_, err := v.call(t.Context(), request{1, "test", "invoke", ""}, func(context.Context, request) (string, error) {
+		panic("fixture")
+	})
+	r := v.Resources()
+	if err != ErrRuntime || r.Busy || r.Calls != 1 || r.Failures != 1 || r.Timeouts+r.Cancellations+r.QuotaExceeded != 0 {
+		t.Fatalf("panic mapping: %v %+v", err, r)
 	}
 }
 

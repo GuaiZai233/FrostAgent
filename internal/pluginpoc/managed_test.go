@@ -68,6 +68,10 @@ func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("call never entered bridge")
 	}
+	busy := r.Resources()
+	if !busy.Busy || busy.Calls != 0 || busy.LastDurationMicros != 0 || busy.AllocatedBytes == 0 {
+		t.Fatalf("busy snapshot: %+v", busy)
+	}
 	queued := invoke(nil)
 	go r.Close()
 	select {
@@ -89,6 +93,11 @@ func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
 	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
+	}
+	after := r.Resources()
+	if !busy.Busy || after.Busy || after.Calls != 1 || after.Failures != 1 || after.Cancellations != 1 ||
+		after.QuotaExceeded+after.Timeouts != 0 || after.AllocatedBytes <= busy.AllocatedBytes {
+		t.Fatalf("queued or retired calls miscounted: %+v -> %+v", busy, after)
 	}
 }
 

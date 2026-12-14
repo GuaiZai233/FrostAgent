@@ -1,6 +1,20 @@
 import { instanceState } from '../instance-state';
 import { controlPlaneFetch } from './control-auth';
 
+export interface PluginResources {
+  busy: boolean;
+  calls: number;
+  failures: number;
+  timeouts: number;
+  cancellations: number;
+  quotaExceeded: number;
+  lastDurationMicros: number;
+  liveBytes: number;
+  allocatedBytes: number;
+  memoryLimitBytes: number;
+  memoryLimitHits: number;
+}
+
 export interface Plugin {
   id: string;
   source: 'bundled' | 'local';
@@ -17,6 +31,7 @@ export interface Plugin {
   allSessions: boolean;
   revision: string;
   count: number;
+  resources?: PluginResources;
   audit: string[];
   error?: string;
 }
