@@ -453,6 +453,75 @@ func TestToolHistoryStickerSelectionProjection(t *testing.T) {
 	}
 }
 
+func TestToolHistoryHidesTruncatedStickerSelectionAndArchivedPage(t *testing.T) {
+	engine, run := toolHistoryFixture(t)
+	scope, _ := llm.ToolHistoryScope(run)
+	ctx := t.Context()
+	store, err := sticker.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Legacy imports can have a short file name and a long URL-escaped ID.
+	id := strings.Repeat("<", 22000)
+	if err := store.Add(id, "a.png", []byte("fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(id, "fixture", nil); err != nil {
+		t.Fatal(err)
+	}
+	selection, err := stickerImageResult(store, "", id)
+	if err != nil || len(selection.Content) <= llm.MaxToolOutputBytes {
+		t.Fatal("expected an oversized Go sticker selection", err)
+	}
+	// The old dispatcher truncated inside the ASCII URL, after the private
+	// path but before is_sticker, then appended the notice and reference.
+	prefix := selection.Content[:llm.MaxToolOutputBytes]
+	if !strings.Contains(prefix, "a.png") || !strings.Contains(prefix, "%3C") || strings.Contains(prefix, "is_sticker") {
+		t.Fatal("unexpected legacy selection layout")
+	}
+	original := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+		Tool: "send_sticker", ArgumentsRaw: `{"query":"fixture"}`, ResultRaw: selection.Content, State: "complete", OccurredAt: time.Now().UTC()}
+	ref := "\n(ref_id: " + original.RefID + ")"
+	original.ModelResultRaw = prefix + "\n...(工具输出过长，已截断)" + ref
+	if err := engine.ToolHistory.Save(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	// A previous read could have copied the path from model_result_raw even
+	// after the full result and arguments had already been quarantined.
+	legacy := original
+	legacy.Restricted, legacy.ResultRaw, legacy.ArgumentsRaw = true, "", ""
+	limit := 1024
+	page := toolhistory.ReadArgs{Ref: original.RefID, Offset: 9, Limit: &limit}
+	body, err := page.EncodePage(legacy)
+	if err != nil || !strings.Contains(body, "a.png") {
+		t.Fatal("expected a path in the archived page", err)
+	}
+	args, _ := json.Marshal(page)
+	copy := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+		Tool: "read_tool_history", ArgumentsRaw: string(args), ResultRaw: body, State: "complete", OccurredAt: time.Now().UTC()}
+	copy.ModelResultRaw = body + "\n(ref_id: " + copy.RefID + ")"
+	if err := engine.ToolHistory.Save(ctx, copy); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFixtureRecord(t, engine, run, copy.RefID); !got.Restricted || got.ResultRaw != "" || strings.Contains(got.ModelResultRaw, "a.png") {
+		t.Error("archived read reproduced the truncated path")
+	}
+	if got := original.ForModel(); !got.Restricted || got.ResultRaw != "" || got.ModelResultRaw != "表情包交付数据已隐藏。"+ref {
+		t.Fatal("truncated selection was not replaced by a neutral notice and reference")
+	} else if readFixtureRecord(t, engine, run, original.RefID) != got {
+		t.Fatal("direct read did not apply the selection projection")
+	}
+	if got, err := engine.ToolHistory.ReadForInspection(ctx, original.RefID); err != nil || got != original {
+		t.Fatal("administrator lost the original or truncated reply", err)
+	}
+	for _, safe := range []string{"消息已发送", "独立诊断\n...(工具输出过长，已截断)"} {
+		original.ModelResultRaw = safe + ref
+		if got := original.ForModel(); !got.Restricted || got.ResultRaw != "" || got.ModelResultRaw != original.ModelResultRaw {
+			t.Error("independent reply was changed")
+		}
+	}
+}
+
 func TestToolHistoryOversizedStickerPairReadStaysQuarantined(t *testing.T) {
 	for _, toolName := range []string{"send_message", "send_sticker"} {
 		for _, field := range []string{"content", "payload"} {

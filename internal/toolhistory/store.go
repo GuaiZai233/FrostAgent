@@ -64,6 +64,7 @@ func (r Record) Validate() error {
 func (r Record) ForModel() Record {
 	// Older archives can contain low-level errors in the result itself.
 	// Project a safe view without changing stored data or administrator access.
+	const hiddenSticker = "表情包交付数据已隐藏。"
 	refSuffix := "\n(ref_id: " + r.RefID + ")"
 	body, hasRef := strings.CutSuffix(r.ModelResultRaw, refSuffix)
 	if !hasRef {
@@ -76,9 +77,15 @@ func (r Record) ForModel() Record {
 	case r.Tool == "send_sticker" && hasStickerPath(body, false),
 		r.Tool == "send_message" && body != r.ResultRaw && hasStickerPath(body, true):
 		r.Restricted = true
-		r.ModelResultRaw = "表情包交付数据已隐藏。" + refSuffix
+		r.ModelResultRaw = hiddenSticker + refSuffix
 	case r.Tool == "send_sticker" && hasStickerPath(r.ResultRaw, false):
 		r.Restricted = true
+		// Old dispatchers could cut the JSON inside the URL, after the path
+		// but before is_sticker. Match the archived selection's prefix so a
+		// separate receipt or diagnostic remains readable.
+		if prefix, cut := strings.CutSuffix(body, "\n...(工具输出过长，已截断)"); cut && prefix != "" && strings.HasPrefix(r.ResultRaw, prefix) {
+			r.ModelResultRaw = hiddenSticker + refSuffix
+		}
 	case r.Tool == "send_rich_image" && (r.Error != "" && strings.HasPrefix(r.ModelResultRaw, "工具执行失败：") ||
 		strings.HasPrefix(r.ModelResultRaw, "QQ 操作失败：") || strings.HasPrefix(r.ModelResultRaw, "消息发送失败：")):
 		r.Restricted = true
