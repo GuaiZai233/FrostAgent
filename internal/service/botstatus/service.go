@@ -65,22 +65,16 @@ func (s *Service) GetOverview(
 
 	// Build tool list
 	var toolInfos []*v1.ToolInfo
-	for _, entry := range s.managedTools() {
-		t := entry.tool
-		available := true
-		if availability, ok := t.(interface{ IsEnabled() bool }); ok {
-			available = availability.IsEnabled()
-		}
-		description := t.Description()
-		if entry.subagentOnly {
-			description = "（仅子Agent使用）" + description
+	for _, tool := range s.engine.ManagedTools() {
+		if tool.SubagentOnly {
+			tool.Description = "（仅子Agent使用）" + tool.Description
 		}
 		toolInfos = append(toolInfos, &v1.ToolInfo{
-			Name:         t.Name(),
-			Description:  description,
-			Enabled:      s.engine.ToolEnabled(t.Name()),
-			Available:    available,
-			Configurable: t.Name() == balancequery.ToolName || t.Name() == qqextend.ToolName || t.Name() == timesleep.ToolName,
+			Name:         tool.Name,
+			Description:  tool.Description,
+			Enabled:      s.engine.ToolEnabled(tool.Name),
+			Available:    tool.Available,
+			Configurable: tool.Name == balancequery.ToolName || tool.Name == qqextend.ToolName || tool.Name == timesleep.ToolName,
 		})
 	}
 	// Show existing retired switches so the console can clear them. These are

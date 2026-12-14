@@ -141,12 +141,18 @@ func (e *Engine) applyToolGuidance(tools []core.Tool, p *policyProvider) {
 		if p != nil {
 			guidance = p.guidance
 		}
-		if describe := e.policy.describeCompanion; describe != nil {
-			tools[i].Description = describe(guidance)
-		} else if guidance != "" {
-			tools[i].Description += " " + guidance
-		}
+		tools[i].Description = e.companionDescription(tools[i].Description, guidance)
 	}
+}
+
+func (e *Engine) companionDescription(base, guidance string) string {
+	if describe := e.policy.describeCompanion; describe != nil {
+		return describe(guidance)
+	}
+	if guidance != "" {
+		return base + " " + guidance
+	}
+	return base
 }
 
 func (r *dialogueRun) pairRequested(calls []core.ToolCall) bool {
@@ -168,8 +174,16 @@ func (r *dialogueRun) retryReply(i int, text string, silent, willSend bool) bool
 	if p == nil {
 		return false
 	}
-	d := r.decide(PolicyEvent{Event: "reply", Marker: strings.TrimSpace(text) == p.marker, Silent: silent, WillSend: willSend,
+	marker := strings.TrimSpace(text) == p.marker
+	// decide clears the turn if its provider retired during the request. The
+	// original request can still identify an internal reply, never grant grace.
+	requestedMarker := marker && r.policy.enforcing
+	d := r.decide(PolicyEvent{Event: "reply", Marker: marker, Silent: silent, WillSend: willSend,
 		Sticker: r.runCtx.AdapterID == "onebot" && hasStickerImage(text)})
+	if requestedMarker && r.policy.provider == nil {
+		r.messages = r.messages[:len(r.messages)-1]
+		return true
+	}
 	if d.Retry && d.Reply != "" {
 		r.messages = r.messages[:len(r.messages)-1]
 		r.acknowledgePolicy(i, d.Reply)

@@ -191,6 +191,77 @@ func TestPluginPolicyRetiredResponseRespectsPreparedPair(t *testing.T) {
 	}
 }
 
+func TestPluginPolicyRetiredReplyConsumesOnlyRequestedMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name, text          string
+		due, replace, retry bool
+	}{
+		{"disabled", "  " + ignoreEnforceStickerMarker + "\n", true, false, true},
+		{"replaced", ignoreEnforceStickerMarker, true, true, true},
+		{"ordinary", "ordinary reply", true, false, false},
+		{"quoted", "about " + ignoreEnforceStickerMarker, true, true, false},
+		{"unsolicited", ignoreEnforceStickerMarker, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &Engine{MaxIterations: 1}
+			if err := e.InstallTools(nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			h := installPolicyFixture(t, e, func(_ context.Context, event PolicyEvent) (PolicyDecision, error) {
+				if event.Event == "reply" {
+					t.Error("retired provider received reply")
+				}
+				if tc.due {
+					return PolicyDecision{Enforcing: true, Enforcement: stickerEnforcementPrompt}, nil
+				}
+				return PolicyDecision{}, nil
+			})
+			rounds := 0
+			e.Provider = injectionProvider(func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+				rounds++
+				if rounds == 1 {
+					if (req.Messages[len(req.Messages)-1].Content == stickerEnforcementPrompt) != tc.due {
+						t.Fatal("unexpected request guidance")
+					}
+					e.DisableStickerProvider()
+					h.Dispose()
+					if tc.replace {
+						installPolicyFixture(t, e, func(_ context.Context, event PolicyEvent) (PolicyDecision, error) {
+							if event.Marker || event.Enforcing || event.Attempts != 0 {
+								t.Errorf("replacement inherited old decision: %+v", event)
+							}
+							return PolicyDecision{}, nil
+						})
+					}
+					return textResponse(tc.text), nil
+				}
+				if !tc.replace {
+					assertNoStickerConstraint(t, req)
+				}
+				for _, m := range req.Messages {
+					if strings.Contains(contentToText(m.Content), ignoreEnforceStickerMarker) || m.Role == core.RoleTool || len(m.ToolCalls) != 0 {
+						t.Errorf("retired marker or acknowledgement survived: %+v", m)
+					}
+				}
+				return textResponse("done"), nil
+			})
+			res := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "test"}}, RunContext{Turn: &SessionTurn{}})
+			want, calls := tc.text, 1
+			if tc.retry {
+				want, calls = "done", 2
+				for _, m := range res.Transcript {
+					if strings.Contains(contentToText(m.Content), ignoreEnforceStickerMarker) || m.policySynthetic {
+						t.Errorf("retired marker recorded: %+v", m)
+					}
+				}
+			}
+			if res.Error != nil || res.Content != want || res.FinalMessage == nil || res.FinalMessage.Content != want || rounds != calls {
+				t.Fatalf("rounds=%d result=%+v", rounds, res)
+			}
+		})
+	}
+}
+
 func TestPluginPolicyNotesRetireWithoutBreakingToolPairs(t *testing.T) {
 	e := new(Engine)
 	if err := e.InstallTools([]ToolExecutor{policyNative("send_message", "text", `{"messages":[{"type":"plain","text":"first"}]}`)}, nil); err != nil {
