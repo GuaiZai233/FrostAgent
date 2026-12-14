@@ -13,8 +13,25 @@ export interface CollectionPolicy {
   summarize: boolean;
 }
 
+export interface LargeStickerEntry {
+  id: string;
+  weight: number;
+  /** Number of complete keywords, not the number of parts. */
+  keywords: number;
+}
+
 export interface StickerCall {
-  read(offset: number): { entries: StickerEntry[]; more: boolean };
+  read(offset: number): {
+    entries: StickerEntry[];
+    more: boolean;
+    large?: LargeStickerEntry;
+  };
+  /** Read a large entry in order, from part zero. A continued last keyword
+   * resumes at keywords[0] in the next part; text only contains description. */
+  readPart(
+    offset: number,
+    part: number,
+  ): { text: string; keywords: string[]; more: boolean; continued: boolean };
   /** Prepare one library image for the current session. Not a delivery receipt. */
   send(id: string): string;
   /** Only the current trusted observation can be resolved by the Host. */

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -188,6 +189,169 @@ func TestPluginStickerOldDataVersionSwitchAndRestore(t *testing.T) {
 	stickerDialogue(t, item.runtime, run, "", "", false)
 	a.do(map[string]any{"action": "rollback", "confirm": true}, 200)
 	query(item.runtime, run, keys[1])
+}
+
+func TestPluginStickerReadPartBounds(t *testing.T) {
+	entry := stickerMetadata{
+		ID: "fixture", Weight: 1, Description: strings.Repeat("\x00", stickerPartBytes-1) + "𠮷",
+		Keywords: []string{"", strings.Repeat("<&>\u2028\u2029", 12000), "last"},
+	}
+	call := stickerCall{entries: []stickerMetadata{entry}}
+	read := func(raw string) string {
+		t.Helper()
+		page, err := call.read(raw)
+		if err != nil || len(page) > 96<<10 || !json.Valid([]byte(page)) {
+			t.Fatalf("read %s: %d bytes, %v", raw, len(page), err)
+		}
+		return page
+	}
+	deny := func(raw string) {
+		t.Helper()
+		if _, err := call.read(raw); err == nil {
+			t.Fatalf("unexpectedly accepted %s", raw)
+		}
+	}
+	deny(`{"offset":0,"part":0}`)
+	if header := read(`{"offset":0}`); !strings.Contains(header, `"large"`) || !strings.Contains(header, `"more":false`) {
+		t.Fatal(header)
+	}
+	deny(`{"offset":0}`)
+	deny(`{"offset":1,"part":0}`)
+	deny(`{"offset":0,"part":1}`)
+	var text strings.Builder
+	var words []string
+	continued := false
+	for i := 0; ; i++ {
+		raw := fmt.Sprintf(`{"offset":0,"part":%d}`, i)
+		var chunk struct {
+			Text      string
+			Keywords  []string
+			More      bool
+			Continued bool
+		}
+		if err := json.Unmarshal([]byte(read(raw)), &chunk); err != nil || chunk.Keywords == nil {
+			t.Fatalf("invalid part %d: %v", i, err)
+		}
+		deny(raw)
+		text.WriteString(chunk.Text)
+		for j, word := range chunk.Keywords {
+			if j == 0 && continued {
+				words[len(words)-1] += word
+			} else {
+				words = append(words, word)
+			}
+		}
+		continued = chunk.Continued
+		if !chunk.More {
+			break
+		}
+	}
+	if continued || text.String() != entry.Description || !slices.Equal(words, entry.Keywords) {
+		t.Fatal("metadata changed across UTF-8 or keyword boundaries")
+	}
+	deny(`{"offset":1}`)
+}
+
+func TestPluginStickerLargeLibraryMetadata(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "large-metadata").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	item := m.instances[id]
+	if err := item.config.Update(sticker.ActivityEnvKey, "1", false); err != nil {
+		t.Fatal(err)
+	}
+	store := item.runtime.assembly.services.stickers.store
+	add := func(description string, keywords ...string) string {
+		t.Helper()
+		data := []byte("GIF89a " + description[:4])
+		key := sticker.HashBytes(data)
+		if err := store.Add(key, key+".gif", data); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Update(key, description, keywords); err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	// The first description alone is 96 KiB. A second entry spans multiple
+	// keyword chunks. The third only becomes oversized after JSON escaping.
+	ascii := strings.Repeat("x", stickerPartBytes-2) + "boundary"
+	first := add(ascii+strings.Repeat("x", (96<<10)-len(ascii)-4)+"tail", "short", "order")
+	second := add("word", strings.Repeat("𠮷", 26<<10)+"词尾", "order", "k2", "k3", "k4", "k5", "k6", "k7", "第九词")
+	third := add(strings.Repeat("<&>\u2028\u2029\x01\\\"", 3000)+"转义尾部", "order")
+	last := add("regular", "order")
+	run := stickerRun(id)
+	run.TempChat = &llm.TempChat{NoMemory: true}
+	var writes []string
+	run.CheckedSendHook = func(payload string, check func() error) error {
+		if err := check(); err != nil {
+			return err
+		}
+		writes = append(writes, payload)
+		return nil
+	}
+	var a pluginAdmin
+	baseline := map[string]string{}
+	for _, version := range []string{"go", "1.0.0", "1.1.0"} {
+		switch version {
+		case "1.0.0":
+			a = enableStickerPlugin(t, m, id)
+		case "1.1.0":
+			activateStickerPlugin(a, a.do(map[string]any{"action": "upgrade", "version": version}, 200))
+		}
+		if err := item.config.Update(sticker.ConfirmEnvKey, "true", false); err != nil {
+			t.Fatal(err)
+		}
+		writes = nil
+		for _, tc := range []struct {
+			query string
+			ids   []string
+		}{
+			{"tail", []string{first}}, {"boundary", []string{first}}, {"a-short-query", []string{first}},
+			{"词尾", []string{second}}, {"含第九词", []string{second}}, {"转义尾部", []string{third}},
+			{"regular", []string{last}}, {"order", []string{first, second, third, last}},
+		} {
+			out := stickerDialogue(t, item.runtime, run, "send_sticker", `{"query":"`+tc.query+`"}`, true)
+			var got struct {
+				Candidates []json.RawMessage `json:"candidates"`
+				Hint       string            `json:"hint"`
+				Truncated  bool              `json:"truncated,omitempty"`
+			}
+			if json.Unmarshal([]byte(out), &got) != nil || len(got.Candidates) != len(tc.ids) || got.Truncated != (tc.query != "regular") || len(out) > 32<<10 || len(writes) != 0 {
+				t.Fatalf("%s %q: %.180s", version, tc.query, out)
+			}
+			if version == "1.1.0" {
+				slices.Reverse(got.Candidates)
+				data, err := json.Marshal(got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out = string(data)
+			}
+			for i, want := range tc.ids {
+				if !strings.Contains(string(got.Candidates[i]), want) {
+					t.Fatalf("%s %q candidate %d: %.96s", version, tc.query, i, got.Candidates[i])
+				}
+			}
+			if version == "go" {
+				baseline[tc.query] = out
+			} else if out != baseline[tc.query] {
+				t.Fatalf("%s %q: candidate details or truncation differ from Go", version, tc.query)
+			}
+		}
+		if err := item.config.Update(sticker.ConfirmEnvKey, "false", false); err != nil {
+			t.Fatal(err)
+		}
+		for args, want := range map[string]string{`{"query":"词尾"}`: second, `{"query":"regular"}`: last, `{"id":"` + first + `"}`: first} {
+			writes = nil
+			out := stickerDialogue(t, item.runtime, run, "send_sticker", args, true)
+			if out != "消息已发送" || len(writes) != 1 || !strings.Contains(writes[0], want) {
+				t.Fatalf("%s %s: %.160s writes=%d", version, args, out, len(writes))
+			}
+		}
+	}
 }
 
 func TestPluginStickerTempCollectionAndCommitRevocation(t *testing.T) {

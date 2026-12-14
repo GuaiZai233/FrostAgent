@@ -4,6 +4,7 @@ package instance
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -29,6 +31,7 @@ type stickerCall struct {
 	name    string
 	entries []stickerMetadata
 	offset  int
+	cursor  *stickerCursor
 	sent    bool
 	collect *collectionRequest
 }
@@ -112,13 +115,7 @@ func (c *stickerCall) bridge(ctx context.Context, method, raw string) (string, e
 	}
 	switch method {
 	case "stickers.read":
-		var req struct {
-			Offset *int `json:"offset"`
-		}
-		if json.Unmarshal([]byte(raw), &req, json.RejectUnknownMembers(true)) != nil || req.Offset == nil || *req.Offset != c.offset {
-			return "", pluginpoc.ErrInvalid
-		}
-		return c.page()
+		return c.read(raw)
 	case "messages.send":
 		var req struct {
 			ID string `json:"id"`
@@ -137,7 +134,48 @@ func usableSticker(e sticker.Entry) bool {
 	return e.Status == sticker.StatusReady && !e.SuspectedInappropriate && e.Weight > 0
 }
 
-func (c *stickerCall) page() (string, error) {
+const (
+	stickerPageBytes = 96 << 10
+	// A single byte can expand to six JSON bytes. Reserve space for the
+	// envelope and cut only at rune boundaries, before allocating the JSON.
+	stickerPartBytes = stickerPageBytes/6 - 128
+)
+
+// A large entry occupies exactly one library position. Its fields stream in
+// order, so the plugin can search the full text without retaining it all.
+type stickerCursor struct {
+	part int
+	word int // -1 for description, then zero-based keyword index
+	pos  int // UTF-8 byte offset in the current field
+}
+
+func stickerPageJSON(v any) (string, error) {
+	// Escape here rather than letting the outer Bridge envelope expand HTML
+	// and line separators after we have checked the page's size.
+	data, err := json.Marshal(v, jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
+	if err != nil {
+		return "", pluginpoc.ErrInvalid
+	}
+	if len(data) > stickerPageBytes {
+		return "", pluginpoc.ErrQuota
+	}
+	return string(data), nil
+}
+
+func (c *stickerCall) read(raw string) (string, error) {
+	var req struct {
+		Offset *int `json:"offset"`
+		Part   *int `json:"part"`
+	}
+	if json.Unmarshal([]byte(raw), &req, json.RejectUnknownMembers(true)) != nil || req.Offset == nil || *req.Offset != c.offset {
+		return "", pluginpoc.ErrInvalid
+	}
+	if c.cursor != nil || req.Part != nil {
+		if c.cursor == nil || req.Part == nil || *req.Part != c.cursor.part {
+			return "", pluginpoc.ErrInvalid
+		}
+		return c.readPart()
+	}
 	if c.entries == nil {
 		entries := c.runtime.assembly.services.stickers.store.List()
 		c.entries = make([]stickerMetadata, 0, len(entries))
@@ -149,21 +187,85 @@ func (c *stickerCall) page() (string, error) {
 	} else if c.offset == len(c.entries) {
 		return "", pluginpoc.ErrInvalid
 	}
-	end := min(c.offset+32, len(c.entries))
-	for {
-		data, err := json.Marshal(map[string]any{"entries": c.entries[c.offset:end], "more": end < len(c.entries)})
-		if err != nil {
-			return "", pluginpoc.ErrInvalid
+
+	// Bound even the first marshal attempt: legacy descriptions and keyword
+	// lists have no size limit. Count separators so empty words cost space too.
+	end, left := c.offset, stickerPageBytes
+	for ; end < min(c.offset+32, len(c.entries)); end++ {
+		e := c.entries[end]
+		left -= len(e.ID) + len(e.Description)
+		for _, word := range e.Keywords {
+			left -= len(word) + 3
+			if left < 0 {
+				break
+			}
 		}
-		if len(data) <= 96<<10 {
+		if left < 0 {
+			break
+		}
+	}
+	for end > c.offset || len(c.entries) == 0 {
+		data, err := stickerPageJSON(map[string]any{"entries": c.entries[c.offset:end], "more": end < len(c.entries)})
+		if err == nil {
 			c.offset = end
-			return string(data), nil
+			return data, nil
 		}
-		if end <= c.offset+1 {
-			return "", pluginpoc.ErrQuota
+		if err != pluginpoc.ErrQuota || end == c.offset {
+			return "", err
 		}
 		end = c.offset + (end-c.offset)/2
 	}
+	e := c.entries[c.offset]
+	if len(e.ID) > stickerPageBytes {
+		return "", pluginpoc.ErrQuota
+	}
+	c.cursor = &stickerCursor{word: -1}
+	return stickerPageJSON(map[string]any{
+		"entries": []stickerMetadata{}, "more": c.offset+1 < len(c.entries),
+		"large": map[string]any{"id": e.ID, "weight": e.Weight, "keywords": len(e.Keywords)},
+	})
+}
+
+func (c *stickerCall) readPart() (string, error) {
+	e, cur := c.entries[c.offset], c.cursor
+	var text string
+	var words []string
+	left := stickerPartBytes
+	for cur.word < len(e.Keywords) && left >= utf8.UTFMax+3 {
+		field := e.Description
+		if cur.word >= 0 {
+			field = e.Keywords[cur.word]
+			left -= 3 // quotes and separator
+		}
+		end := min(cur.pos+left, len(field))
+		for end > cur.pos && end < len(field) && !utf8.RuneStart(field[end]) {
+			end--
+		}
+		if end == cur.pos && end < len(field) {
+			return "", pluginpoc.ErrInvalid // malformed UTF-8 cannot make progress
+		}
+		if cur.word < 0 {
+			text = field[cur.pos:end]
+		} else {
+			words = append(words, field[cur.pos:end])
+		}
+		left -= end - cur.pos
+		if end < len(field) {
+			cur.pos = end
+			break
+		}
+		cur.word++
+		cur.pos = 0
+	}
+	more := cur.word < len(e.Keywords)
+	cur.part++
+	if !more {
+		c.offset++
+		c.cursor = nil
+	}
+	return stickerPageJSON(map[string]any{
+		"text": text, "keywords": words, "more": more, "continued": cur.word >= 0 && cur.pos > 0,
+	})
 }
 
 func (c *stickerCall) stage(ctx context.Context, id string) (string, error) {

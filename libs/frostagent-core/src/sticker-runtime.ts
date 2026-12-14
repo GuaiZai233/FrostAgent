@@ -60,10 +60,35 @@ function invoke(
       if (
         !Array.isArray(page.entries) ||
         typeof page.more !== 'boolean' ||
-        (page.more && !page.entries.length)
+        (page.large
+          ? page.entries.length ||
+            !Number.isSafeInteger(page.large.keywords) ||
+            page.large.keywords < 0
+          : page.more && !page.entries.length)
       )
         throw Error();
       return page;
+    },
+    readPart(offset, part) {
+      if (
+        tool.name !== 'send_sticker' ||
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        !Number.isSafeInteger(part) ||
+        part < 0
+      )
+        throw Error();
+      const chunk = JSON.parse(bridge('stickers.read', { offset, part }));
+      if (
+        typeof chunk.text !== 'string' ||
+        !Array.isArray(chunk.keywords) ||
+        typeof chunk.more !== 'boolean' ||
+        typeof chunk.continued !== 'boolean' ||
+        (chunk.continued && (!chunk.more || !chunk.keywords.length)) ||
+        (chunk.more && !chunk.text && !chunk.keywords.length)
+      )
+        throw Error();
+      return chunk;
     },
     send(id) {
       if (tool.name !== 'send_sticker' || !id) throw Error();

@@ -220,6 +220,162 @@ test('confirmation respects UTF-8, escaped JSON and candidate budgets without se
   assert(calls.every((call) => call.method === 'stickers.read'));
 });
 
+// This fixture deliberately splits matches across the last two parts. The
+// Host reports fragments, not matches, and never sees the search query.
+function chunked(parts, keywords, next) {
+  return (method, { offset, part }) => {
+    if (method === 'messages.send') return success('');
+    if (offset === 1 && next)
+      return success(JSON.stringify({ entries: [next], more: false }));
+    if (offset !== 0) return failure;
+    if (part === undefined)
+      return success(
+        JSON.stringify({
+          entries: [],
+          more: !!next,
+          large: { id: 'large', weight: 1, keywords },
+        }),
+      );
+    if (!parts[part]) return failure;
+    return success(
+      JSON.stringify({
+        text: '',
+        keywords: [],
+        continued: false,
+        ...parts[part],
+        more: part + 1 < parts.length,
+      }),
+    );
+  };
+}
+
+for (const filename of ['sticker.json', 'sticker-upgrade.json']) {
+  test(`${filename}: stream long fields without losing tail matches or fabricating keyword matches`, async () => {
+    const { run, calls } = load(filename);
+    await run('start');
+    const long = Array.from({ length: 10 }, () => ({
+      text: '图'.repeat(4000),
+    }));
+    const target = '春日晴天';
+    const following = entry('following', { keywords: [target] });
+    for (const [parts, count, expected] of [
+      [[...long, { text: '春日' }, { text: '晴天' }], 0, 'large'],
+      [[...long, { text: '春日晴天' }], 0, 'large'],
+      [
+        [...long, { keywords: ['日'], continued: true }, { keywords: ['晴'] }],
+        1,
+        'large',
+      ],
+      [
+        [
+          ...long,
+          { keywords: Array(9).fill('无关') },
+          { keywords: ['春日晴天'] },
+        ],
+        10,
+        'large',
+      ],
+      [
+        [
+          ...long.map(({ text }) => ({ keywords: [text], continued: true })),
+          { keywords: ['春日'], continued: true },
+          { keywords: ['晴天尾'] },
+        ],
+        1,
+        'large',
+      ],
+      [
+        [
+          ...long,
+          { keywords: ['春日'], continued: true },
+          { keywords: ['很长很长'] },
+        ],
+        1,
+        'following',
+      ],
+      [[...long, { keywords: ['非春日', '晴天非'] }], 2, 'following'],
+      [[...long, { text: '春日', keywords: ['晴天非'] }], 1, 'following'],
+    ]) {
+      const read = chunked(
+        parts,
+        count,
+        expected === 'following' ? following : undefined,
+      );
+      const result = await run(
+        'invoke',
+        invocation({ query: target }, { confirm: true }),
+        read,
+      );
+      assert.equal(result.ok, true);
+      assert(Buffer.byteLength(result.data) <= 32768);
+      const { candidates, truncated } = JSON.parse(result.data);
+      assert.deepEqual(
+        candidates.map(({ id }) => id),
+        [expected],
+      );
+      assert.equal(!!truncated, expected === 'large');
+      const [candidate] = candidates;
+      assert(Buffer.byteLength(candidate.description) <= 2048);
+      if (candidate.keywords) {
+        assert(candidate.keywords.length <= 8);
+        assert(
+          candidate.keywords.every((word) => Buffer.byteLength(word) <= 128),
+        );
+      }
+      if (expected === 'large' && parts[0].text)
+        assert(candidate.description.endsWith('…'));
+      assert.equal(calls.at(-1).method, 'stickers.read');
+      assert.deepEqual(
+        await run('invoke', invocation({ query: target }), read),
+        success(''),
+      );
+      assert.deepEqual(calls.at(-1), {
+        ...header,
+        method: 'messages.send',
+        payload: { id: expected },
+      });
+    }
+    // A valid match beyond the old page boundary must obey the same escaped
+    // 32 KiB envelope as ordinary candidates, including in reverse order.
+    const pages = chunked([...long, { text: target }], 0, following);
+    const mixed = await run(
+      'invoke',
+      invocation({ query: target }, { confirm: true }),
+      (method, request) => {
+        if (request.offset !== 1) return pages(method, request);
+        return success(
+          JSON.stringify({
+            entries: Array.from({ length: 18 }, (_, index) =>
+              entry(`normal-${index}`, {
+                keywords: [target],
+                description: '字'.repeat(680),
+              }),
+            ),
+            more: false,
+          }),
+        );
+      },
+    );
+    const result = JSON.parse(mixed.data);
+    assert.equal(result.truncated, true);
+    assert(result.candidates.length > 1 && result.candidates.length < 19);
+    assert.equal(
+      result.candidates[0].id,
+      filename === 'sticker.json' ? 'large' : 'normal-17',
+    );
+    assert(Buffer.byteLength(mixed.data) <= 32768);
+    const incomplete = chunked(
+      [{ text: '春日晴天', keywords: ['word'], continued: true }],
+      1,
+    );
+    assert.deepEqual(
+      await run('invoke', invocation({ query: target }), incomplete),
+      failure,
+    );
+    assert.equal(calls.at(-1).method, 'stickers.read');
+  });
+}
+
 test('invalid, disabled, missing and denied sends do not retry or fabricate success', async () => {
   const { run, calls } = load();
   await run('start');

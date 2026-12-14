@@ -23,7 +23,8 @@ export default definePlugin((core) =>
 
 [随附实现](examples/sticker/plugin.ts) 通过 `definePlugin<StickerCore>` 和 `core.register` 把工具、提示、观察和回执处理作为一个 Cordis Effect 注册。运行时按已核验制品选择服务，不信任插件自报身份。P7 示例仍然只有原有单次 Bridge 操作。表情包的 [公开类型](src/stickers.ts) 仅暴露下列窄接口：
 
-- `call.read(offset)` 分页读取当前实例已批准的图片元数据；`call.send(id)` 仅为当前会话准备一张库内图。调用中可以分页，但只能请求一次发送或采集；Host 仍须检查授权、会话、来源、隔离状态和取消，并在安全检查后通过单次 Hook 交付。空结果不是 ACK。候选查询不发送，最多返回 20 条、32 KiB；`utf8Prefix` 用于按 UTF-8 预算截取完整字符。
+- `call.read(offset)` 分页读取当前实例已批准的图片元数据。单条旧素材超过页预算时，`large` 代替整条记录；从 `call.readPart(offset, 0)` 起依次读取描述和关键词，`continued` 仅表示末尾关键词在下块继续，读完后再递增 `offset`。插件滚动检索全文，仅保留匹配所需尾部和候选展示前缀。
+- `call.send(id)` 仅为当前会话准备一张库内图。调用中可以分页，但只能请求一次发送或采集；Host 仍须检查授权、会话、来源、隔离状态和取消，并在安全检查后通过单次 Hook 交付。空结果不是 ACK。候选查询不发送，最多返回 20 条、32 KiB；`utf8Prefix` 用于按 UTF-8 预算截取完整字符。
 - `observe` 决定群消息自动采集（25%），`call.collect` 请求管理员显式采集。两者均选择重复图加权、新图请求 Host 视觉总结，`resumeSummaries` 请求处理待总结、上传与手动重试。只有 Host 确认采集后才由 `collected` 生成工具回执。没有路径、URL、模型凭据或任意目标接口。
 - `policy` 按实例维护两种计数模式、宽限和提示，按本轮上下文返回重试或配对意图。只有到期且 `send_message` 紧邻 `send_sticker` 时要求联合准备；贴纸 ACK 清零，普通 ACK 消耗宽限。`STICKER_ACTIVITY=0` 只禁发，不禁采集。
 
