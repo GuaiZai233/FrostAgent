@@ -142,7 +142,7 @@ func (s *Summarizer) process(job summaryJob) {
 	}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker summarizer: read %s: %v", id[:12], err))
+		s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker summarizer: read %.12s: %v", id, err))
 		return
 	}
 
@@ -158,16 +158,16 @@ func (s *Summarizer) process(job summaryJob) {
 		if errors.Is(err, modelrouter.ErrDisabled) {
 			return
 		}
-		s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker summarizer: vision call failed for %s: %v", id[:12], err))
+		s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker summarizer: vision call failed for %.12s: %v", id, err))
 		return
 	}
 
 	if err := s.gate.commit(gen, nil, func() error {
 		return s.store.UpdateSummary(id, desc, keywords, suspectedInappropriate)
 	}); err != nil {
-		s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker summarizer: update %s: %v", id[:12], err))
+		s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker summarizer: update %.12s: %v", id, err))
 	} else {
-		s.Log().Info(logs.SYSTEM, fmt.Sprintf("sticker summarizer: %s => %q %v", id[:12], desc, keywords))
+		s.Log().Info(logs.SYSTEM, fmt.Sprintf("sticker summarizer: %.12s => %q %v", id, desc, keywords))
 	}
 }
 
