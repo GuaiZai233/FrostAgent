@@ -4,6 +4,8 @@
 
 ## 写一个工具
 
+插件开发仅支持 TypeScript，构建时将 `main.ts` 及其依赖编译打包为 JavaScript 入口 `main.js`，由 JS 引擎执行。
+
 以 [本地示例](examples/local/main.ts) 为例。插件只导入包的公开入口，不接触 Cordis、运行时、Go 对象或授权身份。
 
 ```ts

@@ -13,8 +13,8 @@ FrostAgent 按插件根目录下的固定路径识别页面，不读取 `metadat
 
 ### 插件入口与目录
 
-- 默认加载 `main.js`，无需声明。
-- 入口在其他位置时，通过可选的 `"main": "dist/main.js"` 覆盖。
+- `main.ts` 是 TypeScript 源码入口，`main` 指向编译打包后的 JavaScript 入口。当前受信示例固定声明 `main: main.js`。
+- 通用目录设计中，默认加载 `main.js`，无需声明。入口在其他位置时，通过可选的 `"main": "dist/main.js"` 覆盖。
 
 ```text
 maimai-counter/
@@ -65,7 +65,7 @@ license: MIT
 frostagent_version: ">=1.0.0 <2.0.0"
 api_version: "^1.0.0"
 
-main: main.ts
+main: main.js
 ```
 
 ---

@@ -1,6 +1,6 @@
 # P8 第二项：原生 Go 记忆与反思模块验收标准
 
-基线为 #442 的 `9d8e1095`。按[总体设计 §2.1](general_design.md#21-三层各自负责什么)，Agent 内置功能随 Go 程序编译，JS/TS 用于可选扩展。本项只调整记忆与反思的职责归属。保留 P6、P7 和表情包实验，不向插件授予 `agent.memory.read` 或 `agent.memory.write`。
+基线为 #442 的 `9d8e1095`。按[总体设计 §2.1](general_design.md#21-三层各自负责什么)，Agent 内置功能随 Go 程序编译，TypeScript 用于可选扩展。本项只调整记忆与反思的职责归属。保留 P6、P7 和表情包实验，不向插件授予 `agent.memory.read` 或 `agent.memory.write`。
 
 ## 模块职责
 
