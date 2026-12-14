@@ -141,7 +141,8 @@ type Engine struct {
 	BillingClient *billing.Client
 	BillingConfig billing.Config
 
-	// Memory components (optional, nil = memory disabled)
+	MemoryPolicy MemoryPolicy
+	// Legacy component fields for direct constructors and host services.
 	MemoryEmbeddings  *memory.Embeddings
 	MemoryReader      *memory.Reader
 	MemoryWriter      *memory.Writer
@@ -343,12 +344,8 @@ func (e *Engine) RunMessagesWithContext(
 	}
 	owner := runContext.Owner
 	tempChat := runContext.TempChat
-	if owner != "" && e.MemoryWriter != nil && tempChat == nil {
-		e.MemoryWriter.RememberRoute(owner, core.RouteContext{
-			Platform: runContext.RouteScope.Platform,
-			GroupID:  runContext.RouteScope.GroupID,
-		})
-	}
+	policy, turn := e.memoryPolicy(), runContext.MemoryTurn()
+	policy.RememberRoute(turn)
 	ctx := e.Context()
 	if runContext.Context != nil {
 		var cancel context.CancelFunc
@@ -382,171 +379,17 @@ func (e *Engine) RunMessagesWithContext(
 	}
 	if runContext.Awareness || len(messages) == 0 || messages[0].Role != "system" {
 		systemPrompt := buildContextSystemPrompt(e.Getenv("SYSTEM_PROMPT"), e.PersonaDialogue())
-		// A temporary conversation reads memory without ever recording a recall,
-		// and each option removes its own slice of the prompt.
-		noCatalog := tempChat != nil && (tempChat.NoPersonality || tempChat.NoMemory)
-		noRecall := tempChat != nil && tempChat.NoMemory
-		recordRecall := !runContext.Mock && tempChat == nil
 		if tempChat != nil && tempChat.NoPersonality {
 			systemPrompt = ""
 		}
-
-		basePrompt := systemPrompt
-		memoryErr := func() error {
-			isGroupChat := runContext.RouteScope.GroupID != "" || runContext.OwnerType == memory.OwnerGroup || strings.HasPrefix(owner, "group:")
-			if isGroupChat {
-				groupID := runContext.RouteScope.GroupID
-				if groupID == "" && strings.HasPrefix(owner, "group:") {
-					groupID = strings.TrimPrefix(owner, "group:")
-				}
-				senderID := runContext.ActorUserID
-
-				if e.GroupManager != nil && groupID != "" && !(noCatalog && noRecall) {
-					groupStore, gErr := e.GroupManager.GetGroupStoreForPlatform(runContext.RouteScope.Platform, groupID)
-					if gErr != nil {
-						return fmt.Errorf("open group memory: %w", gErr)
-					}
-					if groupStore != nil {
-						profile, pErr := groupStore.GetProfile()
-						if pErr != nil {
-							return fmt.Errorf("read group profile: %w", pErr)
-						}
-						var senderProfile *memory.MemberProfile
-						if profile != nil {
-							senderProfile = profile.GetMember(senderID)
-							if memberPrompt := memory.MemberContextPrompt(senderProfile); memberPrompt != "" && !noRecall {
-								systemPrompt += "\n\n" + memberPrompt
-							}
-						}
-
-						if groupStore.CatalogStore() != nil && !noCatalog {
-							catalogContext, cErr := groupStore.CatalogStore().FormatForGroupPrompt(groupID)
-							if cErr != nil {
-								return fmt.Errorf("read group memory catalog: %w", cErr)
-							} else if catalogContext != "" {
-								systemPrompt += "\n\n" + catalogContext
-							}
-						}
-
-						if e.MemoryGateway != nil && !noRecall {
-							lastUserMsg := extractLastUserMessage(messages)
-							var raw []memory.MemoryEntry
-							var sErr error
-							if e.MemoryEmbeddings != nil {
-								raw, sErr = e.MemoryEmbeddings.Search(ctx, memory.SearchScope{Type: memory.ScopeGroup, Platform: runContext.RouteScope.Platform, GroupID: groupID}, lastUserMsg, 20)
-							} else {
-								raw, sErr = groupStore.Search(lastUserMsg, 0)
-							}
-							if sErr != nil {
-								if e.MemoryEmbeddings != nil {
-									e.Log().Warn(logs.SYSTEM, fmt.Sprintf("群记忆向量召回失败，继续对话: %v", sErr))
-									raw = nil
-								} else {
-									return fmt.Errorf("search group memory: %w", sErr)
-								}
-							}
-							if len(raw) > 0 {
-								filtered := e.MemoryGateway.FilterGroup(raw)
-								if len(filtered) > 20 {
-									filtered = filtered[:20]
-								}
-								if len(filtered) > 0 {
-									groupMemContext := e.MemoryGateway.FormatForGroupContext(filtered, groupID, senderID, senderProfile)
-									systemPrompt += "\n\n" + groupMemContext
-									if recordRecall {
-										if err := groupStore.RecordRecall(filtered); err != nil {
-											return fmt.Errorf("record group memory recall: %w", err)
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-				if e.MemoryReader != nil && e.MemoryGateway != nil && !(noCatalog && noRecall) {
-					for _, scope := range runContext.MemoryReadScopes() {
-						if scope.Type != memory.ScopePrivate {
-							continue
-						}
-						if e.MemoryCatalog != nil && !noCatalog {
-							catalogContext, err := e.MemoryCatalog.FormatForPrompt(scope.Owner)
-							if err != nil {
-								return fmt.Errorf("read sender memory catalog: %w", err)
-							}
-							if catalogContext != "" {
-								systemPrompt += "\n\n" + catalogContext
-							}
-						}
-						entries, err := e.SearchMemoryScope(ctx, scope, extractLastUserMessage(messages), nil)
-						if err != nil {
-							if e.MemoryEmbeddings != nil {
-								e.Log().Warn(logs.SYSTEM, fmt.Sprintf("发言者用户记忆向量召回失败，继续对话: %v", err))
-								continue
-							}
-							return fmt.Errorf("recall sender memory: %w", err)
-						}
-						entries = e.MemoryReader.Limit(entries)
-						if len(entries) == 0 {
-							continue
-						}
-						systemPrompt += "\n\n" + e.MemoryGateway.FormatForGroupUserContext(entries, scope.Owner)
-						if recordRecall {
-							if err := e.RecordMemoryScopeRecall(scope, entries); err != nil {
-								return fmt.Errorf("record sender memory recall: %w", err)
-							}
-						}
-					}
-				}
-			} else {
-				if owner != "" && e.MemoryCatalog != nil && !noCatalog {
-					catalogContext, err := e.MemoryCatalog.FormatForPrompt(owner)
-					if err != nil {
-						return fmt.Errorf("read memory catalog: %w", err)
-					} else if catalogContext != "" {
-						systemPrompt += "\n\n" + catalogContext
-					}
-				}
-
-				// 召回 → 网关过滤 → 注入
-				if owner != "" && e.MemoryReader != nil && e.MemoryGateway != nil && !noRecall {
-					lastUserMsg := extractLastUserMessage(messages)
-					var raw []memory.MemoryEntry
-					var err error
-					if e.MemoryEmbeddings != nil {
-						raw, err = e.MemoryEmbeddings.Search(ctx, memory.SearchScope{Type: memory.ScopePrivate, Owner: owner}, lastUserMsg, 20)
-					} else {
-						raw, err = e.MemoryReader.Recall(ctx, lastUserMsg)
-					}
-					if err != nil {
-						if e.MemoryEmbeddings != nil {
-							e.Log().Warn(logs.SYSTEM, fmt.Sprintf("记忆向量召回失败，继续对话: %v", err))
-							raw = nil
-						} else {
-							return fmt.Errorf("recall memory: %w", err)
-						}
-					}
-					filtered := e.MemoryGateway.FilterPrivate(raw, owner)
-					filtered = e.MemoryReader.Limit(filtered)
-					if len(filtered) > 0 {
-						memoryContext := e.MemoryGateway.FormatForPrivateContext(filtered, owner)
-						systemPrompt += "\n\n" + memoryContext
-						if recordRecall {
-							if err := e.MemoryReader.RecordRecall(filtered); err != nil {
-								return fmt.Errorf("record memory recall: %w", err)
-							}
-						}
-					}
-				}
-			}
-
-			return nil
-		}()
+		fragment, memoryErr := policy.Recall(ctx, turn, extractLastUserMessage(messages))
 		if memoryErr != nil {
 			if !e.durableSessionsEnabled() {
 				return e.memoryFailure("assemble memory context", memoryErr)
 			}
-			systemPrompt = basePrompt
 			e.Log().Warn(logs.SYSTEM, "记忆数据库暂不可用，本轮使用会话上下文继续聊天；依赖数据库的记忆操作暂不可用")
+		} else {
+			systemPrompt += fragment
 		}
 
 		messages = append([]ChatMessage{
@@ -618,12 +461,13 @@ func (e *Engine) EnqueueExtractionTurnAtEpoch(
 	epoch uint64,
 	items []memory.PendingExtractionItem,
 ) {
-	if e == nil || e.MemoryWriter == nil || session == nil || len(items) == 0 {
+	if e == nil || session == nil || len(items) == 0 {
 		return
 	}
-	minTurns := positiveIntEnv("MEMORY_EXTRACT_BATCH_MIN", 3, e.Scope)
-	maxTurns := positiveIntEnv("MEMORY_EXTRACT_BATCH_MAX", 5, e.Scope)
-	maxTurns = max(maxTurns, minTurns)
+	minTurns, maxTurns := e.memoryPolicy().BatchLimits()
+	if minTurns == 0 {
+		return
+	}
 	var (
 		batch PendingExtractionBatch
 		ready bool
@@ -659,115 +503,9 @@ func (e *Engine) extractPendingBatch(batch PendingExtractionBatch) {
 		return
 	}
 
-	type itemBatch struct {
-		isGroup       bool
-		groupID       string
-		speakerID     string
-		speakerName   string
-		owner         string
-		ownerType     memory.OwnerType
-		route         core.RouteContext
-		messages      []core.ChatMessage
-		groupMessages []memory.GroupMessage
+	if err := e.memoryPolicy().ExtractBatch(ctx, batch.Items, validator); err != nil {
+		e.handleMemoryStorageError(err)
 	}
-	groups := make(map[string]*itemBatch)
-	order := make([]string, 0)
-	for _, item := range batch.Items {
-		if item.ScopeType == memory.ScopeGroup || item.GroupID != "" {
-			groupID := item.GroupID
-			if groupID == "" && strings.HasPrefix(item.Owner, "group:") {
-				groupID = strings.TrimPrefix(item.Owner, "group:")
-			}
-			key := "group\x00" + groupID + "\x00" + item.SpeakerID + "\x00" + item.Route.Platform
-			group := groups[key]
-			if group == nil {
-				group = &itemBatch{
-					isGroup:     true,
-					groupID:     groupID,
-					speakerID:   item.SpeakerID,
-					speakerName: item.SpeakerName,
-					route:       item.Route,
-				}
-				groups[key] = group
-				order = append(order, key)
-			}
-			group.messages = append(group.messages, item.Message)
-			sID := ""
-			sName := ""
-			if item.Message.Role == core.RoleUser {
-				sID = item.SpeakerID
-				sName = item.SpeakerName
-			}
-			group.groupMessages = append(group.groupMessages, memory.GroupMessage{
-				MessageID:        item.MessageID,
-				SenderID:         sID,
-				Sender:           sName,
-				Role:             string(item.Message.Role),
-				Content:          fmt.Sprintf("%v", item.Message.Content),
-				ImageDescription: item.ImageDescription,
-				MediaDescription: item.MediaDescription,
-			})
-		} else {
-			if item.Owner == "" {
-				continue
-			}
-			key := "private\x00" + string(item.OwnerType) + "\x00" + item.Owner + "\x00" + item.Route.Platform + "\x00" + item.Route.GroupID
-			group := groups[key]
-			if group == nil {
-				group = &itemBatch{
-					isGroup:   false,
-					owner:     item.Owner,
-					ownerType: memory.NormalizeOwnerType(item.OwnerType),
-					route:     item.Route,
-				}
-				groups[key] = group
-				order = append(order, key)
-			}
-			group.messages = append(group.messages, item.Message)
-		}
-	}
-	for _, key := range order {
-		if !validator() {
-			return
-		}
-		group := groups[key]
-		if group.isGroup {
-			if err := e.MemoryWriter.ExtractGroupMemories(ctx, group.groupID, group.route, group.groupMessages, memory.SourceExtract, validator); err != nil {
-				if errors.Is(err, context.Canceled) || !validator() {
-					return
-				}
-				if errors.Is(err, memory.ErrStorageUnavailable) {
-					e.handleMemoryStorageError(err)
-					return
-				}
-				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("群聊批量提取记忆失败 (群: %s): %v", group.groupID, err))
-			}
-		} else {
-			if err := e.MemoryWriter.ExtractByOwnerWithRouteContext(ctx, group.owner, group.ownerType, group.route, group.messages, validator); err != nil {
-				if errors.Is(err, context.Canceled) || !validator() {
-					return
-				}
-				if errors.Is(err, memory.ErrStorageUnavailable) {
-					e.handleMemoryStorageError(err)
-					return
-				}
-				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("批量提取记忆失败 (owner: %s): %v", group.owner, err))
-			}
-		}
-	}
-}
-
-func positiveIntEnv(name string, fallback int, scopes ...*runtimescope.Scope) int {
-	scope := runtimescope.First(scopes)
-	raw := strings.TrimSpace(scope.Getenv(name))
-	if raw == "" {
-		return fallback
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
-		return fallback
-	}
-	return value
 }
 
 // extractLastUserMessage 从消息数组中提取最后一条用户消息的内容。

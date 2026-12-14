@@ -1261,6 +1261,18 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			return nil
 		}
 
+		source := memory.GroupMessage{Content: memoryText, ImageDescription: memoryImageDescription, MediaDescription: memoryMediaDescription,
+			MessageID: memoryMessageID, SenderID: strconv.FormatInt(event.UserID, 10)}
+		enqueueMemory := func(epoch uint64, reply string, silent bool) {
+			completed := memory.CompletedTurn{Owner: owner, OwnerType: ownerType, Route: core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
+				Source: source, UserText: userText, Reply: reply, Mock: conn.mock, Temporary: tempChat != nil,
+				Silent: silent, StaySilentCalled: runResult.StaySilentCalled, MemoryWritten: runResult.MemoryWritten}
+			if event.MessageType == "group" {
+				completed.GroupID = strconv.FormatInt(event.GroupID, 10)
+				completed.Source.Sender = senderDisplayName(event)
+			}
+			engine.EnqueueExtractionTurnAtEpoch(session, epoch, completed.PendingItems())
+		}
 		commitAssistantHistory = func(replyText string, alreadyStaged bool) {
 			if session == nil || tempChat != nil {
 				return
@@ -1323,60 +1335,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 
 				if runResult.MemoryWritten {
 					engine.Log().InfoWithConsoleSummary(logs.SYSTEM, "本轮已通过 memory.write 处理记忆，跳过自动提取累计", "本轮已通过 memory.write 处理记忆，跳过自动提取累计")
-				} else if strings.TrimSpace(userText) != "" && !conn.mock {
-					if event.MessageType == "group" {
-						groupIDStr := strconv.FormatInt(event.GroupID, 10)
-						userIDStr := strconv.FormatInt(event.UserID, 10)
-						speakerName := senderDisplayName(event)
-						msgID := ""
-						if event.MessageID != 0 {
-							msgID = strconv.FormatInt(int64(event.MessageID), 10)
-						}
-						engine.EnqueueExtractionTurn(session, []memory.PendingExtractionItem{
-							{
-								Owner:            owner,
-								OwnerType:        memory.OwnerGroup,
-								ScopeType:        memory.ScopeGroup,
-								GroupID:          groupIDStr,
-								SpeakerID:        userIDStr,
-								SpeakerName:      speakerName,
-								Route:            core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-								Message:          core.ChatMessage{Role: core.RoleUser, Content: memoryText},
-								ImageDescription: memoryImageDescription,
-								MediaDescription: memoryMediaDescription,
-								MessageID:        msgID,
-							},
-							{
-								Owner:       owner,
-								OwnerType:   memory.OwnerGroup,
-								ScopeType:   memory.ScopeGroup,
-								GroupID:     groupIDStr,
-								SpeakerID:   userIDStr,
-								SpeakerName: speakerName,
-								Route:       core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-								Message:     core.ChatMessage{Role: core.RoleAssistant, Content: replyText},
-								MessageID:   msgID,
-							},
-						})
-					} else {
-						engine.EnqueueExtractionTurn(session, []memory.PendingExtractionItem{
-							{
-								Owner:     owner,
-								OwnerType: ownerType,
-								ScopeType: memory.ScopePrivate,
-								Route:     core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-								Message:   core.ChatMessage{Role: core.RoleUser, Content: userText},
-							},
-							{
-								Owner:     owner,
-								OwnerType: ownerType,
-								ScopeType: memory.ScopePrivate,
-								Route:     core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-								Message:   core.ChatMessage{Role: core.RoleAssistant, Content: replyText},
-							},
-						})
-					}
 				}
+				// The surrounding history commit already holds the epoch lock.
+				enqueueMemory(0, replyText, false)
 			})
 		}
 
@@ -1401,16 +1362,15 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 		}
 		run := llm.RunContext{
-			Turn:        turn,
-			TempChat:    tempChat,
-			Context:     runCtx,
-			Epoch:       startEpoch,
-			SessionID:   conn.historyKey(event),
-			Owner:       owner,
-			OwnerType:   ownerType,
-			ActorUserID: strconv.FormatInt(event.UserID, 10),
-			MemorySource: memory.GroupMessage{Content: memoryText, ImageDescription: memoryImageDescription, MediaDescription: memoryMediaDescription,
-				MessageID: memoryMessageID, SenderID: strconv.FormatInt(event.UserID, 10)},
+			Turn:                turn,
+			TempChat:            tempChat,
+			Context:             runCtx,
+			Epoch:               startEpoch,
+			SessionID:           conn.historyKey(event),
+			Owner:               owner,
+			OwnerType:           ownerType,
+			ActorUserID:         strconv.FormatInt(event.UserID, 10),
+			MemorySource:        source,
 			ActorPlatform:       securityPlatform,
 			IncomingUserMessage: wake == nil && !conn.mock,
 			AdapterID:           "onebot",
@@ -1568,66 +1528,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					engine.GroupCompactor.TriggerWithScope(session, owner, routeScope)
 				}
 			}
-			// The extraction turn records what the bot actually said when it spoke
-			// before stay_silent; [stay_silent] is used only for a genuine silence.
-			silentRecord := "[stay_silent]"
-			if spoken := deliveries.SpokeText(); spoken != "" {
-				silentRecord = spoken
-			}
-			if runResult.StaySilentCalled && !conn.mock && tempChat == nil && strings.TrimSpace(userText) != "" && !runResult.MemoryWritten {
-				if event.MessageType == "group" {
-					groupIDStr := strconv.FormatInt(event.GroupID, 10)
-					userIDStr := strconv.FormatInt(event.UserID, 10)
-					speakerName := senderDisplayName(event)
-					msgID := ""
-					if event.MessageID != 0 {
-						msgID = strconv.FormatInt(int64(event.MessageID), 10)
-					}
-					engine.EnqueueExtractionTurnAtEpoch(session, startEpoch, []memory.PendingExtractionItem{
-						{
-							Owner:            owner,
-							OwnerType:        memory.OwnerGroup,
-							ScopeType:        memory.ScopeGroup,
-							GroupID:          groupIDStr,
-							SpeakerID:        userIDStr,
-							SpeakerName:      speakerName,
-							Route:            core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-							Message:          core.ChatMessage{Role: core.RoleUser, Content: memoryText},
-							ImageDescription: memoryImageDescription,
-							MediaDescription: memoryMediaDescription,
-							MessageID:        msgID,
-						},
-						{
-							Owner:       owner,
-							OwnerType:   memory.OwnerGroup,
-							ScopeType:   memory.ScopeGroup,
-							GroupID:     groupIDStr,
-							SpeakerID:   userIDStr,
-							SpeakerName: speakerName,
-							Route:       core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-							Message:     core.ChatMessage{Role: core.RoleAssistant, Content: silentRecord},
-							MessageID:   msgID,
-						},
-					})
-				} else {
-					engine.EnqueueExtractionTurnAtEpoch(session, startEpoch, []memory.PendingExtractionItem{
-						{
-							Owner:     owner,
-							OwnerType: ownerType,
-							ScopeType: memory.ScopePrivate,
-							Route:     core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-							Message:   core.ChatMessage{Role: core.RoleUser, Content: userText},
-						},
-						{
-							Owner:     owner,
-							OwnerType: ownerType,
-							ScopeType: memory.ScopePrivate,
-							Route:     core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-							Message:   core.ChatMessage{Role: core.RoleAssistant, Content: silentRecord},
-						},
-					})
-				}
-			}
+			enqueueMemory(startEpoch, deliveries.SpokeText(), true)
 			engine.Log().Info(logs.SYSTEM, fmt.Sprintf("本轮保持沉默: session=%s", conn.historyKey(event)))
 			return
 		}

@@ -203,7 +203,7 @@ func (s runtimeServices) validateOutput(name string) error {
 	case "models":
 		missing = s.models == nil || s.models.router == nil || nilRegistration(s.models.vision)
 	case "memory":
-		missing = s.memory == nil || s.memory.sessions == nil || s.memory.compactor == nil || s.memory.store == nil || s.memory.groups == nil
+		missing = s.memory == nil || s.memory.Module == nil || s.memory.sessions == nil || s.memory.compactor == nil || s.memory.store == nil || s.memory.Groups == nil
 	case "tools":
 		missing = s.features == nil || s.features.skills == nil || s.features.actions == nil
 	case "stickers":

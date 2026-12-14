@@ -21,7 +21,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
 	logsvc "github.com/GuaiZai233/FrostAgent/internal/service/logs"
 	mcpsvc "github.com/GuaiZai233/FrostAgent/internal/service/mcp"
-	memsvc "github.com/GuaiZai233/FrostAgent/internal/service/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/service/messages"
 	routersvc "github.com/GuaiZai233/FrostAgent/internal/service/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/service/settings"
@@ -84,11 +83,6 @@ func initManagement(d RuntimeDependencies) (RuntimeContribution, error) {
 
 	mcpPath, mcpHandler := pbconnect.NewMCPServiceHandler(mcpsvc.NewScoped(d.mcpManager, mcpGetenv))
 	c.handle(mcpPath, mcpHandler)
-
-	memoryService := memsvc.New(d.memory.store, d.memory.groups, engine.MemoryReflections)
-	memoryService.SetEmbeddings(engine.MemoryEmbeddings)
-	memoryPath, memoryHandler := pbconnect.NewMemoryServiceHandler(memoryService)
-	c.handle(memoryPath, memoryHandler)
 
 	dialogueSvc := dialogue.NewSQL(db, instanceID, engine, dialogue.WithLogger(logger))
 	dialogueServicePath, dialogueHandler := pbconnect.NewDialogueServiceHandler(

@@ -95,7 +95,7 @@ func initAgentTools(d RuntimeDependencies) (RuntimeContribution, error) {
 		c.tools = append(c.tools, tool)
 	}
 	c.tools = append(c.tools, tools.NewChatHistoryTool(engine), tools.NewToolHistoryTool(engine),
-		tools.NewMemoryTool(engine), tools.OverrideFrostAgentConfigTool(engine, d.settingsWriteMu),
+		tools.OverrideFrostAgentConfigTool(engine, d.settingsWriteMu),
 		tools.InspectMessageImageTool(engine), tools.SubAgentTool(engine))
 	return c, nil
 }

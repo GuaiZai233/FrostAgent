@@ -1,11 +1,49 @@
 package memory
 
-import "github.com/GuaiZai233/FrostAgent/internal/core"
+import (
+	"strings"
 
-// PendingExtractionItem 是一条带 owner 标签的待提取消息。
-// Engine 在 buffer 阈值触发时按 owner 与路由分组，对每组调一次 Writer.Extract。
-// 这个类型放在 memory 包（而不是 llm 包）以避免反向依赖：llm 通过此类型
-// 喂数据给 memory.Writer。
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+)
+
+// CompletedTurn is supplied only after confirmed history commit or terminal
+// silence. A silence without stay_silent is not an extraction source.
+type CompletedTurn struct {
+	Owner                                   string
+	OwnerType                               OwnerType
+	Route                                   core.RouteContext
+	GroupID                                 string
+	Source                                  GroupMessage
+	UserText, Reply                         string
+	Mock, Temporary                         bool
+	Silent, StaySilentCalled, MemoryWritten bool
+}
+
+func (t CompletedTurn) PendingItems() []PendingExtractionItem {
+	if t.Mock || t.Temporary || t.MemoryWritten || strings.TrimSpace(t.UserText) == "" || (t.Silent && !t.StaySilentCalled) {
+		return nil
+	}
+	reply := t.Reply
+	if t.Silent && reply == "" {
+		reply = "[stay_silent]"
+	}
+	user := PendingExtractionItem{Owner: t.Owner, OwnerType: t.OwnerType, ScopeType: ScopePrivate, Route: t.Route}
+	text := t.UserText
+	if t.GroupID != "" {
+		user.OwnerType, user.ScopeType, user.GroupID = OwnerGroup, ScopeGroup, t.GroupID
+		user.SpeakerID, user.SpeakerName, user.MessageID = t.Source.SenderID, t.Source.Sender, t.Source.MessageID
+		text = t.Source.Content
+	}
+	assistant := user
+	if t.GroupID != "" {
+		user.ImageDescription, user.MediaDescription = t.Source.ImageDescription, t.Source.MediaDescription
+	}
+	user.Message = core.ChatMessage{Role: core.RoleUser, Content: text}
+	assistant.Message = core.ChatMessage{Role: core.RoleAssistant, Content: reply}
+	return []PendingExtractionItem{user, assistant}
+}
+
+// PendingExtractionItem retains source and route until the session batch is ready.
 type PendingExtractionItem struct {
 	Owner            string            // 主键字符串（userID 或 "group:<群号>"）
 	OwnerType        OwnerType         // 区分人 / 群
