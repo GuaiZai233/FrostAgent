@@ -2,7 +2,9 @@ package llm
 
 import (
 	"encoding/json"
+
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 const DisabledToolsKey = "DISABLED_TOOLS"
@@ -56,10 +58,16 @@ func (e *Engine) ManagedTools() []ManagedTool {
 
 // ToolEnabled is the instance-level switch, independent of prerequisite checks.
 func (e *Engine) ToolEnabled(name string) bool {
-	if e == nil || e.Scope == nil || e.Scope.Config == nil {
+	return e == nil || ToolEnabledForScope(e.Scope, name)
+}
+
+// ToolEnabledForScope applies the same live switch to routed capabilities
+// whose legacy settings are not standalone registry entries.
+func ToolEnabledForScope(scope *runtimescope.Scope, name string) bool {
+	if scope == nil || scope.Config == nil {
 		return true
 	}
-	raw := e.Scope.Config.Get(DisabledToolsKey)
+	raw := scope.Config.Get(DisabledToolsKey)
 	if raw == "" {
 		return true
 	}

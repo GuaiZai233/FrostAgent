@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
-	"github.com/GuaiZai233/FrostAgent/internal/admincmd"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
@@ -193,7 +191,7 @@ func ActionsCatRunActionTool(client *actionscat.Client) Tool {
 			"required": []string{"action_id"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			if runContext, ok := llm.RunContextFromContext(ctx); ok && runContext.Mock {
+			if actionsCatMockSession(ctx) {
 				return "模拟会话模式下禁用 ActionsCat 执行", nil
 			}
 			if client == nil || !client.IsConfigured() {
@@ -348,15 +346,8 @@ func ActionsCatCreateActionTool(client *actionscat.Client, scopes ...*runtimesco
 			"required": []string{"name"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 创建任务", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=create_action 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "create_action", "创建任务"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil
@@ -638,15 +629,8 @@ func ActionsCatCreateVersionTool(client *actionscat.Client, scopes ...*runtimesc
 			"required": []string{"action_id", "files"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 创建版本", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=create_version 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "create_version", "创建版本"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil
@@ -713,15 +697,8 @@ func ActionsCatBuildVersionTool(client *actionscat.Client, scopes ...*runtimesco
 			"required": []string{"action_id", "version_id"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 构建版本", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=build_version 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "build_version", "构建版本"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil
@@ -940,15 +917,8 @@ func ActionsCatActivateBuildTool(client *actionscat.Client, scopes ...*runtimesc
 			"required": []string{"action_id", "version_id", "build_id"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 激活构建", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=activate_build 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "activate_build", "激活构建"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil
@@ -1100,15 +1070,8 @@ func ActionsCatDeployActionTool(client *actionscat.Client, scopes ...*runtimesco
 			"required": []string{"action_id", "files"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 部署操作", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=deploy_action 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "deploy_action", "部署操作"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil
@@ -1229,15 +1192,8 @@ func ActionsCatCreateScheduleTool(client *actionscat.Client, scopes ...*runtimes
 			"required": []string{"action_id", "cron_expr"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 创建定时触发器", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=create_schedule 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "create_schedule", "创建定时触发器"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil
@@ -1268,7 +1224,7 @@ func ActionsCatCreateScheduleTool(client *actionscat.Client, scopes ...*runtimes
 				enabled = *input.Enabled
 			}
 
-			delivery := scheduleDeliveryContext(runContext)
+			delivery := scheduleDeliveryContext(ctx)
 			sched, err := client.CreateSchedule(ctx, input.ActionID, actionscat.CreateScheduleReq{
 				CronExpr:        strings.TrimSpace(input.CronExpr),
 				Timezone:        tz,
@@ -1296,23 +1252,6 @@ func ActionsCatCreateScheduleTool(client *actionscat.Client, scopes ...*runtimes
 			}
 			return string(data), nil
 		},
-	}
-}
-
-// scheduleDeliveryContext derives routing exclusively from the trusted caller.
-func scheduleDeliveryContext(run llm.RunContext) *actionscat.DeliveryContext {
-	platform, userID := strings.TrimSpace(run.ActorPlatform), strings.TrimSpace(run.ActorUserID)
-	if platform == "" || userID == "" {
-		return nil
-	}
-	groupID := strings.TrimSpace(run.RouteScope.GroupID)
-	messageType, targetID := "private", userID
-	if groupID != "" {
-		messageType, targetID = "group", groupID
-	}
-	return &actionscat.DeliveryContext{
-		Platform: platform, AdapterID: run.AdapterID, MessageType: messageType, TargetID: targetID,
-		SessionID: run.SessionID, UserID: userID, GroupID: groupID,
 	}
 }
 
@@ -1392,15 +1331,8 @@ func ActionsCatDeleteScheduleTool(client *actionscat.Client, scopes ...*runtimes
 			"required": []string{"schedule_id"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 删除定时触发器", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=delete_schedule 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "delete_schedule", "删除定时触发器"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil
@@ -1480,15 +1412,8 @@ func ActionsCatCreateMatcherTool(client *actionscat.Client, scopes ...*runtimesc
 			"required": []string{"action_id", "name", "match_type", "pattern"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 创建事件匹配器", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=create_matcher 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "create_matcher", "创建事件匹配器"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil
@@ -1656,15 +1581,8 @@ func ActionsCatDeleteMatcherTool(client *actionscat.Client, scopes ...*runtimesc
 			"required": []string{"matcher_id"},
 		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			if !ok {
-				return "无法获取调用者会话上下文，拒绝执行管理操作", nil
-			}
-			if runContext.Mock {
-				return "模拟会话模式下禁用 ActionsCat 删除事件匹配器", nil
-			}
-			if !admincmd.IsAdmin(runContext.ActorUserID, scopes...) {
-				return "权限不足: actionscat action=delete_matcher 仅允许管理员 (ADMIN_QQ_IDS) 执行", nil
+			if denied := actionsCatManagementDenied(ctx, scopes, "delete_matcher", "删除事件匹配器"); denied != "" {
+				return denied, nil
 			}
 			if client == nil || !client.IsConfigured() {
 				return actionsCatNotConfigured, nil

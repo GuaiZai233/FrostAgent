@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
@@ -73,11 +72,6 @@ func ActionsCatTool(client *actionscat.Client, scopes ...*runtimescope.Scope) To
 			if err := decoder.Decode(new(any)); err != io.EOF {
 				return "", fmt.Errorf("ActionsCat 参数包含多余 JSON")
 			}
-			scope := runtimescope.First(scopes)
-			if scope == nil {
-				scope = runtimescope.FromContext(ctx)
-			}
-			settings := &llm.Engine{Scope: scope}
 			if input.Action == "discover" {
 				if len(input.Arguments) != 0 {
 					return "", fmt.Errorf("ActionsCat discover 不接受 arguments；请使用 capability 查询参数")
@@ -85,7 +79,7 @@ func ActionsCatTool(client *actionscat.Client, scopes ...*runtimescope.Scope) To
 				if input.Capability == "" {
 					capabilities := make([]string, 0, len(subtools))
 					for _, action := range actions[1:] {
-						if settings.ToolEnabled(byAction[action].Name()) {
+						if actionsCatCapabilityEnabled(ctx, scopes, byAction[action].Name()) {
 							capabilities = append(capabilities, action)
 						}
 					}
@@ -104,7 +98,7 @@ func ActionsCatTool(client *actionscat.Client, scopes ...*runtimescope.Scope) To
 				return "", fmt.Errorf("unknown ActionsCat capability %q; use action=discover", action)
 			}
 			// Honor persisted per-tool switches from before the routed interface.
-			if !settings.ToolEnabled(tool.Name()) {
+			if !actionsCatCapabilityEnabled(ctx, scopes, tool.Name()) {
 				return "", fmt.Errorf("ActionsCat capability %q 已被管理员禁用", action)
 			}
 			if input.Action == "discover" {

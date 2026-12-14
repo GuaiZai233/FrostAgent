@@ -4,8 +4,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
-	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -18,7 +16,6 @@ import (
 
 type runtimeFeatures struct {
 	sandbox sandbox.Backend
-	actions *actionscat.Client
 }
 
 func initTools(d RuntimeDependencies) (RuntimeContribution, error) {
@@ -35,12 +32,8 @@ func initTools(d RuntimeDependencies) (RuntimeContribution, error) {
 func initToolsWithSandbox(d RuntimeDependencies, factory sandbox.BackendFactory) (RuntimeContribution, error) {
 	var c RuntimeContribution
 	config, sandboxManager, instanceID := d.config, d.sandboxManager, d.instanceID
-	balanceTool := tools.BalanceQueryTool(config.Get, func(endpointID string) (balancequery.ProviderCredential, error) {
-		credential, err := d.models.router.EndpointCredential(endpointID)
-		return balancequery.ProviderCredential{APIKey: credential.APIKey, BaseURL: credential.BaseURL}, err
-	})
 	c.tools = []llm.ToolExecutor{
-		balanceTool, tools.SendMsgTool(), tools.QQTool(), tools.SendRichImageTool(config.Get),
+		tools.SendMsgTool(), tools.QQTool(), tools.SendRichImageTool(config.Get),
 		tools.StaySilentTool(), tools.TimeSleepTool(config.Get),
 	}
 	if d.securityController != nil {
@@ -61,9 +54,8 @@ func initToolsWithSandbox(d RuntimeDependencies, factory sandbox.BackendFactory)
 	}
 	// Always registered: the adapter reports a disabled or unhealthy sandbox
 	// for each import instead of the model seeing an unknown tool.
-	actions := actionscat.New(d.scope.Getenv)
-	c.tools = append(c.tools, tools.ImportReceivedFileTool(), tools.ActionsCatTool(actions, d.scope))
-	c.services.features = &runtimeFeatures{sandbox: sandboxBackend(dynamicSandbox), actions: actions}
+	c.tools = append(c.tools, tools.ImportReceivedFileTool())
+	c.services.features = &runtimeFeatures{sandbox: sandboxBackend(dynamicSandbox)}
 	return c, nil
 }
 
@@ -103,7 +95,7 @@ func initSkills(d RuntimeDependencies) (RuntimeContribution, error) {
 func initAgentTools(d RuntimeDependencies) (RuntimeContribution, error) {
 	var c RuntimeContribution
 	engine := d.engine
-	c.tools = append(c.tools, tools.NewChatHistoryTool(engine), tools.NewToolHistoryTool(engine),
+	c.tools = append(c.tools,
 		tools.OverrideFrostAgentConfigTool(engine, d.settingsWriteMu),
 		tools.InspectMessageImageTool(engine), tools.SubAgentTool(engine))
 	return c, nil

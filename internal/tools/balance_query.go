@@ -19,11 +19,7 @@ func BalanceQueryTool(get func(string) string, resolve balancequery.KeyResolver)
 			if json.Unmarshal([]byte(args), &input) != nil || input == nil || len(input) != 0 {
 				return "", errors.New("balance_query 不接受参数")
 			}
-			cfg, err := balancequery.LoadResolved(get, resolve)
-			if err != nil {
-				return "", errors.New("额度查询配置无效，请联系管理员")
-			}
-			return balancequery.Execute(ctx, cfg)
+			return balancequery.Query(ctx, get, resolve)
 		},
 	}
 }

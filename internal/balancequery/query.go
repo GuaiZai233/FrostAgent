@@ -24,6 +24,16 @@ func newQueryClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+// Query resolves the configured request on each call. Neither the resolved
+// credential nor the request template leaves the host's query service.
+func Query(ctx context.Context, get func(string) string, resolve KeyResolver) (string, error) {
+	cfg, err := LoadResolved(get, resolve)
+	if err != nil {
+		return "", errors.New("额度查询配置无效，请联系管理员")
+	}
+	return Execute(ctx, cfg)
+}
+
 // Execute substitutes credentials only at the outbound HTTP boundary. No URL,
 // request headers, transport errors or secret-bearing responses reach the model.
 func Execute(ctx context.Context, cfg Config) (string, error) {

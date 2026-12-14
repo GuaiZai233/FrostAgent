@@ -330,6 +330,52 @@ func TestToolHistoryScopePagingAndInvalidArguments(t *testing.T) {
 	}
 }
 
+func TestHistoryToolsLateBindingAndAwarenessScope(t *testing.T) {
+	archives, run := toolHistoryFixture(t)
+	engine := new(llm.Engine)
+	chat, calls := NewChatHistoryTool(engine), NewToolHistoryTool(engine)
+	ctx := llm.WithRunContext(t.Context(), run)
+	check := func(ctx context.Context, tool Tool, args, want string) {
+		t.Helper()
+		if got, err := tool.ExecuteContext(ctx, args); err != nil || got != want {
+			t.Fatalf("%s = %q, %v, want %q", tool.Name(), got, err, want)
+		}
+	}
+	check(ctx, chat, `{`, "聊天档案暂不可用")
+	check(ctx, calls, `{`, "工具历史暂不可用")
+	check(t.Context(), chat, `{`, "当前会话没有聊天档案访问权限")
+	check(t.Context(), calls, `{`, "当前会话没有工具历史访问权限")
+
+	engine.ChatHistory, engine.ToolHistory = archives.ChatHistory, archives.ToolHistory
+	check(ctx, chat, `{"keywords":["fixture"]}`, `{"source":"chat_history","records":[]}`)
+	scope, _ := llm.ToolHistoryScope(run)
+	record := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
+		Tool: "fixture", State: "complete", OccurredAt: time.Now().UTC(), ResultRaw: "fixture-result"}
+	if err := engine.ToolHistory.Save(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	args := fmt.Sprintf(`{"read_target_ref_id":%q}`, record.RefID)
+	want, _ := json.Marshal(record)
+	check(ctx, calls, args, string(want))
+	if _, err := calls.ExecuteContext(ctx, `{`); err == nil || !strings.Contains(core.ToolFailureSummary("", err), "参数无效") {
+		t.Fatalf("lost invalid argument label: %v", err)
+	}
+
+	target := llm.AwarenessTargetFor(scope.Platform, "group", scope.TargetID)
+	run.ActorPlatform, run.ActorUserID, run.SessionID = "system", target.SessionID, target.SessionID
+	run.Proactive, run.Awareness = true, true
+	ctx = llm.WithRunContext(t.Context(), run)
+	check(ctx, calls, args, string(want))
+	check(ctx, chat, `{"keywords":["fixture"]}`, "当前会话没有聊天档案访问权限")
+	if _, err := chat.ExecuteContext(ctx, `{"after":"invalid"}`); err == nil || !strings.Contains(err.Error(), "RFC3339") {
+		t.Fatalf("group platform rejection masked invalid chat input: %v", err)
+	}
+	run.Awareness = false
+	check(llm.WithRunContext(t.Context(), run), calls, `{`, "当前会话没有工具历史访问权限")
+	engine.ToolHistory = nil
+	check(ctx, calls, args, "工具历史暂不可用")
+}
+
 func TestToolHistoryReferencesDiscoverableFromChatSearch(t *testing.T) {
 	engine, run := toolHistoryFixture(t)
 	ctx := llm.WithRunContext(context.Background(), run)

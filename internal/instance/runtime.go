@@ -68,14 +68,18 @@ func builtinRuntimeModules() []RuntimeModule {
 	return []RuntimeModule{
 		{"models", nil, initModels},
 		{"memory", []string{"models"}, initMemory},
-		{"tools", []string{"models"}, initTools},
+		{"balance-query", []string{"models"}, initBalanceQuery},
+		{"tools", nil, initTools},
+		{"actionscat", nil, initActionsCat},
 		{"stickers", []string{"models"}, initStickers},
 		{"skills", []string{"memory", "tools"}, initSkills},
 		{"awareness", nil, initAwareness},
 		{"agent", []string{"models", "memory", "tools", "skills"}, initAgent},
+		{"history-tools", []string{"agent"}, initHistoryTools},
 		{"agent-tools", []string{"agent"}, initAgentTools},
-		{"management", []string{"agent", "stickers"}, initManagement},
-		{"platform", []string{"agent", "stickers"}, initPlatform},
+		{"management", []string{"agent", "stickers", "actionscat"}, initManagement},
+		{"platform", []string{"agent", "stickers", "actionscat"}, initPlatform},
+		{"runtime-info", []string{"platform"}, initRuntimeInfo},
 		// Stop the independent usage collector before closing connections,
 		// then stop compactor timers before waiting for the canceled scope.
 		{"storage-usage", []string{"platform"}, initStorageUsage},
@@ -121,7 +125,7 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 		return nil, err
 	}
 	s := a.services
-	if s.models == nil || s.memory == nil || s.features == nil || s.stickers == nil || s.skills == nil || s.awareness == nil || s.dispatcher == nil || s.platform == nil || s.usage == nil {
+	if s.models == nil || s.memory == nil || s.features == nil || s.actions == nil || s.stickers == nil || s.skills == nil || s.awareness == nil || s.dispatcher == nil || s.platform == nil || s.usage == nil {
 		_ = a.Close()
 		return nil, fmt.Errorf("incomplete runtime services")
 	}

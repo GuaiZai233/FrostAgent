@@ -206,3 +206,23 @@ func TestActionsCatRouterSwitchesAndInstanceIsolation(t *testing.T) {
 		t.Fatalf("disabled error: %v", err)
 	}
 }
+
+func TestActionsCatUnboundLegacySwitchUsesCurrentScope(t *testing.T) {
+	router := ActionsCatTool(nil)
+	scope := newTestScope(t, map[string]string{llm.DisabledToolsKey: `["actionscat_list_actions"]`})
+	ctx := runtimescope.WithContext(t.Context(), scope)
+	for _, args := range []string{`{"action":"discover","capability":"list_actions"}`, `{"action":"list_actions"}`} {
+		if _, err := router.ExecuteContext(ctx, args); err == nil || !strings.Contains(err.Error(), "已被管理员禁用") {
+			t.Fatalf("ignored request switch: %v", err)
+		}
+	}
+	if err := scope.Config.Update(llm.DisabledToolsKey, `{`, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := router.ExecuteContext(ctx, `{"action":"discover"}`); err != nil || !strings.Contains(got, `"capabilities":[]`) {
+		t.Fatalf("malformed switches did not fail closed: %q, %v", got, err)
+	}
+	if got, err := router.Execute(`{"action":"discover"}`); err != nil || !strings.Contains(got, `"list_actions"`) {
+		t.Fatalf("request scope persisted: %q, %v", got, err)
+	}
+}

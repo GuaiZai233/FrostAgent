@@ -5,14 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
-	"time"
 
 	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
@@ -95,7 +92,7 @@ func initManagement(d RuntimeDependencies) (RuntimeContribution, error) {
 	msgSvc := messages.New(d.dispatcher, instanceID, scope.Getenv)
 	c.handle("/api/v1/messages/send", msgSvc)
 
-	actionsCatSvc := actionscatsvc.NewScoped(d.features.actions, instanceID, mcpGetenv)
+	actionsCatSvc := actionscatsvc.NewScoped(d.actions, instanceID, mcpGetenv)
 	c.handle("/api/actionscat/", actionsCatSvc)
 	c.handle("/api/actionscat", actionsCatSvc)
 	c.handle("/api/v1/actionscat/", actionsCatSvc)
@@ -114,7 +111,7 @@ func initPlatform(d RuntimeDependencies) (RuntimeContribution, error) {
 	ob := onebot.NewAdapter(engine)
 	c.onClose(ob.CloseConnections)
 	ob.ConfigureConnection(d.connection)
-	ob.SetIncomingDispatcher(d.features.actions)
+	ob.SetIncomingDispatcher(d.actions)
 	ob.SetStealer(d.stickers.stealer)
 	scheduled := newScheduledTasks(d.db, d.instanceID, engine, d.mcpManager, d.dispatcher, scope)
 	scheduledHandler := scheduledTasksHandler(scheduled, scope, d.mcpGetenv)
@@ -124,7 +121,7 @@ func initPlatform(d RuntimeDependencies) (RuntimeContribution, error) {
 	// rejects real inbound connections in forward mode.
 	c.handle("/ws/onebot", http.HandlerFunc(ob.Handler()))
 	c.services.platform = &runtimePlatform{adapter: ob, scheduled: scheduled}
-	c.tools = []llm.ToolExecutor{tools.ScheduleTaskTool(scheduled, scope), runtimeInfoTool(d, ob)}
+	c.tools = []llm.ToolExecutor{tools.ScheduleTaskTool(scheduled, scope)}
 	return c, nil
 }
 
@@ -133,55 +130,4 @@ func (p *runtimePlatform) resolveAwareness(target llm.AwarenessTarget) (llm.Awar
 		return nil, false
 	}
 	return p.adapter.SendAwareness, p.adapter.AwarenessReady()
-}
-
-func runtimeInfoTool(d RuntimeDependencies, ob *onebot.Adapter) llm.ToolExecutor {
-	engine, mcpManager, sandboxManager := d.engine, d.mcpManager, d.sandboxManager
-	actionsCatClient := d.features.actions
-	// Read-only self-description. Registered after the adapters so it can report
-	// live platform connections; every value is read at call time.
-	return tools.FrostAgentInfoTool(tools.FrostAgentInfoSource{
-		BotName: func() string { return engine.Getenv("BOT_NAME") },
-		Aliases: func() []string { return strings.Split(engine.Getenv("BOT_ALIASES"), ",") },
-		Version: func() string { return engine.Version },
-		// /tempchat -np ignores the persona, so it must not learn the bot's name
-		// from this tool either.
-		HideIdentity: func(ctx context.Context) bool {
-			runContext, ok := llm.RunContextFromContext(ctx)
-			return ok && runContext.TempChat != nil && runContext.TempChat.NoPersonality
-		},
-		StartedAt: func() time.Time {
-			return engine.StartedAt
-		},
-		Platforms: func() []string {
-			var platforms []string
-			if ob.ConnectionCount() > 0 {
-				platforms = append(platforms, "onebot")
-			}
-			return platforms
-		},
-		DialogueModel: func(ctx context.Context) (upstreamModel, displayName string, err error) {
-			return llm.DialogueModelForRun(ctx, engine.ModelRouter)
-		},
-		Features: func() map[string]bool {
-			sandboxEnabled := d.features.sandbox != nil && sandboxManager != nil && sandboxManager.Get().Enabled
-			mcpConnected := false
-			if mcpManager != nil {
-				for _, server := range mcpManager.ListServers() {
-					if server.Status() == mcp.StatusConnected {
-						mcpConnected = true
-						break
-					}
-				}
-			}
-			return map[string]bool{
-				tools.FeatureMemory:          engine.MemoryReader != nil,
-				tools.FeatureVectorRetrieval: engine.MemoryEmbeddings != nil,
-				tools.FeatureSandbox:         sandboxEnabled,
-				tools.FeatureMCP:             mcpConnected,
-				tools.FeatureActionsCat:      actionsCatClient.IsEnabled() && actionsCatClient.IsConfigured(),
-				tools.FeatureSticker:         d.stickers.store != nil,
-			}
-		},
-	})
 }

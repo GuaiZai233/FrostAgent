@@ -46,7 +46,11 @@ func TestRuntimeModuleRealCandidateRollback(t *testing.T) {
 		t.Fatal("missing active classifier")
 	}
 	injected := errors.New("candidate fault")
-	for _, boundary := range []string{"models", "memory", "tools", "stickers", "skills", "awareness", "agent", "agent-tools", "management", "platform", "storage-usage", "duplicate tool", "missing service"} {
+	var boundaries []string
+	for _, module := range builtinRuntimeModules() {
+		boundaries = append(boundaries, module.Name)
+	}
+	for _, boundary := range append(boundaries, "duplicate tool", "missing service", "missing ActionsCat client") {
 		t.Run(boundary, func(t *testing.T) {
 			var initialized, closed []string
 			var candidate *runtimescope.Scope
@@ -69,6 +73,9 @@ func TestRuntimeModuleRealCandidateRollback(t *testing.T) {
 					if boundary == "missing service" && module.Name == "models" {
 						c.services.models = nil
 					}
+					if boundary == "missing ActionsCat client" && module.Name == "actionscat" {
+						c.services.actions = nil
+					}
 					return c, nil
 				}
 			}
@@ -76,7 +83,10 @@ func TestRuntimeModuleRealCandidateRollback(t *testing.T) {
 			if err == nil || r != nil || candidate == nil || candidate.Context().Err() == nil {
 				t.Fatalf("candidate escaped: runtime=%p err=%v", r, err)
 			}
-			if boundary != "duplicate tool" && boundary != "missing service" && !errors.Is(err, injected) {
+			if boundary == "missing ActionsCat client" && !strings.Contains(err.Error(), "runtime module actionscat") {
+				t.Fatalf("missing client escaped the producer: %v", err)
+			}
+			if slices.Contains(boundaries, boundary) && !errors.Is(err, injected) {
 				t.Fatalf("wrong fault: %v", err)
 			}
 			slices.Reverse(initialized)
