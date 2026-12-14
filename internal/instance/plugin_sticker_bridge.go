@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -301,8 +302,43 @@ func (c *stickerCall) stage(ctx context.Context, id string) (string, error) {
 	})
 }
 
+// The host commit lock pins the registration. Recheck mutable authority without
+// waiting for a settings writer or session checkpoint behind our SQL transaction.
+func (c *stickerCall) checkCollection(epoch context.Context) error {
+	if !c.valid() || c.run.Turn.Interrupted() || epoch.Err() != nil {
+		return pluginpoc.ErrDenied
+	}
+	if !c.runtime.Scope.TryReadInstanceSettings(func(get func(string) string) bool {
+		var disabled []string
+		if raw := get(llm.DisabledToolsKey); raw != "" && json.Unmarshal([]byte(raw), &disabled) != nil {
+			return false
+		}
+		return !slices.Contains(disabled, "steal_sticker") && admincmd.MatchesAdminQQIDs(c.run.ActorUserID, get(admincmd.AdminQQIDsEnv))
+	}) {
+		return pluginpoc.ErrDenied
+	}
+	return nil
+}
+
 func (c *stickerCall) collectObserved(ctx context.Context) (string, error) {
 	run, req := c.run, c.collect
+	epoch := ctx
+	if sessions := c.runtime.Engine.SessionManager; sessions != nil && run.Epoch != 0 {
+		// Capture the session's reset signal before any store or SQL locks.
+		current, _ := sessions.Get(run.SessionID)
+		session, ok := current.(*llm.SessionContext)
+		if !ok {
+			return "", pluginpoc.ErrDenied
+		}
+		epoch, _ = session.SubagentEpochLifetime(run.Epoch)
+		if epoch == nil {
+			return "", pluginpoc.ErrDenied
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(epoch, cancel)()
+	}
 	decision := sticker.CollectionDecision{Collect: true, IncrementWeight: req.Increment, Summarize: req.Summarize}
 	result, message, err := c.runtime.assembly.services.stickers.stealer.CollectObservedScoped(ctx,
 		run.SessionID, req.MessageID, req.Index, run.ObservationScope, run.LoadObservedSticker, c.collection, decision,
@@ -313,7 +349,7 @@ func (c *stickerCall) collectObserved(ctx context.Context) (string, error) {
 				}
 				return fn()
 			})
-		})
+		}, func() error { return c.checkCollection(epoch) })
 	if errors.Is(err, sticker.ErrStickerNotInScope) {
 		if req.MessageID == "" {
 			return "", errors.New("当前会话上下文中不存在可偷取的 QQ 表情包")

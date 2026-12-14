@@ -234,9 +234,10 @@ func (s *Stealer) StealObservedScoped(
 
 // CollectObservedScoped is the explicit plugin path. Only a live invocation's
 // original registration, connection and trusted observation can authorize it.
+// Rechecks must not block: they also run inside the store's SQL transaction.
 func (s *Stealer) CollectObservedScoped(ctx context.Context, sessionID, messageID string, stickerIndex int, scope string,
 	loader func(context.Context, string, int) ([]byte, error), policy *CollectionPolicy, decision CollectionDecision,
-	commit func(func() error) error,
+	commit func(func() error) error, rechecks ...func() error,
 ) (StealResult, string, error) {
 	if s == nil || sessionID == "" || scope == "" || stickerIndex < 0 || policy == nil || loader == nil || !decision.Collect || commit == nil {
 		return StealResult{}, "", ErrStickerNotInScope
@@ -262,7 +263,7 @@ func (s *Stealer) CollectObservedScoped(ctx context.Context, sessionID, messageI
 	default:
 		return StealResult{}, resolved, ErrStealerBusy
 	}
-	result, err := s.collect(ctx, data, gen, observation, decision, commit)
+	result, err := s.collect(ctx, data, gen, observation, decision, commit, rechecks...)
 	return result, resolved, err
 }
 
@@ -412,7 +413,7 @@ func goCollectionDecision() CollectionDecision {
 }
 
 func (s *Stealer) collect(ctx context.Context, data []byte, gen *collectionGeneration, observation *observedSticker,
-	decision CollectionDecision, commit func(func() error) error,
+	decision CollectionDecision, commit func(func() error) error, rechecks ...func() error,
 ) (StealResult, error) {
 	if err := validateImageData(data); err != nil {
 		return StealResult{}, err
@@ -427,15 +428,25 @@ func (s *Stealer) collect(ctx context.Context, data []byte, gen *collectionGener
 	hash := HashBytes(data)
 	ext := guessExtension(data)
 	var result StealResult
-	err := s.gate.commit(gen, commit, func() error {
-		if err := ctx.Err(); err != nil {
+	// Preserve admission -> generation -> store lock order. The generation is
+	// pinned, but cancellation and session authority may change during a wait.
+	check := func() error {
+		if err := gen.ctx.Err(); err != nil {
 			return err
 		}
 		if gen.policy != nil && !s.stillObserved(observation) {
 			return ErrStickerNotInScope
 		}
+		for _, recheck := range rechecks {
+			if err := recheck(); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	err := s.gate.commit(gen, commit, func() error {
 		var err error
-		result, err = s.store.collect(hash, hash+ext, data, decision.IncrementWeight)
+		result, err = s.store.collect(ctx, hash, hash+ext, data, decision.IncrementWeight, check)
 		if err == nil && !result.Duplicate && decision.Summarize && s.summarizer != nil {
 			s.summarizer.enqueueLocked(hash)
 		}
