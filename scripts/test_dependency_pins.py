@@ -62,6 +62,39 @@ class DependencyPinTests(unittest.TestCase):
                     self.assertRegex(reference, pattern)
         self.assertGreater(count, 0, 'no external Actions found')
 
+    def test_go_build_version_meets_module_minimum(self):
+        version = (ROOT / '.go-version').read_text(encoding='utf-8').strip()
+        self.assertRegex(version, r'^\d+\.\d+\.\d+$')
+        module = (ROOT / 'go.mod').read_text(encoding='utf-8')
+        minimum = re.search(r'^go\s+(\d+\.\d+(?:\.\d+)?)\s*$', module, re.MULTILINE)
+        self.assertIsNotNone(minimum, 'missing go directive in go.mod')
+        self.assertGreaterEqual(tuple(map(int, version.split('.'))),
+                                tuple(map(int, minimum.group(1).split('.'))))
+
+    def test_docker_go_stages_match_build_version(self):
+        version = (ROOT / '.go-version').read_text(encoding='utf-8').strip()
+        source = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
+        stages = {alias.lower(): ref for ref, alias in FROM.findall(source)}
+        for stage in ('build', 'fonts'):
+            with self.subTest(stage=stage):
+                self.assertIn(stage, stages)
+                self.assertRegex(stages[stage], rf'^golang:{re.escape(version)}[-@]',
+                                 'update .go-version and both Dockerfile Go images together')
+
+    def test_setup_go_steps_use_shared_version_file(self):
+        count = 0
+        for path in workflows():
+            source = path.read_text(encoding='utf-8')
+            for step in re.split(r'^[ \t]*-[ \t]+', source, flags=re.MULTILINE):
+                if not any(ref.startswith('actions/setup-go@') for ref in ACTION.findall(step)):
+                    continue
+                count += 1
+                with self.subTest(file=path.name, step=count):
+                    self.assertRegex(step, r"(?m)^\s*go-version-file:\s*['\"]?\.go-version['\"]?\s*(?:#.*)?$")
+                    self.assertNotRegex(step, r"(?m)^\s*['\"]?go-version['\"]?\s*:",
+                                        'go-version overrides go-version-file')
+        self.assertGreater(count, 0, 'no setup-go steps found')
+
     def test_dockerfile_base_images_use_literal_digests(self):
         source = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
         self.assertTrue(external_base_images(source), 'no external base images found')
