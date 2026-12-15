@@ -44,6 +44,50 @@ func TestFollowDialogueUsesEffectiveGroupDialogue(t *testing.T) {
 	}
 }
 
+func TestModelDisplayNamesAreScopedToEndpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model_router.json")
+	manager := New(path)
+	cfg := manager.Draft()
+	cfg.Endpoints = []Endpoint{
+		{ID: "a", DisplayName: "Alpha", BaseURL: "https://alpha.invalid", Enabled: true},
+		{ID: "b", DisplayName: "Beta", BaseURL: "https://beta.invalid", Enabled: true},
+	}
+	cfg.Models = []Model{
+		{ID: "first", DisplayName: "Flash", EndpointID: "a", UpstreamModel: "vendor/flash", Enabled: true},
+		{ID: "second", DisplayName: "Flash", EndpointID: "b", UpstreamModel: "vendor/flash", Enabled: true},
+	}
+	cfg.GlobalBindings[WorkloadDialogue] = Binding{Mode: BindingModel, ModelID: "first"}
+	group := Scope{Platform: "qq", GroupID: "fixture-group"}
+	cfg.GroupOverrides = []GroupOverride{{Platform: group.Platform, GroupID: group.GroupID,
+		Bindings: map[Workload]Binding{WorkloadDialogue: {Mode: BindingModel, ModelID: "second"}}}}
+	if err := manager.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := New(path)
+	for scope, want := range map[Scope]Model{{}: cfg.Models[0], group: cfg.Models[1]} {
+		got, err := reloaded.Resolve(WorkloadDialogue, scope)
+		if err != nil || got.ModelID != want.ID || got.EndpointID != want.EndpointID || got.UpstreamModel != want.UpstreamModel || got.ModelDisplayName != want.DisplayName {
+			t.Fatalf("scope %+v resolved to %+v, %v, want %+v", scope, got, err, want)
+		}
+	}
+
+	cfg = reloaded.Draft()
+	cfg.Models[1].EndpointID = "a"
+	cfg.Models[1].DisplayName = " flash "
+	cfg.Models[1].UpstreamModel = "different"
+	if err := reloaded.SaveDraft(cfg); err == nil || !strings.Contains(err.Error(), "Alpha/flash") {
+		t.Fatalf("expected duplicate name on Alpha, got %v", err)
+	}
+	cfg = reloaded.Draft()
+	cfg.Endpoints[1].DisplayName = " alpha "
+	if err := reloaded.SaveDraft(cfg); err == nil || !strings.Contains(err.Error(), "endpoint display name") {
+		t.Fatalf("expected global endpoint name conflict, got %v", err)
+	}
+}
+
 func TestResolveModelDisplayName(t *testing.T) {
 	names := make(ModelDisplayNames)
 	names.add("fixture-chat[1m]", "Fixture Chat")

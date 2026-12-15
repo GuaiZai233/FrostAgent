@@ -46,7 +46,8 @@ func (d *DB) migrateProviders(ctx context.Context, tx *sql.Tx) error {
 	}
 	endpointIDs, modelIDs := migrationIDs(endpoints), migrationIDs(models)
 	seenEndpoints, seenModels := map[string]bool{}, map[string]bool{}
-	endpointNames, modelNames := map[string]bool{}, map[string]bool{}
+	endpointNames := map[string]bool{}
+	modelNames := map[string]map[string]bool{}
 	for _, row := range endpoints {
 		owner, oldID := migrationText(row[0]), migrationText(row[1])
 		id := oldID
@@ -87,7 +88,10 @@ func (d *DB) migrateProviders(ctx context.Context, tx *sql.Tx) error {
 		if !ok {
 			return fmt.Errorf("model %s references a missing provider; schema was not changed", oldID)
 		}
-		name := migrationUnique(migrationText(row[2]), modelNames, true)
+		if modelNames[endpointID] == nil {
+			modelNames[endpointID] = make(map[string]bool)
+		}
+		name := migrationUnique(migrationText(row[2]), modelNames[endpointID], true)
 		if _, err := tx.ExecContext(ctx, d.Bind(`INSERT INTO provider_models
    (id, display_name, endpoint_id, upstream_model, enabled, capabilities, position) VALUES (?, ?, ?, ?, ?, ?, ?)`),
 			id, name, endpointID, row[4], row[5], row[6], row[7]); err != nil {

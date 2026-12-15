@@ -12,9 +12,11 @@ type RouterAPI = Pick<ReturnType<typeof createInstanceAPI>,
 const emptyConfiguration = () => create(ModelRouterConfigurationSchema, { version: 1 });
 const fingerprint = (config: ModelRouterConfiguration) => toJsonString(ModelRouterConfigurationSchema, config);
 
-function retainWithUniqueName<T extends { displayName: string }>(items: T[], original: T) {
+function retainWithUniqueName<T extends { displayName: string; endpointId?: string }>(items: T[], original: T) {
   const retained = structuredClone(original);
-  const names = new Set(items.map((item) => item.displayName.trim().toLowerCase()));
+  // Endpoints share one namespace. Models only compete within their endpoint.
+  const names = new Set(items.filter((item) => item.endpointId === original.endpointId)
+    .map((item) => item.displayName.trim().toLowerCase()));
   for (let suffix = 1; names.has(retained.displayName.trim().toLowerCase()); suffix++) {
     retained.displayName = `${original.displayName} (待移除 ${suffix})`;
   }

@@ -78,6 +78,9 @@ func TestInstanceSettingsReuseSharedProvidersAndRemapConflicts(t *testing.T) {
 	if err != nil || resolved.EndpointID == "provider" || resolved.ModelID == "model" || resolved.BaseURL != "https://foreign.invalid/v1" {
 		t.Fatalf("foreign backup hijacked global identities: %+v, %v", resolved, err)
 	}
+	if resolved.ModelDisplayName != "Model" {
+		t.Fatalf("remapped endpoint should keep its model label, got %q", resolved.ModelDisplayName)
+	}
 	active, err = target.ActiveChecked()
 	if err != nil {
 		t.Fatal(err)
