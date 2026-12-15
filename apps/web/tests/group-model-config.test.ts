@@ -66,7 +66,21 @@ try {
   const flush = settle;
 
   {
+    const { active } = fixture();
+    active.endpoints[0].displayName = 'team';
+    active.endpoints.push({ ...active.endpoints[0], id: 'relay', displayName: 'team/relay' });
+    active.models[0].displayName = 'relay/flash';
+    active.models[0].upstreamModel = 'flash';
+    active.models.push({ ...active.models[0], id: 'other', endpointId: 'relay', displayName: 'flash' });
+    const select = document.createElement('select');
+    select.innerHTML = bindingOptions(active, undefined, false, '', false);
+    assert.deepEqual(Array.from(select.options, (item) => item.textContent), ['team/relay/flash · flash', '"team/relay"/flash']);
+  }
+
+  {
     const f = fixture();
+    f.active.endpoints.push({ ...f.active.endpoints[0], id: 'second', displayName: 'Relay' });
+    f.active.models.push({ ...f.active.models[0], id: 'second-model', endpointId: 'second' });
     const { dialog, body, button } = f.open('onebot');
     await flush();
     const selects = Array.from(
@@ -75,7 +89,8 @@ try {
     assert.equal(selects.length, 7);
     assert.equal(selects[0].value, 'disabled', 'QQ platform aliases must restore the existing group binding');
     assert.equal(selects[1].value, 'inherit');
-    assert.match(body.innerHTML, /Model &lt;name&gt; · Endpoint &lt;name&gt; · test-model/);
+    assert.match(body.innerHTML, /Endpoint &lt;name&gt;\/Model &lt;name&gt; · test-model/);
+    assert.match(body.innerHTML, /Relay\/Model &lt;name&gt; · test-model/);
     for (const workload of workloads) {
       const select = selects.find((item) => Number(item.dataset.workload) === workload.value)!;
       const globalOptions = bindingOptions(f.active, undefined, false, '继承实例默认', workload.value !== ModelWorkload.REFLECTION, workload.value !== ModelWorkload.DIALOGUE && workload.value !== ModelWorkload.EMBEDDING);
@@ -83,7 +98,7 @@ try {
       assert.equal(/value="disabled"/.test(select.innerHTML), workload.value===ModelWorkload.EMBEDDING ? false : /value="disabled"/.test(globalOptions));
       assert.match(select.innerHTML, /value="model:model"/);
     }
-    selects[0].value = 'model:model';
+    selects[0].value = 'model:second-model';
     selects[1].value = 'follow-dialogue';
     selects[2].value = 'disabled';
     button.click();
@@ -96,7 +111,7 @@ try {
     assert.equal(f.saved[0].revision, 5n);
     assert.equal(f.saved[0].groupOverrides.length, 3, 'platform alias created a duplicate group');
     assert.equal(f.saved[0].groupOverrides[0].platform, 'qq');
-    assert.equal(f.saved[0].groupOverrides[0].bindings[0].modelId, 'model');
+    assert.equal(f.saved[0].groupOverrides[0].bindings[0].modelId, 'second-model');
     assert.equal(f.saved[0].groupOverrides[0].bindings[1].mode, ModelBindingMode.FOLLOW_DIALOGUE);
     assert.equal(!dialog.open, true);
     assert.equal(f.refreshed, 1);

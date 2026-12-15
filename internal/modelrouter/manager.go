@@ -717,6 +717,17 @@ func normalizeConfiguration(cfg *Configuration) {
 	}
 }
 
+// Use stable endpoint IDs for the endpoint/model namespace. Either label can
+// contain a slash, so the formatted name is only for display.
+type modelNamesByEndpoint map[string]map[string]bool
+
+func (names modelNamesByEndpoint) forEndpoint(id string) map[string]bool {
+	if names[id] == nil {
+		names[id] = make(map[string]bool)
+	}
+	return names[id]
+}
+
 func validateConfiguration(cfg Configuration) error {
 	if cfg.Version != configurationVersion {
 		return fmt.Errorf("unsupported configuration version %d", cfg.Version)
@@ -759,23 +770,25 @@ func validateConfiguration(cfg Configuration) error {
 		}
 		endpointIDs[endpoint.ID] = endpoint
 	}
-	modelNames := make(map[string]struct{})
+	modelNames := make(modelNamesByEndpoint)
 	modelIDs := make(map[string]Model)
 	for _, model := range cfg.Models {
 		if model.ID == "" || model.DisplayName == "" || model.EndpointID == "" || model.UpstreamModel == "" {
 			return fmt.Errorf("model id, display name, endpoint and upstream model are required")
 		}
-		nameKey := strings.ToLower(strings.TrimSpace(model.DisplayName))
-		if _, exists := modelNames[nameKey]; exists {
-			return fmt.Errorf("model display name %q is duplicated", model.DisplayName)
-		}
-		modelNames[nameKey] = struct{}{}
 		if _, exists := modelIDs[model.ID]; exists {
 			return fmt.Errorf("model id %q is duplicated", model.ID)
 		}
-		if _, exists := endpointIDs[model.EndpointID]; !exists {
+		endpoint, exists := endpointIDs[model.EndpointID]
+		if !exists {
 			return fmt.Errorf("model %q references a missing endpoint", model.DisplayName)
 		}
+		names := modelNames.forEndpoint(model.EndpointID)
+		nameKey := strings.ToLower(strings.TrimSpace(model.DisplayName))
+		if names[nameKey] {
+			return fmt.Errorf("model display name %q is duplicated", endpoint.DisplayName+"/"+model.DisplayName)
+		}
+		names[nameKey] = true
 		if model.MaxInputTokens < 0 {
 			return fmt.Errorf("model maximum input tokens must be nonnegative")
 		}

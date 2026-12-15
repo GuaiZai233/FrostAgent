@@ -49,7 +49,11 @@ export function bindingOptions(
   if (allowDisabled) items.push(`<option value="disabled" ${selectedMode === ModelBindingMode.DISABLED ? 'selected' : ''}>Disabled</option>`);
   for (const model of configuration.models) {
     const endpoint = configuration.endpoints.find((item) => item.id === model.endpointId);
-    const label = `${model.displayName} · ${endpoint?.displayName || '未知 Endpoint'} · ${model.upstreamModel}`;
+    const provider = endpoint?.displayName || '未知 Endpoint';
+    // Keep the boundary visible even for a provider named e.g. "team/relay".
+    const prefix = provider.includes('/') || provider.startsWith('"') ? JSON.stringify(provider) : provider;
+    const name = `${prefix}/${model.displayName}`;
+    const label = model.displayName === model.upstreamModel ? name : `${name} · ${model.upstreamModel}`;
     items.push(`<option value="model:${escapeHtml(model.id)}" ${selectedMode === ModelBindingMode.MODEL && selectedModel === model.id ? 'selected' : ''}>${escapeHtml(label)}</option>`);
   }
   return items.join('');

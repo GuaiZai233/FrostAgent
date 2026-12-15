@@ -92,14 +92,15 @@ func planImportedConfigurationTx(ctx context.Context, tx *sql.Tx, cfg Configurat
 	if err != nil {
 		return importedConfiguration{}, err
 	}
-	endpointIDs, modelIDs, endpointNames, modelNames := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	endpointIDs, modelIDs, endpointNames := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	modelNames := make(modelNamesByEndpoint)
 	for _, e := range catalog.Endpoints {
 		endpointIDs[e.ID] = true
 		endpointNames[strings.ToLower(e.DisplayName)] = true
 	}
 	for _, m := range catalog.Models {
 		modelIDs[m.ID] = true
-		modelNames[strings.ToLower(m.DisplayName)] = true
+		modelNames.forEndpoint(m.EndpointID)[strings.ToLower(strings.TrimSpace(m.DisplayName))] = true
 	}
 	// An unreferenced credential can remain after a historical migration. A new
 	// imported provider must not adopt that credential merely by matching its ID.
@@ -168,7 +169,7 @@ func planImportedConfigurationTx(ctx context.Context, tx *sql.Tx, cfg Configurat
 				return importedConfiguration{}, err
 			}
 		}
-		incoming.DisplayName = importedName(incoming.DisplayName, modelNames)
+		incoming.DisplayName = importedName(incoming.DisplayName, modelNames.forEndpoint(incoming.EndpointID))
 		modelIDs[incoming.ID] = true
 		modelMap[oldID] = incoming.ID
 		catalog.Models = append(catalog.Models, incoming)

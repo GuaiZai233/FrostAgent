@@ -42,6 +42,10 @@ func assertMigratedProviders(t *testing.T, db *DB) {
 			}
 		}
 	}
+	var named int
+	if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM provider_models WHERE display_name = 'Model'`).Scan(&named); err != nil || named != 2 {
+		t.Fatalf("expected both providers to keep the model name, got %d, %v", named, err)
+	}
 	for _, table := range []string{"provider_endpoints", "provider_models", "provider_secrets"} {
 		var count int
 		if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&count); err != nil || count != 2 {

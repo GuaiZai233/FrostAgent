@@ -34,7 +34,8 @@ function fixture(withInstance = true) {
       if (scope === 'catalog') {
         assert.deepEqual(config.globalBindings, [], 'instance routes leaked into catalog request');
         assert.deepEqual(config.groupOverrides, []);
-        for (const items of [config.endpoints, config.models]) {
+        for (const items of [config.endpoints, ...config.endpoints.map((endpoint) =>
+          config.models.filter((model) => model.endpointId === endpoint.id))]) {
           const names = items.map((item) => item.displayName.trim().toLowerCase());
           assert.equal(new Set(names).size, names.length, 'catalog display names must be unique');
         }
@@ -300,6 +301,9 @@ for (const failureStage of ['none', 'add', 'route', 'remove']) {
     assert.equal(failure.draft.globalBindings[0].modelId, 'new-model');
     assert.equal(failure.active.globalBindings[0].modelId, failureStage === 'remove' ? 'new-model' : 'shared-model');
     assert.equal(failure.active.models.length, failureStage === 'add' ? 1 : 2);
+    for (const model of failure.active.models) {
+      assert.equal(model.displayName, 'Shared Model', 'a replacement on another endpoint must not rename the retained model');
+    }
     state.failCatalogPublishNumber = 0;
     state.failRoutes = false;
     await editor.saveModelRouterDraft(failure.draft);
