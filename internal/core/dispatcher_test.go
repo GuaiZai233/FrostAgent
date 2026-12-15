@@ -71,3 +71,46 @@ func TestDefaultDispatcher(t *testing.T) {
 		t.Errorf("expected send failed error, got %v", err)
 	}
 }
+
+type ackAdapter struct {
+	*mockAdapter
+	confirm func(context.Context, OutgoingMessage) error
+}
+
+func (a ackAdapter) SendConfirmed(ctx context.Context, msg OutgoingMessage) error {
+	return a.confirm(ctx, msg)
+}
+
+func TestDispatchConfirmedRequiresAdapterACK(t *testing.T) {
+	d := NewDefaultDispatcher()
+	plain := &mockAdapter{id: "fixture"}
+	d.RegisterAdapter(plain)
+	msg := OutgoingMessage{Content: "one submission"}
+	if err := d.DispatchConfirmed(t.Context(), plain.id, msg); err == nil || plain.lastMsg.Content != "" {
+		t.Fatalf("plain Send cannot confirm delivery: err=%v msg=%+v", err, plain.lastMsg)
+	}
+	// Replace the registered adapter without changing the caller. Neither
+	// rejection nor an unknown outcome may result in a second submission.
+	for _, want := range []error{nil, errors.New("rejected"), ErrDeliveryUnconfirmed, context.Canceled} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if want == context.Canceled {
+			cancel()
+		}
+		calls := 0
+		d.RegisterAdapter(ackAdapter{plain, func(got context.Context, m OutgoingMessage) error {
+			calls++
+			if got != ctx || m.Content != msg.Content {
+				t.Errorf("lost request context or payload")
+			}
+			if got.Err() != nil {
+				return got.Err()
+			}
+			return want
+		}})
+		err := d.DispatchConfirmed(ctx, plain.id, msg)
+		cancel()
+		if err != want || calls != 1 || plain.lastMsg.Content != "" {
+			t.Fatalf("want %v, got %v with %d confirmed calls and plain send %+v", want, err, calls, plain.lastMsg)
+		}
+	}
+}

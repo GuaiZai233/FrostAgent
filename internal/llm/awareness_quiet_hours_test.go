@@ -31,7 +31,7 @@ func TestAwarenessQuietHoursSkipAndRestartDeadlines(t *testing.T) {
 			t.Fatalf("%s: got %d targets, want %d", now, len(due), tc.want)
 		}
 		for _, target := range due {
-			service.clock.Done(target.SessionID)
+			service.policy().Done(target.SessionID)
 		}
 	}
 }

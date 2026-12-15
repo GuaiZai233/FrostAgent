@@ -40,6 +40,7 @@ visitStaticImports(entry);
 for (const page of [
   'backend-settings',
   'model-router',
+  'plugins',
   'frontend-settings',
   'scheduled-tasks',
 ]) {

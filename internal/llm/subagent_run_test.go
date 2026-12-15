@@ -348,16 +348,22 @@ func TestRunSubagentUnavailableProvider(t *testing.T) {
 	if err != nil || report.Status != SubagentStatusFailed || !strings.Contains(report.Report, "不要再调用") {
 		t.Fatalf("report = %+v err = %v", report, err)
 	}
-	tools := []core.Tool{{Name: "send_message"}, {Name: SubagentToolName}}
-	if got := subagentToolNames(engine.withoutUnavailableSubagentTool(tools, RunContext{})); len(got) != 1 || got[0] != "send_message" {
+	if err := engine.InstallTools([]ToolExecutor{newToggleTool("send_message"), newToggleTool(SubagentToolName)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tools := func(run RunContext) []core.Tool {
+		_, defs := engine.dialogueTools(WithRunContext(t.Context(), run), engine.requestRegistry())
+		return defs
+	}
+	if got := subagentToolNames(tools(RunContext{})); len(got) != 1 || got[0] != "send_message" {
 		t.Fatalf("filtered tools = %v", got)
 	}
 	engine.SubagentProvider = &scriptedSubagentProvider{}
-	if got := engine.withoutUnavailableSubagentTool(tools, RunContext{}); len(got) != 1 {
+	if got := tools(RunContext{}); len(got) != 1 {
 		t.Fatalf("subagent tool was shown without a completion hook: %v", subagentToolNames(got))
 	}
 	run := RunContext{SubagentCompletion: func(context.Context, SubagentTicket, SubagentReport, *BillingRunState) {}}
-	if got := engine.withoutUnavailableSubagentTool(tools, run); len(got) != 2 {
+	if got := tools(run); len(got) != 2 {
 		t.Fatalf("available subagent tool was hidden: %v", subagentToolNames(got))
 	}
 }

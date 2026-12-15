@@ -11,6 +11,35 @@ import (
 	"testing"
 )
 
+// Legacy baseline probes are test-only: the dialogue engine cannot inspect
+// counters or grant grace on behalf of a selected policy.
+func (e *Engine) stickerActivitySnapshot() (interval, remaining, grace int) {
+	s := e.policyProvider().legacy
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applyConfig(sticker.ActivityLevel(e.Getenv(sticker.ActivityEnvKey)), sticker.ActivityMode(e.Getenv(sticker.ActivityModeEnvKey)))
+	interval = sticker.ActivityInterval(s.level)
+	return interval, max(0, interval-s.sinceSticker), s.grace
+}
+
+func (e *Engine) grantStickerGrace() {
+	e.stickerActivitySnapshot()
+	s := e.policyProvider().legacy
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.grace = 2
+}
+
+func (e *Engine) stickerActivityPrompt() string {
+	d, _ := e.policyProvider().decide(context.Background(), PolicyEvent{Event: "prepare"})
+	return d.Prompt
+}
+
+func (e *Engine) stickerNeededBeforeReply() bool {
+	d, _ := e.policyProvider().decide(context.Background(), PolicyEvent{Event: "delivery"})
+	return d.Block != ""
+}
+
 type stickerActivityProvider struct {
 	responses []core.ChatMessage
 	requests  []core.ChatRequest
@@ -287,9 +316,11 @@ func TestStickerQuotaAllowsOrderedTextAndStickerBatch(t *testing.T) {
 		e.RecordBotTurn()
 	}
 	var delivered []string
+	events := observeDialogue(t, e)
 	e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "hello"}}, RunContext{
 		SendHook: func(payload string) error { delivered = append(delivered, payload); return nil },
 	})
+	events.check(t, 2, 1, false)
 	if len(delivered) != 1 || strings.Index(delivered[0], `"text":"hello"`) < 0 || strings.Index(delivered[0], `"text":"hello"`) >= strings.Index(delivered[0], `"is_sticker":true`) {
 		t.Fatalf("ordered batch dropped a message: %v", delivered)
 	}

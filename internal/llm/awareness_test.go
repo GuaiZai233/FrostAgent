@@ -50,6 +50,38 @@ func awarenessFixture(t *testing.T) (*Engine, *AwarenessService, *instanceconfig
 	return e, service, config, &sends
 }
 
+func TestAwarenessUsesInjectedScheduleAndSendPolicy(t *testing.T) {
+	e, service, _, sends := awarenessFixture(t)
+	// The direct-construction defaults have no whitelist and a longer interval.
+	// Only the injected module knows this target and the one-minute deadline.
+	settings := map[string]string{
+		proactive.AwarenessEnabled: "true", proactive.AwarenessInterval: "1m - 1m",
+		proactive.AwarenessPrivateWhitelistEnabled: "true", proactive.AwarenessPrivateWhitelist: "fixture-listed",
+	}
+	service.Module = proactive.NewAwarenessModule(func(key string) string { return settings[key] })
+	now := service.currentTime()
+	service.now = func() time.Time { return now }
+	if got := service.dueTargets(); len(got) != 0 {
+		t.Fatalf("new deadline fired immediately: %+v", got)
+	}
+	now = now.Add(time.Minute)
+	due := service.dueTargets()
+	if len(due) != 1 || due[0] != AwarenessTargetFor("qq", "private", "fixture-listed") {
+		t.Fatalf("host ignored injected candidates or timer: %+v", due)
+	}
+	defer service.Module.Done(due[0].SessionID)
+	calls := 0
+	e.Provider = injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+		calls++
+		settings[proactive.AwarenessPrivateWhitelist] = ""
+		return finalInjection("must not send after removal"), nil
+	})
+	service.Trigger(e.Context(), due[0])
+	if calls != 1 || len(*sends) != 0 || len(e.SessionManager.GetOrCreate(due[0].SessionID).Snapshot()) != 0 {
+		t.Fatalf("injected whitelist revocation lost: calls=%d sends=%+v", calls, *sends)
+	}
+}
+
 func TestAwarenessPrivateUsesHistoryWithoutInventingUserInput(t *testing.T) {
 	e, service, _, sends := awarenessFixture(t)
 	target := AwarenessTargetFor("fixture-platform", "private", "fixture-user")
@@ -243,6 +275,9 @@ func TestAwarenessToolMentionsAreCurrentGroupOnlyAndNotDuplicated(t *testing.T) 
 			e.Provider = injectionProvider(func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 				calls++
 				if calls > 1 {
+					if member == "fixture-member" {
+						return finalInjection("must not duplicate the confirmed tool message"), nil
+					}
 					return finalInjection(""), nil
 				}
 				for _, available := range req.Tools {
@@ -259,6 +294,9 @@ func TestAwarenessToolMentionsAreCurrentGroupOnlyAndNotDuplicated(t *testing.T) 
 			want := 0
 			if member == "fixture-member" {
 				want = 1
+				if calls != 2 || len(*sends) != 1 || len((*sends)[0]) != 2 || (*sends)[0][1].Text != "A garden thought" {
+					t.Fatalf("expected one tool delivery and a model continuation, calls=%d sends=%+v", calls, *sends)
+				}
 			}
 			if len(*sends) != want {
 				t.Fatalf("member=%s sends=%+v", member, *sends)

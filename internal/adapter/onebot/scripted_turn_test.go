@@ -25,6 +25,7 @@ type scriptedTurn struct {
 	// wantSends is the exact number of send actions the turn must emit.
 	wantSends int
 	// acks overrides the platform response of a send, by zero-based index.
+	// A present nil response simulates an ACK timeout.
 	acks map[int]map[string]any
 	// beforeACK runs after the send at index is captured, before it is acknowledged.
 	beforeACK func(index int)
@@ -93,11 +94,15 @@ func runScriptedTurn(t *testing.T, spec scriptedTurn) scriptedResult {
 		default:
 			index := len(sent)
 			sent = append(sent, action)
-			for key, value := range spec.acks[index] {
-				response[key] = value
-			}
+			override, hasOverride := spec.acks[index]
 			if spec.beforeACK != nil {
 				spec.beforeACK(index)
+			}
+			if hasOverride && override == nil {
+				continue
+			}
+			for key, value := range override {
+				response[key] = value
 			}
 		}
 		response["echo"] = action.Echo

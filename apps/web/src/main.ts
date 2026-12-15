@@ -1,5 +1,6 @@
 import { instanceState } from './instance-state';
 import { openInstanceManagement } from './components/instances';
+import { mountPluginNavigation } from './components/plugin-navigation';
 import { renderInstanceLabel } from './components/instance-label';
 import { mountInstanceRequired } from './components/instance-required';
 import logoURL from '../../../assets/logo.png';
@@ -42,6 +43,9 @@ const mountMCPPage = lazyMount(() =>
 
 const mountSkillsPage = lazyMount(() =>
   import('./pages/skills').then(({ mountSkillsPage }) => mountSkillsPage),
+);
+const mountPluginsPage = lazyMount(() =>
+  import('./pages/plugins').then(({ mountPluginsPage }) => mountPluginsPage),
 );
 const mountSecurityPage = lazyMount(() =>
   import('./pages/security').then(({ mountSecurityPage }) => mountSecurityPage),
@@ -278,6 +282,8 @@ function initAppShell(): void {
     router.refresh();
   });
 
+  mountPluginNavigation(closeDrawer);
+
   // Register Routes
   router.register('/overview', '概览', mountOverviewPage);
   router.register('/connections', '连接', mountConnectionsPage);
@@ -288,6 +294,10 @@ function initAppShell(): void {
   router.register('/stickers', '表情包摘取', mountStickersPage);
   router.register('/chat', '直接对话', mountChatPage);
   router.register('/skills', 'Skills', mountSkillsPage);
+  router.register('/plugins', '插件管理', (container) => {
+    if (instanceState.selected) return mountPluginsPage(container);
+    mountInstanceRequired(container);
+  });
   router.register('/scheduled-tasks', '定时任务', mountScheduledTasksPage);
   router.register('/logs', '日志查询', mountLogsPage);
   router.register('/settings', '系统设置', mountSettingsPage);

@@ -264,6 +264,10 @@ func (c *wsConnection) Close() error {
 	if wasOpen && c.cancel != nil {
 		c.cancel()
 	}
+	if wasOpen && c.stealer != nil && c.generation != "" {
+		// Invalidate loading handles now, not after a slow in-flight turn.
+		c.stealer.ClearObservedScope(c.generation)
+	}
 	if c.conn == nil {
 		return nil
 	}
@@ -442,14 +446,14 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	validDelivery := func() bool {
 		return wake == nil || (wake.ctx.Err() == nil && wake.destination.allowed(turn.Context()))
 	}
-	sendAction := func(action model.OneBotAction) (oneBotAPIResponse, error) {
+	sendAction := func(action model.OneBotAction, recheck ...func() error) (oneBotAPIResponse, error) {
 		if !validDelivery() {
 			return oneBotAPIResponse{}, context.Canceled
 		}
 		if wake != nil {
-			return conn.sendActionAndWaitContext(action, actionACKTimeout(conn.Scope), turn, wake.ctx)
+			return conn.sendActionAndWaitContext(action, actionACKTimeout(conn.Scope), turn, wake.ctx, recheck...)
 		}
-		return conn.sendActionAndWaitTurn(action, actionACKTimeout(conn.Scope), turn)
+		return conn.sendActionAndWaitTurn(action, actionACKTimeout(conn.Scope), turn, recheck...)
 	}
 	// Error and notice replies of a temporary conversation stay out of the archive too.
 	sendDirectReply := func(action, type1, id, echo string, event model.OneBotEvent, conn *wsConnection, text string, turns ...*llm.SessionTurn) {
@@ -1196,7 +1200,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				})
 			}
 		}
-		sendHook := func(toolResultJSON string) error {
+		// Both tool paths share one wire action and one ACK accounting path.
+		// Revocable authority must be rechecked after acquiring the socket lock.
+		sendHook := func(toolResultJSON string, recheck func() error) error {
 			var toolOutput struct {
 				Messages                []tools.Msg `json:"messages"`
 				SuppressAutoMention     bool        `json:"suppress_auto_mention"`
@@ -1237,7 +1243,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if turn.Interrupted() || (session != nil && session.Epoch() != startEpoch) {
 				return errors.New("会话已重置，取消发送中间消息")
 			}
-			ackResp, err := sendAction(botAction)
+			ackResp, err := sendAction(botAction, recheck)
 			if (err != nil && turn.Interrupted()) || (session != nil && session.Epoch() != startEpoch) {
 				return errors.New("会话已重置，取消发送中间消息")
 			}
@@ -1255,6 +1261,18 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			return nil
 		}
 
+		source := memory.GroupMessage{Content: memoryText, ImageDescription: memoryImageDescription, MediaDescription: memoryMediaDescription,
+			MessageID: memoryMessageID, SenderID: strconv.FormatInt(event.UserID, 10)}
+		enqueueMemory := func(epoch uint64, reply string, silent bool) {
+			completed := memory.CompletedTurn{Owner: owner, OwnerType: ownerType, Route: core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
+				Source: source, UserText: userText, Reply: reply, Mock: conn.mock, Temporary: tempChat != nil,
+				Silent: silent, StaySilentCalled: runResult.StaySilentCalled, MemoryWritten: runResult.MemoryWritten}
+			if event.MessageType == "group" {
+				completed.GroupID = strconv.FormatInt(event.GroupID, 10)
+				completed.Source.Sender = senderDisplayName(event)
+			}
+			engine.EnqueueExtractionTurnAtEpoch(session, epoch, completed.PendingItems())
+		}
 		commitAssistantHistory = func(replyText string, alreadyStaged bool) {
 			if session == nil || tempChat != nil {
 				return
@@ -1317,60 +1335,9 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 
 				if runResult.MemoryWritten {
 					engine.Log().InfoWithConsoleSummary(logs.SYSTEM, "本轮已通过 memory.write 处理记忆，跳过自动提取累计", "本轮已通过 memory.write 处理记忆，跳过自动提取累计")
-				} else if strings.TrimSpace(userText) != "" && !conn.mock {
-					if event.MessageType == "group" {
-						groupIDStr := strconv.FormatInt(event.GroupID, 10)
-						userIDStr := strconv.FormatInt(event.UserID, 10)
-						speakerName := senderDisplayName(event)
-						msgID := ""
-						if event.MessageID != 0 {
-							msgID = strconv.FormatInt(int64(event.MessageID), 10)
-						}
-						engine.EnqueueExtractionTurn(session, []memory.PendingExtractionItem{
-							{
-								Owner:            owner,
-								OwnerType:        memory.OwnerGroup,
-								ScopeType:        memory.ScopeGroup,
-								GroupID:          groupIDStr,
-								SpeakerID:        userIDStr,
-								SpeakerName:      speakerName,
-								Route:            core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-								Message:          core.ChatMessage{Role: core.RoleUser, Content: memoryText},
-								ImageDescription: memoryImageDescription,
-								MediaDescription: memoryMediaDescription,
-								MessageID:        msgID,
-							},
-							{
-								Owner:       owner,
-								OwnerType:   memory.OwnerGroup,
-								ScopeType:   memory.ScopeGroup,
-								GroupID:     groupIDStr,
-								SpeakerID:   userIDStr,
-								SpeakerName: speakerName,
-								Route:       core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-								Message:     core.ChatMessage{Role: core.RoleAssistant, Content: replyText},
-								MessageID:   msgID,
-							},
-						})
-					} else {
-						engine.EnqueueExtractionTurn(session, []memory.PendingExtractionItem{
-							{
-								Owner:     owner,
-								OwnerType: ownerType,
-								ScopeType: memory.ScopePrivate,
-								Route:     core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-								Message:   core.ChatMessage{Role: core.RoleUser, Content: userText},
-							},
-							{
-								Owner:     owner,
-								OwnerType: ownerType,
-								ScopeType: memory.ScopePrivate,
-								Route:     core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-								Message:   core.ChatMessage{Role: core.RoleAssistant, Content: replyText},
-							},
-						})
-					}
 				}
+				// The surrounding history commit already holds the epoch lock.
+				enqueueMemory(0, replyText, false)
 			})
 		}
 
@@ -1395,21 +1362,21 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 		}
 		run := llm.RunContext{
-			Turn:        turn,
-			TempChat:    tempChat,
-			Context:     runCtx,
-			Epoch:       startEpoch,
-			SessionID:   conn.historyKey(event),
-			Owner:       owner,
-			OwnerType:   ownerType,
-			ActorUserID: strconv.FormatInt(event.UserID, 10),
-			MemorySource: memory.GroupMessage{Content: memoryText, ImageDescription: memoryImageDescription, MediaDescription: memoryMediaDescription,
-				MessageID: memoryMessageID, SenderID: strconv.FormatInt(event.UserID, 10)},
+			Turn:                turn,
+			TempChat:            tempChat,
+			Context:             runCtx,
+			Epoch:               startEpoch,
+			SessionID:           conn.historyKey(event),
+			Owner:               owner,
+			OwnerType:           ownerType,
+			ActorUserID:         strconv.FormatInt(event.UserID, 10),
+			MemorySource:        source,
 			ActorPlatform:       securityPlatform,
 			IncomingUserMessage: wake == nil && !conn.mock,
 			AdapterID:           "onebot",
 			InstanceID:          engine.InstanceID,
-			SendHook:            sendHook,
+			SendHook:            func(payload string) error { return sendHook(payload, nil) },
+			CheckedSendHook:     sendHook,
 			RefreshPrompt:       refreshPrompt,
 			DialogueAttachments: nativeParts,
 			PlatformActionHook:  conn.qqActionHookSent(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),
@@ -1561,66 +1528,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					engine.GroupCompactor.TriggerWithScope(session, owner, routeScope)
 				}
 			}
-			// The extraction turn records what the bot actually said when it spoke
-			// before stay_silent; [stay_silent] is used only for a genuine silence.
-			silentRecord := "[stay_silent]"
-			if spoken := deliveries.SpokeText(); spoken != "" {
-				silentRecord = spoken
-			}
-			if runResult.StaySilentCalled && !conn.mock && tempChat == nil && strings.TrimSpace(userText) != "" && !runResult.MemoryWritten {
-				if event.MessageType == "group" {
-					groupIDStr := strconv.FormatInt(event.GroupID, 10)
-					userIDStr := strconv.FormatInt(event.UserID, 10)
-					speakerName := senderDisplayName(event)
-					msgID := ""
-					if event.MessageID != 0 {
-						msgID = strconv.FormatInt(int64(event.MessageID), 10)
-					}
-					engine.EnqueueExtractionTurnAtEpoch(session, startEpoch, []memory.PendingExtractionItem{
-						{
-							Owner:            owner,
-							OwnerType:        memory.OwnerGroup,
-							ScopeType:        memory.ScopeGroup,
-							GroupID:          groupIDStr,
-							SpeakerID:        userIDStr,
-							SpeakerName:      speakerName,
-							Route:            core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-							Message:          core.ChatMessage{Role: core.RoleUser, Content: memoryText},
-							ImageDescription: memoryImageDescription,
-							MediaDescription: memoryMediaDescription,
-							MessageID:        msgID,
-						},
-						{
-							Owner:       owner,
-							OwnerType:   memory.OwnerGroup,
-							ScopeType:   memory.ScopeGroup,
-							GroupID:     groupIDStr,
-							SpeakerID:   userIDStr,
-							SpeakerName: speakerName,
-							Route:       core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-							Message:     core.ChatMessage{Role: core.RoleAssistant, Content: silentRecord},
-							MessageID:   msgID,
-						},
-					})
-				} else {
-					engine.EnqueueExtractionTurnAtEpoch(session, startEpoch, []memory.PendingExtractionItem{
-						{
-							Owner:     owner,
-							OwnerType: ownerType,
-							ScopeType: memory.ScopePrivate,
-							Route:     core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-							Message:   core.ChatMessage{Role: core.RoleUser, Content: userText},
-						},
-						{
-							Owner:     owner,
-							OwnerType: ownerType,
-							ScopeType: memory.ScopePrivate,
-							Route:     core.RouteContext{Platform: routeScope.Platform, GroupID: routeScope.GroupID},
-							Message:   core.ChatMessage{Role: core.RoleAssistant, Content: silentRecord},
-						},
-					})
-				}
-			}
+			enqueueMemory(startEpoch, deliveries.SpokeText(), true)
 			engine.Log().Info(logs.SYSTEM, fmt.Sprintf("本轮保持沉默: session=%s", conn.historyKey(event)))
 			return
 		}
@@ -1744,6 +1652,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					nativeVisible = append(nativeVisible, *visible)
 				}
 				engine.RecordBotMessage(stickerSent)
+				engine.ObserveFinalACK(&runResult)
 				if wake == nil {
 					deliveries.RecordFinalProgress(qqDeliveredText(acknowledged), turn)
 				} else {
@@ -1906,6 +1815,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if !conn.mock && (strings.TrimSpace(replyText) != "" || receiptText != "") {
 				engine.RecordBotMessage(finalSticker)
+				engine.ObserveFinalACK(&runResult)
 			}
 		}
 		if (err != nil && turn.Interrupted()) || (session != nil && session.Epoch() != startEpoch) {

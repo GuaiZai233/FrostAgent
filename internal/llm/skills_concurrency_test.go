@@ -41,20 +41,22 @@ func skillConcurrencyFixture(t *testing.T) (*Engine, *SessionContext, *skills.St
 		}
 	}
 	ctx := withRunContext(context.Background(), RunContext{SessionID: "synthetic-session", Epoch: epoch})
-	return &Engine{Skills: store, SessionManager: sessions}, session, skills.NewStore(db, "synthetic-instance"), ctx
+	return &Engine{SkillPolicy: &skills.Module{Store: store}, SessionManager: sessions}, session, skills.NewStore(db, "synthetic-instance"), ctx
 }
 
 func TestSkillCleanupRetriesAfterReenableBeforeMutation(t *testing.T) {
 	for _, path := range []string{"manual", "prompt"} {
 		t.Run(path, func(t *testing.T) {
 			engine, session, writer, ctx := skillConcurrencyFixture(t)
-			before, epoch := session.skillSnapshotAtEpoch()
+			module := engine.SkillPolicy.(*skills.Module)
+			turn := engine.skillTurn(ctx)
+			before, epoch := session.SkillSnapshot()
 			if err := writer.SetEnabled("alpha", false); err != nil {
 				t.Fatal(err)
 			}
 			// Freeze the exact F2 interleaving: disabled snapshot, completed
 			// re-enable through another Store, then the production mutation.
-			snapshot, err := engine.Skills.Snapshot("alpha", "bravo", "charlie", "delta")
+			snapshot, err := module.Store.Snapshot("alpha", "bravo", "charlie", "delta")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,9 +68,9 @@ func TestSkillCleanupRetriesAfterReenableBeforeMutation(t *testing.T) {
 			}
 			var applied bool
 			if path == "manual" {
-				applied, err = engine.activateSkillSnapshot(ctx, "echo", "", snapshot)
+				applied, err = module.ActivateSnapshot(ctx, turn, "echo", "", snapshot)
 			} else {
-				applied, err = engine.reconcileSkillSnapshot(ctx, snapshot, session, maps.Clone(before), epoch)
+				applied, err = module.ReconcileSnapshot(ctx, turn.Epoch, snapshot, session, maps.Clone(before), epoch)
 			}
 			if applied || err != nil {
 				t.Fatalf("stale snapshot was not retried: applied=%v err=%v", applied, err)
@@ -96,15 +98,17 @@ func TestSkillCleanupRetriesAfterReenableBeforeMutation(t *testing.T) {
 
 func TestManualSkillTargetUsesSameStateAsCleanup(t *testing.T) {
 	engine, session, writer, ctx := skillConcurrencyFixture(t)
+	module := engine.SkillPolicy.(*skills.Module)
+	turn := engine.skillTurn(ctx)
 	before := session.skillSnapshot()
-	snapshot, err := engine.Skills.Snapshot()
+	snapshot, err := module.Store.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := writer.SetEnabled("alpha", false); err != nil {
 		t.Fatal(err)
 	}
-	if applied, err := engine.activateSkillSnapshot(ctx, "alpha", "new arguments", snapshot); applied || err != nil {
+	if applied, err := module.ActivateSnapshot(ctx, turn, "alpha", "new arguments", snapshot); applied || err != nil {
 		t.Fatalf("stale target accepted: applied=%v err=%v", applied, err)
 	}
 	err = engine.activateRequestedSkill(ctx, []ChatMessage{{Role: "user", Content: "/alpha new arguments"}})
@@ -117,11 +121,13 @@ func TestPromptSkillCleanupRejectsChangedSessionSnapshot(t *testing.T) {
 	for _, change := range []string{"arguments", "revision", "reset"} {
 		t.Run(change, func(t *testing.T) {
 			engine, session, writer, ctx := skillConcurrencyFixture(t)
+			module := engine.SkillPolicy.(*skills.Module)
+			turn := engine.skillTurn(ctx)
 			if err := writer.SetEnabled("alpha", false); err != nil {
 				t.Fatal(err)
 			}
-			active, epoch := session.skillSnapshotAtEpoch()
-			snapshot, err := engine.Skills.Snapshot("alpha", "bravo", "charlie", "delta")
+			active, epoch := session.SkillSnapshot()
+			snapshot, err := module.Store.Snapshot("alpha", "bravo", "charlie", "delta")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,7 +146,7 @@ func TestPromptSkillCleanupRejectsChangedSessionSnapshot(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := session.skillSnapshot()
-			applied, err := engine.reconcileSkillSnapshot(ctx, snapshot, session, active, epoch)
+			applied, err := module.ReconcileSnapshot(ctx, turn.Epoch, snapshot, session, active, epoch)
 			if change == "reset" {
 				if err == nil {
 					t.Fatal("old run accepted after reset")

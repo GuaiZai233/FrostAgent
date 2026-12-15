@@ -2459,7 +2459,14 @@ type SessionManager struct {
 
 // NewSessionManager 创建新的会话管理器
 func NewSessionManager(scopes ...*runtimescope.Scope) *SessionManager {
-	scope := runtimescope.First(scopes)
+	sm := NewInactiveSessionManager(runtimescope.First(scopes))
+	sm.Go(sm.RunCleanup)
+	return sm
+}
+
+// NewInactiveSessionManager permits checkpoint restoration and generation
+// transfer before the runtime admits its cleanup worker.
+func NewInactiveSessionManager(scope *runtimescope.Scope) *SessionManager {
 	sm := &SessionManager{
 		Scope:           scope,
 		sessions:        make(map[string]*SessionContext),
@@ -2478,8 +2485,6 @@ func NewSessionManager(scopes ...*runtimescope.Scope) *SessionManager {
 	}
 	// SQL scopes read the current limit on every trim; retain the code fallback
 	// here so deleting an override does not keep the startup value indefinitely.
-	// 启动定时清理协程
-	sm.Go(sm.startCleanupRoutine)
 	return sm
 }
 
@@ -2727,9 +2732,10 @@ func (sm *SessionManager) GetGroupName(sessionID string) string {
 	return ""
 }
 
-// startCleanupRoutine 定时清理过期会话
-func (sm *SessionManager) startCleanupRoutine() {
+// RunCleanup 定时清理过期会话，直到所属 Scope 取消。
+func (sm *SessionManager) RunCleanup() {
 	ticker := time.NewTicker(1 * time.Hour)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-sm.Context().Done():

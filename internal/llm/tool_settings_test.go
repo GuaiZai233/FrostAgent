@@ -233,7 +233,7 @@ func TestToolSwitchRejectsStaleCallsAndIsInstanceLocal(t *testing.T) {
 	if err := config.Update(DisabledToolsKey, "malformed", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := e.findToolExecutor(tool.Name()); ok {
+	if _, snapshot := e.requestRegistry().Snapshot(t.Context(), nil); snapshot.Has(tool.Name()) {
 		t.Fatal("malformed switch configuration must fail closed")
 	}
 }

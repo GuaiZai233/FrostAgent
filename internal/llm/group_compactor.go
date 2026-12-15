@@ -102,7 +102,7 @@ type GroupCompactor struct {
 	persistWake    map[string]chan struct{}
 
 	groupManager *memory.GroupManager
-	memoryWriter *memory.Writer
+	memoryModule *memory.Module
 
 	afterSummaryCommitHook func()
 }
@@ -121,26 +121,43 @@ func (c *GroupCompactor) SetGroupManager(gm *memory.GroupManager) {
 	c.groupManager = gm
 }
 
-// SetMemoryWriter configures the memory writer for canonical group memory distillation.
+// SetMemoryModule binds the same generation that handles foreground turns.
+func (c *GroupCompactor) SetMemoryModule(module *memory.Module) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.memoryModule = module
+}
+
+// SetMemoryWriter retains the standalone compactor constructor.
 func (c *GroupCompactor) SetMemoryWriter(w *memory.Writer) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.memoryWriter = w
+	c.memoryModule = nil
+	if w != nil {
+		c.memoryModule = &memory.Module{Writer: w}
+	}
 }
 
 // MemoryWriter returns the configured memory writer or constructs a fallback if groupManager is available.
 func (c *GroupCompactor) MemoryWriter() *memory.Writer {
+	if module := c.distiller(); module != nil {
+		return module.Writer
+	}
+	return nil
+}
+
+func (c *GroupCompactor) distiller() *memory.Module {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.memoryWriter != nil {
-		return c.memoryWriter
+	if c.memoryModule != nil {
+		return c.memoryModule
 	}
 	if c.groupManager != nil && c.provider != nil && c.model != "" {
 		w := memory.NewWriter(nil)
 		w.Scope = c.Scope
 		w.SetGroupManager(c.groupManager)
 		w.SetLLM(c.provider, c.model)
-		return w
+		return &memory.Module{Writer: w}
 	}
 	return nil
 }
@@ -653,8 +670,8 @@ func (c *GroupCompactor) distillGroupMemories(
 		return
 	}
 
-	writer := c.MemoryWriter()
-	if writer == nil {
+	module := c.distiller()
+	if module == nil {
 		return
 	}
 
@@ -688,7 +705,7 @@ func (c *GroupCompactor) distillGroupMemories(
 		}
 	}
 
-	if err := writer.ExtractGroupMemories(distillCtx, groupID, route, groupMsgs, memory.SourceDistill, validator); err != nil {
+	if err := module.Distill(distillCtx, groupID, route, groupMsgs, validator); err != nil {
 		instanceID := ""
 		if c.Scope != nil {
 			instanceID = c.Scope.InstanceID()

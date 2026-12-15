@@ -51,11 +51,36 @@ func (t recordedTool) ExecuteResult(ctx context.Context, _ string) (core.ToolExe
 	return t.execute(ctx)
 }
 
-func (e *Engine) saveToolHistory(ctx context.Context, record toolhistory.Record) error {
+// toolArchive is the host's instance-bound execution journal. Each write is
+// independently durable: no transaction spans tool execution or platform I/O.
+// Inspection, export, SQL and any future plugin storage are outside this port.
+type toolArchive interface {
+	Save(context.Context, toolhistory.Record) error
+	Read(context.Context, chathistory.Scope, string) (toolhistory.Record, error)
+	DiscardUnstarted(context.Context, chathistory.Scope, string) error
+}
+
+type toolRecorder struct {
+	archive toolArchive
+	pause   func(error)
+	run     func(context.Context, ToolExecutor, ToolCall) (core.ToolExecutionResult, error)
+}
+
+// Keep the concrete Store on the compatibility facade for management readers.
+// Never turn an absent store into a non-nil interface or keep a second binding.
+func (e *Engine) toolRecorder() toolRecorder {
+	recorder := toolRecorder{pause: e.PauseOnStorageError, run: e.executeInterruptibleTool}
+	if e.ToolHistory != nil {
+		recorder.archive = e.ToolHistory
+	}
+	return recorder
+}
+
+func (r toolRecorder) save(ctx context.Context, record toolhistory.Record) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if err := e.ToolHistory.Save(writeCtx, record); err != nil {
-		e.PauseOnStorageError(fmt.Errorf("工具历史写入失败: %w", err))
+	if err := r.archive.Save(writeCtx, record); err != nil {
+		r.pause(fmt.Errorf("工具历史写入失败: %w", err))
 		return errToolHistoryStorage
 	}
 	return nil
@@ -65,6 +90,10 @@ func (e *Engine) saveToolHistory(ctx context.Context, record toolhistory.Record)
 // is checked right before the tool starts (after the initial archive write);
 // its error aborts the call as not started.
 func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, call ToolCall, ready ...func() error) (core.ToolExecutionResult, error) {
+	return e.toolRecorder().execute(ctx, tool, call, ready...)
+}
+
+func (r toolRecorder) execute(ctx context.Context, tool ToolExecutor, call ToolCall, ready ...func() error) (core.ToolExecutionResult, error) {
 	checkReady := func() error {
 		for _, check := range ready {
 			if err := check(); err != nil {
@@ -76,11 +105,11 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 	run, _ := RunContextFromContext(ctx)
 	scope, allowed := ToolHistoryScope(run)
 	// A temporary conversation may read the archive but never adds to it.
-	if e.ToolHistory == nil || !allowed || run.TempChat != nil {
+	if r.archive == nil || !allowed || run.TempChat != nil {
 		if err := checkReady(); err != nil {
 			return core.ToolExecutionResult{}, err
 		}
-		return e.executeInterruptibleTool(ctx, tool, call)
+		return r.run(ctx, tool, call)
 	}
 	runID := run.ToolHistoryRunID
 	if runID == "" {
@@ -89,7 +118,7 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 	record := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: runID,
 		SourceMessageID: run.MemorySource.MessageID, ActorID: run.ActorUserID, Tool: call.Function.Name,
 		ArgumentsRaw: call.Function.Arguments, OccurredAt: time.Now().UTC(), State: "running", Restricted: true}
-	if err := e.saveToolHistory(ctx, record); err != nil {
+	if err := r.save(ctx, record); err != nil {
 		return core.ToolExecutionResult{}, err
 	}
 	var claimed atomic.Bool
@@ -110,24 +139,30 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 		output.HistoryRestricted = output.HistoryRestricted || envelope.IsError
 		output.HistoryRestricted = output.HistoryRestricted || execErr != nil
 		record.ResultRaw, record.MCPResultRaw = output.Content, output.RawResult
+		// The bridge stages a host-resolved image separately from JS data.
+		// Journal that selection just like the native tool, without turning
+		// private delivery data into the model-facing executor response.
+		if call.Function.Name == "send_sticker" && output.MessagePayload != "" && output.Content == "" && execErr == nil {
+			record.ResultRaw = output.MessagePayload
+		}
 		record.State, record.CompletedAt = "executed", time.Now().UTC()
 		if execErr != nil {
 			record.Error = execErr.Error()
 		}
-		if err := e.saveToolHistory(execCtx, record); err != nil {
+		if err := r.save(execCtx, record); err != nil {
 			return output, err
 		}
 		return output, execErr
 	}}
-	output, err := e.executeInterruptibleTool(ctx, wrapped, call)
+	output, err := r.run(ctx, wrapped, call)
 	// Cancellation can win while the initial write is in flight or before the
 	// worker starts. Claim the pending record before discarding it so a late
 	// worker cannot execute without its archive. Started tools own their record.
 	if claimed.CompareAndSwap(false, true) {
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		if discardErr := e.ToolHistory.DiscardUnstarted(writeCtx, scope, record.RefID); discardErr != nil {
-			e.PauseOnStorageError(fmt.Errorf("未启动的工具历史清理失败: %w", discardErr))
+		if discardErr := r.archive.DiscardUnstarted(writeCtx, scope, record.RefID); discardErr != nil {
+			r.pause(fmt.Errorf("未启动的工具历史清理失败: %w", discardErr))
 			return output, errToolHistoryStorage
 		}
 		return output, err
@@ -138,7 +173,11 @@ func (e *Engine) executeRecordedTool(ctx context.Context, tool ToolExecutor, cal
 
 // finishToolHistory captures the actual model result after inspection and delivery.
 func (e *Engine) finishToolHistory(ctx context.Context, output core.ToolExecutionResult, content string, restricted bool) (string, error) {
-	if output.HistoryRefID == "" || e.ToolHistory == nil {
+	return e.toolRecorder().finish(ctx, output, content, restricted)
+}
+
+func (r toolRecorder) finish(ctx context.Context, output core.ToolExecutionResult, content string, restricted bool) (string, error) {
+	if output.HistoryRefID == "" || r.archive == nil {
 		return content, nil
 	}
 	run, _ := RunContextFromContext(ctx)
@@ -148,14 +187,14 @@ func (e *Engine) finishToolHistory(ctx context.Context, output core.ToolExecutio
 	}
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	record, err := e.ToolHistory.Read(readCtx, scope, output.HistoryRefID)
+	record, err := r.archive.Read(readCtx, scope, output.HistoryRefID)
 	if err != nil {
-		e.PauseOnStorageError(err)
+		r.pause(err)
 		return "", errToolHistoryStorage
 	}
 	content += "\n(ref_id: " + record.RefID + ")"
 	record.ModelResultRaw, record.Restricted, record.State = content, restricted || output.HistoryRestricted, "complete"
-	if err := e.saveToolHistory(ctx, record); err != nil {
+	if err := r.save(ctx, record); err != nil {
 		return "", err
 	}
 	return content, nil

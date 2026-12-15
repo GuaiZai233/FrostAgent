@@ -77,9 +77,7 @@ func (d *DefaultDispatcher) DispatchConfirmed(ctx context.Context, adapterID str
 	if !ok {
 		return fmt.Errorf("未找到平台适配器: %s", adapterID)
 	}
-	sender, ok := adapter.(interface {
-		SendConfirmed(context.Context, OutgoingMessage) error
-	})
+	sender, ok := adapter.(ConfirmedMessageAdapter)
 	if !ok {
 		return fmt.Errorf("平台适配器 %s 不支持确认投递", adapterID)
 	}

@@ -9,8 +9,32 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+// InstallObservations is a construction-time binding like InstallTools. A
+// standalone Engine retains the zero publisher (no background work).
+func (e *Engine) InstallObservations(p observation.Publisher) { e.observations = p }
+
+// dialogueServices is local to a single foreground run. Neither synchronous
+// operation accepts an event as authorization. Both use the request's private
+// P1 invocation, including both registrations for a paired delivery.
+type dialogueServices struct {
+	engine *Engine
+	events observation.Run
+}
+
+func (s dialogueServices) invoke(ctx context.Context, invocation *toolruntime.Invocation, call ToolCall) (core.ToolExecutionResult, error) {
+	return s.engine.executeRecordedTool(ctx, recordedTool{execute: func(worker context.Context) (core.ToolExecutionResult, error) {
+		result, err := invocation.ExecuteObserved(worker, s.events)
+		if payload := invocation.StagedMessage(); err == nil && payload != "" {
+			result.MessagePayload = payload
+		}
+		return result, err
+	}}, call)
+}
 
 type contextualToolExecutor interface {
 	ExecuteContext(ctx context.Context, args string) (string, error)
@@ -19,6 +43,10 @@ type contextualToolExecutor interface {
 // executeToolResult adapts legacy executors at one compatibility boundary.
 // Builtin tools implement StructuredToolExecutor and bypass text inference.
 func executeToolResult(ctx context.Context, tool ToolExecutor, call ToolCall) (core.ToolExecutionResult, error) {
+	return executeGoTool(ctx, tool, call, false)
+}
+
+func executeGoTool(ctx context.Context, tool ToolExecutor, call ToolCall, legacyEffects bool) (core.ToolExecutionResult, error) {
 	var raw string
 	var historyRestricted bool
 	ctx = core.WithRawToolResultReceiver(ctx, func(value string) { raw = value })
@@ -39,9 +67,9 @@ func executeToolResult(ctx context.Context, tool ToolExecutor, call ToolCall) (c
 		content, err = tool.Execute(call.Function.Arguments)
 	}
 	result := core.ToolExecutionResult{Content: content, RawResult: raw, HistoryRestricted: historyRestricted}
-	if err == nil {
+	if err == nil && legacyEffects {
 		result.MemoryWritten = isMemoryWriteAction(call, content)
-		if looksLikeMessagePayload(content) {
+		if (call.Function.Name == "send_message" || call.Function.Name == "send_sticker") && looksLikeMessagePayload(content) {
 			result.MessagePayload = content
 		}
 	}
@@ -74,6 +102,8 @@ func looksLikeMessagePayload(content string) bool {
 func (e *Engine) reportToolExecutionError(name string, err error, sessionID string) string {
 	summary := "工具执行失败"
 	switch {
+	case err == toolruntime.ErrUnavailable:
+		return e.reportMissingTool(name, sessionID)
 	case errors.Is(err, timesleep.ErrTimeout):
 		summary = "Timeout"
 		err = core.NewToolFailure(core.ToolTimeout, "等待已结束，请根据刷新后的对话继续", err)
@@ -101,7 +131,17 @@ const (
 // Call only after tool-result security inspection permits delivery. The third
 // return value describes fresh adapter text and whether delivery failed, in
 // which case the prepared payload must stay private in tool history.
-func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string) (string, bool, toolDeliveryStatus) {
+func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string, pending ...*toolruntime.Invocation) (string, bool, toolDeliveryStatus) {
+	e := s.engine
+	admit := func() error {
+		if len(pending) == 0 && e.toolRegistry != nil {
+			return toolruntime.ErrUnavailable
+		}
+		if len(pending) > 0 {
+			return pending[0].AdmitDelivery(ctx, pending[1:]...)
+		}
+		return nil
+	}
 	run, ok := RunContextFromContext(ctx)
 	if ok && result.PlatformActionPayload != "" {
 		if run.Proactive || run.Mock || run.PlatformActionHook == nil || len(result.PlatformActionPayload) > MaxToolOutputBytes {
@@ -119,10 +159,16 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		}
 		var delivery core.PlatformActionResult
 		err := awaitDelivery(ctx, func() error {
+			if err := admit(); err != nil {
+				return err
+			}
 			var err error
 			delivery, err = run.PlatformActionHook(ctx, result.PlatformActionPayload)
+			// The adapter counts confirmed actions, including a delivered prefix
+			// when a later part failed. A recall or rejected send contributes zero.
 			for i := 0; i < delivery.MessagesSent; i++ {
 				e.RecordBotMessage(delivery.StickerSent)
+				s.events.Sent()
 			}
 			return err
 		})
@@ -137,7 +183,15 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		}
 		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent, status
 	}
-	if !ok || run.SendHook == nil || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
+	// A native sender may also be retired while waiting for the adapter's
+	// write lock. Legacy callers without a checked hook keep their old path;
+	// a staged plugin message never falls back to that path.
+	checked := len(pending) != 0 && pending[len(pending)-1].IsStickerSender() &&
+		(pending[len(pending)-1].StagedMessage() != "" || (run.CheckedSendHook != nil && !run.Mock && result.MessagePayload != ""))
+	if checked && (!ok || run.CheckedSendHook == nil || run.Proactive || run.Mock || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes) {
+		return "消息发送取消：受控交付不可用", false, deliveryFailed
+	}
+	if !ok || (!checked && run.SendHook == nil) || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
 		return content, false, deliveryUnchanged
 	}
 	if runCanceled(ctx) {
@@ -158,9 +212,22 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		}
 	}
 	if err := awaitDelivery(ctx, func() error {
-		err := run.SendHook(result.MessagePayload)
+		var err error
+		if checked {
+			recheck, denied := pending[0].AdmitStickerDelivery(ctx, pending[1:]...)
+			if denied != nil {
+				return denied
+			}
+			err = run.CheckedSendHook(result.MessagePayload, recheck)
+		} else {
+			if err := admit(); err != nil {
+				return err
+			}
+			err = run.SendHook(result.MessagePayload)
+		}
 		if err == nil && !run.Mock {
 			e.RecordBotMessage(hasStickerImage(result.MessagePayload))
+			s.events.Sent()
 		}
 		return err
 	}); err != nil {

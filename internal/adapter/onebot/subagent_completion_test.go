@@ -11,6 +11,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 	"github.com/gorilla/websocket"
@@ -129,6 +130,7 @@ func TestOneBotTempChatSubagentWakeIsIsolated(t *testing.T) {
 		}
 	}))
 	engine.Scope = newTestScopeWithEnv(t, map[string]string{"SYSTEM_PROMPT": personaMarker})
+	engine.Scope.Logger = logs.New("temporary-wake", "Fixture", 200)
 	engine.SubagentProvider = runtimeInjectionProvider(func(callCtx context.Context, _ core.ChatRequest) (*core.ChatResponse, error) {
 		select {
 		case <-childRelease:
@@ -189,6 +191,18 @@ func TestOneBotTempChatSubagentWakeIsIsolated(t *testing.T) {
 	close(ordinaryRelease)
 	ordinaryID := expectReply("ordinary reply")
 	waitTurnEnd(t, session, 11)
+	// waitTurnEnd only fences the ordinary sender lane. Writing the wake ACK
+	// does not mean the independent temporary lane has recorded it yet.
+	for {
+		if _, ok := engine.Log().FindMessageRefByMessageID(session.ID(), fmt.Sprint(wakeID)); ok {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("temporary wake ACK was not recorded")
+		case <-time.After(time.Millisecond):
+		}
+	}
 	for _, id := range []int{parentID, wakeID} {
 		mark, ok := engine.Log().FindTempChatMark(session.ID(), fmt.Sprint(id))
 		if !ok || !mark.NoMemory || !mark.NoPersonality {

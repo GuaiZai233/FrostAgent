@@ -66,25 +66,6 @@ func (s *Service) managedTool(name string) (llm.ToolExecutor, bool) {
 	return tool, ok
 }
 
-// managedTools lists every switchable tool once, marking subagent-only ones.
-func (s *Service) managedTools() []managedToolEntry {
-	entries := make([]managedToolEntry, 0, len(s.engine.ToolRegistry)+len(s.engine.SubagentTools))
-	for _, tool := range s.engine.ToolRegistry {
-		entries = append(entries, managedToolEntry{tool: tool})
-	}
-	for name, tool := range s.engine.SubagentTools {
-		if _, shadowed := s.engine.ToolRegistry[name]; !shadowed {
-			entries = append(entries, managedToolEntry{tool: tool, subagentOnly: true})
-		}
-	}
-	return entries
-}
-
-type managedToolEntry struct {
-	tool         llm.ToolExecutor
-	subagentOnly bool
-}
-
 // legacyToolSettings only accepts retired names advertised by registered tools.
 func (s *Service) legacyToolSettings() map[string]string {
 	legacy := make(map[string]string)

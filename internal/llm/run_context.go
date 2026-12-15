@@ -33,6 +33,9 @@ type BillingRunState struct {
 // RunContext contains request-local state that tools must not read from the
 // shared Engine, otherwise concurrent sessions can cross-send or mix owners.
 type RunContext struct {
+	// Each host attachment establishes a fresh authority, even within one
+	// session. No replacement context can inherit a pending tool invocation.
+	authority        *byte
 	ToolHistoryRunID string
 	Turn             *SessionTurn // Sender-local execution authority; SessionID remains the shared sandbox key.
 	SkillState       *SessionContext
@@ -45,12 +48,19 @@ type RunContext struct {
 	ActorPlatform    string              // Trusted platform namespace; never populated from model content.
 	AdapterID        string              // Trusted transport adapter used for later delivery.
 	InstanceID       string              // Runtime instance used for audit/evaluation attribution.
-	SendHook         func(toolResultJSON string) error
+	// SendHook belongs to this turn. Outside mock runs, nil error means the
+	// adapter confirmed one message. Ordinary MessageAdapter.Send is not an ACK.
+	SendHook func(toolResultJSON string) error
+	// CheckedSendHook is the same adapter delivery path with a mandatory
+	// one-shot capability check immediately before committing the write.
+	CheckedSendHook func(payload string, recheck func() error) error
 	// RefreshPrompt rebuilds the current adapter-owned input after time_sleep.
 	// DialogueAttachments are transient native parts for the current user prompt.
 	DialogueAttachments []core.ContentPart
 	// The callback retains original user text, quotes, metadata and image parts.
-	RefreshPrompt       func(context.Context) (PromptRefresh, error)
+	RefreshPrompt func(context.Context) (PromptRefresh, error)
+	// PlatformActionHook is an optional extension, not a send fallback. Only
+	// MessagesSent counts confirmed messages, including a partial delivery.
 	PlatformActionHook  func(context.Context, string) (core.PlatformActionResult, error)
 	LoadObservedSticker func(context.Context, string, int) ([]byte, error)
 	// LoadObservedImage resolves a trusted image attachment from a message that
@@ -150,6 +160,7 @@ type PromptRefresh struct {
 type runContextKey struct{}
 
 func withRunContext(ctx context.Context, runContext RunContext) context.Context {
+	runContext.authority = new(byte)
 	runContext.OwnerType = memory.NormalizeOwnerType(runContext.OwnerType)
 	if runContext.ImageInspectionQuota == nil {
 		runContext.ImageInspectionQuota = new(atomic.Int32)

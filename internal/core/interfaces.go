@@ -31,6 +31,15 @@ type MessageAdapter interface {
 	Send(ctx context.Context, msg OutgoingMessage) error // 执行发送动作
 }
 
+// ConfirmedMessageAdapter is an optional capability for detached sends. A nil
+// error requires a platform ACK, not just submission. An ambiguous delivery
+// returns ErrDeliveryUnconfirmed; callers must not fall back to Send.
+// Turn-bound replies and platform actions use the ingress adapter's hooks.
+type ConfirmedMessageAdapter interface {
+	MessageAdapter
+	SendConfirmed(context.Context, OutgoingMessage) error
+}
+
 // MessageDispatcher 把 core 层输出的消息按 platform 字符串路由到正确的 MessageAdapter。
 type MessageDispatcher interface {
 	RegisterAdapter(adapter MessageAdapter)

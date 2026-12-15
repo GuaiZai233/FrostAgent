@@ -170,6 +170,31 @@ jobs:
       - name: Run checks
         run: make ci
 
+      - name: Build and test the controlled plugin example
+        timeout-minutes: 10
+        run: |
+          pnpm --filter @frostagent/plugin-poc run typecheck
+          pnpm --filter @frostagent/plugin-poc run build
+          go test -race -tags pluginpoc,purego -count=1 -timeout 120s ./internal/pluginpoc ./internal/toolruntime
+          go test -race -tags pluginpoc,purego -count=1 -timeout 120s -run '^TestPluginPoC' ./internal/llm
+
+      - name: Verify trusted packages, sticker migration and instance execution
+        timeout-minutes: 15
+        run: |
+          pnpm --filter frostagent_core typecheck
+          pnpm --filter frostagent_core build
+          pnpm --filter frostagent_core test
+          go list -deps ./cmd/app ./internal/agent > "$RUNNER_TEMP/default-dependencies"
+          if grep -E 'MoeForge/moejs|/internal/pluginpoc$|/internal/plugins$' "$RUNNER_TEMP/default-dependencies"; then
+            exit 1
+          fi
+          go build -tags plugins,purego ./...
+          go vet -tags plugins,purego ./internal/plugins ./internal/pluginpoc ./internal/instance ./internal/llm ./internal/toolruntime ./internal/sticker ./internal/adapter/onebot ./internal/tools
+          go test -tags plugins,purego -count=1 -timeout 180s ./internal/plugins
+          go test -race -short -tags plugins,purego -count=1 -timeout 180s ./internal/plugins ./internal/pluginpoc ./internal/toolruntime ./internal/sticker
+          go test -race -tags plugins,purego -count=1 -timeout 180s -run '^TestPlugin' ./internal/instance
+          go test -race -tags plugins,purego -count=1 -timeout 180s -run 'Sticker|Steal|Summarizer|PluginPolicy|SendMsgToolReplacesOnlyActivePolicyGuidance' ./internal/adapter/onebot ./internal/llm ./internal/tools ./internal/service/sticker
+
       - name: Upload Go coverage to Codecov
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -201,7 +226,7 @@ jobs:
         run: make proto-generate-go
 
       - name: Run concurrency and race regressions
-        run: go test -race ./internal/sessionstate/... ./internal/chathistory/... ./internal/toolhistory/... ./internal/instance/... ./internal/service/security/... ./internal/llm/... ./internal/memory/... ./internal/groupsummary/... ./internal/modelrouter/... ./internal/adapter/onebot/... -timeout 300s
+        run: go test -race ./internal/sessionstate/... ./internal/chathistory/... ./internal/toolhistory/... ./internal/observation/... ./internal/instance/... ./internal/service/security/... ./internal/llm/... ./internal/memory/... ./internal/groupsummary/... ./internal/modelrouter/... ./internal/adapter/onebot/... -timeout 300s
 
       - name: Run WebSocket heartbeat race regression
         run: go test -race ./internal/adapter/heartbeat/... ./internal/adapter/wsclient/... -timeout 60s

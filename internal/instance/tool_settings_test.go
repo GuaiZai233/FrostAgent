@@ -12,6 +12,46 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 )
 
+func TestInstanceToolSnapshotMatchesNativeDefinitions(t *testing.T) {
+	m := testManager(t)
+	instance := create(t, m, "catalog-fixture")
+	e := m.instances[instance.ID].runtime.Engine
+	want := make(map[string]core.Tool)
+	for name, tool := range e.ToolRegistry {
+		if !e.ToolEnabled(name) {
+			continue
+		}
+		if a, ok := tool.(interface{ IsEnabledForContext(context.Context) bool }); ok && !a.IsEnabledForContext(context.Background()) {
+			continue
+		}
+		want[name] = core.Tool{Name: name, Description: tool.Description(), Parameters: tool.Parameters()}
+	}
+	if _, ok := want["send_message"]; !ok {
+		t.Fatal("missing native send_message")
+	}
+	for _, definition := range e.EffectiveTools() {
+		original, ok := want[definition.Name]
+		if !ok || e.SubagentTools[definition.Name] != nil {
+			t.Fatalf("unexpected or duplicate tool %s", definition.Name)
+		}
+		gotJSON, err := json.Marshal(definition)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantJSON, err := json.Marshal(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotJSON) != string(wantJSON) {
+			t.Errorf("%s definition changed: %s, want %s", definition.Name, gotJSON, wantJSON)
+		}
+		delete(want, definition.Name)
+	}
+	for name := range want {
+		t.Errorf("omitted %s", name)
+	}
+}
+
 func TestTimeSleepRegistrationAndInstanceSettings(t *testing.T) {
 	m := testManager(t)
 	a, b := create(t, m, "sleep-a"), create(t, m, "sleep-b")

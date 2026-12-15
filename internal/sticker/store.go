@@ -1,6 +1,7 @@
 package sticker
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -117,8 +118,17 @@ func refreshInappropriateState(e *Entry) {
 }
 
 func (s *Store) saveSnapshot(index map[string]*Entry, ordered []string) error {
+	return s.saveChecked(context.Background(), index, ordered, nil)
+}
+
+// Collection checks run with the write lock held, including immediately before
+// the persistent commit. Other store mutations have no request-scoped guard.
+func (s *Store) saveChecked(ctx context.Context, index map[string]*Entry, ordered []string, check func() error) error {
+	if check == nil {
+		check = ctx.Err
+	}
 	if s.db != nil {
-		return s.saveSQL(index, ordered)
+		return s.saveSQL(ctx, index, ordered, check)
 	}
 	entries := make([]Entry, 0, len(ordered))
 	for _, id := range ordered {
@@ -134,12 +144,18 @@ func (s *Store) saveSnapshot(index map[string]*Entry, ordered []string) error {
 	if err := os.WriteFile(tmp, data, 0644); err != nil {
 		return fmt.Errorf("write temp: %w", err)
 	}
+	if err := check(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
 	if err := os.Rename(tmp, s.indexPath()); err != nil {
+		defer os.Remove(tmp)
+		if err := check(); err != nil {
+			return err
+		}
 		if wErr := os.WriteFile(s.indexPath(), data, 0644); wErr != nil {
-			os.Remove(tmp)
 			return fmt.Errorf("persist index: %w", wErr)
 		}
-		os.Remove(tmp)
 	}
 	return nil
 }
@@ -192,8 +208,7 @@ func (s *Store) loadSQL() error {
 	return keywords.Err()
 }
 
-func (s *Store) saveSQL(index map[string]*Entry, ordered []string) error {
-	ctx := context.Background()
+func (s *Store) saveSQL(ctx context.Context, index map[string]*Entry, ordered []string, check func() error) error {
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -235,6 +250,9 @@ func (s *Store) saveSQL(index map[string]*Entry, ordered []string) error {
 				return err
 			}
 		}
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -311,16 +329,73 @@ func (s *Store) Exists(id string) bool {
 	return ok
 }
 
+// collect serializes automatic, explicit and management writes. Duplicate
+// weighting is a caller decision; quarantine remains enforced inside the store.
+func (s *Store) collect(ctx context.Context, id, fileName string, data []byte, increment bool, check func() error) (StealResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := check(); err != nil {
+		return StealResult{}, err
+	}
+	if _, exists := s.index[id]; exists {
+		if increment {
+			if err := s.incrementWeightLocked(ctx, id, check); err != nil {
+				return StealResult{}, fmt.Errorf("increment sticker weight: %w", err)
+			}
+		}
+		return StealResult{ID: id, Duplicate: true}, nil
+	}
+	if err := s.addLocked(ctx, id, fileName, data, check); err != nil {
+		return StealResult{}, fmt.Errorf("add sticker: %w", err)
+	}
+	return StealResult{ID: id}, nil
+}
+
 func (s *Store) Add(id, fileName string, fileData []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addLocked(context.Background(), id, fileName, fileData, nil)
+}
 
+// Reuse an identical orphan left by a previous collection, but never overwrite
+// or remove an existing file on rollback (including a legacy entry's image).
+func writeCollectedImage(path string, data []byte) (bool, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if os.IsExist(err) {
+		if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() && info.Size() == int64(len(data)) {
+			if existing, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(existing, data) {
+				return false, nil
+			}
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = file.Write(data)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(path)
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) addLocked(ctx context.Context, id, fileName string, fileData []byte, check func() error) error {
 	if _, ok := s.index[id]; ok {
 		return fmt.Errorf("sticker %s already exists", id)
 	}
 
 	filePath := filepath.Join(s.dir, fileName)
-	if err := os.WriteFile(filePath, fileData, 0644); err != nil {
+	created := true
+	var err error
+	if check == nil {
+		err = os.WriteFile(filePath, fileData, 0644)
+	} else {
+		created, err = writeCollectedImage(filePath, fileData)
+	}
+	if err != nil {
 		return fmt.Errorf("write file: %w", err)
 	}
 
@@ -328,7 +403,10 @@ func (s *Store) Add(id, fileName string, fileData []byte) error {
 	nextIndex := cloneIndex(s.index)
 	nextIndex[id] = &e
 	nextOrdered := append(append([]string(nil), s.ordered...), id)
-	if err := s.saveSnapshot(nextIndex, nextOrdered); err != nil {
+	if err := s.saveChecked(ctx, nextIndex, nextOrdered, check); err != nil {
+		if !created {
+			return err
+		}
 		if removeErr := os.Remove(filePath); removeErr != nil && !os.IsNotExist(removeErr) {
 			return fmt.Errorf("persist index: %v; remove uncommitted file: %w", err, removeErr)
 		}
@@ -345,7 +423,10 @@ func (s *Store) Add(id, fileName string, fileData []byte) error {
 func (s *Store) IncrementWeight(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.incrementWeightLocked(context.Background(), id, nil)
+}
 
+func (s *Store) incrementWeightLocked(ctx context.Context, id string, check func() error) error {
 	_, ok := s.index[id]
 	if !ok {
 		return fmt.Errorf("sticker %s not found", id)
@@ -357,7 +438,7 @@ func (s *Store) IncrementWeight(id string) error {
 	}
 	e.Weight++
 	e.UpdatedAt = time.Now().Unix()
-	if err := s.saveSnapshot(nextIndex, s.ordered); err != nil {
+	if err := s.saveChecked(ctx, nextIndex, s.ordered, check); err != nil {
 		return err
 	}
 	s.index = nextIndex

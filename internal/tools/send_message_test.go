@@ -24,6 +24,19 @@ func TestSendMsgToolRejectsStickerFlagWhenDisabled(t *testing.T) {
 	}
 }
 
+func TestSendMsgToolReplacesOnlyActivePolicyGuidance(t *testing.T) {
+	tool := SendMsgTool()
+	if got := tool.DescriptionWithPolicy(stickerDeliveryGuidance); got != tool.Description() {
+		t.Fatalf("equivalent policy changed the native definition: %s", got)
+	}
+	if got := tool.DescriptionWithPolicy("replacement guidance"); got != strings.TrimSuffix(tool.Description(), stickerDeliveryGuidance)+"replacement guidance" {
+		t.Fatalf("policy guidance appended twice or changed unrelated instructions: %s", got)
+	}
+	if got := tool.DescriptionWithPolicy(""); strings.Contains(got, "sticker") || !strings.Contains(got, NativeMentionGuidance) {
+		t.Fatalf("retired guidance retained or native guidance lost: %s", got)
+	}
+}
+
 func TestSendMsgToolAdvertisesNativeMentionContract(t *testing.T) {
 	tool := SendMsgTool()
 	for _, keyword := range []string{

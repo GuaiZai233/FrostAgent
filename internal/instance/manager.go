@@ -605,6 +605,10 @@ func (m *Manager) enable(id string, enabled, restart bool) error {
 	i.mu.Lock()
 	i.runtime = r
 	i.config = c
+	// Reverse WebSockets read the published runtime without taking i.op.
+	// Make its security classifier visible before releasing i.mu, but do
+	// not start workers until both MCP activation and persistence succeed.
+	r.publish()
 	i.mu.Unlock()
 	if m.shutdown.Err() != nil {
 		r.Stop()
@@ -1237,6 +1241,10 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(path, "/")
+	if len(parts) == 2 && parts[1] == "plugins" {
+		m.servePlugins(w, r, parts[0])
+		return
+	}
 	if len(parts) == 2 && r.Method == http.MethodGet && (parts[1] == "trace" || parts[1] == "routes") {
 		m.serveInspection(w, r, parts[0], parts[1])
 		return

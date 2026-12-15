@@ -2,17 +2,74 @@ package llm
 
 import (
 	"encoding/json"
+
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 const DisabledToolsKey = "DISABLED_TOOLS"
 
+// ManagedTool is a console projection, not a model definition or execution grant.
+// Available reports provider prerequisites independently of the instance switch.
+type ManagedTool struct {
+	Name, Description       string
+	Available, SubagentOnly bool
+}
+
+// ManagedTools lists each switch once, preferring dialogue tools on name clashes.
+func (e *Engine) ManagedTools() []ManagedTool {
+	e.policy.mu.Lock()
+	p := e.policyProvider()
+	// The sticker host publishes both aliases under one full-instance grant.
+	// A model snapshot would require a real session and conflate the switch
+	// with availability. Check the published generation without invoking it.
+	plugin := p.handle.ID() != 0 && e.toolRegistry.HasStickerSender(p.handle)
+	e.policy.mu.Unlock()
+	var guidance string
+	if plugin && e.ToolEnabled(p.tool) {
+		guidance = p.guidance
+	}
+	entries := make([]ManagedTool, 0, len(e.ToolRegistry)+len(e.SubagentTools))
+	add := func(t ToolExecutor, child bool) {
+		entry := ManagedTool{Name: t.Name(), Description: t.Description(), Available: true, SubagentOnly: child}
+		if p.legacy == nil && stickerTool(entry.Name) {
+			entry.Available = plugin
+			if !plugin {
+				entry.Description = "表情包提供方不可用。"
+			} else if entry.Name == p.tool {
+				entry.Description = "从表情包库搜索并发送表情包。" + guidance
+			}
+		} else if a, ok := t.(interface{ IsEnabled() bool }); ok {
+			entry.Available = a.IsEnabled()
+		}
+		if p.legacy == nil && entry.Name == "send_message" && !child {
+			entry.Description = e.companionDescription(entry.Description, guidance)
+		}
+		entries = append(entries, entry)
+	}
+	for _, tool := range e.ToolRegistry {
+		add(tool, false)
+	}
+	for name, tool := range e.SubagentTools {
+		if _, shadowed := e.ToolRegistry[name]; !shadowed {
+			add(tool, true)
+		}
+	}
+	return entries
+}
+
 // ToolEnabled is the instance-level switch, independent of prerequisite checks.
 func (e *Engine) ToolEnabled(name string) bool {
-	if e == nil || e.Scope == nil || e.Scope.Config == nil {
+	return e == nil || ToolEnabledForScope(e.Scope, name)
+}
+
+// ToolEnabledForScope applies the same live switch to routed capabilities
+// whose legacy settings are not standalone registry entries.
+func ToolEnabledForScope(scope *runtimescope.Scope, name string) bool {
+	if scope == nil || scope.Config == nil {
 		return true
 	}
-	raw := e.Scope.Config.Get(DisabledToolsKey)
+	raw := scope.Config.Get(DisabledToolsKey)
 	if raw == "" {
 		return true
 	}

@@ -198,7 +198,7 @@ func TestForcedMentionSleepCanceledTurnDoesNotWaitOrRecord(t *testing.T) {
 	ctx, cancel := context.WithCancel(ctx)
 	cancel()
 
-	guidance, abort := e.runForcedMentionSleep(ctx)
+	guidance, abort := dialogueServices{engine: e}.runForcedMentionSleep(ctx)
 
 	if guidance != "" || abort == nil || !abort.Silent || len(executed) != 0 {
 		t.Fatalf("canceled turn waited: guidance=%q abort=%+v executed=%v", guidance, abort, executed)
@@ -228,7 +228,7 @@ func TestForcedMentionSleepCanceledDuringReservationLeavesNoHistory(t *testing.T
 	waitCount := pool.Stats().WaitCount
 	done := make(chan *AgentRunResult, 1)
 	go func() {
-		_, abort := e.runForcedMentionSleep(ctx)
+		_, abort := dialogueServices{engine: e}.runForcedMentionSleep(ctx)
 		done <- abort
 	}()
 	deadline := time.Now().Add(2 * time.Second)

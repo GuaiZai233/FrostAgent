@@ -12,6 +12,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
@@ -86,19 +87,34 @@ func (t *historySlowTool) ExecuteResult(context.Context, string) (core.ToolExecu
 func TestToolHistoryInterruptedExecutionRetainsLateOriginal(t *testing.T) {
 	e, ctx, _ := historyEngine(t)
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	tool := &historySlowTool{staticTool: staticTool{name: "fixture-slow"}, entered: make(chan struct{}), release: make(chan struct{})}
 	done := make(chan core.ToolExecutionResult, 1)
 	go func() {
 		output, _ := e.executeRecordedTool(ctx, tool, ToolCall{Function: ToolCallFunction{Name: tool.Name(), Arguments: `{}`}})
 		done <- output
 	}()
-	<-tool.entered
+	select {
+	case <-tool.entered:
+	case <-done:
+		t.Fatal("tool finished without starting its executor")
+	case <-time.After(3 * time.Second):
+		cancel()
+		close(tool.release)
+		t.Fatal("tool did not reach its executor")
+	}
+	// The executor is blocked inside its first call. Its initial record must
+	// already be readable and restricted while the execution is in flight.
+	records, err := e.ToolHistory.Export(ctx)
+	if err != nil || len(records) != 1 || records[0].Tool != tool.Name() || records[0].State != "running" || !records[0].Restricted {
+		t.Errorf("started tool without one restricted running record: %+v (err=%v)", records, err)
+	}
 	cancel()
 	output := <-done
+	close(tool.release)
 	if !toolhistory.ValidRef(output.HistoryRefID) {
 		t.Fatal("interrupted execution lost reference")
 	}
-	close(tool.release)
 	scope, _ := ToolHistoryScope(mustRun(ctx))
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -254,7 +270,10 @@ func TestToolHistoryStickerPairReferencesAndStorageFailures(t *testing.T) {
 				}
 				return core.ToolExecutionResult{Content: "fixture-prepared", MessagePayload: payload}, nil
 			}}
-			e.ToolRegistry = map[string]ToolExecutor{"send_message": tool, "send_sticker": tool}
+			textTool, stickerTool := tool, tool
+			textTool.ToolExecutor = &staticTool{name: "send_message"}
+			stickerTool.ToolExecutor = &staticTool{name: "send_sticker"}
+			e.ToolRegistry = map[string]ToolExecutor{"send_message": textTool, "send_sticker": stickerTool}
 			run.SendHook = func(string) error {
 				sends++
 				if stage == "after delivery" {
@@ -269,7 +288,8 @@ func TestToolHistoryStickerPairReferencesAndStorageFailures(t *testing.T) {
 			call := func(name string) ToolCall {
 				return ToolCall{ID: name + "-fixture", Function: ToolCallFunction{Name: name, Arguments: `{}`}}
 			}
-			text, sticker, err := e.deliverStickerPair(ctx, &run, call("send_message"), call("send_sticker"))
+			request, _ := e.dialogueTools(ctx, e.requestRegistry())
+			text, sticker, err := dialogueServices{engine: e}.deliverStickerPair(request, &run, call("send_message"), call("send_sticker"))
 			switch stage {
 			case "success":
 				if err != nil || calls != 2 || sends != 1 || !toolhistory.ValidRef(text.ToolHistoryRefID) || !toolhistory.ValidRef(sticker.ToolHistoryRefID) || text.ToolHistoryRefID == sticker.ToolHistoryRefID {
@@ -410,5 +430,80 @@ func TestOversizedToolCauseNeverReachesModelOrWatchdog(t *testing.T) {
 	if !strings.Contains(inspected, "请修正 width") || strings.Contains(inspected, marker) ||
 		!strings.Contains(visible.ModelResultRaw, "请修正 width") || strings.Contains(visible.ModelResultRaw, marker) || visible.Error != "" {
 		t.Fatal("private cause escaped the archive, or the repair hint was lost")
+	}
+}
+
+// Inject faults between independently committed steps, not inside the SQL store.
+type interruptedArchive struct {
+	toolArchive
+	fault  string
+	cancel context.CancelFunc
+}
+
+func (a interruptedArchive) Save(ctx context.Context, r toolhistory.Record) error {
+	if a.fault == r.State {
+		return errors.New("archive write failed")
+	}
+	if err := a.toolArchive.Save(ctx, r); err != nil {
+		return err
+	}
+	if r.State == "running" && a.cancel != nil {
+		a.cancel()
+	}
+	return nil
+}
+
+func (a interruptedArchive) Read(ctx context.Context, scope chathistory.Scope, ref string) (toolhistory.Record, error) {
+	if a.fault == "read" {
+		return toolhistory.Record{}, errors.New("archive read failed")
+	}
+	return a.toolArchive.Read(ctx, scope, ref)
+}
+
+func TestToolRecorderFailureBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		fault, retained string
+		calls           int
+	}{
+		{"running", "", 0}, {"cancel", "", 0}, {"executed", "running", 1}, {"read", "executed", 1}, {"complete", "executed", 1},
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
+			e, ctx, _ := historyEngine(t)
+			e.Scope = runtimescope.New(nil, nil, nil)
+			defer e.Scope.Cancel()
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			recorder := e.toolRecorder()
+			archive := interruptedArchive{toolArchive: recorder.archive, fault: tc.fault}
+			wantErr := errToolHistoryStorage
+			if tc.fault == "cancel" {
+				archive.cancel = cancel
+				wantErr = context.Canceled
+			}
+			recorder.archive = archive
+			var calls atomic.Int32
+			tool := recordedTool{execute: func(context.Context) (core.ToolExecutionResult, error) {
+				calls.Add(1)
+				return core.ToolExecutionResult{Content: "private original"}, nil
+			}}
+			output, err := recorder.execute(ctx, tool, ToolCall{Function: ToolCallFunction{Name: "fixture", Arguments: `{}`}})
+			if err == nil {
+				_, err = recorder.finish(ctx, output, "reviewed", false)
+			}
+			if !errors.Is(err, wantErr) || int(calls.Load()) != tc.calls || (e.Context().Err() != nil) != (tc.fault != "cancel") {
+				t.Fatalf("error=%v calls=%d instance error=%v", err, calls.Load(), e.Context().Err())
+			}
+			rows, err := e.ToolHistory.Export(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.retained == "" {
+				if len(rows) != 0 {
+					t.Fatalf("unstarted call retained: %+v", rows)
+				}
+			} else if len(rows) != 1 || rows[0].State != tc.retained || !rows[0].Restricted || rows[0].ForModel().ResultRaw != "" {
+				t.Fatalf("lost or exposed earlier commit: %+v", rows)
+			}
+		})
 	}
 }

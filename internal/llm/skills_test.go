@@ -89,6 +89,34 @@ func TestSkillsProgressiveLoadingManualInvocationAndReset(t *testing.T) {
 	}
 }
 
+func TestSkillCheckpointRestoresSharedStateButNotSenderLane(t *testing.T) {
+	dir := t.TempDir()
+	const id = "group:synthetic"
+	session := persistentManager(t, dir).GetOrCreate(id)
+	if err := session.ActivateSkill("shared", "revision", "persistent", session.Epoch()); err != nil {
+		t.Fatal(err)
+	}
+	turn := session.ReserveSequenceTurn("sender:fixture", false, false)
+	turn.Wait()
+	session.PrepareTurnMessages(turn, "ordinary", "ordinary", nil)
+	if err := turn.SkillSession().ActivateSkill("private", "another", "lane-only", turn.Epoch()); err != nil {
+		t.Fatal(err)
+	}
+	turn.Done()
+	restored := persistentManager(t, dir).GetOrCreate(id)
+	got := restored.skillSnapshot()
+	if len(got) != 1 || got["shared"] != (activeSkill{Revision: "revision", Arguments: "persistent"}) {
+		t.Fatalf("unexpected restored skills: %+v", got)
+	}
+	next := restored.ReserveSequenceTurn("sender:fixture", false, false)
+	defer next.Done()
+	next.Wait()
+	restored.PrepareTurnMessages(next, "next", "next", nil)
+	if len(next.SkillSession().skillSnapshot()) != 0 {
+		t.Fatal("private or shared activation became a restored lane activation")
+	}
+}
+
 func TestSkillActivationRejectsStaleSessionEpoch(t *testing.T) {
 	session := &SessionContext{}
 	_, epoch, cancel := session.BeginRun(context.Background())
@@ -305,7 +333,7 @@ func TestSkillCapacityCleanupPreservesNewerActivation(t *testing.T) {
 	if err := session.ActivateSkill("alpha", "replacement", "new arguments", epoch); err != nil {
 		t.Fatal(err)
 	}
-	if err := session.activateSkill("echo", "new", "", epoch, invalid); err == nil {
+	if err := session.ApplySkill("echo", activeSkill{Revision: "new"}, epoch, invalid); err == nil {
 		t.Fatal("stale cleanup removed a newer activation to make room")
 	}
 	if !session.HasActiveSkill("alpha", "replacement") || session.HasActiveSkill("echo", "new") || len(session.skillSnapshot()) != 4 {
@@ -327,7 +355,7 @@ func TestSkillCapacityCleanupRejectsStaleEpochBeforeMutation(t *testing.T) {
 	if err := session.ActivateSkill("alpha", "revision", "arguments", session.Epoch()); err != nil {
 		t.Fatal(err)
 	}
-	if err := session.activateSkill("echo", "new", "", epoch, invalid); err == nil {
+	if err := session.ApplySkill("echo", activeSkill{Revision: "new"}, epoch, invalid); err == nil {
 		t.Fatal("old run activated a skill after reset")
 	}
 	if !session.HasActiveSkill("alpha", "revision") || session.HasActiveSkill("echo", "new") || len(session.skillSnapshot()) != 1 {

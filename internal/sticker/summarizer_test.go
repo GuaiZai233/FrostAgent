@@ -1,6 +1,7 @@
 package sticker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -24,7 +25,7 @@ type mockVisionCaller struct {
 	called                 int
 }
 
-func (m *mockVisionCaller) Describe(imageBase64, mimeType string) (string, []string, bool, error) {
+func (m *mockVisionCaller) DescribeContext(_ context.Context, imageBase64, mimeType string) (string, []string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.called++
@@ -246,9 +247,9 @@ func TestSummarizerVisionErrorAndRetry(t *testing.T) {
 			scope := runtimescope.New(nil, nil, logger)
 			defer scope.Cancel()
 			vision := &mockVisionCaller{err: tt.err}
-			summarizer := &Summarizer{Scope: scope, store: store, vision: vision}
+			summarizer := NewInactiveSummarizer(store, vision, scope)
 
-			summarizer.process(id)
+			summarizer.process(summaryJob{id, summarizer.gate.snapshot()})
 
 			if vision.getCalled() != 1 {
 				t.Fatalf("vision calls = %d, want 1", vision.getCalled())
@@ -270,7 +271,7 @@ func TestSummarizerVisionErrorAndRetry(t *testing.T) {
 			}
 
 			vision.setResponse("a curious cat", []string{"curious", "cat"}, false, nil)
-			summarizer.process(id)
+			summarizer.process(summaryJob{id, summarizer.gate.snapshot()})
 
 			entry, ok := store.Get(id)
 			if !ok || entry.Status != StatusReady || entry.Description != "a curious cat" ||

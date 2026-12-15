@@ -114,7 +114,7 @@ func TestDeliveryErrorRetainsDiagnosticsInOwningStore(t *testing.T) {
 	engine := &Engine{Scope: runtimescope.New(nil, nil, store)}
 	raw := errors.New("Post https://endpoint.invalid/private: synthetic-secret")
 	ctx := WithRunContext(engine.Context(), RunContext{SessionID: "delivery-session", SendHook: func(string) error { return raw }})
-	reply, delivered, _ := engine.deliverToolResult(ctx, "send_message", core.ToolExecutionResult{MessagePayload: "payload"}, "prepared")
+	reply, delivered, _ := dialogueServices{engine: engine}.deliverToolResult(ctx, "send_message", core.ToolExecutionResult{MessagePayload: "payload"}, "prepared")
 	entry := assertReferencedError(t, store, reply, "消息发送失败（执行结果未确认：先确认操作是否已生效，再决定是否重试）")
 	if delivered || !strings.Contains(entry.Content, raw.Error()) || strings.Contains(reply, "endpoint.invalid") {
 		t.Fatalf("unsafe delivery failure: %s", reply)
@@ -835,7 +835,8 @@ func TestStickerPairFailuresNeverDeliverAndKeepReferences(t *testing.T) {
 			deliveries := 0
 			run := RunContext{SessionID: "pair-session", ActorPlatform: "test", ActorUserID: "synthetic-actor", SendHook: func(string) error { deliveries++; return nil }}
 			call := func(name string) ToolCall { return ToolCall{Function: ToolCallFunction{Name: name, Arguments: "{}"}} }
-			textResult, _, err := engine.deliverStickerPair(WithRunContext(engine.Context(), run), &run, call("send_message"), call("send_sticker"))
+			request, _ := engine.dialogueTools(WithRunContext(engine.Context(), run), engine.requestRegistry())
+			textResult, _, err := dialogueServices{engine: engine}.deliverStickerPair(request, &run, call("send_message"), call("send_sticker"))
 			if err != nil {
 				t.Fatal(err)
 			}

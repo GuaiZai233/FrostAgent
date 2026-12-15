@@ -1,0 +1,13 @@
+permissions:
+  - name: agent.tools.register
+    reason: Register send_sticker and steal_sticker for authorized conversations.
+  - name: agent.plugin_context.modify
+    reason: Contribute sticker delivery guidance and per-instance activity reminders.
+  - name: stickers.read
+    reason: Search approved metadata in the shared library across all conversations.
+  - name: stickers.collect
+    reason: Collect observed group stickers automatically and trusted administrator selections explicitly.
+  - name: stickers.summarize
+    reason: Request Host vision processing for collected and pending images.
+  - name: messages.send
+    reason: Prepare one approved library sticker for the current conversation only.

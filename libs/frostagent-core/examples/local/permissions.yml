@@ -1,0 +1,3 @@
+permissions:
+  - name: demo.echo
+    reason: Return the supplied text through the Host.

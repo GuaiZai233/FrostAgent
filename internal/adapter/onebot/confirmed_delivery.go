@@ -15,6 +15,8 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+var _ core.ConfirmedMessageAdapter = (*Adapter)(nil)
+
 // SendConfirmed sends one plain-text message on a unique live adapter
 // connection and waits for the platform acknowledgement.
 func (a *Adapter) SendConfirmed(ctx context.Context, msg core.OutgoingMessage) error {

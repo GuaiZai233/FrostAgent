@@ -76,6 +76,23 @@ func TestDetectGroupWakeSignalsProactive(t *testing.T) {
 		}
 	})
 
+	t.Run("awareness quiet hours do not suppress probability replies", func(t *testing.T) {
+		scope := newTestScopeWithEnv(t, map[string]string{
+			"PROACTIVE_REPLY_PROBABILITY":        "1.00",
+			proactive.AwarenessEnabled:           "true",
+			proactive.AwarenessQuietHoursEnabled: "true",
+			proactive.AwarenessQuietHoursStart:   "00:00",
+			proactive.AwarenessQuietHoursEnd:     "00:00",
+		})
+		if !proactive.AwarenessQuietHoursActive(scope.Getenv, time.Now()) {
+			t.Fatal("fixture did not enable all-day quiet hours")
+		}
+		signals := DetectGroupWakeSignalsWithRNG(groupEvent, func() float64 { return 0.5 }, scope)
+		if !signals.Proactive {
+			t.Fatalf("awareness settings changed the independent probability path: %+v", signals)
+		}
+	})
+
 	t.Run("miss proactive probability", func(t *testing.T) {
 		scope := newTestScopeWithEnv(t, map[string]string{
 			"PROACTIVE_REPLY_PROBABILITY": "0.35",

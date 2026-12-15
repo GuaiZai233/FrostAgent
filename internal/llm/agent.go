@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/GuaiZai233/FrostAgent/internal/agent"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -12,25 +13,22 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/poke"
-	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
-	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 	"github.com/google/uuid"
-	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 )
 
 type ToolExecutor interface {
@@ -41,7 +39,7 @@ type ToolExecutor interface {
 }
 
 const (
-	StaySilentToolName    = "stay_silent"
+	StaySilentToolName    = agent.StaySilentToolName
 	AssistantSilentMarker = "<assistant_silent />"
 
 	// DefaultMaxIterations is the fallback loop iteration limit for LLM execution.
@@ -78,6 +76,7 @@ func truncateRunes(value string, limit int) string {
 // autonomous ban action (ban_user tool). OutputBlocked is true when the final
 // answer was blocked or failed-closed by the security watchdog.
 type AgentRunResult struct {
+	deliveryRef      observation.DeliveryRef // Host-only correlation, never serialized or supplied by the model.
 	Content          string
 	FinalMessage     *core.ChatMessage // Original terminal response; state is reusable only for identical confirmed text.
 	MemoryWritten    bool
@@ -106,22 +105,6 @@ func IsProactiveAllowedTool(name string) bool {
 	}
 }
 
-func (e *Engine) isToolAllowedForProactive(name string) bool {
-	// The sticker ban cannot be overridden by a tool's proactive opt-in.
-	if name == "send_sticker" {
-		return false
-	}
-	if IsProactiveAllowedTool(name) {
-		return true
-	}
-	if tool, exists := e.findToolExecutor(name); exists {
-		if pa, ok := tool.(interface{ IsProactiveAllowed() bool }); ok {
-			return pa.IsProactiveAllowed()
-		}
-	}
-	return false
-}
-
 // Engine 结构体，用于管理智能体的执行
 type Engine struct {
 	ToolHistory *toolhistory.Store
@@ -133,8 +116,13 @@ type Engine struct {
 	// BannedRejectGate rate-limits security rejection replies sent to banned users.
 	BannedRejectGate poke.Gate
 	*runtimescope.Scope
-	MaxIterations          int
+	MaxIterations int
+	// ToolRegistry and SubagentTools remain the management/legacy facade.
+	// Once installed, model dispatch never resolves an executor from these maps.
 	ToolRegistry           map[string]ToolExecutor
+	toolRegistry           *toolruntime.Registry
+	observations           observation.Publisher
+	mcpDirectory           *mcp.Directory
 	Provider               core.LLMProvider // LLM 供应商接口
 	BaseURL                string           // API 地址
 	APIKey                 string           // API 密钥
@@ -153,7 +141,8 @@ type Engine struct {
 	BillingClient *billing.Client
 	BillingConfig billing.Config
 
-	// Memory components (optional, nil = memory disabled)
+	MemoryPolicy MemoryPolicy
+	// Legacy component fields for direct constructors and host services.
 	MemoryEmbeddings  *memory.Embeddings
 	MemoryReader      *memory.Reader
 	MemoryWriter      *memory.Writer
@@ -169,8 +158,9 @@ type Engine struct {
 	dialogueMu     sync.RWMutex
 
 	// MCP Manager (optional, nil = MCP disabled)
-	MCPManager *mcp.Manager
-	Skills     *skills.Store
+	MCPManager  *mcp.Manager
+	SkillPolicy SkillPolicy
+	Skills      *skills.Store // Legacy direct constructors only.
 
 	// Sandbox integration (optional, nil = sandbox disabled)
 	SandboxBackend  sandbox.Backend
@@ -187,9 +177,9 @@ type Engine struct {
 	subagentJobs          subagentScheduler
 
 	// Security is shared by every runtime owned by the Control Plane.
-	Security        *security.Controller
-	InstanceID      string
-	stickerActivity stickerActivityState
+	Security   *security.Controller
+	InstanceID string
+	policy     dialoguePolicySlot
 }
 
 // DropRejectedGroupMessage keeps a failed SQL purge from being ignored by the
@@ -355,12 +345,8 @@ func (e *Engine) RunMessagesWithContext(
 	}
 	owner := runContext.Owner
 	tempChat := runContext.TempChat
-	if owner != "" && e.MemoryWriter != nil && tempChat == nil {
-		e.MemoryWriter.RememberRoute(owner, core.RouteContext{
-			Platform: runContext.RouteScope.Platform,
-			GroupID:  runContext.RouteScope.GroupID,
-		})
-	}
+	policy, turn := e.memoryPolicy(), runContext.MemoryTurn()
+	policy.RememberRoute(turn)
 	ctx := e.Context()
 	if runContext.Context != nil {
 		var cancel context.CancelFunc
@@ -394,171 +380,17 @@ func (e *Engine) RunMessagesWithContext(
 	}
 	if runContext.Awareness || len(messages) == 0 || messages[0].Role != "system" {
 		systemPrompt := buildContextSystemPrompt(e.Getenv("SYSTEM_PROMPT"), e.PersonaDialogue())
-		// A temporary conversation reads memory without ever recording a recall,
-		// and each option removes its own slice of the prompt.
-		noCatalog := tempChat != nil && (tempChat.NoPersonality || tempChat.NoMemory)
-		noRecall := tempChat != nil && tempChat.NoMemory
-		recordRecall := !runContext.Mock && tempChat == nil
 		if tempChat != nil && tempChat.NoPersonality {
 			systemPrompt = ""
 		}
-
-		basePrompt := systemPrompt
-		memoryErr := func() error {
-			isGroupChat := runContext.RouteScope.GroupID != "" || runContext.OwnerType == memory.OwnerGroup || strings.HasPrefix(owner, "group:")
-			if isGroupChat {
-				groupID := runContext.RouteScope.GroupID
-				if groupID == "" && strings.HasPrefix(owner, "group:") {
-					groupID = strings.TrimPrefix(owner, "group:")
-				}
-				senderID := runContext.ActorUserID
-
-				if e.GroupManager != nil && groupID != "" && !(noCatalog && noRecall) {
-					groupStore, gErr := e.GroupManager.GetGroupStoreForPlatform(runContext.RouteScope.Platform, groupID)
-					if gErr != nil {
-						return fmt.Errorf("open group memory: %w", gErr)
-					}
-					if groupStore != nil {
-						profile, pErr := groupStore.GetProfile()
-						if pErr != nil {
-							return fmt.Errorf("read group profile: %w", pErr)
-						}
-						var senderProfile *memory.MemberProfile
-						if profile != nil {
-							senderProfile = profile.GetMember(senderID)
-							if memberPrompt := memory.MemberContextPrompt(senderProfile); memberPrompt != "" && !noRecall {
-								systemPrompt += "\n\n" + memberPrompt
-							}
-						}
-
-						if groupStore.CatalogStore() != nil && !noCatalog {
-							catalogContext, cErr := groupStore.CatalogStore().FormatForGroupPrompt(groupID)
-							if cErr != nil {
-								return fmt.Errorf("read group memory catalog: %w", cErr)
-							} else if catalogContext != "" {
-								systemPrompt += "\n\n" + catalogContext
-							}
-						}
-
-						if e.MemoryGateway != nil && !noRecall {
-							lastUserMsg := extractLastUserMessage(messages)
-							var raw []memory.MemoryEntry
-							var sErr error
-							if e.MemoryEmbeddings != nil {
-								raw, sErr = e.MemoryEmbeddings.Search(ctx, memory.SearchScope{Type: memory.ScopeGroup, Platform: runContext.RouteScope.Platform, GroupID: groupID}, lastUserMsg, 20)
-							} else {
-								raw, sErr = groupStore.Search(lastUserMsg, 0)
-							}
-							if sErr != nil {
-								if e.MemoryEmbeddings != nil {
-									e.Log().Warn(logs.SYSTEM, fmt.Sprintf("群记忆向量召回失败，继续对话: %v", sErr))
-									raw = nil
-								} else {
-									return fmt.Errorf("search group memory: %w", sErr)
-								}
-							}
-							if len(raw) > 0 {
-								filtered := e.MemoryGateway.FilterGroup(raw)
-								if len(filtered) > 20 {
-									filtered = filtered[:20]
-								}
-								if len(filtered) > 0 {
-									groupMemContext := e.MemoryGateway.FormatForGroupContext(filtered, groupID, senderID, senderProfile)
-									systemPrompt += "\n\n" + groupMemContext
-									if recordRecall {
-										if err := groupStore.RecordRecall(filtered); err != nil {
-											return fmt.Errorf("record group memory recall: %w", err)
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-				if e.MemoryReader != nil && e.MemoryGateway != nil && !(noCatalog && noRecall) {
-					for _, scope := range runContext.MemoryReadScopes() {
-						if scope.Type != memory.ScopePrivate {
-							continue
-						}
-						if e.MemoryCatalog != nil && !noCatalog {
-							catalogContext, err := e.MemoryCatalog.FormatForPrompt(scope.Owner)
-							if err != nil {
-								return fmt.Errorf("read sender memory catalog: %w", err)
-							}
-							if catalogContext != "" {
-								systemPrompt += "\n\n" + catalogContext
-							}
-						}
-						entries, err := e.SearchMemoryScope(ctx, scope, extractLastUserMessage(messages), nil)
-						if err != nil {
-							if e.MemoryEmbeddings != nil {
-								e.Log().Warn(logs.SYSTEM, fmt.Sprintf("发言者用户记忆向量召回失败，继续对话: %v", err))
-								continue
-							}
-							return fmt.Errorf("recall sender memory: %w", err)
-						}
-						entries = e.MemoryReader.Limit(entries)
-						if len(entries) == 0 {
-							continue
-						}
-						systemPrompt += "\n\n" + e.MemoryGateway.FormatForGroupUserContext(entries, scope.Owner)
-						if recordRecall {
-							if err := e.RecordMemoryScopeRecall(scope, entries); err != nil {
-								return fmt.Errorf("record sender memory recall: %w", err)
-							}
-						}
-					}
-				}
-			} else {
-				if owner != "" && e.MemoryCatalog != nil && !noCatalog {
-					catalogContext, err := e.MemoryCatalog.FormatForPrompt(owner)
-					if err != nil {
-						return fmt.Errorf("read memory catalog: %w", err)
-					} else if catalogContext != "" {
-						systemPrompt += "\n\n" + catalogContext
-					}
-				}
-
-				// 召回 → 网关过滤 → 注入
-				if owner != "" && e.MemoryReader != nil && e.MemoryGateway != nil && !noRecall {
-					lastUserMsg := extractLastUserMessage(messages)
-					var raw []memory.MemoryEntry
-					var err error
-					if e.MemoryEmbeddings != nil {
-						raw, err = e.MemoryEmbeddings.Search(ctx, memory.SearchScope{Type: memory.ScopePrivate, Owner: owner}, lastUserMsg, 20)
-					} else {
-						raw, err = e.MemoryReader.Recall(ctx, lastUserMsg)
-					}
-					if err != nil {
-						if e.MemoryEmbeddings != nil {
-							e.Log().Warn(logs.SYSTEM, fmt.Sprintf("记忆向量召回失败，继续对话: %v", err))
-							raw = nil
-						} else {
-							return fmt.Errorf("recall memory: %w", err)
-						}
-					}
-					filtered := e.MemoryGateway.FilterPrivate(raw, owner)
-					filtered = e.MemoryReader.Limit(filtered)
-					if len(filtered) > 0 {
-						memoryContext := e.MemoryGateway.FormatForPrivateContext(filtered, owner)
-						systemPrompt += "\n\n" + memoryContext
-						if recordRecall {
-							if err := e.MemoryReader.RecordRecall(filtered); err != nil {
-								return fmt.Errorf("record memory recall: %w", err)
-							}
-						}
-					}
-				}
-			}
-
-			return nil
-		}()
+		fragment, memoryErr := policy.Recall(ctx, turn, extractLastUserMessage(messages))
 		if memoryErr != nil {
 			if !e.durableSessionsEnabled() {
 				return e.memoryFailure("assemble memory context", memoryErr)
 			}
-			systemPrompt = basePrompt
 			e.Log().Warn(logs.SYSTEM, "记忆数据库暂不可用，本轮使用会话上下文继续聊天；依赖数据库的记忆操作暂不可用")
+		} else {
+			systemPrompt += fragment
 		}
 
 		messages = append([]ChatMessage{
@@ -630,12 +462,13 @@ func (e *Engine) EnqueueExtractionTurnAtEpoch(
 	epoch uint64,
 	items []memory.PendingExtractionItem,
 ) {
-	if e == nil || e.MemoryWriter == nil || session == nil || len(items) == 0 {
+	if e == nil || session == nil || len(items) == 0 {
 		return
 	}
-	minTurns := positiveIntEnv("MEMORY_EXTRACT_BATCH_MIN", 3, e.Scope)
-	maxTurns := positiveIntEnv("MEMORY_EXTRACT_BATCH_MAX", 5, e.Scope)
-	maxTurns = max(maxTurns, minTurns)
+	minTurns, maxTurns := e.memoryPolicy().BatchLimits()
+	if minTurns == 0 {
+		return
+	}
 	var (
 		batch PendingExtractionBatch
 		ready bool
@@ -671,115 +504,9 @@ func (e *Engine) extractPendingBatch(batch PendingExtractionBatch) {
 		return
 	}
 
-	type itemBatch struct {
-		isGroup       bool
-		groupID       string
-		speakerID     string
-		speakerName   string
-		owner         string
-		ownerType     memory.OwnerType
-		route         core.RouteContext
-		messages      []core.ChatMessage
-		groupMessages []memory.GroupMessage
+	if err := e.memoryPolicy().ExtractBatch(ctx, batch.Items, validator); err != nil {
+		e.handleMemoryStorageError(err)
 	}
-	groups := make(map[string]*itemBatch)
-	order := make([]string, 0)
-	for _, item := range batch.Items {
-		if item.ScopeType == memory.ScopeGroup || item.GroupID != "" {
-			groupID := item.GroupID
-			if groupID == "" && strings.HasPrefix(item.Owner, "group:") {
-				groupID = strings.TrimPrefix(item.Owner, "group:")
-			}
-			key := "group\x00" + groupID + "\x00" + item.SpeakerID + "\x00" + item.Route.Platform
-			group := groups[key]
-			if group == nil {
-				group = &itemBatch{
-					isGroup:     true,
-					groupID:     groupID,
-					speakerID:   item.SpeakerID,
-					speakerName: item.SpeakerName,
-					route:       item.Route,
-				}
-				groups[key] = group
-				order = append(order, key)
-			}
-			group.messages = append(group.messages, item.Message)
-			sID := ""
-			sName := ""
-			if item.Message.Role == core.RoleUser {
-				sID = item.SpeakerID
-				sName = item.SpeakerName
-			}
-			group.groupMessages = append(group.groupMessages, memory.GroupMessage{
-				MessageID:        item.MessageID,
-				SenderID:         sID,
-				Sender:           sName,
-				Role:             string(item.Message.Role),
-				Content:          fmt.Sprintf("%v", item.Message.Content),
-				ImageDescription: item.ImageDescription,
-				MediaDescription: item.MediaDescription,
-			})
-		} else {
-			if item.Owner == "" {
-				continue
-			}
-			key := "private\x00" + string(item.OwnerType) + "\x00" + item.Owner + "\x00" + item.Route.Platform + "\x00" + item.Route.GroupID
-			group := groups[key]
-			if group == nil {
-				group = &itemBatch{
-					isGroup:   false,
-					owner:     item.Owner,
-					ownerType: memory.NormalizeOwnerType(item.OwnerType),
-					route:     item.Route,
-				}
-				groups[key] = group
-				order = append(order, key)
-			}
-			group.messages = append(group.messages, item.Message)
-		}
-	}
-	for _, key := range order {
-		if !validator() {
-			return
-		}
-		group := groups[key]
-		if group.isGroup {
-			if err := e.MemoryWriter.ExtractGroupMemories(ctx, group.groupID, group.route, group.groupMessages, memory.SourceExtract, validator); err != nil {
-				if errors.Is(err, context.Canceled) || !validator() {
-					return
-				}
-				if errors.Is(err, memory.ErrStorageUnavailable) {
-					e.handleMemoryStorageError(err)
-					return
-				}
-				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("群聊批量提取记忆失败 (群: %s): %v", group.groupID, err))
-			}
-		} else {
-			if err := e.MemoryWriter.ExtractByOwnerWithRouteContext(ctx, group.owner, group.ownerType, group.route, group.messages, validator); err != nil {
-				if errors.Is(err, context.Canceled) || !validator() {
-					return
-				}
-				if errors.Is(err, memory.ErrStorageUnavailable) {
-					e.handleMemoryStorageError(err)
-					return
-				}
-				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("批量提取记忆失败 (owner: %s): %v", group.owner, err))
-			}
-		}
-	}
-}
-
-func positiveIntEnv(name string, fallback int, scopes ...*runtimescope.Scope) int {
-	scope := runtimescope.First(scopes)
-	raw := strings.TrimSpace(scope.Getenv(name))
-	if raw == "" {
-		return fallback
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
-		return fallback
-	}
-	return value
 }
 
 // extractLastUserMessage 从消息数组中提取最后一条用户消息的内容。
@@ -896,816 +623,11 @@ func (e *Engine) runLoop(ctx context.Context, messages []ChatMessage) string {
 	return e.runLoopWithResult(ctx, messages).Content
 }
 
-// runLoopWithResult executes the agent loop and reports terminal decisions and
-// memory side effects. A stay_silent call must be the only tool call in its
-// assistant response; conflicts are returned to the model for another choice.
-func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) (result AgentRunResult) {
-	memoryWritten := false
-	var totalUsage core.Usage
-
-	runCtx, hasRunCtx := RunContextFromContext(ctx)
-	billingActive := e.billingEnabledFor(runCtx, hasRunCtx)
-	startedTools := make(map[string]bool)
-	defer func() {
-		result.MemoryWritten = runCtx.Turn.memoryState(result.MemoryWritten || memoryWritten)
-		if runCtx.Turn != nil {
-			result.Transcript = completeInterruptedTranscript(messages, startedTools)
-			for i := range result.Transcript {
-				result.Transcript[i].dialogueAttachmentOrigin = false
-			}
-			runCtx.Turn.saveTranscript(result.Transcript)
-		}
-		if billingActive {
-			if e.waitBilling(ctx, runCtx.Billing) {
-				result.Usage = runCtx.Billing.Usage()
-			}
-		}
-		if runCanceled(ctx) {
-			result.Content = ""
-			result.FinalMessage = nil
-			result.Silent = true
-			result.SilenceReason = "canceled"
-			result.Error = context.Canceled
-			result.LLMFailed = false
-		}
-	}()
-	memoryWritten = runCtx.Turn.memoryState(false)
-	modelName := e.ModelName
-	if e.ModelRouter != nil {
-		var snapshot *modelrouter.Snapshot
-		if hasRunCtx {
-			snapshot = runCtx.RouteSnapshot
-		}
-		if snapshot == nil {
-			snapshot = e.ModelRouter.Snapshot()
-		}
-		target, err := snapshot.Resolve(modelrouter.WorkloadDialogue, runCtx.RouteScope)
-		if err != nil {
-			if errors.Is(err, modelrouter.ErrDisabled) {
-				return AgentRunResult{Silent: true, SilenceReason: "route_disabled"}
-			}
-			return AgentRunResult{
-				Content:   e.Log().ReportError(logs.LLM_RESPONSE, "LLM 响应失败：模型路由错误", err, runCtx.SessionID),
-				Error:     err,
-				LLMFailed: true,
-			}
-		}
-		modelName = target.UpstreamModel
-	}
-
-	if err := e.activateRequestedSkill(ctx, messages); err != nil {
-		return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "技能激活失败", err, runCtx.SessionID), Error: err}
-	}
-
-	if len(runCtx.DialogueAttachments) > 0 {
-		for i := len(messages) - 1; i >= 0; i-- {
-			if messages[i].Role == "user" {
-				messages = slices.Clone(messages)
-				messages[i].dialogueAttachmentOrigin = true
-				break
-			}
-		}
-	}
-
-	// 主循环
-	maxIterations := e.EffectiveMaxIterations()
-	baseMaxIterations := maxIterations
-	addStickerIteration := func() {
-		if maxIterations-baseMaxIterations < 4 {
-			maxIterations++
-		}
-	}
-	stickerEnforcing := false
-	stickerAttempts := 0
-	enforceStickerActivity := func() bool {
-		return hasRunCtx && !runCtx.Mock && !runCtx.Proactive && e.stickerToolAvailable()
-	}
-	var specificReplyEchoes proactive.ReplyEchoGuard
-	specificReplyDelivered := false
-	refreshPromptPending := false
-	var forcedSleepGuidance, toolActivity string
-	validateIteration := func() *AgentRunResult {
-		if runCanceled(ctx) {
-			return &AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
-		}
-		if err := e.securityAccess(runCtx); err != nil {
-			return &AgentRunResult{Silent: true, SilenceReason: "security_block", Error: err, Usage: totalUsage}
-		}
-		if runCanceled(ctx) {
-			return &AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
-		}
-		if hasRunCtx && runCtx.SessionID != "" && runCtx.Epoch > 0 && e.SessionManager != nil {
-			if sessCore, ok := e.SessionManager.Get(runCtx.SessionID); ok {
-				if sess, isSess := sessCore.(*SessionContext); isSess && sess.Epoch() != runCtx.Epoch {
-					return &AgentRunResult{Silent: true, SilenceReason: "epoch_changed", Error: errors.New("session epoch invalidated")}
-				}
-			}
-		}
-		return nil
-	}
-	for i := 0; i < maxIterations; i++ {
-		if abort := validateIteration(); abort != nil {
-			return *abort
-		}
-		// Backend-owned wait for "reply to bot + only @bot". It runs on the first pass only,
-		// after every validity guard above, so an interrupted or stale turn never waits or records it.
-		if i == 0 && hasRunCtx && runCtx.ReplyToBotMentionOnly {
-			var abort *AgentRunResult
-			forcedSleepGuidance, abort = e.runForcedMentionSleep(ctx)
-			if abort != nil {
-				abort.Usage = totalUsage
-				abort.MemoryWritten = memoryWritten
-				return *abort
-			}
-			// Like a model-issued time_sleep: messages that arrived during the wait are refreshed.
-			refreshPromptPending = forcedSleepGuidance != ""
-		}
-		promptRefreshed := refreshPromptPending && runCtx.RefreshPrompt != nil
-		if promptRefreshed {
-			refreshed, err := runCtx.RefreshPrompt(ctx)
-			if err != nil {
-				return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "挂起后上下文刷新失败", err, runCtx.SessionID), Error: err, Usage: totalUsage}
-			}
-			messages = replaceCurrentPrompt(messages, refreshed.Content)
-			mergeSecurityNotice(&runCtx, refreshed.SecurityNotice)
-		}
-		refreshPromptPending = false
-		if i == 0 || promptRefreshed {
-			toolActivity = e.toolActivityBlock(ctx, runCtx)
-		}
-		if i == 0 && forcedSleepGuidance != "" {
-			if abort := validateIteration(); abort != nil {
-				return *abort
-			}
-		}
-		e.TotalMessagesProcessed.Add(1)
-		iterationSummary := fmt.Sprintf("【第%d轮思考开始】", i+1)
-		e.Log().InfoWithConsoleSummary(logs.SYSTEM, iterationSummary, iterationSummary)
-
-		messages = frostAgentSystemMessages(messages)
-		// 每一轮刷新当前有效工具集合（包含运行时热开关的 MCP 工具）
-		if e.Skills != nil {
-			skillMessages, skillErr := e.skillMessages(ctx, messages)
-			if skillErr != nil {
-				return AgentRunResult{Error: skillErr, Content: e.Log().ReportError(logs.SYSTEM, "技能上下文读取失败", skillErr, runCtx.SessionID), Usage: totalUsage}
-			}
-			messages = skillMessages
-		}
-		messages = e.messageGuidanceMessagesFor(messages, !(hasRunCtx && (runCtx.Proactive || runCtx.Awareness)))
-		compactArchivedToolMessages(messages)
-		// Attach trusted metadata only to the provider request and its trace.
-		requestMessages := withToolActivity(messages, toolActivity)
-		if forcedSleepGuidance != "" {
-			requestMessages = slices.Insert(requestMessages, 1, ChatMessage{Role: "system", Content: forcedSleepGuidance})
-		}
-		if sess := e.promptTraceSession(ctx); sess != nil && !(hasRunCtx && (runCtx.Mock || runCtx.TempChat != nil)) {
-			var system []string
-			for _, message := range requestMessages {
-				if message.Role == "system" {
-					if content, ok := message.Content.(string); ok {
-						system = append(system, content)
-					}
-				}
-			}
-			sess.SetLastPromptTrace(strings.Join(system, "\n\n"), modelName)
-			var lastUser string
-			for _, message := range requestMessages {
-				if message.Role == "user" {
-					// Overwrite on every user turn so an unrecognised content type
-					// cannot leave the previous request's text behind.
-					lastUser = userContentText(message.Content)
-				}
-			}
-			var traceEpoch uint64
-			if hasRunCtx {
-				traceEpoch = runCtx.Epoch
-			}
-			sess.SetLastUserPromptAtEpoch(traceEpoch, lastUser)
-		}
-		modelTools := e.effectiveTools(ctx)
-		if hasRunCtx && runCtx.Proactive {
-			var proactiveTools []core.Tool
-			for _, t := range modelTools {
-				if e.isToolAllowedForProactive(t.Name) {
-					if t.Name == "send_message" {
-						if runCtx.Awareness {
-							t.Description = "Send text and native mentions to the current conversation. No triggering message exists. Only known current-group member IDs may be mentioned; session changes, quotes, media and files are unavailable."
-							t.Parameters = proactive.AwarenessParameters()
-						} else {
-							t.Description = proactive.SpecificReplyDescription
-							t.Parameters = proactive.SpecificReplyParameters()
-						}
-					}
-					proactiveTools = append(proactiveTools, t)
-				}
-			}
-			modelTools = proactiveTools
-		}
-		if hasRunCtx && runCtx.TempChat != nil {
-			modelTools = tempChatTools(modelTools, runCtx.TempChat)
-		}
-		modelTools = e.withoutUnavailableSubagentTool(modelTools, runCtx)
-		toolCtx := context.WithValue(ctx, turnToolCatalogKey{}, modelTools)
-		if hasRunCtx && runCtx.Proactive && !runCtx.Awareness && TurnHasTool(toolCtx, "inspect_message_image") {
-			requestMessages = slices.Insert(requestMessages, 1, ChatMessage{Role: "system", Content: WrapRuntimeGuidance(proactive.ImageInspectionGuidance)})
-		}
-
-		// Build transient constraints from current availability so a disabled
-		// tool cannot leave an impossible instruction in later model requests.
-		coreMsgs := convertToCoreMessages(requestMessages)
-		if len(runCtx.DialogueAttachments) > 0 {
-			for j, message := range requestMessages {
-				if message.dialogueAttachmentOrigin {
-					if prompt, ok := message.Content.(string); ok {
-						coreMsgs[j].Content = append([]core.ContentPart{{Type: string(core.ContentPartTypeText), Text: prompt}}, runCtx.DialogueAttachments...)
-					}
-					break
-				}
-			}
-		}
-		if enforceStickerActivity() {
-			if notice := e.stickerActivityPrompt(); notice != "" {
-				for j := len(coreMsgs) - 1; j >= 0; j-- {
-					if coreMsgs[j].Role == core.RoleUser {
-						switch content := coreMsgs[j].Content.(type) {
-						case string:
-							coreMsgs[j].Content = notice + "\n\n" + content
-						case []core.ContentPart:
-							parts := append([]core.ContentPart(nil), content...)
-							textIndex := -1
-							for k, part := range parts {
-								if part.Type == string(core.ContentPartTypeText) {
-									textIndex = k
-									break
-								}
-							}
-							if textIndex >= 0 {
-								parts[textIndex].Text = notice + "\n\n" + parts[textIndex].Text
-							} else {
-								parts = append([]core.ContentPart{{Type: string(core.ContentPartTypeText), Text: notice}}, parts...)
-							}
-							coreMsgs[j].Content = parts
-						}
-						break
-					}
-				}
-			}
-			if interval, remaining, grace := e.stickerActivitySnapshot(); interval == 0 || grace > 0 || remaining == interval {
-				stickerEnforcing = false
-				stickerAttempts = 0
-			} else if remaining == 0 {
-				stickerEnforcing = true
-			}
-			if stickerEnforcing {
-				coreMsgs = append(coreMsgs, core.ChatMessage{Role: core.RoleUser, Content: stickerEnforcementPrompt})
-			}
-		} else {
-			stickerEnforcing = false
-			stickerAttempts = 0
-		}
-		if hasRunCtx && runCtx.SecurityNotice != "" {
-			noticeMsg := core.ChatMessage{
-				Role:    core.RoleSystem,
-				Content: runCtx.SecurityNotice,
-			}
-			if len(coreMsgs) > 0 && coreMsgs[0].Role == core.RoleSystem {
-				coreMsgs = append([]core.ChatMessage{coreMsgs[0], noticeMsg}, coreMsgs[1:]...)
-			} else {
-				coreMsgs = append([]core.ChatMessage{noticeMsg}, coreMsgs...)
-			}
-		}
-
-		// 检查上下文总 Token 是否超出模型硬上限 (包含 tools 定义开销)
-		contextTokens, err := billing.EstimateMessagesTokens(coreMsgs, modelTools)
-		if err != nil {
-			contextTokens = billing.EstimateTokens(coreMsgs)
-		}
-		if contextTokens > MaxContextTokens {
-			content := fmt.Sprintf("上下文长度 (%d tokens) 超出硬上限 (%d tokens)", contextTokens, MaxContextTokens)
-			e.Log().WarnWithConsoleSummary(logs.SYSTEM, content, "上下文长度超出硬上限")
-			return AgentRunResult{
-				Content:       e.Log().ReportError(logs.SYSTEM, "上下文处理失败：对话上下文过长，超出模型处理上限", errors.New(content), runCtx.SessionID),
-				MemoryWritten: memoryWritten,
-				Usage:         totalUsage,
-				Error:         fmt.Errorf("context tokens %d exceeded limit %d", contextTokens, MaxContextTokens),
-			}
-		}
-
-		var reservationID string
-		if billingActive {
-			reservation, err := e.reserveLLMCall(e.Context(), runCtx, modelName, coreMsgs, modelTools, fmt.Sprintf("iter %d", i+1))
-			if err != nil {
-				return AgentRunResult{
-					Content:       e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID),
-					MemoryWritten: memoryWritten,
-					Usage:         totalUsage,
-					Error:         billingCause(err),
-				}
-			}
-			if reservation.Insufficient {
-				var replyMsg string
-				if i == 0 {
-					replyMsg = billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
-				} else {
-					replyMsg = "对话中断：" + billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
-				}
-				return AgentRunResult{
-					Content:       e.Log().ReportError(logs.SYSTEM, replyMsg, billing.ErrInsufficientFunds, runCtx.SessionID),
-					MemoryWritten: memoryWritten,
-					Usage:         totalUsage,
-					Error:         billing.ErrInsufficientFunds,
-				}
-			}
-			reservationID = reservation.ID
-		}
-
-		// 调用 internal/llm 包向大模型发送 HTTP 请求
-		chatReq := core.ChatRequest{
-			Model:     modelName,
-			Messages:  coreMsgs,
-			Tools:     modelTools,
-			MaxTokens: e.BillingConfig.MaxOutputTokens,
-			Route: core.RouteContext{
-				Platform: runCtx.RouteScope.Platform,
-				GroupID:  runCtx.RouteScope.GroupID,
-			},
-			TraceID: runCtx.SessionID,
-		}
-		if sess := e.promptTraceSession(ctx); sess != nil && !(hasRunCtx && (runCtx.Mock || runCtx.TempChat != nil)) {
-			sess.SetLastActualRequest(runCtx.Epoch, modelName, chatReq)
-		}
-
-		var callBilling *BillingRunState
-		if billingActive {
-			callBilling = runCtx.Billing
-		}
-		resp, err, commitErr := e.chatAndSettle(ctx, e.Provider, chatReq, reservationID, callBilling)
-		if err != nil {
-			return AgentRunResult{
-				Content:       e.Log().ReportError(logs.LLM_RESPONSE, "LLM 响应失败："+llmErrorType(err), err, runCtx.SessionID),
-				LLMFailed:     true,
-				MemoryWritten: memoryWritten,
-				Usage:         totalUsage,
-				Error:         err,
-			}
-		}
-		if runCanceled(ctx) {
-			return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
-		}
-
-		if resp.Usage != nil {
-			totalUsage.PromptTokens += resp.Usage.PromptTokens
-			totalUsage.CompletionTokens += resp.Usage.CompletionTokens
-			totalUsage.TotalTokens += resp.Usage.TotalTokens
-		}
-
-		// Map back to internal message for now to maintain compatibility
-		responseMsg := &ChatMessage{
-			Role:          string(resp.Message.Role),
-			Content:       resp.Message.Content,
-			ProviderState: resp.Message.ProviderState,
-		}
-		if len(resp.Message.ToolCalls) > 0 {
-			responseMsg.ToolCalls = make([]ToolCall, len(resp.Message.ToolCalls))
-			for j, tc := range resp.Message.ToolCalls {
-				responseMsg.ToolCalls[j] = ToolCall{
-					ID:   tc.ID,
-					Type: tc.Type,
-					Function: ToolCallFunction{
-						Name:      tc.Function.Name,
-						Arguments: tc.Function.Arguments,
-					},
-				}
-			}
-		}
-
-		if commitErr != nil && len(responseMsg.ToolCalls) > 0 {
-			return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "计费结算失败：已终止后续工具执行", commitErr, runCtx.SessionID), MemoryWritten: memoryWritten, Usage: totalUsage, Error: commitErr}
-		}
-
-		if resp.OutputTruncated {
-			text, _ := responseMsg.Content.(string)
-			if len(responseMsg.ToolCalls) > 0 {
-				// The output limit may have cut the batch short: none of it runs.
-				// Only the text is kept, and the model is asked to try again.
-				if strings.TrimSpace(text) != "" {
-					messages = append(messages, ChatMessage{Role: string(core.RoleAssistant), Content: text})
-				}
-				messages = append(messages, ChatMessage{Role: string(core.RoleUser), Content: "系统提示：上一条回复达到了模型输出长度上限，其中的工具调用可能不完整，本批调用均未执行。请缩小单次输出后重新调用。"})
-				continue
-			}
-			if strings.TrimSpace(text) == "" {
-				// Thinking can exhaust the output budget before any visible answer.
-				// Usage is already settled; do not retry an otherwise identical call.
-				err := errors.New("model output reached the token limit before producing visible text")
-				return AgentRunResult{
-					Content:       e.Log().ReportError(logs.LLM_RESPONSE, "LLM 响应失败：模型达到输出长度上限，未能生成可见回复", err, runCtx.SessionID),
-					LLMFailed:     true,
-					MemoryWritten: memoryWritten,
-					Usage:         totalUsage,
-					Error:         err,
-				}
-			}
-		}
-
-		messages = append(messages, *responseMsg)
-		startedTools = make(map[string]bool)
-		if stickerEnforcing {
-			if interval, remaining, grace := e.stickerActivitySnapshot(); !enforceStickerActivity() || interval == 0 || grace > 0 || remaining == interval {
-				stickerEnforcing = false
-				stickerAttempts = 0
-			}
-		}
-
-		// 是否给出最终答案
-		if len(responseMsg.ToolCalls) == 0 {
-			contentStr, _ := responseMsg.Content.(string)
-			outputBlocked := false
-			if blocked, decision := e.securityEvaluate(runCtx, security.StageModelOutput, security.SourceModelOutput, contentStr, ""); blocked || decision.Action == security.WatchdogFilter {
-				if decision.IsFailure {
-					contentStr = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，模型输出已拦截", decision, runCtx.SessionID)
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("模型输出因安全审查服务异常被拦截: eval_id=%s", decision.EvaluationID))
-					outputBlocked = true
-				} else if decision.Action == security.WatchdogFilter && decision.SanitizedContent != "" {
-					contentStr = decision.SanitizedContent
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("模型输出被安全控制过滤脱敏: category=%s eval_id=%s", decision.Classification.Category, decision.EvaluationID))
-				} else {
-					contentStr = security.ReportRejection(e.Log(), "安全审查拦截：模型输出已拦截", decision, runCtx.SessionID)
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("模型输出被安全控制拦截: reason=%s eval_id=%s", decision.Reason, decision.EvaluationID))
-					outputBlocked = true
-				}
-			}
-			if hasRunCtx && runCtx.Proactive {
-				contentStr, _ = filterStickerMessages(contentStr)
-				comparisonText, comparable := contentStr, true
-				if runCtx.FinalReplyText != nil {
-					comparisonText, comparable = runCtx.FinalReplyText(contentStr)
-				}
-				if !outputBlocked && comparable && specificReplyEchoes.IsDuplicate(comparisonText) {
-					// Keep the successful tool delivery as the public answer. Both
-					// adapters already finalize tool-only replies without resending.
-					contentStr = ""
-				}
-			}
-			messages[len(messages)-1].Content = contentStr
-			if runCanceled(ctx) {
-				messages = messages[:len(messages)-1]
-				return AgentRunResult{Silent: true, Error: context.Canceled}
-			}
-			if isStandaloneAssistantSilentMarker(contentStr) {
-				if stickerEnforcing && enforceStickerActivity() {
-					// Treat an internal silence marker like any other missed enforcement attempt.
-					contentStr = ""
-				} else {
-					e.Log().WarnWithConsoleSummary(logs.SYSTEM, "模型以纯文本返回内部静默标记，已按保持沉默处理", "模型以纯文本返回内部静默标记，已按保持沉默处理")
-					return AgentRunResult{
-						MemoryWritten:    memoryWritten,
-						Silent:           true,
-						StaySilentCalled: false,
-						SilenceReason:    "provider_fallback",
-						Usage:            totalUsage,
-					}
-				}
-			}
-			finalSticker := hasRunCtx && runCtx.AdapterID == "onebot" && hasStickerImage(contentStr)
-			willSendFinalMessage := contentStr != "" || (hasRunCtx && runCtx.Billing != nil && runCtx.Billing.BillingActive)
-			if enforceStickerActivity() && !outputBlocked {
-				if strings.TrimSpace(contentStr) == ignoreEnforceStickerMarker && (stickerEnforcing || e.stickerNeededBeforeReply()) {
-					messages = messages[:len(messages)-1]
-					messages = appendStickerForgiveness(messages, i)
-					e.grantStickerGrace()
-					stickerEnforcing = false
-					stickerAttempts = 0
-					addStickerIteration()
-					continue
-				}
-				if !finalSticker && (stickerEnforcing || (willSendFinalMessage && e.stickerNeededBeforeReply())) {
-					stickerEnforcing = true
-					stickerAttempts++
-					if stickerAttempts >= 3 {
-						messages = messages[:len(messages)-1]
-						messages = appendStickerForgiveness(messages, i)
-						e.grantStickerGrace()
-						stickerEnforcing = false
-						stickerAttempts = 0
-					}
-					addStickerIteration()
-					continue
-				}
-			}
-			e.Log().InfoWithConsoleSummary(logs.SYSTEM, "【智能体给出最终答案】", "【智能体给出最终答案】")
-			return AgentRunResult{
-				Content:       contentStr,
-				FinalMessage:  &resp.Message,
-				MemoryWritten: memoryWritten,
-				OutputBlocked: outputBlocked,
-				Usage:         totalUsage,
-			}
-		}
-
-		// Check the entire batch before any executor can persist data or send
-		// messages. A later forbidden call must not leave an earlier partial send.
-		if hasRunCtx && runCtx.Proactive {
-			specificReplyCalls := 0
-			for _, tc := range responseMsg.ToolCalls {
-				if tc.Function.Name == "send_message" {
-					specificReplyCalls++
-				}
-				if !e.isToolAllowedForProactive(tc.Function.Name) ||
-					(tc.Function.Name == "send_message" && (specificReplyDelivered || specificReplyCalls > 1 || !proactiveSendAllowed(runCtx, tc.Function.Arguments))) {
-					e.Log().WarnWithConsoleSummary(logs.SYSTEM, fmt.Sprintf("主动回复批次包含禁止的工具调用 [%s]，整批静默终止", tc.Function.Name), "主动回复禁止副作用工具")
-					// After a confirmed send, finish as a tool-only answer so the
-					// adapters retain public history without sending anything else.
-					return AgentRunResult{MemoryWritten: memoryWritten, Silent: !specificReplyDelivered, Usage: totalUsage}
-				}
-			}
-		}
-
-		if conflict := staySilentConflict(responseMsg.ToolCalls); conflict != "" {
-			e.Log().WarnWithConsoleSummary(logs.TOOL, conflict, "工具调用冲突")
-			for _, tc := range responseMsg.ToolCalls {
-				messages = append(messages, ChatMessage{
-					Role:       "tool",
-					Content:    conflict,
-					ToolCallID: tc.ID,
-				})
-			}
-			if stickerEnforcing && enforceStickerActivity() {
-				stickerAttempts++
-				if stickerAttempts >= 3 {
-					messages = appendStickerForgiveness(messages, i)
-					e.grantStickerGrace()
-					stickerEnforcing = false
-					stickerAttempts = 0
-				}
-				addStickerIteration()
-			}
-			continue
-		}
-
-		for tcIndex := 0; tcIndex < len(responseMsg.ToolCalls); tcIndex++ {
-			tc := responseMsg.ToolCalls[tcIndex]
-			if runCanceled(ctx) {
-				return AgentRunResult{Silent: true, Error: context.Canceled}
-			}
-			if err := ctx.Err(); err != nil {
-				return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: err, Usage: totalUsage}
-			}
-			if hasRunCtx && runCtx.SessionID != "" && runCtx.Epoch > 0 && e.SessionManager != nil {
-				if sessCore, ok := e.SessionManager.Get(runCtx.SessionID); ok {
-					if sess, isSess := sessCore.(*SessionContext); isSess {
-						if sess.Epoch() != runCtx.Epoch {
-							return AgentRunResult{Silent: true, SilenceReason: "epoch_changed", Error: errors.New("session epoch invalidated"), Usage: totalUsage}
-						}
-					}
-				}
-			}
-			if enforceStickerActivity() && tc.Function.Name == "send_message" && tcIndex+1 < len(responseMsg.ToolCalls) && responseMsg.ToolCalls[tcIndex+1].Function.Name == "send_sticker" {
-				if e.stickerNeededBeforeReply() {
-					stickerCall := responseMsg.ToolCalls[tcIndex+1]
-					startedTools[tc.ID], startedTools[stickerCall.ID] = true, true
-					textResult, stickerResult, archiveErr := e.deliverStickerPair(ctx, &runCtx, tc, stickerCall)
-					if archiveErr != nil {
-						return AgentRunResult{Error: archiveErr, MemoryWritten: memoryWritten, Usage: totalUsage}
-					}
-					if runCanceled(ctx) {
-						return AgentRunResult{Silent: true, Error: context.Canceled}
-					}
-					messages = append(messages, textResult, stickerResult)
-					tcIndex++
-					continue
-				}
-			}
-			if blocked, decision := e.securityEvaluate(runCtx, security.StageToolArgument, security.SourceToolArgument, tc.Function.Arguments, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
-				if decision.IsFailure {
-					messages = append(messages, ChatMessage{Role: "tool", Content: security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，该工具调用已被阻止", decision, runCtx.SessionID), ToolCallID: tc.ID})
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具入参因安全审查服务异常被阻止: tool=%s eval_id=%s", tc.Function.Name, decision.EvaluationID))
-				} else {
-					messages = append(messages, ChatMessage{Role: "tool", Content: security.ReportRejection(e.Log(), "安全审查拦截：该工具调用已被阻止", decision, runCtx.SessionID), ToolCallID: tc.ID})
-					e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具入参被安全控制拦截: tool=%s reason=%s eval_id=%s", tc.Function.Name, decision.Reason, decision.EvaluationID))
-				}
-				continue
-			} else if decision.Action == security.WatchdogWarn && hasRunCtx {
-				mergeSecurityNotice(&runCtx, decision.WarningNotice)
-			}
-			toolCallLog := formatToolCallLog(tc.Function.Name, tc.Function.Arguments)
-			e.Log().InfoWithConsoleSummary(logs.TOOL, toolCallLog, "【智能体调用工具】"+tc.Function.Name, runCtx.SessionID)
-
-			var toolResult string
-			var execution core.ToolExecutionResult
-			toolSucceeded := false
-			// 从 map 或 MCP Manager 中找到工具执行
-			if tool, exists := e.findToolExecutor(tc.Function.Name); exists && !(hasRunCtx && tempChatToolBlocked(tc.Function.Name, runCtx.TempChat)) {
-				var err error
-				startedTools[tc.ID] = true
-				execution, err = e.executeRecordedTool(withCurrentSecurityNotice(toolCtx, tc.Function.Name, runCtx), tool, tc)
-				if errors.Is(err, errToolHistoryStorage) {
-					return AgentRunResult{Error: err, MemoryWritten: memoryWritten, Usage: totalUsage}
-				}
-				if runCanceled(ctx) {
-					if isMemoryWriteRequest(tc) {
-						memoryWritten = true
-					}
-					return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: ctx.Err(), Usage: totalUsage}
-				}
-				if tc.Function.Name == timesleep.ToolName && (err == nil || errors.Is(err, timesleep.ErrTimeout)) {
-					refreshPromptPending = true
-				}
-				if err != nil {
-					if errors.Is(err, security.ErrBanUserSuccess) {
-						if _, archiveErr := e.finishToolHistory(ctx, execution, err.Error(), false); archiveErr != nil {
-							return AgentRunResult{Error: archiveErr}
-						}
-						if hasRunCtx && runCtx.Proactive {
-							return AgentRunResult{
-								MemoryWritten: memoryWritten,
-								Silent:        true,
-								Usage:         totalUsage,
-							}
-						}
-						e.Log().WarnWithConsoleSummary(logs.SYSTEM, "Bot 自主封禁用户成功，终止思考循环", "Bot 封禁用户")
-						return AgentRunResult{
-							Content:       e.Log().ReportError(logs.SYSTEM, security.RejectGatewayMsg, err, runCtx.SessionID),
-							MemoryWritten: memoryWritten,
-							Banned:        true,
-							Usage:         totalUsage,
-						}
-					}
-					toolResult = e.reportToolExecutionError(tc.Function.Name, err, runCtx.SessionID)
-				} else {
-					toolSucceeded = true
-					toolResult = execution.Content
-					if IsStaySilentTool(tc.Function.Name) {
-						if stickerEnforcing && enforceStickerActivity() {
-							toolResult = stickerEnforcementPrompt
-						} else {
-							e.Log().InfoWithConsoleSummary(logs.SYSTEM, "【智能体选择保持沉默】", "【智能体选择保持沉默】")
-							if _, archiveErr := e.finishToolHistory(ctx, execution, toolResult, false); archiveErr != nil {
-								return AgentRunResult{Error: archiveErr}
-							}
-							return AgentRunResult{
-								MemoryWritten:    memoryWritten,
-								Silent:           true,
-								StaySilentCalled: true,
-								SilenceReason:    "stay_silent",
-								Usage:            totalUsage,
-							}
-						}
-					}
-					if execution.MemoryWritten {
-						memoryWritten = true
-					}
-				}
-			} else {
-				toolResult = e.reportMissingTool(tc.Function.Name, runCtx.SessionID)
-			}
-
-			// 单条工具结果过大保护
-			if len(toolResult) > MaxToolOutputBytes {
-				largeOutputLog := fmt.Sprintf("工具 [%s] 输出过大 (%d 字节)，已截断至 %d 字节", tc.Function.Name, len(toolResult), MaxToolOutputBytes)
-				e.Log().WarnWithConsoleSummary(logs.TOOL, largeOutputLog, "工具输出过大，已截断")
-				cut := MaxToolOutputBytes
-				for cut > 0 && !utf8.RuneStart(toolResult[cut]) {
-					cut--
-				}
-				toolResult = toolResult[:cut] + "\n...(工具输出过长，已截断)"
-			}
-
-			historyRestricted := false
-			securityContent := toolResult
-			if execution.MessagePayload != "" && execution.MessagePayload != toolResult && len(execution.MessagePayload) <= MaxToolOutputBytes {
-				securityContent += "\n" + execution.MessagePayload
-			}
-			if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != toolResult && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
-				securityContent += "\n" + execution.PlatformActionPayload
-			}
-			if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
-				historyRestricted = true
-				toolResult = e.isolatedToolResult(tc.Function.Name, runCtx.SessionID, decision)
-				toolSucceeded = false
-			} else if decision.Action == security.WatchdogWarn && hasRunCtx {
-				mergeSecurityNotice(&runCtx, decision.WarningNotice)
-			}
-			toolResultLog := formatToolResultLog(tc.Function.Name, toolResult)
-			e.Log().InfoWithConsoleSummary(logs.TOOL, toolResultLog, "【工具执行结果】...")
-
-			if toolSucceeded {
-				stickerPayload := execution.MessagePayload
-				if execution.PlatformActionPayload != "" {
-					stickerPayload = platformActionMessagePayload(execution.PlatformActionPayload)
-				}
-				deliverySticker := hasStickerImage(stickerPayload)
-				if enforceStickerActivity() && stickerPayload != "" && !deliverySticker {
-					if e.stickerNeededBeforeReply() {
-						toolResult = WrapRuntimeGuidance("表情包额度已到期，请先发送表情包或输出 <ignore_enforce_sticker /> 请求宽容。")
-						var archiveErr error
-						toolResult, archiveErr = e.finishToolHistory(ctx, execution, toolResult, historyRestricted)
-						if archiveErr != nil {
-							return AgentRunResult{Error: archiveErr}
-						}
-						messages = append(messages, ChatMessage{Role: "tool", Content: toolResult, ToolCallID: tc.ID, ToolHistoryRefID: execution.HistoryRefID})
-						continue
-					}
-				}
-				var delivered bool
-				var deliveryStatus toolDeliveryStatus
-				toolResult, delivered, deliveryStatus = e.deliverToolResult(ctx, tc.Function.Name, execution, toolResult)
-				if delivered && hasRunCtx && runCtx.Proactive && tc.Function.Name == "send_message" {
-					specificReplyDelivered = true
-					specificReplyEchoes.Record(execution.MessagePayload)
-				}
-				if deliveryStatus != deliveryUnchanged {
-					historyRestricted = historyRestricted || deliveryStatus == deliveryFailed
-					// 投递返回的文本（错误诊断，或适配器以 nil error 返回的结构化结果）
-					// 产生于结果审查之后：先收敛到模型可见窗口，再过一遍结果安全审查，
-					// 通过后才允许进入模型上下文与历史记录；被拦下时记录保持受限。
-					toolResult = truncateUTF8(toolResult, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
-					if blocked, decision := e.securityEvaluateContext(ctx, runCtx, security.StageToolResult, security.SourceToolResult, toolResult, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
-						historyRestricted = true
-						toolResult = e.isolatedToolResult(tc.Function.Name, runCtx.SessionID, decision)
-					} else if decision.Action == security.WatchdogWarn && hasRunCtx {
-						mergeSecurityNotice(&runCtx, decision.WarningNotice)
-					}
-				}
-			}
-
-			if runCanceled(ctx) {
-				return AgentRunResult{Silent: true, Error: context.Canceled}
-			}
-			var archiveErr error
-			toolResult, archiveErr = e.finishToolHistory(ctx, execution, toolResult, historyRestricted)
-			if archiveErr != nil {
-				return AgentRunResult{Error: archiveErr}
-			}
-			toolMsg := ChatMessage{
-				ToolHistoryRefID: execution.HistoryRefID,
-				Role:             "tool",
-				Content:          toolResult,
-				ToolCallID:       tc.ID,
-			}
-			messages = append(messages, toolMsg)
-		}
-		if specificReplyDelivered && !runCtx.Awareness {
-			// Finish the validated batch and its memory/transcript bookkeeping,
-			// then keep the confirmed delivery as the complete public answer.
-			// Awareness retains its existing continuation behavior.
-			return AgentRunResult{MemoryWritten: memoryWritten, Usage: totalUsage}
-		}
-		if enforceStickerActivity() && (stickerEnforcing || e.stickerNeededBeforeReply()) {
-			if interval, remaining, grace := e.stickerActivitySnapshot(); interval > 0 && grace == 0 && (remaining == 0 || stickerEnforcing) {
-				if remaining == interval {
-					// A sticker was sent in this batch; the quota is satisfied.
-					stickerEnforcing = false
-					stickerAttempts = 0
-				} else if grace == 0 {
-					stickerEnforcing = true
-					stickerAttempts++
-					if stickerAttempts >= 3 {
-						messages = appendStickerForgiveness(messages, i)
-						e.grantStickerGrace()
-						stickerEnforcing = false
-						stickerAttempts = 0
-					}
-					addStickerIteration()
-				}
-			}
-		}
-	}
-	if hasRunCtx && runCtx.Proactive {
-		return AgentRunResult{
-			MemoryWritten: memoryWritten,
-			Silent:        true,
-			Error:         ErrMaxIterationsReached,
-			Usage:         totalUsage,
-		}
-	}
-	return AgentRunResult{
-		Content:       e.Log().ReportError(logs.SYSTEM, "智能体运行失败：达到最大迭代次数，未能得出最终答案", ErrMaxIterationsReached, runCtx.SessionID),
-		MemoryWritten: memoryWritten,
-		Usage:         totalUsage,
-	}
-}
-
 // isStandaloneAssistantSilentMarker prevents the internal history marker from
 // leaking to adapters when a model imitates a previous silent assistant turn.
 // Embedded references remain ordinary user-visible content.
 func isStandaloneAssistantSilentMarker(content string) bool {
 	return strings.TrimSpace(content) == AssistantSilentMarker
-}
-
-// staySilentConflict rejects ambiguous parallel tool batches before any tool
-// executes. The terminal decision must be exclusive so the model cannot both
-// request side effects and terminate the same assistant response.
-func staySilentConflict(toolCalls []ToolCall) string {
-	if len(toolCalls) <= 1 {
-		return ""
-	}
-	for _, toolCall := range toolCalls {
-		if IsStaySilentTool(toolCall.Function.Name) {
-			return "工具调用冲突：stay_silent 必须单独调用，不能与其他工具同时使用；请重新选择要执行的动作"
-		}
-	}
-	return ""
 }
 
 // effectiveMaxHistory 返回当前生效的历史消息上限：
@@ -1764,68 +686,23 @@ func (e *Engine) trimMessagesForSession(messages []ChatMessage) []ChatMessage {
 	return trimmed
 }
 
-func (e *Engine) findToolExecutor(name string) (ToolExecutor, bool) {
-	if e == nil {
-		return nil, false
-	}
-	if tool, exists := e.ToolRegistry[name]; exists {
-		if !e.ToolEnabled(name) {
-			return nil, false
-		}
-		return tool, true
-	}
-	if e.MCPManager != nil {
-		if adapter, ok := e.MCPManager.LookupAdapter(name); ok {
-			return adapter, true
-		}
-	}
-	return nil, false
-}
-
 type turnToolCatalogKey struct{}
 
 // TurnHasTool reports whether this request advertised the named tool.
 func TurnHasTool(ctx context.Context, name string) bool {
-	catalog, _ := ctx.Value(turnToolCatalogKey{}).([]core.Tool)
-	return slices.ContainsFunc(catalog, func(tool core.Tool) bool { return tool.Name == name })
+	catalog, _ := ctx.Value(turnToolCatalogKey{}).(*toolruntime.Snapshot)
+	return catalog.Has(name)
 }
 
-// EffectiveTools returns the current effective tool definitions (builtins + enabled MCP tools).
+// EffectiveTools returns enabled definitions outside a particular Run.
 func (e *Engine) EffectiveTools() []core.Tool {
-	return e.effectiveTools(context.Background())
-}
-
-func (e *Engine) effectiveTools(ctx context.Context) []core.Tool {
 	if e == nil {
 		return nil
 	}
-	var modelTools []core.Tool
-	if len(e.ToolRegistry) > 0 {
-		for _, t := range e.ToolRegistry {
-			if !e.ToolEnabled(t.Name()) {
-				continue
-			}
-			if availability, ok := t.(interface{ IsEnabledForContext(context.Context) bool }); ok {
-				if !availability.IsEnabledForContext(ctx) {
-					continue
-				}
-			} else if availability, ok := t.(interface{ IsEnabled() bool }); ok && !availability.IsEnabled() {
-				continue
-			}
-			modelTools = append(modelTools, core.Tool{
-				Name:        t.Name(),
-				Description: t.Description(),
-				Parameters:  t.Parameters(),
-			})
-		}
-	}
-	if e.MCPManager != nil {
-		modelTools = append(modelTools, e.MCPManager.EffectiveTools()...)
-	}
-	sort.SliceStable(modelTools, func(i, j int) bool {
-		return modelTools[i].Name < modelTools[j].Name
-	})
-	return modelTools
+	_, snapshot := e.requestRegistry().Snapshot(context.Background(), nil)
+	tools := snapshot.Tools()
+	e.applyToolGuidance(tools, nil)
+	return tools
 }
 
 // ModelTools returns the current effective tools sorted by name.
@@ -1922,7 +799,8 @@ func withCurrentSecurityNotice(ctx context.Context, tool string, current RunCont
 		return ctx
 	}
 	carried.SecurityNotice = current.SecurityNotice
-	return withRunContext(ctx, carried)
+	// This trusted overlay changes only the notice, not request authority.
+	return context.WithValue(ctx, runContextKey{}, carried)
 }
 
 func mergeSecurityNotice(runCtx *RunContext, notice string) {

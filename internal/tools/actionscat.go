@@ -9,9 +9,11 @@ import (
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+const actionsCatNotConfigured = "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。"
 
 // ActionsCatTool exposes the ActionsCat lifecycle through on-demand discovery.
 // Subtools retain their own authorization, mock-session and client checks.
@@ -42,9 +44,15 @@ func ActionsCatTool(client *actionscat.Client, scopes ...*runtimescope.Scope) To
 			"capability": map[string]any{"type": "string", "description": "Capability to inspect when action=discover; omit to list capabilities."},
 			"arguments":  map[string]any{"type": "object", "description": "Parameters returned by discover for the selected action."},
 		}, "required": []string{"action"}, "additionalProperties": false},
-		enabled:        client.IsEnabled,
-		configured:     client.IsConfigured,
-		disabledError:  actionscat.ErrDisabled,
+		enabled:       client.IsEnabled,
+		configured:    client.IsConfigured,
+		disabledError: actionscat.ErrDisabled,
+		unavailableReason: func(context.Context) error {
+			if !client.IsConfigured() {
+				return toolruntime.BuiltinDiagnostic(actionsCatNotConfigured)
+			}
+			return nil
+		},
 		legacySettings: legacySettings,
 		executeContext: func(ctx context.Context, raw string) (string, error) {
 			var input struct {
@@ -64,11 +72,6 @@ func ActionsCatTool(client *actionscat.Client, scopes ...*runtimescope.Scope) To
 			if err := decoder.Decode(new(any)); err != io.EOF {
 				return "", fmt.Errorf("ActionsCat 参数包含多余 JSON")
 			}
-			scope := runtimescope.First(scopes)
-			if scope == nil {
-				scope = runtimescope.FromContext(ctx)
-			}
-			settings := &llm.Engine{Scope: scope}
 			if input.Action == "discover" {
 				if len(input.Arguments) != 0 {
 					return "", fmt.Errorf("ActionsCat discover 不接受 arguments；请使用 capability 查询参数")
@@ -76,7 +79,7 @@ func ActionsCatTool(client *actionscat.Client, scopes ...*runtimescope.Scope) To
 				if input.Capability == "" {
 					capabilities := make([]string, 0, len(subtools))
 					for _, action := range actions[1:] {
-						if settings.ToolEnabled(byAction[action].Name()) {
+						if actionsCatCapabilityEnabled(ctx, scopes, byAction[action].Name()) {
 							capabilities = append(capabilities, action)
 						}
 					}
@@ -95,7 +98,7 @@ func ActionsCatTool(client *actionscat.Client, scopes ...*runtimescope.Scope) To
 				return "", fmt.Errorf("unknown ActionsCat capability %q; use action=discover", action)
 			}
 			// Honor persisted per-tool switches from before the routed interface.
-			if !settings.ToolEnabled(tool.Name()) {
+			if !actionsCatCapabilityEnabled(ctx, scopes, tool.Name()) {
 				return "", fmt.Errorf("ActionsCat capability %q 已被管理员禁用", action)
 			}
 			if input.Action == "discover" {

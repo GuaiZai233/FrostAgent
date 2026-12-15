@@ -7,6 +7,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 )
@@ -47,6 +48,7 @@ type Stealer struct {
 	summarizer *Summarizer
 	sem        chan struct{}
 	random     func() float64
+	gate       *collectionGate
 
 	observedMu sync.Mutex
 	observed   []*observedSticker
@@ -54,11 +56,16 @@ type Stealer struct {
 
 func NewStealer(store *Store, summarizer *Summarizer) *Stealer {
 	var scope *runtimescope.Scope
+	var gate *collectionGate
 	if summarizer != nil {
 		scope = summarizer.Scope
+		gate = &summarizer.gate
+	} else {
+		gate = &collectionGate{current: newCollectionGeneration(scope.Context(), nil)}
 	}
 	return &Stealer{
 		Scope:      scope,
+		gate:       gate,
 		store:      store,
 		summarizer: summarizer,
 		sem:        make(chan struct{}, maxConcurrent),
@@ -102,8 +109,16 @@ func (s *Stealer) ObserveScoped(
 		return
 	}
 
+	gen := s.gate.snapshot()
+	if !gen.active() || (gen.policy != nil && scope == "") {
+		return
+	}
 	now := time.Now()
 	s.observedMu.Lock()
+	if gen.ctx.Err() != nil {
+		s.observedMu.Unlock()
+		return
+	}
 	s.pruneObservedLocked(now)
 	for _, existing := range s.observed {
 		if existing.sessionID == sessionID && existing.messageID == messageID && existing.index == index && existing.scope == scope {
@@ -111,17 +126,33 @@ func (s *Stealer) ObserveScoped(
 			return
 		}
 	}
-	s.observed = append(s.observed, &observedSticker{
+	observation := &observedSticker{
 		sessionID:  sessionID,
 		messageID:  messageID,
 		index:      index,
 		scope:      scope,
 		observedAt: now,
-	})
+	}
+	s.observed = append(s.observed, observation)
 	s.pruneObservedLocked(now)
 	s.observedMu.Unlock()
 
-	if !autoCollect || s.random() > stealProbability {
+	if !autoCollect {
+		return
+	}
+	// Sample synchronously before consuming a loader slot. Private messages
+	// and quotes only provide trusted handles and never invoke this policy.
+	decision := goCollectionDecision()
+	if p := gen.policy; p != nil {
+		if p.Auto == nil {
+			return
+		}
+		var err error
+		decision, err = p.Auto(gen.ctx, sessionID)
+		if err != nil || !decision.Collect || !s.stillObserved(observation) {
+			return
+		}
+	} else if s.random() > stealProbability {
 		return
 	}
 	select {
@@ -132,9 +163,12 @@ func (s *Stealer) ObserveScoped(
 
 	if !s.Go(func() {
 		defer func() { <-s.sem }()
-		data, err := loader(s.Context())
+		if gen.policy != nil && (!gen.active() || !s.stillObserved(observation)) {
+			return
+		}
+		data, err := loader(gen.ctx)
 		if err == nil {
-			_, err = s.collect(s.Context(), data)
+			_, err = s.collect(gen.ctx, data, gen, observation, decision, nil)
 		}
 		if err != nil {
 			s.Log().Error(logs.SYSTEM, fmt.Sprintf(
@@ -177,8 +211,12 @@ func (s *Stealer) StealObservedScoped(
 		return StealResult{}, "", ErrStickerNotInScope
 	}
 
+	gen := s.gate.snapshot()
+	if gen.policy != nil {
+		return StealResult{}, "", ErrStickerNotInScope
+	}
 	found, resolvedMessageID := s.findObserved(sessionID, messageID, stickerIndex, scope)
-	if !found {
+	if found == nil {
 		return StealResult{}, resolvedMessageID, ErrStickerNotInScope
 	}
 	if loader == nil {
@@ -190,11 +228,53 @@ func (s *Stealer) StealObservedScoped(
 		return StealResult{}, resolvedMessageID, fmt.Errorf("load observed sticker: %w", err)
 	}
 
-	result, err := s.Steal(ctx, data)
+	result, err := s.steal(ctx, data, gen)
 	return result, resolvedMessageID, err
 }
 
-func (s *Stealer) findObserved(sessionID, messageID string, stickerIndex int, scope string) (bool, string) {
+// CollectObservedScoped is the explicit plugin path. Only a live invocation's
+// original registration, connection and trusted observation can authorize it.
+// Rechecks must not block: they also run inside the store's SQL transaction.
+func (s *Stealer) CollectObservedScoped(ctx context.Context, sessionID, messageID string, stickerIndex int, scope string,
+	loader func(context.Context, string, int) ([]byte, error), policy *CollectionPolicy, decision CollectionDecision,
+	commit func(func() error) error, rechecks ...func() error,
+) (StealResult, string, error) {
+	if s == nil || sessionID == "" || scope == "" || stickerIndex < 0 || policy == nil || loader == nil || !decision.Collect || commit == nil {
+		return StealResult{}, "", ErrStickerNotInScope
+	}
+	gen := s.gate.snapshot()
+	if gen.policy != policy || !gen.active() || ctx.Err() != nil {
+		return StealResult{}, "", ErrStickerNotInScope
+	}
+	observation, resolved := s.findObserved(sessionID, messageID, stickerIndex, scope)
+	if observation == nil || observation.scope != scope {
+		return StealResult{}, resolved, ErrStickerNotInScope
+	}
+	loadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(gen.ctx, cancel)()
+	data, err := loader(loadCtx, resolved, stickerIndex)
+	if err != nil {
+		return StealResult{}, resolved, fmt.Errorf("load observed sticker: %w", err)
+	}
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	default:
+		return StealResult{}, resolved, ErrStealerBusy
+	}
+	result, err := s.collect(ctx, data, gen, observation, decision, commit, rechecks...)
+	return result, resolved, err
+}
+
+func (s *Stealer) stillObserved(observation *observedSticker) bool {
+	s.observedMu.Lock()
+	defer s.observedMu.Unlock()
+	s.pruneObservedLocked(time.Now())
+	return slices.Contains(s.observed, observation)
+}
+
+func (s *Stealer) findObserved(sessionID, messageID string, stickerIndex int, scope string) (*observedSticker, string) {
 	s.observedMu.Lock()
 	defer s.observedMu.Unlock()
 	s.pruneObservedLocked(time.Now())
@@ -214,12 +294,12 @@ func (s *Stealer) findObserved(sessionID, messageID string, stickerIndex int, sc
 		if entry.sessionID == sessionID && entry.messageID == resolvedMessageID && entry.index == stickerIndex {
 			if scope != "" && entry.scope != "" && entry.scope != scope {
 				// Reject cross-connection/upstream message IDs to prevent stale or colliding handle lookups
-				return false, resolvedMessageID
+				return nil, resolvedMessageID
 			}
-			return true, resolvedMessageID
+			return entry, resolvedMessageID
 		}
 	}
-	return false, resolvedMessageID
+	return nil, resolvedMessageID
 }
 
 // ClearObservedScope removes all observed stickers matching scope (or all if scope is empty).
@@ -228,6 +308,12 @@ func (s *Stealer) ClearObservedScope(scope string) {
 	if s == nil {
 		return
 	}
+	s.gate.mu.Lock()
+	defer s.gate.mu.Unlock()
+	s.clearObservedScope(scope)
+}
+
+func (s *Stealer) clearObservedScope(scope string) {
 	s.observedMu.Lock()
 	defer s.observedMu.Unlock()
 	if scope == "" {
@@ -260,7 +346,8 @@ func (s *Stealer) pruneObservedLocked(now time.Time) {
 
 // TrySteal applies the normal probability gate to already-loaded image bytes.
 func (s *Stealer) TrySteal(data []byte) {
-	if s.random() > stealProbability {
+	gen := s.gate.snapshot()
+	if gen.policy != nil || s.random() > stealProbability {
 		return
 	}
 	select {
@@ -272,7 +359,7 @@ func (s *Stealer) TrySteal(data []byte) {
 	data = append([]byte(nil), data...)
 	if !s.Go(func() {
 		defer func() { <-s.sem }()
-		if _, err := s.collect(s.Context(), data); err != nil {
+		if _, err := s.collect(gen.ctx, data, gen, nil, goCollectionDecision(), nil); err != nil {
 			s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker: steal failed: %v", err))
 		}
 	}) {
@@ -284,13 +371,20 @@ func (s *Stealer) TrySteal(data []byte) {
 // probability gate but keeps the shared non-blocking concurrency limit,
 // size cap, deduplication and summarization pipeline.
 func (s *Stealer) Steal(ctx context.Context, data []byte) (StealResult, error) {
+	return s.steal(ctx, data, s.gate.snapshot())
+}
+
+func (s *Stealer) steal(ctx context.Context, data []byte, gen *collectionGeneration) (StealResult, error) {
+	if gen.policy != nil {
+		return StealResult{}, ErrStickerNotInScope
+	}
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
 	default:
 		return StealResult{}, ErrStealerBusy
 	}
-	return s.collect(ctx, data)
+	return s.collect(ctx, data, gen, nil, goCollectionDecision(), nil)
 }
 
 // MarkInappropriate manually quarantines the already-collected sticker whose
@@ -314,7 +408,13 @@ func (s *Stealer) MarkInappropriate(data []byte) (string, error) {
 	return hash, nil
 }
 
-func (s *Stealer) collect(ctx context.Context, data []byte) (StealResult, error) {
+func goCollectionDecision() CollectionDecision {
+	return CollectionDecision{Collect: true, IncrementWeight: true, Summarize: true}
+}
+
+func (s *Stealer) collect(ctx context.Context, data []byte, gen *collectionGeneration, observation *observedSticker,
+	decision CollectionDecision, commit func(func() error) error, rechecks ...func() error,
+) (StealResult, error) {
 	if err := validateImageData(data); err != nil {
 		return StealResult{}, err
 	}
@@ -326,36 +426,41 @@ func (s *Stealer) collect(ctx context.Context, data []byte) (StealResult, error)
 	}
 
 	hash := HashBytes(data)
-
-	if s.store.Exists(hash) {
-		if err := s.store.IncrementWeight(hash); err != nil {
-			return StealResult{}, fmt.Errorf("increment sticker weight: %w", err)
-		}
-		s.Log().Debug(logs.SYSTEM, fmt.Sprintf("sticker: duplicate %s, weight incremented", hash[:12]))
-		return StealResult{ID: hash, Duplicate: true}, nil
-	}
-
 	ext := guessExtension(data)
-	fileName := hash + ext
-
-	if err := s.store.Add(hash, fileName, data); err != nil {
-		// An automatic steal and an explicit admin steal can race on the same
-		// incoming sticker. Treat a concurrently-created entry as a duplicate.
-		if s.store.Exists(hash) {
-			if incrementErr := s.store.IncrementWeight(hash); incrementErr != nil {
-				return StealResult{}, fmt.Errorf("increment concurrently added sticker weight: %w", incrementErr)
-			}
-			return StealResult{ID: hash, Duplicate: true}, nil
+	var result StealResult
+	// Preserve admission -> generation -> store lock order. The generation is
+	// pinned, but cancellation and session authority may change during a wait.
+	check := func() error {
+		if err := gen.ctx.Err(); err != nil {
+			return err
 		}
-		return StealResult{}, fmt.Errorf("add sticker: %w", err)
+		if gen.policy != nil && !s.stillObserved(observation) {
+			return ErrStickerNotInScope
+		}
+		for _, recheck := range rechecks {
+			if err := recheck(); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
 	}
-
-	s.Log().Info(logs.SYSTEM, fmt.Sprintf("sticker: stolen %s%s", hash[:12], ext))
-
-	if s.summarizer != nil {
-		s.summarizer.Enqueue(hash)
+	err := s.gate.commit(gen, commit, func() error {
+		var err error
+		result, err = s.store.collect(ctx, hash, hash+ext, data, decision.IncrementWeight, check)
+		if err == nil && !result.Duplicate && decision.Summarize && s.summarizer != nil {
+			s.summarizer.enqueueLocked(hash)
+		}
+		return err
+	})
+	if err != nil {
+		return StealResult{}, err
 	}
-	return StealResult{ID: hash}, nil
+	if !result.Duplicate {
+		s.Log().Info(logs.SYSTEM, fmt.Sprintf("sticker: stolen %s%s", hash[:12], ext))
+	} else if decision.IncrementWeight {
+		s.Log().Debug(logs.SYSTEM, fmt.Sprintf("sticker: duplicate %s, weight incremented", hash[:12]))
+	}
+	return result, nil
 }
 
 func validateImageData(data []byte) error {

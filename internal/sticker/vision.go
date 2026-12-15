@@ -15,6 +15,10 @@ type LLMVisionCaller struct {
 }
 
 func (v *LLMVisionCaller) Describe(imageBase64, mimeType string) (string, []string, bool, error) {
+	return v.DescribeContext(v.Context(), imageBase64, mimeType)
+}
+
+func (v *LLMVisionCaller) DescribeContext(ctx context.Context, imageBase64, mimeType string) (string, []string, bool, error) {
 	if v.Provider == nil {
 		return "", nil, false, fmt.Errorf("vision provider not configured")
 	}
@@ -48,7 +52,7 @@ func (v *LLMVisionCaller) Describe(imageBase64, mimeType string) (string, []stri
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(v.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
 	resp, err := v.Provider.Chat(ctx, req)

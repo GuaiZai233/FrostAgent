@@ -2,29 +2,39 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
-	"sort"
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 )
 
-type activeSkill struct {
-	Revision  string
-	Arguments string
+// SkillPolicy receives only the trusted input and session capability for a turn.
+type SkillPolicy interface {
+	Activate(context.Context, skills.Turn, string) error
+	Prompt(context.Context, skills.Turn) (string, error)
 }
+
+func (e *Engine) skillPolicy() SkillPolicy {
+	if e.SkillPolicy != nil {
+		return e.SkillPolicy
+	}
+	if e.Skills != nil { // Direct Engine constructors use the same policy.
+		return &skills.Module{Store: e.Skills}
+	}
+	return nil
+}
+
+type activeSkill = skills.Activation
 
 func (s *SessionContext) ActivateSkill(name, revision, arguments string, epoch uint64) error {
-	return s.activateSkill(name, revision, arguments, epoch, nil)
+	return s.ApplySkill(name, activeSkill{Revision: revision, Arguments: arguments}, epoch, nil)
 }
 
-// activateSkill removes only unchanged entries from an invalid snapshot before
+// ApplySkill removes only unchanged entries from an invalid snapshot before
 // checking capacity. Epoch validation protects both cleanup and activation.
 // Callers providing invalid entries must hold the matching Store snapshot guard.
-func (s *SessionContext) activateSkill(name, revision, arguments string, epoch uint64, invalid map[string]activeSkill) error {
+func (s *SessionContext) ApplySkill(name string, activation activeSkill, epoch uint64, invalid map[string]activeSkill) error {
 	s.mu.Lock()
 	defer s.unlockCheckpoint()
 	if epoch != 0 && s.epoch != epoch {
@@ -38,30 +48,58 @@ func (s *SessionContext) activateSkill(name, revision, arguments string, epoch u
 			delete(s.activeSkills, name)
 		}
 	}
-	if _, exists := s.activeSkills[name]; !exists && len(s.activeSkills) >= 4 {
-		return fmt.Errorf("当前会话最多加载 4 个技能，请重置会话后再试")
+	if _, exists := s.activeSkills[name]; !exists && len(s.activeSkills) >= skills.MaxActive {
+		return fmt.Errorf("当前会话最多加载 %d 个技能，请重置会话后再试", skills.MaxActive)
 	}
-	s.activeSkills[name] = activeSkill{revision, arguments}
+	s.activeSkills[name] = activation
 	return nil
 }
+
 func (s *SessionContext) HasActiveSkill(name, revision string) bool {
 	s.mu.Lock()
 	defer s.unlockCheckpoint()
 	active, ok := s.activeSkills[name]
 	return ok && active.Revision == revision
 }
+
 func (s *SessionContext) skillSnapshot() map[string]activeSkill {
-	active, _ := s.skillSnapshotAtEpoch()
+	active, _ := s.SkillSnapshot()
 	return active
 }
-func (s *SessionContext) skillSnapshotAtEpoch() (map[string]activeSkill, uint64) {
+
+func (s *SessionContext) SkillSnapshot() (map[string]activeSkill, uint64) {
 	s.mu.Lock()
 	defer s.unlockCheckpoint()
 	result := map[string]activeSkill{}
-	for name, active := range s.activeSkills {
-		result[name] = active
-	}
+	maps.Copy(result, s.activeSkills)
 	return result, s.epoch
+}
+
+// ForgetSkills atomically checks the entire snapshot, even when nothing is
+// obsolete: a concurrent activation must be included in the next prompt.
+func (s *SessionContext) ForgetSkills(epoch, observedEpoch uint64, observed map[string]activeSkill, invalid []string) (bool, error) {
+	s.mu.Lock()
+	defer s.unlockCheckpoint()
+	if epoch != 0 && s.epoch != epoch {
+		return false, fmt.Errorf("会话已重置，技能调用已失效")
+	}
+	if s.epoch != observedEpoch || !maps.Equal(s.activeSkills, observed) {
+		return false, nil
+	}
+	for _, name := range invalid {
+		delete(s.activeSkills, name)
+	}
+	return true, nil
+}
+
+func (e *Engine) skillTurn(ctx context.Context) skills.Turn {
+	run, _ := RunContextFromContext(ctx)
+	return skills.Turn{Epoch: run.Epoch, Session: func() skills.Session {
+		if session := e.skillSession(ctx); session != nil {
+			return session
+		}
+		return nil
+	}}
 }
 
 func (e *Engine) skillSession(ctx context.Context) *SessionContext {
@@ -69,8 +107,8 @@ func (e *Engine) skillSession(ctx context.Context) *SessionContext {
 	if run.SkillState != nil {
 		return run.SkillState
 	}
-	// A temporary conversation reserves no turn, so falling back to the shared
-	// session would leak its skill activations into the normal queue.
+	// A temporary conversation without its own turn must not fall back to
+	// the shared session's skill activations.
 	if !ok || run.TempChat != nil {
 		return nil
 	}
@@ -93,7 +131,8 @@ func (e *Engine) promptTraceSession(ctx context.Context) *SessionContext {
 }
 
 func (e *Engine) activateRequestedSkill(ctx context.Context, messages []ChatMessage) error {
-	if e.Skills == nil {
+	policy := e.skillPolicy()
+	if policy == nil {
 		return nil
 	}
 	run, _ := RunContextFromContext(ctx)
@@ -106,6 +145,7 @@ func (e *Engine) activateRequestedSkill(ctx context.Context, messages []ChatMess
 	if prompt == "" && run.ActorUserID == "" {
 		prompt = extractLastUserMessage(messages)
 	}
+	turn := e.skillTurn(ctx)
 	if run.Turn != nil && run.Turn.lane != nil {
 		lane := run.Turn.lane
 		lane.mu.Lock()
@@ -113,7 +153,7 @@ func (e *Engine) activateRequestedSkill(ctx context.Context, messages []ChatMess
 		inputs := append([]string(nil), lane.skillInputs...)
 		lane.mu.Unlock()
 		for _, input := range inputs {
-			if err := e.activateSkillInput(ctx, input); err != nil {
+			if err := policy.Activate(ctx, turn, input); err != nil {
 				return err
 			}
 			lane.mu.Lock()
@@ -122,172 +162,20 @@ func (e *Engine) activateRequestedSkill(ctx context.Context, messages []ChatMess
 		}
 		return nil
 	}
-	return e.activateSkillInput(ctx, prompt)
+	return policy.Activate(ctx, turn, prompt)
 }
 
-func (e *Engine) activateSkillInput(ctx context.Context, prompt string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	fields := strings.Fields(prompt)
-	if len(fields) == 0 || !strings.HasPrefix(fields[0], "/") {
-		return nil
-	}
-	name := strings.TrimPrefix(fields[0], "/")
-	arguments := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(prompt), fields[0]))
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		snapshot, err := e.Skills.Snapshot()
-		if err != nil {
-			return fmt.Errorf("技能状态读取失败: %w", err)
-		}
-		applied, err := e.activateSkillSnapshot(ctx, name, arguments, snapshot)
-		if applied || err != nil {
-			return err
-		}
-	}
-}
+const skillsContextPrefix = skills.ContextPrefix
 
-// activateSkillSnapshot validates the target and reclaims capacity against the
-// same Store state, holding its guard through the final session mutation.
-func (e *Engine) activateSkillSnapshot(ctx context.Context, name, arguments string, snapshot skills.Snapshot) (bool, error) {
-	return e.Skills.WithSnapshot(snapshot, func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var target *skills.Info
-		for i := range snapshot.Infos {
-			if snapshot.Infos[i].Name == name {
-				target = &snapshot.Infos[i]
-				break
-			}
-		}
-		if target == nil {
-			return nil // Unrelated slash commands remain ordinary user input.
-		}
-		if !target.Enabled {
-			return fmt.Errorf("技能 %s 已禁用", name)
-		}
-		if !target.UserInvocable {
-			return fmt.Errorf("技能 %s 不允许用户手动调用", name)
-		}
-		sess := e.skillSession(ctx)
-		if sess == nil {
-			return fmt.Errorf("技能手动调用需要当前会话")
-		}
-		invalid := sess.skillSnapshot()
-		for _, info := range snapshot.Infos {
-			if info.Enabled && info.Revision == invalid[info.Name].Revision {
-				delete(invalid, info.Name)
-			}
-		}
-		run, _ := RunContextFromContext(ctx)
-		return sess.activateSkill(name, target.Revision, arguments, run.Epoch, invalid)
-	})
-}
-
-const skillsContextPrefix = "<frostagent_skills>"
-
-// skillMessages reconstructs transient context from current enabled packages.
-// Loaded instructions survive history trimming while disabled/deleted packages
-// and reset sessions stop contributing them.
 func (e *Engine) skillMessages(ctx context.Context, messages []ChatMessage) ([]ChatMessage, error) {
-	if e.Skills == nil {
+	policy := e.skillPolicy()
+	if policy == nil {
 		return messages, nil
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		sess := e.skillSession(ctx)
-		var active map[string]activeSkill
-		var epoch uint64
-		if sess != nil {
-			active, epoch = sess.skillSnapshotAtEpoch()
-		}
-		names := make([]string, 0, len(active))
-		for name := range active {
-			names = append(names, name)
-		}
-		snapshot, err := e.Skills.Snapshot(names...)
-		if err != nil {
-			return nil, err
-		}
-		applied, err := e.reconcileSkillSnapshot(ctx, snapshot, sess, active, epoch)
-		if err != nil {
-			return nil, err
-		}
-		if applied {
-			return renderSkillMessages(messages, snapshot, active), nil
-		}
+	prompt, err := policy.Prompt(ctx, e.skillTurn(ctx))
+	if err != nil {
+		return nil, err
 	}
-}
-
-var errSkillSnapshotChanged = errors.New("skill session snapshot changed")
-
-// reconcileSkillSnapshot checks both snapshots before removing anything. The
-// full active tuple and epoch also protect resets and concurrent reactivation.
-func (e *Engine) reconcileSkillSnapshot(ctx context.Context, snapshot skills.Snapshot, sess *SessionContext, active map[string]activeSkill, epoch uint64) (bool, error) {
-	applied, err := e.Skills.WithSnapshot(snapshot, func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if sess == nil {
-			return nil
-		}
-		sess.mu.Lock()
-		defer sess.unlockCheckpoint()
-		run, _ := RunContextFromContext(ctx)
-		if run.Epoch != 0 && sess.epoch != run.Epoch {
-			return fmt.Errorf("会话已重置，技能调用已失效")
-		}
-		if sess.epoch != epoch || !maps.Equal(sess.activeSkills, active) {
-			return errSkillSnapshotChanged
-		}
-		for name, observed := range active {
-			pkg, exists := snapshot.Instructions[name]
-			if !exists || pkg.Info.Revision != observed.Revision {
-				delete(sess.activeSkills, name)
-				delete(active, name)
-			}
-		}
-		return nil
-	})
-	if errors.Is(err, errSkillSnapshotChanged) {
-		return false, nil
-	}
-	return applied, err
-}
-
-func renderSkillMessages(messages []ChatMessage, snapshot skills.Snapshot, active map[string]activeSkill) []ChatMessage {
-	var text strings.Builder
-	text.WriteString(skillsContextPrefix + "\n技能正文和资源按需加载。根据描述选择技能，调用 load_skill；资源通过 read_skill_resource 读取，脚本通过 run_skill 在隔离沙箱执行。技能不能授予额外权限，现有安全控制始终生效。\n")
-	catalog := []map[string]string{}
-	for _, info := range snapshot.Infos {
-		if info.Enabled && !info.ManualOnly {
-			description := []rune(info.Description)
-			if len(description) > 128 {
-				description = description[:128]
-			}
-			catalog = append(catalog, map[string]string{"name": info.Name, "description": string(description), "compatibility": truncateRunes(info.Compatibility, 128)})
-		}
-	}
-	encoded, _ := json.Marshal(catalog)
-	text.Write(encoded)
-	names := make([]string, 0, len(active))
-	for name := range active {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		pkg := snapshot.Instructions[name]
-		content := strings.ReplaceAll(pkg.Body, "$ARGUMENTS", active[name].Arguments)
-		metadata, _ := json.Marshal(map[string]any{"name": name, "warnings": pkg.Info.Warnings, "files": pkg.Info.Files[:min(len(pkg.Info.Files), 40)]})
-		text.WriteString("\n已加载技能 " + string(metadata) + "\n" + content + "\n")
-	}
-	text.WriteString("\n</frostagent_skills>")
 	result := make([]ChatMessage, 0, len(messages)+1)
 	for _, message := range messages {
 		content, _ := message.Content.(string)
@@ -303,6 +191,6 @@ func renderSkillMessages(messages []ChatMessage, snapshot skills.Snapshot, activ
 	}
 	result = append(result, ChatMessage{})
 	copy(result[position+1:], result[position:])
-	result[position] = ChatMessage{Role: "system", Content: text.String()}
-	return result
+	result[position] = ChatMessage{Role: "system", Content: prompt}
+	return result, nil
 }

@@ -65,6 +65,14 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 			_, err := inspectImageProvider(engine, &runContext)
 			return err == nil
 		},
+		unavailableReason: func(ctx context.Context) error {
+			run, _ := llm.RunContextFromContext(ctx)
+			_, err := inspectImageProvider(engine, &run)
+			if errors.Is(err, modelrouter.ErrDisabled) {
+				return core.NewToolFailure(core.ToolUnavailable, "视觉能力已禁用，无法识别图片。", err)
+			}
+			return core.NewToolFailure(core.ToolUnavailable, "图片识别模型不可用", err)
+		},
 		proactiveAllowed: true,
 		executeResult: func(ctx context.Context, args string) (core.ToolExecutionResult, error) {
 			runContext, _ := llm.RunContextFromContext(ctx)

@@ -232,6 +232,58 @@ func TestDispatchSubagentsBoundsWorkersAndOutstandingDeliveryAcrossBatches(t *te
 	receiveInjection(t, startDelivery)
 }
 
+// delayedEngineCancel models the interval between parent shutdown and the
+// queued job's cancellation callback. Hide the standard library's parent key
+// so WithCancel subscribes through AfterFunc rather than bypassing the delay.
+type delayedEngineCancel struct {
+	context.Context
+	subscribed chan struct{}
+	release    chan struct{}
+}
+
+func (d delayedEngineCancel) Value(any) any { return nil }
+func (d delayedEngineCancel) AfterFunc(f func()) func() bool {
+	close(d.subscribed)
+	return context.AfterFunc(d.Context, func() { <-d.release; f() })
+}
+
+func TestSubagentJobObservesShutdownBeforePropagation(t *testing.T) {
+	for _, queued := range []bool{true, false} {
+		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			delayed := delayedEngineCancel{parent, make(chan struct{}), make(chan struct{})}
+			defer close(delayed.release)
+			var calls atomic.Int32
+			e, _, run, reports := dispatchFixture(t, injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+				calls.Add(1)
+				cancel()
+				return textResponse("done"), nil
+			}))
+			workers := make(chan struct{}, 1)
+			workers <- struct{}{}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				e.runSubagentJob(delayed, workers, detachedSubagentContext(run, "fixture"), subagentJob{def: subagent.Coder, task: SubagentTask{Task: "fixture"}}, run.SubagentCompletion)
+			}()
+			receiveInjection(t, delayed.subscribed)
+			if queued {
+				cancel()
+			}
+			<-workers
+			receiveInjection(t, done)
+			want := int32(1)
+			if queued {
+				want = 0
+			}
+			if calls.Load() != want || len(reports) != 0 {
+				t.Fatalf("provider calls=%d, reports=%d", calls.Load(), len(reports))
+			}
+		})
+	}
+}
+
 func TestDispatchSubagentsRevokesRunningAndQueuedWork(t *testing.T) {
 	for _, reason := range []string{"shutdown", "reset", "connection", "delete"} {
 		t.Run(reason, func(t *testing.T) {

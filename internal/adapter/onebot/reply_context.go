@@ -509,7 +509,7 @@ func (c *wsConnection) ownMessageSessionMatches(messageID int64, sessionID strin
 }
 
 func (c *wsConnection) observeResolvedReply(event model.OneBotEvent, reply resolvedReplyContext) {
-	if c == nil || c.stealer == nil || reply.MessageID == "" || reply.SessionID != historyKey(event) {
+	if c == nil || c.mock || c.isClosed() || c.stealer == nil || reply.MessageID == "" || reply.SessionID != historyKey(event) {
 		return
 	}
 	observeStickerSegments(

@@ -254,3 +254,43 @@ func TestActionsCatNilClientToolsHidden(t *testing.T) {
 		}
 	}
 }
+
+func TestInstalledActionsCatEndpointClearedDuringRequest(t *testing.T) {
+	const want = "ActionsCat 尚未配置。请在实例设置中配置 ACTIONSCAT_ENDPOINT 和 ACTIONSCAT_MANAGEMENT_TOKEN。"
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	e, run := toolHistoryFixture(t)
+	scope := newTestScope(t, map[string]string{"ACTIONSCAT_ENDPOINT": server.URL, "ACTIONSCAT_ENABLED": "true"})
+	e.Scope = scope
+	client := actionscat.New(scope.Getenv)
+	if err := e.InstallTools([]llm.ToolExecutor{ActionsCatTool(client, scope)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var rounds atomic.Int32
+	e.Provider = sleepProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		if rounds.Add(1) == 1 {
+			if len(req.Tools) != 1 || req.Tools[0].Name != "actionscat" {
+				return nil, errors.New("missing initial ActionsCat tool")
+			}
+			if err := scope.Config.Update("ACTIONSCAT_ENDPOINT", "", false); err != nil {
+				return nil, err
+			}
+			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "stale", Type: "function", Function: core.ToolCallFunction{Name: "actionscat", Arguments: `{"action":"list_actions"}`}}}}}, nil
+		}
+		last := req.Messages[len(req.Messages)-1]
+		text, _ := last.Content.(string)
+		if len(req.Tools) != 0 || last.ToolCallID != "stale" || !strings.HasPrefix(text, want+"\n(ref_id: ") {
+			t.Errorf("tools=%v last=%+v", req.Tools, last)
+		}
+		return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "done"}}, nil
+	})
+	result := e.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "list"}}, run)
+	if result.Error != nil || rounds.Load() != 2 || calls.Load() != 0 || !client.IsEnabled() || client.IsConfigured() {
+		t.Fatalf("result=%+v rounds=%d calls=%d", result, rounds.Load(), calls.Load())
+	}
+	records, err := e.ToolHistory.Export(t.Context())
+	if err != nil || len(records) != 1 || records[0].State != "complete" || records[0].Restricted || records[0].ResultRaw != want || records[0].Error != "" {
+		t.Fatalf("archive: %+v, %v", records, err)
+	}
+}
