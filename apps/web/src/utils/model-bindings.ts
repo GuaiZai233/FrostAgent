@@ -47,14 +47,28 @@ export function bindingOptions(
   if (allowInherit) items.push(`<option value="inherit" ${selectedMode === ModelBindingMode.INHERIT ? 'selected' : ''}>${escapeHtml(inheritLabel)}</option>`);
   if (allowFollowDialogue) items.push(`<option value="follow-dialogue" ${selectedMode === ModelBindingMode.FOLLOW_DIALOGUE ? 'selected' : ''}>跟随主对话</option>`);
   if (allowDisabled) items.push(`<option value="disabled" ${selectedMode === ModelBindingMode.DISABLED ? 'selected' : ''}>Disabled</option>`);
-  for (const model of configuration.models) {
-    const endpoint = configuration.endpoints.find((item) => item.id === model.endpointId);
-    const provider = endpoint?.displayName || '未知 Endpoint';
+  const providers = new Map(configuration.endpoints.map((endpoint) => [endpoint.id, endpoint.displayName]));
+  const labelCounts = new Map<string, number>();
+  const options = configuration.models.map((model) => {
+    const provider = providers.get(model.endpointId) || '未知 Endpoint';
     // Keep the boundary visible even for a provider named e.g. "team/relay".
     const prefix = provider.includes('/') || provider.startsWith('"') ? JSON.stringify(provider) : provider;
     const name = `${prefix}/${model.displayName}`;
     const label = model.displayName === model.upstreamModel ? name : `${name} · ${model.upstreamModel}`;
-    items.push(`<option value="model:${escapeHtml(model.id)}" ${selectedMode === ModelBindingMode.MODEL && selectedModel === model.id ? 'selected' : ''}>${escapeHtml(label)}</option>`);
+    // Native option text collapses whitespace, and labels can contain our separators.
+    const text = label.replace(/\s+/g, ' ').trim();
+    labelCounts.set(text, (labelCounts.get(text) ?? 0) + 1);
+    return { id: model.id, text };
+  });
+  for (const { id, text } of options) {
+    let label = text;
+    if ((labelCounts.get(text) ?? 0) > 1) {
+      const qualified = `${text} [${id.replace(/\s+/g, ' ')}]`;
+      label = qualified;
+      for (let n = 2; labelCounts.has(label); n++) label = `${qualified} (${n})`;
+      labelCounts.set(label, 1);
+    }
+    items.push(`<option value="model:${escapeHtml(id)}" ${selectedMode === ModelBindingMode.MODEL && selectedModel === id ? 'selected' : ''}>${escapeHtml(label)}</option>`);
   }
   return items.join('');
 }

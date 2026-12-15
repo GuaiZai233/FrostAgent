@@ -78,6 +78,32 @@ try {
   }
 
   {
+    const { active } = fixture();
+    active.endpoints[0].displayName = 'Team A';
+    active.endpoints.push({ ...active.endpoints[0], id: 'other', displayName: 'Team  A' });
+    const flash = { ...active.models[0], displayName: 'Flash', upstreamModel: 'fast' };
+    active.models = [
+      flash,
+      { ...flash, id: 'relay', endpointId: 'other' },
+      { ...flash, id: 'alias', displayName: 'Flash · fast', upstreamModel: 'Flash · fast' },
+      { ...flash, id: 'unique', displayName: 'Pro' },
+    ];
+    const select = document.createElement('select');
+    select.innerHTML = bindingOptions(active, active.globalBindings[0], false, '', false);
+    assert.equal(select.value, 'model:model');
+    assert.deepEqual(Array.from(select.options, (item) => [item.text, item.value]), [
+      ['Team A/Flash · fast [model]', 'model:model'],
+      ['Team A/Flash · fast [relay]', 'model:relay'],
+      ['Team A/Flash · fast [alias]', 'model:alias'],
+      ['Team A/Pro · fast', 'model:unique'],
+    ]);
+    const reserved = 'Flash · fast [model]';
+    active.models.push({ ...flash, id: 'reserved', displayName: reserved, upstreamModel: reserved });
+    select.innerHTML = bindingOptions(active, undefined, false, '', false);
+    assert.equal(new Set(Array.from(select.options, (item) => item.text)).size, active.models.length);
+  }
+
+  {
     const f = fixture();
     f.active.endpoints.push({ ...f.active.endpoints[0], id: 'second', displayName: 'Relay' });
     f.active.models.push({ ...f.active.models[0], id: 'second-model', endpointId: 'second' });
