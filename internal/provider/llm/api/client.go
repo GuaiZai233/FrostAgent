@@ -68,7 +68,7 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	}
 	request.Header.Set("Content-Type", "application/json")
 	c.Format.Authorize(request, c.APIKey)
-	response, err := c.HTTPClient.Do(request)
+	response, err := c.DoChatRequest(request, req)
 	if err != nil {
 		return nil, err
 	}

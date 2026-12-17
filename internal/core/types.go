@@ -23,6 +23,8 @@ type ChatRequest struct {
 	TraceID       string
 	// UsageModule is local accounting metadata and is never sent upstream.
 	UsageModule string
+	// RetryPreHeaderTimeout enables transport retries for foreground dialogue.
+	RetryPreHeaderTimeout bool `json:"-"`
 }
 
 type EmbeddingRequest struct {

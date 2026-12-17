@@ -967,6 +967,10 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		}
 	}
 
+	// Temporary inbound dialogue can use a completion lane for reset revocation.
+	foreground := !runCtx.Proactive && !runCtx.Awareness &&
+		(runCtx.Turn == nil || !runCtx.Turn.completion || runCtx.IncomingUserMessage)
+
 	// 主循环
 	maxIterations := e.EffectiveMaxIterations()
 	baseMaxIterations := maxIterations
@@ -1221,10 +1225,11 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 		// 调用 internal/llm 包向大模型发送 HTTP 请求
 		chatReq := core.ChatRequest{
-			Model:     modelName,
-			Messages:  coreMsgs,
-			Tools:     modelTools,
-			MaxTokens: e.BillingConfig.MaxOutputTokens,
+			Model:                 modelName,
+			Messages:              coreMsgs,
+			Tools:                 modelTools,
+			MaxTokens:             e.BillingConfig.MaxOutputTokens,
+			RetryPreHeaderTimeout: foreground,
 			Route: core.RouteContext{
 				Platform: runCtx.RouteScope.Platform,
 				GroupID:  runCtx.RouteScope.GroupID,
