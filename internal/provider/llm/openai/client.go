@@ -240,7 +240,7 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
 
-	resp, err := c.HTTPClient.Do(httpReq)
+	resp, err := c.DoChatRequest(httpReq, req)
 	if err != nil {
 		c.log().Error(logs.HTTP, fmt.Sprintf("HTTP request failed: %v", err), req.TraceID)
 		return nil, err
