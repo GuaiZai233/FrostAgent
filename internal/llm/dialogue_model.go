@@ -2,7 +2,6 @@ package llm
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/GuaiZai233/FrostAgent/internal/agent"
@@ -18,16 +17,6 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 	coreMsgs, modelTools, modelName := chatReq.Messages, chatReq.Tools, chatReq.Model
 	fail := func(content string, err error) agent.ModelResult {
 		return agent.ModelResult{Control: agent.Control{Decision: agent.Failure, Content: content, Error: err}}
-	}
-	// 检查上下文总 Token 是否超出模型硬上限 (包含 tools 定义开销)
-	contextTokens, err := billing.EstimateMessagesTokens(coreMsgs, modelTools)
-	if err != nil {
-		contextTokens = billing.EstimateTokens(coreMsgs)
-	}
-	if contextTokens > MaxContextTokens {
-		content := fmt.Sprintf("上下文长度 (%d tokens) 超出硬上限 (%d tokens)", contextTokens, MaxContextTokens)
-		e.Log().WarnWithConsoleSummary(logs.SYSTEM, content, "上下文长度超出硬上限")
-		return fail(e.Log().ReportError(logs.SYSTEM, "上下文处理失败：对话上下文过长，超出模型处理上限", errors.New(content), runCtx.SessionID), fmt.Errorf("context tokens %d exceeded limit %d", contextTokens, MaxContextTokens))
 	}
 
 	var reservationID string

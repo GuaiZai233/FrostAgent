@@ -57,7 +57,9 @@ func mustRun(ctx context.Context) RunContext { run, _ := RunContextFromContext(c
 func TestToolHistoryKeepsEachResultUpTo128KiBInSameTurn(t *testing.T) {
 	e, ctx, _ := historyEngine(t)
 	const limit = 128 * 1024
-	first := &staticTool{name: "fixture_first", result: strings.Repeat("a", limit)}
+	// Punctuation alone exceeds the former 128,000-token estimate. Let the
+	// provider accept it and continue with the next tool call.
+	first := &staticTool{name: "fixture_first", result: strings.Repeat("!", limit)}
 	prefix := strings.Repeat("b", limit-1)
 	second := &staticTool{name: "fixture_second", result: prefix + "界tail"}
 	e.ToolRegistry = map[string]ToolExecutor{first.Name(): first, second.Name(): second}
@@ -89,23 +91,6 @@ func TestToolHistoryKeepsEachResultUpTo128KiBInSameTurn(t *testing.T) {
 	}
 	if bodies["first"] != first.result || bodies["second"] != prefix+"\n...(工具输出过长，已截断)" {
 		t.Fatalf("unexpected tool bodies: first=%d bytes, second=%d bytes", len(bodies["first"]), len(bodies["second"]))
-	}
-}
-
-func TestToolHistoryResultsShareContextLimit(t *testing.T) {
-	e, ctx, _ := historyEngine(t)
-	// Each punctuation mark costs one estimated token. Either result fits,
-	// but retaining both must stop the next request before provider dispatch.
-	tool := &staticTool{name: "fixture_read", result: strings.Repeat("!", MaxContextTokens/2)}
-	e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
-	provider := &scriptedLLMProvider{responses: []*core.ChatResponse{
-		toolCallResponse("first", tool.Name(), `{"page":1}`),
-		toolCallResponse("second", tool.Name(), `{"page":2}`),
-	}}
-	e.Provider, e.MaxIterations = provider, 3
-	result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, mustRun(ctx))
-	if result.Error == nil || !strings.Contains(result.Error.Error(), "context tokens") || provider.rounds != 2 {
-		t.Fatalf("expected the context limit after two requests, got calls=%d err=%v", provider.rounds, result.Error)
 	}
 }
 

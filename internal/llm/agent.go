@@ -46,7 +46,7 @@ const (
 	DefaultMaxIterations = 35
 
 	MaxSingleInputTokens    = 32000
-	MaxContextTokens        = 128000
+	MaxContextTokens        = 128000    // Subagent transcript budget only; dialogue relies on the provider.
 	MaxToolOutputBytes      = 128 << 10 // Per model-facing tool body, before the truncation notice and reference.
 	maxDeliveryPayloadBytes = 64 << 10
 )
