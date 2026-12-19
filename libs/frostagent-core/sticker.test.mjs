@@ -36,14 +36,14 @@ const invocation = (args, extra = {}) => ({
 function load(filename = 'sticker.json', random = 0.5) {
   const pkg = JSON.parse(packages[filename]);
   const dispatch = runInNewContext(
-    `${pkg['main.js']}\nMath.random = () => ${random}; P8.dispatch;`,
+    `${pkg['main.js']}\nMath.random = () => ${random}; P7.dispatch;`,
   );
   const calls = [];
-  async function run(method, payload = {}, respond = () => success('')) {
+  async function run(method, payload, respond = () => success('')) {
     const wire = JSON.stringify({
       ...header,
       method,
-      payload: JSON.stringify(payload),
+      payload: payload === undefined ? '' : JSON.stringify(payload),
     });
     return JSON.parse(
       await dispatch(wire, (request) => {
@@ -58,9 +58,11 @@ function load(filename = 'sticker.json', random = 0.5) {
     assert.equal(result.ok, true);
     return JSON.parse(result.data);
   }
-  async function policy(event, extra = {}) {
-    return json('policy', {
-      event,
+  const emit = (name, event) => run('subscribe', { name, event });
+  const event = (name, event) => json('subscribe', { name, event });
+  async function policy(kind, extra = {}) {
+    return event('policy', {
+      event: kind,
       activity: '10',
       mode: 'bot_turns',
       attempts: 0,
@@ -68,7 +70,7 @@ function load(filename = 'sticker.json', random = 0.5) {
       ...extra,
     });
   }
-  return { run, json, calls, policy };
+  return { run, json, emit, event, calls, policy };
 }
 
 function library(entries, pageSize = 32) {
@@ -85,10 +87,14 @@ function library(entries, pageSize = 32) {
 
 for (const name of ['sticker.json', 'sticker-upgrade.json']) {
   test(`${name}: Cordis registration, scoped tools and subscriptions retire together`, async () => {
-    const { run, json, calls } = load(name);
+    const { run, json, emit, calls } = load(name);
     const invoke = invocation({ id: 'sample' });
     assert.deepEqual(await run('invoke', invoke), failure);
-    const { tools, guidance, resumeSummaries } = await json('start');
+    assert.deepEqual(await emit('observe', { sample: 0 }), failure);
+    const { tools, subscriptions, metadata } = await json('start');
+    assert.deepEqual(subscriptions, ['policy', 'observe', 'collected']);
+    assert.deepEqual(Object.keys(metadata), ['guidance', 'resumeSummaries']);
+    const { guidance, resumeSummaries } = metadata;
     assert.equal(resumeSummaries, true);
     assert.deepEqual(
       tools.map(({ name }) => name),
@@ -105,14 +111,24 @@ for (const name of ['sticker.json', 'sticker-upgrade.json']) {
     assert.equal(tools[1].parameters.properties.sticker_index.minimum, 0);
     assert.deepEqual(await run('start'), failure);
     assert.deepEqual(await run('invoke', { ...invoke, name: 'echo' }), failure);
+    assert.deepEqual(
+      await run('invoke', { ...invoke, activity: undefined }),
+      failure,
+    );
+    assert.deepEqual(
+      await run('invoke', { ...invoke, confirm: 'false' }),
+      failure,
+    );
+    assert.deepEqual(await run('observe', { sample: 0 }), failure);
+    assert.deepEqual(await emit('stickers.observe', { sample: 0 }), failure);
     assert.deepEqual(await run('stop'), success('disposed'));
-    for (const [method, payload] of [
-      ['invoke', invoke],
+    assert.deepEqual(await run('invoke', invoke), failure);
+    for (const [name, event] of [
       ['observe', { sample: 0 }],
       ['policy', { event: 'prepare' }],
       ['collected', { id: 'test', message_id: 'source', duplicate: false }],
     ])
-      assert.deepEqual(await run(method, payload), failure);
+      assert.deepEqual(await emit(name, event), failure);
     assert.deepEqual(calls, []);
   });
 }
@@ -458,15 +474,15 @@ test('invalid, disabled, missing and denied sends do not retry or fabricate succ
 });
 
 test('group sampling and explicit collection use one duplicate/summary policy even when sends are disabled', async () => {
-  const { run, json, calls } = load();
+  const { run, event, emit, calls } = load();
   await run('start');
   const policy = { increment: true, summarize: true };
   for (const sample of [0, 0.25, 0.2501, 0.9])
-    assert.deepEqual(await json('observe', { sample }), {
+    assert.deepEqual(await event('observe', { sample }), {
       collect: sample <= 0.25,
       ...policy,
     });
-  assert.deepEqual(await run('observe', { sample: -1 }), failure);
+  assert.deepEqual(await emit('observe', { sample: -1 }), failure);
   const collect = (args) =>
     invocation(args, { name: 'steal_sticker', activity: '0' });
   for (const args of [
@@ -493,9 +509,9 @@ test('group sampling and explicit collection use one duplicate/summary policy ev
       ],
     ],
   );
-  assert.deepEqual(await run('collected', { id: 'sample' }), failure);
+  assert.deepEqual(await emit('collected', { id: 'sample' }), failure);
   for (const duplicate of [false, true]) {
-    const receipt = await json('collected', {
+    const receipt = await event('collected', {
       id: 'sample',
       message_id: 'source',
       duplicate,

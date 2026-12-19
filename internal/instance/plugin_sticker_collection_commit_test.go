@@ -19,7 +19,7 @@ func TestPluginStickerCollectionCommitAuthority(t *testing.T) {
 	}
 	enableStickerPlugin(t, m, id)
 	item := m.instances[id]
-	call := &stickerCall{stickerHost: item.runtime.plugins.sticker, run: stickerRun(id)}
+	call := &stickerCall{stickerHost: activeStickerHost(t, item.runtime), run: stickerRun(id)}
 	session := item.runtime.Engine.SessionManager.GetOrCreate(call.run.SessionID)
 	epoch, _ := session.SubagentEpochLifetime(session.Epoch())
 	if epoch == nil {

@@ -5,19 +5,10 @@ package instance
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 )
-
-// A reload pins an actual live object, not merely a plugin ID. No second
-// candidate for the same slot is admitted until cleanup has finished.
-type pluginReload struct {
-	approval plugins.Entry
-	live     *managedPlugin
-	sticker  *stickerHost
-}
 
 // Management must take the instance operation lock before the set lock and
 // never wait for an operation that might itself be draining the runtime scope.
@@ -39,7 +30,8 @@ func (p *pluginSet) lockReload(guard reloadGuard) (func(), error) {
 	}, nil
 }
 
-func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel context.CancelFunc, guard reloadGuard) (*pluginReload, error) {
+// A reload pins the exact live generation and reserves its slot until cleanup.
+func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel context.CancelFunc, guard reloadGuard) (*managedPlugin, error) {
 	p := &r.plugins
 	unlock, err := p.lockReload(guard)
 	if err != nil {
@@ -55,18 +47,13 @@ func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel c
 	if p.preparing[id] != nil {
 		return nil, plugins.ErrConflict
 	}
-	var reload pluginReload
-	switch {
-	case id == plugins.Sticker && p.sticker != nil && p.sticker.valid():
-		reload.approval, reload.sticker = p.sticker.entry, p.sticker
-	case p.live[id] != nil:
-		reload.approval, reload.live = p.live[id].approval, p.live[id]
-	default:
+	old := p.live[id]
+	if old == nil || !old.valid() {
 		// No reservation. An outdated card still needs a conflict response
 		// after disable, revocation or uninstall.
 		return nil, nil
 	}
-	if revision != "" && reload.approval.Status().Revision != revision {
+	if revision != "" && old.approval.Status().Revision != revision {
 		return nil, plugins.ErrConflict
 	}
 	// Serialize cache creation with uninstall. Compilation below never
@@ -75,7 +62,7 @@ func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel c
 		return nil, err
 	}
 	p.preparing[id] = cancel
-	return &reload, nil
+	return old, nil
 }
 
 func (r *Runtime) reloadPlugin(ctx context.Context, id string) error {
@@ -131,48 +118,27 @@ func (r *Runtime) reloadApproved(ctx context.Context, id, revision string, guard
 	return plugins.ErrConflict
 }
 
-func (r *Runtime) replacePlugin(ctx context.Context, id string, entry plugins.Entry, old *pluginReload, guard reloadGuard) error {
+func (r *Runtime) replacePlugin(ctx context.Context, id string, entry plugins.Entry, old *managedPlugin, guard reloadGuard) error {
 	p := &r.plugins
-	publish := func(swap func() error) error {
+	candidate, err := p.prepare(ctx, r, entry, old.counter, nil)
+	if err != nil {
+		return err
+	}
+	err = func() error {
 		unlock, err := p.lockReload(guard)
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil ||
-			(old.sticker != nil && p.sticker != old.sticker) || (old.live != nil && p.live[id] != old.live) {
+		if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil || p.live[id] != old {
 			return plugins.ErrConflict
 		}
-		return swap()
-	}
-	if old.sticker != nil {
-		candidate, err := p.prepareSticker(ctx, r, entry)
-		if err != nil {
-			return err
-		}
-		if err := publish(func() error { return candidate.publish(ctx, old.sticker) }); err != nil {
-			return errors.Join(err, candidate.close())
-		}
-		r.finishReplacement(old.sticker.close())
-		return nil
-	}
-	var ready atomic.Bool
-	ready.Store(true) // still unpublished; the approval is already durable
-	candidate, err := p.prepareManaged(ctx, r, entry, old.live.counter, &ready)
+		return p.publish(ctx, id, candidate, old)
+	}()
 	if err != nil {
-		return err
+		return errors.Join(err, candidate.close())
 	}
-	err = publish(func() error {
-		next, err := candidate.Publish(ctx, old.live.Runtime)
-		if err == nil {
-			p.live[id] = &managedPlugin{next, entry, old.live.counter}
-		}
-		return err
-	})
-	if err != nil {
-		return errors.Join(err, candidate.Close())
-	}
-	r.finishReplacement(old.live.Close())
+	r.finishReplacement(old.Close())
 	return nil
 }
 

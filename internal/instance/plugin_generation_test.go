@@ -60,7 +60,7 @@ func TestPluginGenerationIsolationAndRollback(t *testing.T) {
 		}
 		a := pluginAdmin{t, m, id, plugin}
 		if plugin == plugins.Sticker {
-			if _, err := r.plugins.sticker.observe(t.Context(), run.SessionID); err != nil {
+			if _, err := activeStickerHost(t, r).observe(t.Context(), run.SessionID); err != nil {
 				t.Fatal(err)
 			}
 		} else {
@@ -76,7 +76,7 @@ func TestPluginGenerationIsolationAndRollback(t *testing.T) {
 			t.Fatalf("%s crossed instances: %+v", plugin, stats)
 		}
 		ctx, view := registry.Snapshot(llm.WithRunContext(t.Context(), run), nil)
-		old, oldSticker := r.plugins.live[plugin], r.plugins.sticker
+		old, oldSticker := r.plugins.live[plugin], r.plugins.live[plugins.Sticker]
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
 		if r.reloadPlugin(canceled, plugin) == nil || !view.Available(ctx, name) {
@@ -91,7 +91,7 @@ func TestPluginGenerationIsolationAndRollback(t *testing.T) {
 		}
 		cmd := map[string]any{"action": "reload", "confirm": true, "revision": before.Revision}
 		a.do(cmd, 400)
-		if !view.Available(ctx, name) || r.plugins.live[plugin] != old || r.plugins.sticker != oldSticker {
+		if !view.Available(ctx, name) || r.plugins.live[plugin] != old || r.plugins.live[plugins.Sticker] != oldSticker {
 			t.Fatal("candidate failure retired active generation", plugin)
 		}
 		if !reflect.DeepEqual(a.status(nil, 200), card) {
@@ -110,18 +110,19 @@ func TestPluginGenerationIsolationAndRollback(t *testing.T) {
 			}
 		}
 		if plugin == plugins.Sticker {
+			h := activeStickerHost(t, r)
 			reload()
-			if oldSticker.valid() || oldSticker.life.Err() == nil || oldSticker == r.plugins.sticker || oldSticker.commit(func() error { t.Error("retired collection commit"); return nil }) == nil {
+			if h.valid() || h.life.Err() == nil || old == r.plugins.live[plugin] || h.commit(func() error { t.Error("retired collection commit"); return nil }) == nil {
 				t.Fatal("old sticker retained authority")
 			}
-			if _, err := oldSticker.vm.Call(t.Context(), "policy", "{}", nil); err == nil {
-				t.Fatal("retired sticker VM still runs")
+			if _, err := h.session.Call(t.Context(), "policy", "{}", nil); err == nil {
+				t.Fatal("retired sticker session still runs")
 			}
-			oldSticker.close()
+			old.Close()
 			stickerDialogue(t, r, run, "", "", true)
 		} else {
 			a.checkDialogue("allowed", "stale", reload)
-			if old == r.plugins.live[plugin] || r.plugins.sticker != oldSticker {
+			if old == r.plugins.live[plugin] || r.plugins.live[plugins.Sticker] != oldSticker {
 				t.Fatal("replacement affected the wrong generation")
 			}
 			old.Close()
@@ -249,6 +250,19 @@ func TestPluginReloadManagement(t *testing.T) {
 	check(admin, body, "", 400)
 }
 
+func activeStickerHost(t *testing.T, r *Runtime) *stickerHost {
+	t.Helper()
+	live := r.plugins.live[plugins.Sticker]
+	if live == nil {
+		t.Fatal("sticker generation is missing")
+	}
+	h, ok := live.pluginRuntime.(*stickerHost)
+	if !ok {
+		t.Fatal("sticker generation is missing its host adapter")
+	}
+	return h
+}
+
 func TestPluginStickerResourcesBeforeVMAdmission(t *testing.T) {
 	m := testManager(t)
 	id := create(t, m, "sticker-admission").ID
@@ -256,7 +270,7 @@ func TestPluginStickerResourcesBeforeVMAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := enableStickerPlugin(t, m, id)
-	h := m.instances[id].runtime.plugins.sticker
+	h := activeStickerHost(t, m.instances[id].runtime)
 	event := llm.PolicyEvent{Event: "prepare", Activity: "10", Mode: "bot_turns"}
 	if _, err := h.policy(t.Context(), event); err != nil {
 		t.Fatal(err)
@@ -524,7 +538,7 @@ func TestPluginReloadPreparationRace(t *testing.T) {
 				if err := <-operation; err != nil {
 					t.Fatal(err)
 				}
-				if p.live[a.id] != nil || p.sticker != nil {
+				if p.live[a.id] != nil {
 					t.Fatal("retired generation survived")
 				}
 			}
@@ -569,7 +583,7 @@ func TestPluginGenerationPreparationRace(t *testing.T) {
 			}
 			if action == "stop" {
 				p.stop()
-				if err := <-finished; err == nil || p.sticker != nil {
+				if err := <-finished; err == nil || len(p.live) != 0 {
 					t.Fatal("pending reload survived stop", err)
 				}
 				return

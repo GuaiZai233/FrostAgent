@@ -4,6 +4,7 @@ package pluginpoc
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
@@ -31,16 +32,27 @@ func StartVerified(ctx context.Context, registry *toolruntime.Registry, pkg plug
 }
 
 func PrepareVerified(ctx context.Context, registry *toolruntime.Registry, pkg plugins.Verified, cfg Managed) (*Candidate, error) {
-	if (pkg.ID() != plugins.Bundled && pkg.ID() != plugins.Local) || cfg.Allowed == nil || !slices.Equal(pkg.Permissions(), cfg.GrantsForPackage) {
+	if (pkg.ID() != plugins.Bundled && pkg.ID() != plugins.Local) || registry == nil || !cfg.Config.valid() || cfg.Allowed == nil {
 		return nil, ErrDenied
 	}
-	b := binding{id: pkg.ID(), allowed: cfg.Allowed}
+	var count func(context.Context, Scope) (string, error)
 	if slices.Contains(pkg.Permissions(), plugins.Count) {
 		if cfg.Count == nil {
 			return nil, ErrDenied
 		}
-		b.count = cfg.Count
+		count = cfg.Count
+	}
+	s, d, err := OpenVerified(ctx, pkg, cfg.GrantsForPackage)
+	if err != nil {
+		return nil, err
+	}
+	if len(d.Tools) == 0 || len(d.Subscriptions) != 0 {
+		return nil, errors.Join(ErrDenied, s.Close())
 	}
 	cfg.Grants = nil
-	return prepareBound(ctx, registry, cfg.Config, Permissions{Echo: true}, pkg.Script()+"\nP7.dispatch;", b)
+	r := &Runtime{
+		session: s, config: cfg.Config, allowed: cfg.Allowed, count: count,
+		owner: toolruntime.Owner{Source: toolruntime.Plugin, ID: pkg.ID(), Generation: cfg.Generation},
+	}
+	return r.prepare(registry, d.Tools)
 }

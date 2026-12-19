@@ -37,7 +37,7 @@ func TestCordisOldSnapshotCannotReachReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	if _, err := call.Execute(old); !errors.Is(err, toolruntime.ErrUnavailable) || second.next != 0 {
+	if _, err := call.Execute(old); !errors.Is(err, toolruntime.ErrUnavailable) || second.session.next != 0 {
 		t.Fatalf("stale call: %v", err)
 	}
 	if data, err := invoke(ctx, &reg, nil, `{"text":"fresh"}`); err != nil || data != "fresh" {
