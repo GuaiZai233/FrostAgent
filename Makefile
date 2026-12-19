@@ -9,6 +9,7 @@ GOEXE := $(shell $(GO) env GOEXE 2>/dev/null)
 BUILD_COMMIT := $(shell git rev-parse --verify HEAD 2>/dev/null)
 BUILD_LDFLAGS := -X github.com/GuaiZai233/FrostAgent/internal/buildinfo.Commit=$(BUILD_COMMIT)
 TOOLS_BIN := $(CURDIR)/.tools/bin
+BUF_BIN := $(TOOLS_BIN)/buf$(GOEXE)
 PROTOC_GEN_GO := $(TOOLS_BIN)/protoc-gen-go$(GOEXE)
 PROTOC_GEN_CONNECT_GO := $(TOOLS_BIN)/protoc-gen-connect-go$(GOEXE)
 
@@ -28,13 +29,13 @@ build-api: build-web proto-generate-go
 	$(GO) build -ldflags="$(BUILD_LDFLAGS)" -o ./bin/app$(GOEXE) ./cmd/app
 	$(GO) build -ldflags="$(BUILD_LDFLAGS)" -o ./bin/frostctl$(GOEXE) ./cmd/frostctl
 
-check-web: proto-generate-web
+check-web: node_modules proto-generate-web
 	$(PNPM) --filter @frostagent/web run check
 
-build-web: proto-generate-web
+build-web: node_modules proto-generate-web
 	$(PNPM) --filter @frostagent/web run build
 
-build-web-dev: proto-generate-web
+build-web-dev: node_modules proto-generate-web
 	$(VITE) build --mode development
 
 dev: proto-generate-go build-web-dev
@@ -50,12 +51,16 @@ dev: proto-generate-go build-web-dev
 serve-api: build-web proto-generate-go
 	$(GO) run -ldflags="$(BUILD_LDFLAGS)" ./cmd/app
 
-serve-web: proto-generate-web
+serve-web: node_modules proto-generate-web
 	$(VITE)
 
 proto-generate: proto-generate-go proto-generate-web
 
-proto-tools: $(PROTOC_GEN_GO) $(PROTOC_GEN_CONNECT_GO)
+proto-tools: $(PROTOC_GEN_GO) $(PROTOC_GEN_CONNECT_GO) $(BUF_BIN)
+
+$(BUF_BIN):
+	mkdir -p $(TOOLS_BIN)
+	GOBIN=$(TOOLS_BIN) $(GO) install github.com/bufbuild/buf/cmd/buf@v1.75.0
 
 $(PROTOC_GEN_GO):
 	mkdir -p $(TOOLS_BIN)
@@ -68,10 +73,14 @@ $(PROTOC_GEN_CONNECT_GO):
 proto-generate-go: proto-tools
 	$(BUF) generate --template buf.gen.yaml
 
-proto-generate-web:
+proto-generate-web: $(BUF_BIN)
 	$(BUF) generate --template buf.gen.web.yaml
 
-lint:
+node_modules: package.json pnpm-lock.yaml pnpm-workspace.yaml
+	@command -v $(PNPM) >/dev/null 2>&1 || { echo "pnpm is required: https://pnpm.io/installation" >&2; exit 1; }
+	$(PNPM) install --frozen-lockfile
+
+lint: node_modules
 	$(ESLINT) .
 
 test: test-api test-web

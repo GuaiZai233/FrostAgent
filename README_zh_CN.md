@@ -37,13 +37,13 @@ FrostAgent 是一个基于 Golang 编写的 AI 角色扮演、智能体调度框
 
 ### 1. 构建项目
 
-本项目使用根目录 `Makefile` 进行构建编排。本地开发与验证命令见[开发指南](docs/development.md)。
+本项目使用根目录 `Makefile` 进行构建编排。请先安装 Go、Node.js、pnpm 和 make（Windows 请在 Git Bash 中运行命令）。本地开发与验证命令见[开发指南](docs/development.md)。
 
 ```bash
-pnpm install
-go install github.com/bufbuild/buf/cmd/buf@v1.75.0
 make build
 ```
+
+首次构建会自动安装 pnpm 依赖和 Go 构建依赖（包括 `buf` 与 protoc 插件）。
 
 ### 2. 选择数据库
 

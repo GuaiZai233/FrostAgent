@@ -35,13 +35,13 @@ FrostAgent is an AI role-playing and agent orchestration framework written in Go
 
 ### 1. Build the Project
 
-This project uses the `Makefile` in the repository root to orchestrate the build process. For local development and verification commands, see the [Development Guide](docs/development.md).
+This project uses the `Makefile` in the repository root to orchestrate the build process. Install Go, Node.js, pnpm and make (use Git Bash for commands on Windows) first. For local development and verification commands, see the [Development Guide](docs/development.md).
 
 ```bash
-pnpm install
-go install github.com/bufbuild/buf/cmd/buf@v1.75.0
 make build
 ```
+
+The first build automatically installs pnpm and Go build dependencies, including `buf` and the protoc plugins.
 
 ### 2. Choose a Database
 
