@@ -80,6 +80,7 @@ type Run struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	active     atomic.Bool
+	held       bool // activation waits for a host persistence barrier
 	sealed     atomic.Bool
 	prepared   bool // manager.mu
 	required   map[Key]Service
@@ -98,6 +99,33 @@ type Run struct {
 func (r *Run) Context() context.Context { return r.ctx }
 func (r *Run) Active() bool             { return r.active.Load() && r.ctx.Err() == nil }
 func (r *Run) ID() string               { return r.owner.def.ID }
+
+// Hold reserves the host registrations during preflight but keeps services,
+// workers and notifications private until the host confirms durable approval.
+// Only the initial activation may be held, never a live replacement.
+func (r *Run) Hold() error {
+	if r.sealed.Load() {
+		return ErrConflict
+	}
+	r.held = true
+	return nil
+}
+
+func (r *Run) Release() error {
+	m := r.manager
+	m.mu.Lock()
+	if !r.held || r.owner.live != r || r.ctx.Err() != nil || m.closed {
+		m.mu.Unlock()
+		return ErrRetired
+	}
+	r.held = false
+	r.active.Store(true)
+	r.start()
+	m.notifyLocked()
+	m.mu.Unlock()
+	m.reconcile()
+	return nil
+}
 
 // Enter pins a caller-managed callback until it leaves. It must respect
 // Context cancellation and use Fail (not synchronous self-disposal) on fault.
@@ -257,7 +285,7 @@ type change struct {
 func (m *Manager) notifyLocked() {
 	for _, s := range m.slots {
 		r := s.live
-		if r == nil || s.def.Changed == nil {
+		if r == nil || r.held || s.def.Changed == nil {
 			continue
 		}
 		for _, key := range s.def.Optional {

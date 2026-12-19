@@ -223,6 +223,11 @@ type pluginCandidate struct {
 func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool) pluginlife.Definition {
 	s := entry.Status()
 	return pluginlife.Definition{ID: s.ID, Source: pluginlife.Source(s.Source), Version: s.Version, Activate: func(ctx context.Context, run *pluginlife.Run) error {
+		if ready != nil && !ready.Load() {
+			if err := run.Hold(); err != nil {
+				return err
+			}
+		}
 		candidate, err := p.prepare(ctx, r, entry, counter, ready, run)
 		if err != nil {
 			return err
@@ -414,6 +419,10 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		}
 		if ready != nil {
 			ready.Store(true)
+			if err := p.live[cmd.ID].run.Release(); err != nil {
+				p.retire(cmd.ID)
+				return err
+			}
 		}
 		if cmd.Action == "uninstall" || cmd.Action == "purge" {
 			if pluginCache(p.dir, cmd.ID, true) != nil {

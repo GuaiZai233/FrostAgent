@@ -293,3 +293,43 @@ func TestConcurrentLifecycle(t *testing.T) {
 		t.Fatal(acquired.Load(), released.Load())
 	}
 }
+
+func TestHeldGenerationHiddenFromConcurrentLookupAndReconcile(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	var held, observer *Run
+	key := Key{"provider", "value"}
+	register(t, m, fixture(key.Plugin, func(ctx context.Context, r *Run) error {
+		held = r
+		if err := r.Hold(); err != nil {
+			return err
+		}
+		return export(ctx, r)
+	}))
+	optional := fixture("observer", func(_ context.Context, r *Run) error { observer = r; return nil })
+	optional.Optional = []Key{key}
+	register(t, m, optional)
+	register(t, m, fixture("consumer", export, key))
+	state(t, m, key.Plugin, Starting)
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			m.reconcile()
+			if observer.Service(key).Available() || held.Active() {
+				t.Error("service visible before release")
+			}
+			if _, err := m.Prepare(t.Context(), key.Plugin, held.Generation); !errors.Is(err, ErrConflict) {
+				t.Error("reloaded held generation", err)
+			}
+		})
+	}
+	wg.Wait()
+	state(t, m, "consumer", Waiting)
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "consumer", Active)
+	if !observer.Service(key).Available() || held.Release() == nil {
+		t.Fatal("wrong release boundary")
+	}
+}

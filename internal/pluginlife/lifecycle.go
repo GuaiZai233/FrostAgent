@@ -91,6 +91,8 @@ func (m *Manager) Status(id string) (Status, bool) {
 	}
 	status := Status{ID: id, Source: s.def.Source, Version: s.def.Version, Enabled: s.enabled, Err: s.failure}
 	switch {
+	case s.live != nil && s.live.held:
+		status.State = Starting
 	case s.live != nil:
 		status.State = Active
 		status.Generation = s.live.Generation
@@ -258,7 +260,7 @@ func (m *Manager) Close() error {
 }
 
 func (m *Manager) service(key Key) Service {
-	if s := m.slots[key.Plugin]; s != nil && s.live != nil {
+	if s := m.slots[key.Plugin]; s != nil && s.live != nil && !s.live.held {
 		if call := s.live.exports[key.Name]; call != nil {
 			return Service{provider: s.live, call: call}
 		}
@@ -327,7 +329,7 @@ func (m *Manager) reconcile() {
 func (m *Manager) Prepare(ctx context.Context, id string, expected uint64) (*Run, error) {
 	m.mu.Lock()
 	s := m.slots[id]
-	if s == nil || s.live == nil || s.live.Generation != expected {
+	if s == nil || s.live == nil || s.live.held || s.live.Generation != expected {
 		m.mu.Unlock()
 		return nil, ErrConflict
 	}
@@ -419,6 +421,9 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 	if m.closed || r.ctx.Err() != nil || !s.enabled || m.slots[s.def.ID] != s {
 		err = ErrRetired
 	}
+	if r.held && s.live != nil {
+		err = ErrConflict
+	}
 	var retired []*Run
 	// publish is a trusted adapter operation only. It commits staged handles
 	// against the expected predecessor. It cannot call plugin code or reenter.
@@ -439,9 +444,11 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 	s.preparing = nil
 	m.detach(s, &retired)
 	s.live = r
-	r.active.Store(true)
-	r.start()
-	m.notifyLocked()
+	if !r.held {
+		r.active.Store(true)
+		r.start()
+		m.notifyLocked()
+	}
 	release()
 	defer m.pending.Done()
 	// Publication is irreversible. Never report a retired disposer failure as
