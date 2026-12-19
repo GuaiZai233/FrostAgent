@@ -1,0 +1,281 @@
+package pluginlife
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Handler is an in-process binding, not a wire protocol. An adapter owns any
+// conversion at the language boundary. Native callers pass their values directly.
+type Handler func(context.Context, any) (any, error)
+
+type Service struct {
+	provider, consumer *Run
+	call               Handler
+}
+
+func (s Service) Available() bool {
+	return s.provider != nil && s.provider.Active() && (s.consumer == nil || s.consumer.ctx.Err() == nil)
+}
+
+// Call ties the operation to both generations. A stale handle can never
+// acquire a replacement provider's authority. Results are checked again after
+// blocking, including when an implementation ignored cancellation.
+func (s Service) Call(parent context.Context, input any) (value any, err error) {
+	if !s.Available() {
+		return nil, ErrRetired
+	}
+	// Pin both lifetimes until the call returns. Teardown cancels first,
+	// then waits outside the graph lock before releasing resources.
+	m := s.provider.manager
+	m.mu.Lock()
+	if !s.Available() {
+		m.mu.Unlock()
+		return nil, ErrRetired
+	}
+	s.provider.wg.Add(1)
+	defer s.provider.wg.Done()
+	if s.consumer != nil {
+		s.consumer.wg.Add(1)
+		defer s.consumer.wg.Done()
+	}
+	m.mu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	defer context.AfterFunc(s.provider.ctx, cancel)()
+	if s.consumer != nil {
+		defer context.AfterFunc(s.consumer.ctx, cancel)()
+	}
+	if !s.Available() {
+		return nil, ErrRetired
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if recover() != nil {
+			err = errors.New("service panic")
+			s.provider.Fail(err)
+			value = nil
+		}
+	}()
+	value, err = s.call(ctx, input)
+	if !s.Available() {
+		return nil, ErrRetired
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return value, err
+}
+
+type Run struct {
+	Generation uint64
+	manager    *Manager
+	owner      *slot
+	ctx        context.Context
+	cancel     context.CancelFunc
+	active     atomic.Bool
+	sealed     atomic.Bool
+	prepared   bool // manager.mu
+	required   map[Key]Service
+	exports    map[string]Handler
+	// Only the synchronous activation function can stage registrations.
+	publish    func(context.Context, *Run) error
+	diagnostic func(error)
+	cleanup    []func() error
+	workers    []func(context.Context) error
+	wg         sync.WaitGroup
+	optional   map[Key]Service // manager.mu
+	changes    []change        // manager.mu
+	wake       chan struct{}
+}
+
+func (r *Run) Context() context.Context { return r.ctx }
+func (r *Run) Active() bool             { return r.active.Load() && r.ctx.Err() == nil }
+func (r *Run) uses(old *Run) bool {
+	for _, s := range r.required {
+		if s.provider == old {
+			return true
+		}
+	}
+	return false
+}
+
+// Provide, Own, Stage and Go are for use during activation only. A disposer
+// must be registered immediately upon acquisition, before the next failure.
+func (r *Run) Provide(name string, h Handler) error {
+	if r.sealed.Load() || name == "" || h == nil || r.exports[name] != nil {
+		return ErrConflict
+	}
+	r.exports[name] = h
+	return nil
+}
+func (r *Run) Own(dispose func() error) error {
+	if r.sealed.Load() || dispose == nil {
+		return ErrConflict
+	}
+	r.cleanup = append(r.cleanup, dispose)
+	return nil
+}
+func (r *Run) Stage(publish func(context.Context, *Run) error, diagnostic func(error)) error {
+	if r.sealed.Load() || publish == nil || r.publish != nil {
+		return ErrConflict
+	}
+	r.publish = publish
+	r.diagnostic = diagnostic
+	return nil
+}
+func (r *Run) Go(work func(context.Context) error) error {
+	if r.sealed.Load() || work == nil {
+		return ErrConflict
+	}
+	r.workers = append(r.workers, work)
+	return nil
+}
+func (r *Run) Every(interval time.Duration, tick func(context.Context) error) error {
+	if interval <= 0 || tick == nil {
+		return ErrConflict
+	}
+	return r.Go(func(ctx context.Context) error {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				if !r.Active() {
+					return nil
+				}
+				if err := tick(ctx); err != nil {
+					return err
+				}
+			}
+		}
+	})
+}
+
+func (r *Run) Service(key Key) Service {
+	if s, ok := r.required[key]; ok {
+		s.consumer = r
+		return s
+	}
+	if !slices.Contains(r.owner.def.Optional, key) {
+		return Service{}
+	}
+	m := r.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.service(key)
+	s.consumer = r
+	return s
+}
+
+// Fail is safe from inside a worker or service. Revoke immediately and
+// perform teardown off the failing callback's stack so it never joins itself.
+func (r *Run) Fail(err error) {
+	if err == nil {
+		return
+	}
+	m := r.manager
+	m.mu.Lock()
+	if m.closed || r.owner.live != r {
+		m.mu.Unlock()
+		return
+	}
+	r.owner.failure = err
+	var retired []*Run
+	m.detach(r.owner, &retired)
+	m.notifyLocked()
+	m.mu.Unlock()
+	go func() { m.drain(retired); m.reconcile() }()
+}
+
+func (r *Run) start() {
+	if len(r.owner.def.Optional) != 0 && r.owner.def.Changed != nil {
+		r.workers = append(r.workers, r.observe)
+	}
+	for _, worker := range r.workers {
+		r.wg.Go(func() {
+			defer func() {
+				if recover() != nil {
+					r.Fail(errors.New("plugin worker panic"))
+				}
+			}()
+			if !r.Active() {
+				return
+			}
+			if err := worker(r.ctx); err != nil && r.Active() {
+				r.Fail(err)
+			}
+		})
+	}
+}
+
+func (r *Run) dispose() error {
+	r.wg.Wait()
+	var err error
+	for i := len(r.cleanup) - 1; i >= 0; i-- {
+		func() {
+			defer func() {
+				if recover() != nil {
+					err = errors.Join(err, errors.New("plugin cleanup panic"))
+				}
+			}()
+			err = errors.Join(err, r.cleanup[i]())
+		}()
+	}
+	return err
+}
+
+type change struct {
+	key     Key
+	service Service
+}
+
+// Queue notifications while committing. No observer runs under manager.mu.
+func (m *Manager) notifyLocked() {
+	for _, s := range m.slots {
+		r := s.live
+		if r == nil || s.def.Changed == nil {
+			continue
+		}
+		for _, key := range s.def.Optional {
+			next := m.service(key)
+			if r.optional[key].provider == next.provider {
+				continue
+			}
+			next.consumer = r
+			r.optional[key] = next
+			r.changes = append(r.changes, change{key, next})
+			select {
+			case r.wake <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+func (r *Run) observe(ctx context.Context) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-r.wake:
+			r.manager.mu.Lock()
+			changes := r.changes
+			r.changes = nil
+			r.manager.mu.Unlock()
+			for _, c := range changes {
+				if !r.Active() {
+					return nil
+				}
+				r.owner.def.Changed(r, c.key, c.service)
+			}
+		}
+	}
+}
