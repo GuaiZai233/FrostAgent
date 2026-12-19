@@ -15,6 +15,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -24,6 +25,9 @@ import (
 // backup and removal. The set lock also covers independent activation/stop.
 // Execution never takes either lock: retirement waits for the exact VM gate.
 type pluginSet struct {
+	// SQL approvals and VM projections only. The instance lifecycle owns
+	// activation, generation identity, cancellation and disposal.
+	lifecycle             *pluginlife.Manager
 	mu                    sync.Mutex
 	db                    *storage.DB
 	instance, dir, prefix string
@@ -33,8 +37,6 @@ type pluginSet struct {
 	changes               atomic.Uint64 // detect administrative writes during an unlocked status read
 	failures              map[string]string
 }
-
-var pluginGeneration atomic.Uint64
 
 func newPluginSet(h runtimeHost) pluginSet {
 	return pluginSet{
@@ -57,6 +59,9 @@ func (p *pluginSet) start(r *Runtime) {
 	}
 	for _, entry := range entries {
 		s := entry.Status()
+		if s.Installed && !s.Enabled && s.Error == "" {
+			p.trackDisabled(r, entry)
+		}
 		if !s.Enabled || s.Error != "" {
 			continue
 		}
@@ -81,7 +86,18 @@ func (p *pluginSet) stop() {
 	}
 }
 
+// Retain disabled metadata, never an earlier grant. Activation still requires
+// a fresh enabled Entry and an exact byte-for-byte approval.
+func (p *pluginSet) trackDisabled(r *Runtime, entry plugins.Entry) {
+	if p.lifecycle != nil && !p.stopped {
+		_ = p.lifecycle.Register(r.Scope.Lifetime(), p.definition(r, entry, &entry, nil), false)
+	}
+}
+
 func (p *pluginSet) retire(id string) {
+	if p.lifecycle == nil {
+		return
+	}
 	if live := p.live[id]; live != nil {
 		delete(p.live, id)
 		if cancel := p.preparing[id]; cancel != nil {
@@ -90,9 +106,9 @@ func (p *pluginSet) retire(id string) {
 		if host, ok := live.pluginRuntime.(pluginAdmission); ok {
 			host.deactivate()
 		}
-		// Close revokes authority and cancels the in-flight VM even when
-		// Cordis disposal itself fails. Never replay the invocation.
-		if live.Close() != nil {
+	}
+	if status, ok := p.lifecycle.Status(id); ok && status.Source != pluginlife.Native {
+		if p.lifecycle.Remove(id) != nil {
 			p.failures[id] = pluginLabel(id) + " disposal failed"
 		}
 	}
@@ -178,6 +194,7 @@ type pluginAdmission interface {
 // mutable SQL cursor is handed off under the retiring VM's commit gate, so
 // increments during preparation are never lost or overwritten by a stale CAS.
 type managedPlugin struct {
+	run *pluginlife.Run
 	pluginRuntime
 	approval plugins.Entry
 	counter  *plugins.Entry
@@ -185,12 +202,12 @@ type managedPlugin struct {
 
 func (p *managedPlugin) active() bool {
 	host, ok := p.pluginRuntime.(pluginAdmission)
-	return !ok || host.admitted()
+	return p.run.Active() && (!ok || host.admitted())
 }
 
 func (p *managedPlugin) valid() bool {
 	host, ok := p.pluginRuntime.(pluginAdmission)
-	return !ok || host.valid()
+	return p.run.Active() && (!ok || host.valid())
 }
 
 type pluginCandidate struct {
@@ -200,19 +217,56 @@ type pluginCandidate struct {
 	close    func() error
 }
 
-// The caller pins the live slot. Publish the adapter's registrations and
-// admission gate before exposing the new generation to management.
-func (p *pluginSet) publish(ctx context.Context, id string, candidate pluginCandidate, old *managedPlugin) error {
-	var previous pluginRuntime
-	if old != nil {
-		previous = old.pluginRuntime
-	}
-	live, err := candidate.publish(ctx, previous)
-	if err != nil {
-		return err
-	}
-	p.live[id] = &managedPlugin{pluginRuntime: live, approval: candidate.approval, counter: candidate.counter}
-	return nil
+// One immutable approval produces successive generations. Reload rechecks
+// the durable revision first, then prepares outside the management lock. The
+// mutable counter is handed off under the VM commit gate, never copied back.
+func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool) pluginlife.Definition {
+	s := entry.Status()
+	return pluginlife.Definition{ID: s.ID, Source: pluginlife.Source(s.Source), Version: s.Version, Activate: func(ctx context.Context, run *pluginlife.Run) error {
+		candidate, err := p.prepare(ctx, r, entry, counter, ready, run)
+		if err != nil {
+			return err
+		}
+		var live pluginRuntime
+		run.Own(func() error {
+			if live == nil {
+				return candidate.close()
+			}
+			return live.Close()
+		})
+		// The host can consume per-generation resource snapshots as an ordinary
+		// service. Nothing here adds a JS capability or exposes a session handle.
+		if err := run.Provide("resources", func(context.Context, any) (any, error) {
+			if ready != nil && !ready.Load() {
+				return nil, pluginpoc.ErrDenied
+			}
+			return live.Resources(), nil
+		}); err != nil {
+			return err
+		}
+		return run.Stage(func(ctx context.Context, prior *pluginlife.Run) error {
+			old := p.live[s.ID]
+			var previous pluginRuntime
+			if old != nil {
+				if old.run != prior {
+					return plugins.ErrConflict
+				}
+				previous = old.pluginRuntime
+			} else if prior != nil {
+				return plugins.ErrConflict
+			}
+			published, err := candidate.publish(ctx, previous)
+			if err != nil {
+				if s.ID == plugins.Sticker {
+					return errors.New("sticker registration failed")
+				}
+				return err
+			}
+			live = published
+			p.live[s.ID] = &managedPlugin{run: run, pluginRuntime: live, approval: candidate.approval, counter: candidate.counter}
+			return nil
+		}, r.finishReplacement)
+	}}
 }
 
 func pluginLabel(id string) string {
@@ -232,38 +286,34 @@ func (p *pluginSet) activate(ctx context.Context, r *Runtime, entry *plugins.Ent
 		}
 		return "plugin activation failed", err
 	}
-	candidate, err := p.prepare(ctx, r, *entry, entry, ready)
+	err := p.lifecycle.Register(ctx, p.definition(r, *entry, entry, ready), true)
 	if err != nil {
-		if id == plugins.Sticker {
-			return err.Error(), err
+		// A failed start cannot become an implicit retry after an unrelated
+		// service change. The durable approval remains the source of intent.
+		if status, ok := p.lifecycle.Status(id); ok && status.State == pluginlife.Failed && ready != nil {
+			_ = p.lifecycle.Remove(id)
 		}
-		return "plugin activation failed", err
-	}
-	if err := p.publish(ctx, id, candidate, nil); err != nil {
-		closeErr := candidate.close()
-		failure := "plugin activation failed"
 		if id == plugins.Sticker {
-			failure = "sticker registration failed"
-			if closeErr != nil {
-				failure = "sticker disposal failed"
+			switch err.Error() {
+			case "sticker activation unavailable", "sticker registration failed", "sticker runtime unavailable", "sticker disposal failed":
+				return err.Error(), err
+			default:
+				return "sticker activation unavailable", err
 			}
 		}
-		if closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-		return failure, err
+		return "plugin activation failed", err
 	}
 	return "", nil
 }
 
-func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool) (pluginCandidate, error) {
+func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool, run *pluginlife.Run) (pluginCandidate, error) {
 	s := entry.Status()
 	pkg, err := entry.Activation()
 	if s.ID == plugins.Sticker {
 		if err != nil {
 			return pluginCandidate{}, errors.New("sticker activation unavailable")
 		}
-		adapter, err := p.prepareSticker(ctx, r, entry, pkg, pluginGeneration.Add(1))
+		adapter, err := p.prepareSticker(ctx, r, entry, pkg, run)
 		if err != nil {
 			return pluginCandidate{}, err
 		}
@@ -273,13 +323,14 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 		return pluginCandidate{}, err
 	}
 	registry, resolve := r.Engine.PluginHost()
-	life := r.Scope.Context()
+	life := run.Context()
 	cfg := pluginpoc.Managed{
-		Config: pluginpoc.Config{Instance: p.instance, Generation: pluginGeneration.Add(1), Resolve: func(ctx context.Context) (pluginpoc.Scope, bool) {
+		Config: pluginpoc.Config{Instance: p.instance, Generation: run.Generation, Resolve: func(ctx context.Context) (pluginpoc.Scope, bool) {
 			run, ok := resolve(ctx)
 			return pluginpoc.Scope{Instance: run.InstanceID, Actor: run.ActorUserID, Session: run.SessionID, Epoch: run.Epoch}, ok && life.Err() == nil
 		}},
 		GrantsForPackage: s.Grants,
+		RuntimeFault:     run.Fail,
 		Allowed:          func(s pluginpoc.Scope) bool { return (ready == nil || ready.Load()) && entry.Allows(s.Session) },
 		Count: func(ctx context.Context, s pluginpoc.Scope) (string, error) {
 			commit, cancel := context.WithCancel(ctx)
@@ -357,6 +408,9 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 			p.retire(cmd.ID)
 			p.failures[cmd.ID] = pluginLabel(cmd.ID) + " update failed; reload and retry"
 			return err
+		}
+		if s := next.Status(); s.Installed && !s.Enabled && s.Error == "" && r != nil {
+			p.trackDisabled(r, next)
 		}
 		if ready != nil {
 			ready.Store(true)
@@ -480,6 +534,9 @@ func (p *pluginSet) statuses(entries []plugins.Entry) []pluginStatus {
 		}
 		if live := p.live[s.ID]; live != nil {
 			s.Active = live.active()
+			if state, ok := p.lifecycle.Status(s.ID); ok && state.State == pluginlife.Failed && s.Error == "" {
+				s.Error = pluginLabel(s.ID) + " runtime failed"
+			}
 			if s.Active && s.Error == "" && live.valid() && live.approval.SameApproval(entry) {
 				s.Resources = live.Resources()
 			}

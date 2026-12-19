@@ -3,24 +3,83 @@ package instance
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
-// Contribute at the original positions in the model catalog. Only the host
-// holds the router, archive stores and live adapter for this generation.
+// The native provider owns credential resolution. Consumers get revocable
+// calls, never the router, configuration store, API key or endpoint.
 func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
-	router := d.models.router
-	query := tools.BalanceQueryTool(d.config.Get, func(endpointID string) (balancequery.ProviderCredential, error) {
+	router, get := d.models.router, d.config.Get
+	resolve := func(endpointID string) (balancequery.ProviderCredential, error) {
 		credential, err := router.EndpointCredential(endpointID)
 		return balancequery.ProviderCredential{APIKey: credential.APIKey, BaseURL: credential.BaseURL}, err
-	})
-	return RuntimeContribution{tools: []llm.ToolExecutor{query}}, nil
+	}
+	configured := pluginlife.Key{Plugin: "balance", Name: "configured"}
+	query := pluginlife.Key{Plugin: "balance", Name: "query"}
+	provider := pluginlife.Definition{ID: query.Plugin, Source: pluginlife.Native, Version: d.engine.Version, Activate: func(_ context.Context, r *pluginlife.Run) error {
+		if err := r.Provide(configured.Name, func(context.Context, any) (any, error) { return balancequery.Configured(get, resolve), nil }); err != nil {
+			return err
+		}
+		return r.Provide(query.Name, func(ctx context.Context, _ any) (any, error) { return balancequery.Query(ctx, get, resolve) })
+	}}
+	type binding struct {
+		run    *pluginlife.Run
+		handle toolruntime.Handle
+	}
+	var current atomic.Pointer[binding]
+	// The console projection is stable. Actual dispatch pins the generation
+	// advertised to the model, even during replacement or a dependency outage.
+	bind := func(load func() *binding) tools.Tool {
+		return tools.BalanceQueryBinding(func() bool {
+			b := load()
+			if b == nil {
+				return false
+			}
+			value, err := b.run.Service(configured).Call(context.Background(), nil)
+			return err == nil && value == true
+		}, func(ctx context.Context) (string, error) {
+			b := load()
+			if b == nil {
+				return "", toolruntime.ErrUnavailable
+			}
+			value, err := b.run.Service(query).Call(ctx, nil)
+			if err != nil {
+				return "", err
+			}
+			return value.(string), nil
+		})
+	}
+	consumer := pluginlife.Definition{ID: "balance-query", Source: pluginlife.Native, Version: d.engine.Version, Requires: []pluginlife.Key{configured, query}}
+	consumer.Activate = func(_ context.Context, r *pluginlife.Run) error {
+		next := &binding{run: r}
+		group, err := d.engine.PrepareNativeTool(bind(func() *binding { return next }), "balance-query", r.Generation)
+		if err != nil {
+			return err
+		}
+		next.handle = group.Handle(balancequery.ToolName)
+		r.Own(func() error { current.CompareAndSwap(next, nil); next.handle.Dispose(); return nil })
+		return r.Stage(func(ctx context.Context, old *pluginlife.Run) error {
+			var previous []toolruntime.Handle
+			if old != nil {
+				before := current.Load()
+				if before == nil || before.run != old {
+					return pluginlife.ErrConflict
+				}
+				previous = []toolruntime.Handle{before.handle}
+			}
+			return group.Publish(ctx, previous, func() { current.Store(next) })
+		}, nil)
+	}
+	return RuntimeContribution{plugins: []pluginlife.Definition{provider, consumer}, catalog: []llm.ToolExecutor{bind(current.Load)}}, nil
 }
 
 func initActionsCat(d RuntimeDependencies) (RuntimeContribution, error) {

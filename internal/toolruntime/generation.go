@@ -14,6 +14,29 @@ type PluginGroup struct {
 	published bool // guarded by registry.mu
 }
 
+// PluginName qualifies a local tool identically for native and hosted plugins.
+// Only host-owned compatibility registrations may bypass this namespace.
+func PluginName(id, local string) (string, error) {
+	name := "plugin__" + id + "__" + local
+	if !validName(Owner{Source: Plugin, ID: id, Generation: 1}, name) || local == "" || local[0] < 'a' || local[0] > 'z' {
+		return "", ErrInvalid
+	}
+	return name, nil
+}
+
+// PrepareBuiltin stages a trusted native tool with its original public name.
+// Guest registrations must always use PreparePlugin or the verified alias path.
+func (r *Registry) PrepareBuiltin(reg Registration) (*PluginGroup, error) {
+	if reg.Owner.Source != Builtin || reg.Owner.ID == "host" {
+		return nil, ErrInvalid
+	}
+	e, err := prepare(reg)
+	if err != nil {
+		return nil, err
+	}
+	return r.reservePlugin(e), nil
+}
+
 func (r *Registry) PreparePlugin(registrations ...Registration) (*PluginGroup, error) {
 	if len(registrations) == 0 {
 		return nil, ErrInvalid
@@ -97,7 +120,7 @@ func (g *PluginGroup) Publish(ctx context.Context, previous []Handle, activate f
 			}
 			continue
 		}
-		if old == nil || old.owner.Source != Plugin || old.owner.ID != next.owner.ID || old.owner.Generation == next.owner.Generation || (owner != (Owner{}) && owner != old.owner) {
+		if old == nil || old.owner.Source != next.owner.Source || old.owner.ID != next.owner.ID || old.owner.Generation == next.owner.Generation || (owner != (Owner{}) && owner != old.owner) {
 			return ErrConflict
 		}
 		owner = old.owner

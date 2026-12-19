@@ -14,6 +14,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
@@ -23,6 +24,7 @@ import (
 // initialize runs before publication. Reverse connections can arrive before
 // StartBackground and must never see Go tools in an opted-in instance.
 func (p *pluginSet) initialize(r *Runtime) {
+	p.lifecycle = r.assembly.lifecycle
 	entries, err := plugins.Read(context.Background(), p.db, p.instance)
 	if err == nil {
 		for _, e := range entries {
@@ -124,7 +126,7 @@ type stickerCandidate struct {
 	guidance string
 }
 
-func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugins.Entry, pkg plugins.Verified, generation uint64) (*stickerCandidate, error) {
+func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugins.Entry, pkg plugins.Verified, run *pluginlife.Run) (*stickerCandidate, error) {
 	s := entry.Status()
 	if pkg.ID() != plugins.Sticker || !s.AllSessions || s.StickerMode != plugins.PluginMode || !slices.Equal(s.Grants, pkg.Permissions()) {
 		return nil, errors.New("sticker activation unavailable")
@@ -134,10 +136,10 @@ func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugin
 		return nil, errors.New("sticker runtime unavailable")
 	}
 	registry, resolve := r.Engine.StickerPluginHost()
-	life, cancel := context.WithCancel(r.Scope.Context())
+	life, cancel := context.WithCancel(run.Context())
 	h := &stickerHost{set: p, runtime: r, resolve: resolve, session: session, entry: entry, life: life, cancel: cancel}
 	candidate := &stickerCandidate{stickerHost: h}
-	if err := candidate.prepare(registry, declaration, generation); err != nil {
+	if err := candidate.prepare(registry, declaration, run.Generation); err != nil {
 		if h.Close() != nil {
 			return nil, errors.New("sticker disposal failed")
 		}
@@ -242,7 +244,8 @@ func (h *stickerHost) call(ctx context.Context, method string, input any, bridge
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			if live := p.live[plugins.Sticker]; live != nil && live.pluginRuntime == h {
-				p.retire(plugins.Sticker)
+				h.deactivate()
+				live.run.Fail(err)
 				p.failures[plugins.Sticker] = "sticker runtime failed"
 			}
 		})
