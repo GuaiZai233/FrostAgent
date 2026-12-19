@@ -21,13 +21,25 @@ func (e *Engine) RegisterBuiltin(r *toolruntime.Registry, tool ToolExecutor, sub
 }
 
 func (e *Engine) registerGoTool(r *toolruntime.Registry, tool ToolExecutor, subagentOnly, legacy bool) (toolruntime.Handle, error) {
+	return r.Register(e.goRegistration(tool, subagentOnly, legacy))
+}
+
+// PrepareNativeTool retains the same turn, subagent and settings checks as
+// static host tools. The instance host supplies the owner and generation.
+func (e *Engine) PrepareNativeTool(tool ToolExecutor, id string, generation uint64) (*toolruntime.PluginGroup, error) {
+	reg := e.goRegistration(tool, false, false)
+	reg.Owner = toolruntime.Owner{Source: toolruntime.Builtin, ID: id, Generation: generation}
+	return e.toolRegistry.PrepareBuiltin(reg)
+}
+
+func (e *Engine) goRegistration(tool ToolExecutor, subagentOnly, legacy bool) toolruntime.Registration {
 	name := tool.Name()
 	params := tool.Parameters()
 	// Historical llm.ToolExecutor fixtures can omit a parameterless schema.
 	if legacy && len(params) == 0 {
 		params = map[string]any{"type": "object"}
 	}
-	return r.Register(toolruntime.Registration{
+	return toolruntime.Registration{
 		Owner: toolruntime.Owner{Source: toolruntime.Builtin, ID: "host", Generation: 1},
 		Tool: core.ToolBinding{
 			Definition: core.Tool{Name: name, Description: tool.Description(), Parameters: params},
@@ -65,7 +77,7 @@ func (e *Engine) registerGoTool(r *toolruntime.Registry, tool ToolExecutor, suba
 			}
 			return nil
 		},
-	})
+	}
 }
 
 // Each catalog carries a private request context through the archive worker

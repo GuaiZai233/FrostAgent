@@ -97,6 +97,21 @@ type Run struct {
 
 func (r *Run) Context() context.Context { return r.ctx }
 func (r *Run) Active() bool             { return r.active.Load() && r.ctx.Err() == nil }
+func (r *Run) ID() string               { return r.owner.def.ID }
+
+// Enter pins a caller-managed callback until it leaves. It must respect
+// Context cancellation and use Fail (not synchronous self-disposal) on fault.
+func (r *Run) Enter() (func(), bool) {
+	m := r.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !r.Active() {
+		return nil, false
+	}
+	r.wg.Add(1)
+	return r.wg.Done, true
+}
+
 func (r *Run) uses(old *Run) bool {
 	for _, s := range r.required {
 		if s.provider == old {

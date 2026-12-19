@@ -49,6 +49,7 @@ type Runtime struct {
 	config  Config
 	owner   toolruntime.Owner
 	handles map[string]toolruntime.Handle
+	fault   func(error)
 	allowed func(Scope) bool // non-nil for managed demo packages
 	count   func(context.Context, Scope) (string, error)
 
@@ -112,7 +113,11 @@ func (r *Runtime) prepare(registry *toolruntime.Registry, tools []core.Tool) (*C
 	regs := make([]toolruntime.Registration, 0, len(tools))
 	for _, tool := range tools {
 		local := tool.Name
-		tool.Name = "plugin__" + r.owner.ID + "__" + local
+		name, err := toolruntime.PluginName(r.owner.ID, local)
+		if err != nil {
+			return nil, errors.Join(err, r.Close())
+		}
+		tool.Name = name
 		regs = append(regs, toolruntime.Registration{
 			Owner: r.owner,
 			Tool: core.ToolBinding{Definition: tool, Execute: func(ctx context.Context, input core.ToolCall) (core.ToolExecutionResult, error) {
@@ -207,7 +212,7 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall, local string
 		Args string `json:"args"`
 	}{local, args})
 	used := false
-	checks := dispatchChecks{admit: admit, complete: func(ctx context.Context) error {
+	checks := dispatchChecks{admit: admit, fault: r.fault, complete: func(ctx context.Context) error {
 		if handle.CheckPluginCall(ctx) != nil {
 			return ErrDenied
 		}

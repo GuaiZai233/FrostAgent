@@ -112,34 +112,27 @@ func (r *Runtime) reloadApproved(ctx context.Context, id, revision string, guard
 			continue
 		}
 		if old.approval.SameApproval(entry) {
-			return r.replacePlugin(ctx, id, entry, old, guard)
+			return r.replacePlugin(ctx, id, old, guard)
 		}
 	}
 	return plugins.ErrConflict
 }
 
-func (r *Runtime) replacePlugin(ctx context.Context, id string, entry plugins.Entry, old *managedPlugin, guard reloadGuard) error {
+func (r *Runtime) replacePlugin(ctx context.Context, id string, old *managedPlugin, guard reloadGuard) error {
 	p := &r.plugins
-	candidate, err := p.prepare(ctx, r, entry, old.counter, nil)
+	candidate, err := p.lifecycle.Prepare(ctx, id, old.run.Generation)
 	if err != nil {
 		return err
 	}
-	err = func() error {
-		unlock, err := p.lockReload(guard)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil || p.live[id] != old {
-			return plugins.ErrConflict
-		}
-		return p.publish(ctx, id, candidate, old)
-	}()
+	unlock, err := p.lockReload(guard)
 	if err != nil {
-		return errors.Join(err, candidate.close())
+		return errors.Join(err, candidate.Abort())
 	}
-	r.finishReplacement(old.Close())
-	return nil
+	if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil || p.live[id] != old {
+		unlock()
+		return errors.Join(plugins.ErrConflict, candidate.Abort())
+	}
+	return candidate.CommitLocked(ctx, unlock)
 }
 
 // Publication is irreversible. A disposer failure is diagnostic only and

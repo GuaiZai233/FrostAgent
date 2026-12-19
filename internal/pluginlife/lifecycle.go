@@ -293,7 +293,7 @@ func (m *Manager) launch(ctx context.Context, r *Run) error {
 	}
 	err := r.activate(ctx)
 	if err == nil {
-		err = r.commit(ctx)
+		err = r.commit(ctx, nil)
 	}
 	m.reconcile()
 	return err
@@ -316,7 +316,7 @@ func (m *Manager) reconcile() {
 			return
 		}
 		if next.activate(m.parent) == nil {
-			_ = next.commit(m.parent)
+			_ = next.commit(m.parent, nil)
 		}
 	}
 }
@@ -393,16 +393,26 @@ func (r *Run) abort(cause error) error {
 	return m.drain([]*Run{r})
 }
 
-func (r *Run) Commit(ctx context.Context) error {
-	err := r.commit(ctx)
+func (r *Run) Commit(ctx context.Context) error { return r.CommitLocked(ctx, nil) }
+
+// CommitLocked releases an optional host publication lock immediately after
+// visibility changes, before any disposer, worker join or dependent startup.
+func (r *Run) CommitLocked(ctx context.Context, unlock func()) error {
+	err := r.commit(ctx, unlock)
 	r.manager.reconcile()
 	return err
 }
-func (r *Run) commit(ctx context.Context) error {
+func (r *Run) commit(ctx context.Context, unlock func()) error {
 	m, s := r.manager, r.owner
 	m.mu.Lock()
-	if s.preparing != r {
+	release := func() {
 		m.mu.Unlock()
+		if unlock != nil {
+			unlock()
+		}
+	}
+	if s.preparing != r {
+		release()
 		return ErrConflict
 	}
 	err := ctx.Err()
@@ -423,7 +433,7 @@ func (r *Run) commit(ctx context.Context) error {
 		}()
 	}
 	if err != nil {
-		m.mu.Unlock()
+		release()
 		return errors.Join(err, r.abort(err))
 	}
 	s.preparing = nil
@@ -432,7 +442,7 @@ func (r *Run) commit(ctx context.Context) error {
 	r.active.Store(true)
 	r.start()
 	m.notifyLocked()
-	m.mu.Unlock()
+	release()
 	defer m.pending.Done()
 	// Publication is irreversible. Never report a retired disposer failure as
 	// a failed replacement: callers might repeat a committed operation.

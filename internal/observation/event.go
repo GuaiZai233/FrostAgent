@@ -113,7 +113,22 @@ func (r Run) emit(kind Kind, owner string, payload Payload) {
 		ID: b.generation + ":" + strconv.FormatUint(b.sequence, 10), Type: kind, InstanceID: b.instance,
 		TimestampMS: time.Now().UnixMilli(), SchemaVersion: 1, RequestID: r.id, Owner: owner, Payload: payload,
 	}}
+	// A concurrent replacement must not receive an event already offered to
+	// its predecessor. Never queue events for an unpublished candidate.
+	var owners map[string]uint64
 	for s := range b.subs {
+		if r := s.run; r != nil {
+			if !r.Active() {
+				continue
+			}
+			if previous := owners[r.ID()]; previous != 0 && previous != r.Generation {
+				continue
+			}
+			if owners == nil {
+				owners = make(map[string]uint64)
+			}
+			owners[r.ID()] = r.Generation
+		}
 		select {
 		case s.queue <- item:
 		default:

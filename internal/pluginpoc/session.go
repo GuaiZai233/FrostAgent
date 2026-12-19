@@ -22,6 +22,7 @@ type dispatchLimits struct{ wire, result int }
 // context. Completion runs after the VM timeout context has been released.
 type dispatchChecks struct {
 	admit, complete func(context.Context) error
+	fault           func(error)
 }
 
 var (
@@ -170,6 +171,15 @@ func (s *Session) invoke(ctx context.Context, payload string, limits dispatchLim
 		return "", ErrDenied
 	}
 	var rejected error
+	if fault := checks.fault; fault != nil {
+		checks.fault = func(err error) {
+			// A bridge rejection belongs to this request. A VM failure after
+			// commit must retire the generation and never repeat the operation.
+			if rejected == nil {
+				fault(err)
+			}
+		}
+	}
 	out, err := s.dispatch(ctx, "invoke", payload, limits, checks, func(ctx context.Context, req request) (string, error) {
 		if ctx.Err() != nil || rejected != nil {
 			return "", ErrDenied
@@ -228,6 +238,10 @@ func (s *Session) dispatch(ctx context.Context, method, payload string, limits d
 		id = strconv.FormatUint(s.next, 10)
 	}
 	out, err := s.vm.callBounded(ctx, request{1, id, method, payload}, serve, limits.wire, limits.result)
+	// Revoke before the serialized VM gate admits another invocation.
+	if checks.fault != nil && ctx.Err() == nil && (errors.Is(err, ErrRuntime) || errors.Is(err, context.DeadlineExceeded)) {
+		checks.fault(err)
+	}
 	if err == nil && checks.complete != nil {
 		if err := checks.complete(ctx); err != nil {
 			return "", err
