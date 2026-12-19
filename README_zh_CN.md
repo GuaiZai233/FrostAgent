@@ -43,7 +43,7 @@ FrostAgent 是一个基于 Golang 编写的 AI 角色扮演、智能体调度框
 make build
 ```
 
-首次构建会自动安装 pnpm 依赖和 Go 构建依赖（包括 `buf` 与 protoc 插件）。
+首次构建会自动通过 pnpm 安装前端依赖，并安装 Go 构建依赖（包括 `buf` 与 protoc 插件）。
 
 ### 2. 选择数据库
 

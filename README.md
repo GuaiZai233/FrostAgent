@@ -41,7 +41,7 @@ This project uses the `Makefile` in the repository root to orchestrate the build
 make build
 ```
 
-The first build automatically installs pnpm and Go build dependencies, including `buf` and the protoc plugins.
+The first build automatically installs frontend dependencies through pnpm and Go build dependencies, including `buf` and the protoc plugins.
 
 ### 2. Choose a Database
 

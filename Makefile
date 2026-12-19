@@ -73,7 +73,7 @@ $(PROTOC_GEN_CONNECT_GO):
 proto-generate-go: proto-tools
 	$(BUF) generate --template buf.gen.yaml
 
-proto-generate-web: $(BUF_BIN)
+proto-generate-web: node_modules $(BUF_BIN)
 	$(BUF) generate --template buf.gen.web.yaml
 
 node_modules: package.json pnpm-lock.yaml pnpm-workspace.yaml
