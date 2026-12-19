@@ -11,10 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 func TestPluginNativeConsumerTracksVerifiedTS(t *testing.T) {
@@ -231,4 +233,110 @@ func TestPluginFaultReleasesNamesBeforeConsumerDrain(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPluginRejectedStartupDoesNotBlockInstancePublication(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "startup-cleanup").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	item := m.instances[id]
+	rt := item.runtime
+	p := &rt.plugins
+	entered, unblock, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer close(unblock)
+	go func() {
+		// StartBackground can be called under the outer instance operation lock.
+		item.op.Lock()
+		p.mu.Lock()
+		p.failedStarts = append(p.failedStarts, func() error {
+			close(entered)
+			<-unblock
+			return nil
+		})
+		p.unlockStarts(rt, nil)
+		item.op.Unlock()
+		close(returned)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup cleanup was lost")
+	}
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("startup cleanup held the instance operation lock")
+	}
+}
+
+func TestPluginRejectedInitialPublicationCleansAfterUnlock(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "initial-publication").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	item := m.instances[id]
+	rt := item.runtime
+	p := &rt.plugins
+	a := pluginAdmin{t, m, id, plugins.Bundled}
+	a.action("install")
+	before := a.grant(plugins.Echo)
+	registry, _ := rt.Engine.PluginHost()
+	name, err := toolruntime.PluginName(a.id, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupied, err := registry.Register(toolruntime.Registration{Owner: toolruntime.Owner{Source: toolruntime.Plugin, ID: a.id, Generation: 1}, Tool: core.ToolBinding{Definition: core.Tool{Name: name, Parameters: map[string]any{"type": "object"}}, Execute: func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+		return core.ToolExecutionResult{}, nil
+	}}, Check: func(context.Context) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := plugins.Read(t.Context(), m.db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRollback := func(wantConflict bool) {
+		t.Helper()
+		item.op.Lock()
+		p.mu.Lock()
+		err := p.change(t.Context(), rt, entries, plugins.Command{ID: a.id, Action: "enable", Revision: before.Revision})
+		if err == nil || errors.Is(err, toolruntime.ErrConflict) != wantConflict || len(p.failedStarts) != 1 {
+			p.unlockStarts(rt, item.op.Unlock)
+			t.Fatal("expected one rejected candidate", err)
+		}
+		closeCandidate := p.failedStarts[0]
+		disposed := false
+		p.failedStarts[0] = func() error {
+			if !item.op.TryLock() {
+				t.Error("instance lock held during stop")
+			} else {
+				item.op.Unlock()
+			}
+			if !p.mu.TryLock() {
+				t.Error("set lock held during stop")
+			} else {
+				p.mu.Unlock()
+			}
+			disposed = true
+			return closeCandidate()
+		}
+		p.unlockStarts(rt, item.op.Unlock)
+		if after := a.do(nil, 200); !disposed || after.Active || after.Enabled || after.Revision != before.Revision {
+			t.Fatal(after, disposed)
+		}
+	}
+	checkRollback(true)
+	occupied.Dispose()
+	if _, err := m.db.SQL.Exec(`CREATE TRIGGER reject_enable BEFORE UPDATE ON module_payloads BEGIN SELECT RAISE(ABORT, 'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	checkRollback(false)
+	if _, err := m.db.SQL.Exec(`DROP TRIGGER reject_enable`); err != nil {
+		t.Fatal(err)
+	}
+	a.action("enable")
+	a.checkDialogue("allowed", "fixture-echo", nil)
 }

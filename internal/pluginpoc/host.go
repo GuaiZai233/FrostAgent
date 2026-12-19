@@ -61,8 +61,8 @@ type Runtime struct {
 
 func (r *Runtime) Resources() *Resources { return r.session.Resources() }
 
-// Candidate is owned by one host operation until Publish consumes it. A
-// failed publication closes only the unpublished VM, never the previous one.
+// Candidate is owned by one host operation until publication succeeds.
+// Publish closes a rejected candidate. TryPublish leaves it with the caller.
 type Candidate struct {
 	live  *Runtime
 	group *toolruntime.PluginGroup
@@ -78,11 +78,21 @@ func (c *Candidate) Close() error {
 }
 
 func (c *Candidate) Publish(ctx context.Context, old *Runtime) (*Runtime, error) {
+	live, err := c.TryPublish(ctx, old)
+	if err != nil && c.live != nil {
+		return nil, errors.Join(err, c.Close())
+	}
+	return live, err
+}
+
+// TryPublish transfers ownership only on success. The lifecycle host owns
+// rollback and must close the candidate after releasing publication locks.
+func (c *Candidate) TryPublish(ctx context.Context, old *Runtime) (*Runtime, error) {
 	if c.live == nil {
 		return nil, ErrDenied
 	}
 	if err := c.publish(ctx, old); err != nil {
-		return nil, errors.Join(err, c.Close())
+		return nil, err
 	}
 	live := c.live
 	c.live = nil

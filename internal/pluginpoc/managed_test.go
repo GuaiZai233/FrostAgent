@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
@@ -279,5 +280,105 @@ func TestManagedCordis(t *testing.T) {
 				t.Fatal("stale tool")
 			}
 		})
+	}
+}
+
+func TestManagedFailedSwapDrainsOutsidePublicationLocks(t *testing.T) {
+	raw, err := os.ReadFile("../plugins/artifacts/bundled.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := plugins.Verify(plugins.Bundled, string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := pluginlife.New(t.Context(), nil)
+	defer graph.Close()
+	var registry toolruntime.Registry
+	scope := Scope{"instance", "actor", "session", 1}
+	cfg := Managed{Config: config(scope), GrantsForPackage: pkg.Permissions(), Allowed: func(s Scope) bool { return s == scope }}
+	var live, unpublished *Runtime
+	started := make(chan struct{})
+	d := pluginlife.Definition{ID: pkg.ID(), Version: pkg.Version(), Source: pluginlife.Bundled, Activate: func(ctx context.Context, run *pluginlife.Run) error {
+		cfg.Generation = run.Generation
+		candidate, err := PrepareVerified(ctx, &registry, pkg, cfg)
+		if err != nil {
+			return err
+		}
+		owned := candidate.live
+		if live != nil {
+			unpublished = owned
+		}
+		run.Own(func() error {
+			if candidate.live != nil {
+				return candidate.Close()
+			}
+			return owned.Close()
+		})
+		return run.Stage(func(ctx context.Context, prior *pluginlife.Run) error {
+			if prior != nil {
+				close(started)
+			}
+			next, err := candidate.TryPublish(ctx, live)
+			if err == nil {
+				live = next
+			}
+			return err
+		}, nil)
+	}}
+	if err := graph.Register(t.Context(), d, true); err != nil {
+		t.Fatal(err)
+	}
+	generation, _ := graph.Status(d.ID)
+	pending, err := graph.Prepare(t.Context(), d.ID, generation.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pin the old commit and the candidate VM gate independently. Cancellation
+	// after the graph check but before the registry swap forces a publish error.
+	old := live
+	old.mu.Lock()
+	unpublished.session.gate <- struct{}{}
+	release := sync.OnceFunc(func() { <-unpublished.session.gate })
+	defer release()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var host sync.Mutex
+	host.Lock()
+	done := make(chan error, 1)
+	go func() { done <- pending.CommitLocked(ctx, host.Unlock) }()
+	<-started
+	cancel()
+	old.mu.Unlock()
+	select {
+	case <-unpublished.session.stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("candidate was not retired")
+	}
+	unlocked := host.TryLock()
+	if unlocked {
+		host.Unlock()
+	}
+	neighbor := make(chan error, 1)
+	go func() {
+		neighbor <- graph.Register(t.Context(), pluginlife.Definition{ID: "neighbor", Source: pluginlife.Native, Version: "1", Activate: func(context.Context, *pluginlife.Run) error { return nil }}, true)
+	}()
+	select {
+	case err := <-neighbor:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(time.Second):
+		t.Error("unrelated slot blocked by candidate disposal")
+	}
+	if !unlocked {
+		t.Error("candidate disposal retained host lock")
+	}
+	release()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if old != live || !old.active || unpublished.session.vm != nil {
+		t.Fatal("failed swap leaked or damaged the active VM")
 	}
 }

@@ -28,6 +28,7 @@ type pluginSet struct {
 	// SQL approvals and VM projections only. The instance lifecycle owns
 	// activation, generation identity, cancellation and disposal.
 	lifecycle             *pluginlife.Manager
+	failedStarts          []func() error // initial publication rollbacks, guarded by mu
 	mu                    sync.Mutex
 	db                    *storage.DB
 	instance, dir, prefix string
@@ -45,9 +46,42 @@ func newPluginSet(h runtimeHost) pluginSet {
 	}
 }
 
+// A failed save has already unbound its preflight tools. Pin rejected VMs
+// through shutdown, releasing the set and management locks before running JS.
+func (p *pluginSet) unlockStarts(r *Runtime, unlock func()) {
+	closes := p.failedStarts
+	p.failedStarts = nil
+	if len(closes) == 0 {
+		p.mu.Unlock()
+		if unlock != nil {
+			unlock()
+		}
+		return
+	}
+	done, ok := r.Scope.Enter()
+	cleanup := func() {
+		defer done()
+		for _, closeCandidate := range closes {
+			if err := closeResource(closeCandidate); err != nil {
+				r.Scope.Log().Warn(logs.SYSTEM, "未发布插件实例清理失败")
+			}
+		}
+	}
+	p.mu.Unlock()
+	if unlock != nil {
+		unlock()
+	} else if ok {
+		// StartBackground can run inside an outer instance operation. It must
+		// return without waiting for a rejected VM to stop.
+		go cleanup()
+		return
+	}
+	cleanup()
+}
+
 func (p *pluginSet) start(r *Runtime) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.unlockStarts(r, nil)
 	if p.stopped || p.db == nil {
 		return
 	}
@@ -227,7 +261,12 @@ type pluginCandidate struct {
 // mutable counter is handed off under the VM commit gate, never copied back.
 func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool) pluginlife.Definition {
 	s := entry.Status()
+	// Only first activation runs inside start/change. Reload prepares without
+	// either host lock, and CommitLocked releases both before run cleanup.
+	initial := true
 	return pluginlife.Definition{ID: s.ID, Source: pluginlife.Source(s.Source), Version: s.Version, Activate: func(ctx context.Context, run *pluginlife.Run) error {
+		first := initial
+		initial = false // the lifecycle serializes activation per definition
 		if ready != nil && !ready.Load() {
 			if err := run.Hold(); err != nil {
 				return err
@@ -239,10 +278,15 @@ func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins
 		}
 		var live pluginRuntime
 		run.Own(func() error {
-			if live == nil {
-				return candidate.close()
+			dispose := candidate.close
+			if live != nil {
+				dispose = live.Close
 			}
-			return live.Close()
+			if first && (live == nil || ready != nil && !ready.Load()) {
+				p.failedStarts = append(p.failedStarts, dispose)
+				return nil
+			}
+			return dispose()
 		})
 		// The host can consume per-generation resource snapshots as an ordinary
 		// service. Nothing here adds a JS capability or exposes a session handle.
@@ -368,7 +412,7 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 					return nil, pluginpoc.ErrDenied
 				}
 			}
-			return adapter.Publish(ctx, old)
+			return adapter.TryPublish(ctx, old)
 		},
 	}, nil
 }
@@ -481,7 +525,11 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 		writeError(w, ErrBusy)
 		return
 	}
-	defer unlock()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	if current, err := m.lookup(id); err != nil || current != i {
 		writeError(w, ErrBusy)
 		return
@@ -508,7 +556,8 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 		p = &offline
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.unlockStarts(rt, unlock)
+	unlock = nil // ownership transferred to unlockStarts
 	entries, err := plugins.Read(r.Context(), m.db, id)
 	if err == nil && r.Method == http.MethodPost {
 		err = p.change(r.Context(), rt, entries, cmd)
