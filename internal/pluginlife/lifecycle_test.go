@@ -213,6 +213,44 @@ func TestWorkerFaultAndConcurrentRevocation(t *testing.T) {
 	state(t, m, "timer", Failed)
 }
 
+func TestDependencyLossDuringPreparation(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	register(t, m, fixture("source", export))
+	key := Key{"source", "value"}
+	var starts, stops atomic.Int32
+	entered := make(chan struct{})
+	register(t, m, fixture("consumer", func(ctx context.Context, r *Run) error {
+		r.Own(func() error { stops.Add(1); return nil })
+		if starts.Add(1) == 2 {
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return r.Provide("derived", r.Service(key).Call)
+	}, key))
+	old := state(t, m, "consumer", Active)
+	pending := make(chan error, 1)
+	go func() { _, err := m.Prepare(t.Context(), "consumer", old.Generation); pending <- err }()
+	receive(t, entered)
+	if err := m.Disable("source"); err != nil {
+		t.Fatal(err)
+	}
+	if err := receive(t, pending); !errors.Is(err, context.Canceled) || stops.Load() != 2 {
+		t.Fatal("candidate and live consumer were not drained", err, stops.Load())
+	}
+	state(t, m, "consumer", Waiting)
+	if err := m.Enable(t.Context(), "source"); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(t, m, "consumer", Active); got.Generation == old.Generation || starts.Load() != 3 {
+		t.Fatal(got, starts.Load())
+	}
+	if _, err := m.Prepare(t.Context(), "consumer", old.Generation); !errors.Is(err, ErrConflict) {
+		t.Fatal("stale replacement", err)
+	}
+}
+
 func TestConcurrentLifecycle(t *testing.T) {
 	m := New(t.Context(), nil)
 	var acquired, released atomic.Int32
