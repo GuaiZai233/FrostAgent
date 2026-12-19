@@ -106,6 +106,10 @@ func (p *pluginSet) retire(id string) {
 		if host, ok := live.pluginRuntime.(pluginAdmission); ok {
 			host.deactivate()
 		}
+		// Fail may have detached this generation and still be draining a
+		// dependent. Release its exact registrations before reusing the ID or
+		// restoring native aliases, without joining callbacks under this lock.
+		live.UnregisterTools()
 	}
 	if status, ok := p.lifecycle.Status(id); ok && status.Source != pluginlife.Native {
 		if p.lifecycle.Remove(id) != nil {
@@ -178,6 +182,7 @@ func pluginCache(dir, id string, remove bool) error {
 }
 
 type pluginRuntime interface {
+	UnregisterTools()
 	Close() error
 	Resources() *pluginpoc.Resources
 }

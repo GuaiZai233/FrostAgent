@@ -89,10 +89,14 @@ func (h *stickerHost) Resources() *pluginpoc.Resources {
 
 // Generation cleanup only disposes its own handles. The provider slot may
 // already belong to the successor, including after an unsuccessful candidate.
-func (h *stickerHost) Close() error {
-	h.cancel()
+func (h *stickerHost) UnregisterTools() {
 	h.send.Dispose()
 	h.steal.Dispose()
+}
+
+func (h *stickerHost) Close() error {
+	h.cancel()
+	h.UnregisterTools()
 	return h.session.Close()
 }
 

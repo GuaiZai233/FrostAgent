@@ -248,15 +248,19 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall, local string
 	return core.ToolExecutionResult{Content: data}, nil
 }
 
+// UnregisterTools releases this generation's immutable handles only. The
+// instance host may reclaim the names before pending VM disposal finishes.
+func (r *Runtime) UnregisterTools() {
+	for _, handle := range r.handles {
+		handle.Dispose()
+	}
+}
+
 // Close rejects new calls before interrupting the current one. A failed JS
 // disposer cannot retain registration authority or keep the VM reachable.
 func (r *Runtime) Close() error {
 	r.mu.Lock()
 	r.active = false
 	r.mu.Unlock()
-	return r.session.close(func() {
-		for _, handle := range r.handles {
-			handle.Dispose()
-		}
-	})
+	return r.session.close(r.UnregisterTools)
 }

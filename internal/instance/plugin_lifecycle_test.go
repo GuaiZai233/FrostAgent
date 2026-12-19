@@ -5,10 +5,13 @@ package instance
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
@@ -145,5 +148,87 @@ func TestPluginFailedSaveNeverPublishesServices(t *testing.T) {
 	admin.action("enable")
 	if starts.Load() != 1 {
 		t.Fatal("missing durable activation", starts.Load())
+	}
+}
+
+func TestPluginFaultReleasesNamesBeforeConsumerDrain(t *testing.T) {
+	for _, plugin := range []string{plugins.Sticker, plugins.Bundled} {
+		t.Run(plugin, func(t *testing.T) {
+			m := testManager(t)
+			id := create(t, m, "fault-drain").ID
+			if err := m.Enable(id, true); err != nil {
+				t.Fatal(err)
+			}
+			rt := m.instances[id].runtime
+			graph := rt.assembly.lifecycle
+			admin := pluginAdmin{t, m, id, plugin}
+			if plugin == plugins.Sticker {
+				admin = enableStickerPlugin(t, m, id)
+			} else {
+				admin.action("install")
+				admin.grant(plugins.Echo)
+				admin.action("enable")
+			}
+			before := admin.do(nil, 200)
+			blocked, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			d := pluginlife.Definition{ID: "slow-consumer", Version: "1", Source: pluginlife.Native, Requires: []pluginlife.Key{{Plugin: plugin, Name: "resources"}}, Activate: func(_ context.Context, r *pluginlife.Run) error {
+				select {
+				case <-release:
+					return nil
+				default:
+				}
+				return r.Own(func() error { close(blocked); <-release; close(finished); return nil })
+			}}
+			if err := graph.Register(t.Context(), d, true); err != nil {
+				t.Fatal(err)
+			}
+			p := &rt.plugins
+			p.mu.Lock()
+			old := p.live[plugin]
+			if h, ok := old.pluginRuntime.(*stickerHost); ok {
+				h.deactivate()
+			}
+			old.run.Fail(pluginpoc.ErrRuntime)
+			p.mu.Unlock()
+			select {
+			case <-blocked:
+			case <-time.After(3 * time.Second):
+				t.Fatal("consumer did not begin draining")
+			}
+			request := func(action, revision string) {
+				body := fmt.Sprintf(`{"id":%q,"action":%q,"revision":%q,"confirm":true}`, plugin, action, revision)
+				result := make(chan int, 1)
+				go func() { result <- admin.post(managementauth.WithLocalAdmin(t.Context()), body, "").Code }()
+				select {
+				case code := <-result:
+					if code != 200 {
+						t.Fatalf("%s during cleanup returned %d", action, code)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("management waited on blocked callback")
+				}
+			}
+			if plugin == plugins.Sticker {
+				request("rollback", before.Revision)
+			} else {
+				request("disable", before.Revision)
+				request("enable", admin.do(nil, 200).Revision)
+			}
+			unblock()
+			<-finished
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if plugin == plugins.Sticker {
+				if after := admin.do(nil, 200); after.StickerMode != plugins.GoMode || after.Enabled {
+					t.Fatal(after)
+				}
+				stickerDialogue(t, rt, stickerRun(id), "", "", true)
+			} else {
+				admin.checkDialogue("allowed", "fixture-echo", nil)
+			}
+		})
 	}
 }
