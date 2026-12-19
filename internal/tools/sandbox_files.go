@@ -158,7 +158,7 @@ func encodeSandboxRead(name string, data []byte, truncated bool) (string, error)
 		if len(out) <= sandboxReadOutputBudget {
 			return out, nil
 		}
-		cut := len(data) * sandboxReadOutputBudget / len(out)
+		cut := int(int64(len(data)) * sandboxReadOutputBudget / int64(len(out)))
 		if cut >= len(data) {
 			cut = len(data) - 1
 		}
