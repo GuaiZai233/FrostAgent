@@ -4,6 +4,7 @@ package instance
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
@@ -97,6 +99,113 @@ func TestPluginNativeConsumerTracksVerifiedTS(t *testing.T) {
 	admin.action("uninstall")
 	if _, ok := graph.Status(admin.id); ok || snapshot.Available() {
 		t.Fatal("uninstalled plugin survived")
+	}
+}
+
+func occupyPluginEcho(t *testing.T, rt *Runtime, id string) toolruntime.Handle {
+	t.Helper()
+	registry, _ := rt.Engine.PluginHost()
+	name, err := toolruntime.PluginName(id, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupied, err := registry.Register(toolruntime.Registration{
+		Owner: toolruntime.Owner{Source: toolruntime.Plugin, ID: id, Generation: 1},
+		Tool: core.ToolBinding{
+			Definition: core.Tool{Name: name, Parameters: map[string]any{"type": "object"}},
+			Execute: func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+				return core.ToolExecutionResult{}, nil
+			},
+		},
+		Check: func(context.Context) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return occupied
+}
+
+type pauseOnPluginSave struct {
+	storage.SQLConnection
+	pause func()
+}
+
+func (s pauseOnPluginSave) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	s.pause()
+	return s.SQLConnection.BeginTx(ctx, opts)
+}
+
+func TestPluginEnableDuringStoragePause(t *testing.T) {
+	for _, phase := range []string{"already-paused", "before-reserve", "during-save"} {
+		t.Run(phase, func(t *testing.T) {
+			m := testManager(t)
+			id := create(t, m, "pause-at-enable").ID
+			if err := m.Enable(id, true); err != nil {
+				t.Fatal(err)
+			}
+			rt := m.instances[id].runtime
+			p := &rt.plugins
+			a := pluginAdmin{t, m, id, plugins.Bundled}
+			a.action("install")
+			before := a.grant(plugins.Echo)
+			pause := func() { rt.Engine.PauseOnStorageError(errors.New("fixture")) }
+			var after plugins.Status
+			switch phase {
+			case "already-paused":
+				pause()
+				after = a.action("enable")
+			case "before-reserve":
+				// Model cancellation just after the host's scope check. The HTTP
+				// request and scope still pass, but the graph cannot reserve a run.
+				parent, cancel := context.WithCancel(t.Context())
+				cancel()
+				p.lifecycle = pluginlife.New(parent, nil)
+				defer p.lifecycle.Close()
+				p.db = &storage.DB{Backend: m.db.Backend, SQL: pauseOnPluginSave{m.db.SQL, func() {
+					if _, ok := p.lifecycle.Status(a.id); ok || p.live[a.id] != nil {
+						t.Fatal("empty preflight slot survived until save")
+					}
+				}}}
+				if _, err := m.db.SQL.Exec(`CREATE TRIGGER reject_enable BEFORE UPDATE ON module_payloads BEGIN SELECT RAISE(ABORT, 'fixture'); END`); err != nil {
+					t.Fatal(err)
+				}
+				a.do(map[string]any{"action": "enable"}, 500)
+				if failed := a.do(nil, 200); failed.Enabled || failed.Revision != before.Revision || failed.Error == "" {
+					t.Fatal("failed save changed approval or hid the error", failed)
+				}
+				if _, err := m.db.SQL.Exec(`DROP TRIGGER reject_enable`); err != nil {
+					t.Fatal(err)
+				}
+				after = a.action("enable")
+			case "during-save":
+				// Only intercept the plugin approval transaction; the management
+				// request remains live when PauseOnStorageError cancels the scope.
+				p.db = &storage.DB{Backend: m.db.Backend, SQL: pauseOnPluginSave{m.db.SQL, func() {
+					if state, _ := p.lifecycle.Status(a.id); state.State != pluginlife.Starting || p.live[a.id] == nil {
+						t.Fatal("missing preflight at save", state)
+					}
+					pause()
+				}}}
+				after = a.action("enable")
+			}
+			if !after.Enabled || after.Active || after.Error != "" || after.Revision == before.Revision {
+				t.Fatal("expected a saved but inactive approval", after)
+			}
+			if state, ok := p.lifecycle.Status(a.id); ok || p.live[a.id] != nil {
+				t.Fatal("paused preflight was retained", state)
+			}
+			// The canceled run must have released the name on the old registry,
+			// not just disappeared from the status response.
+			occupied := occupyPluginEcho(t, rt, a.id)
+			occupied.Dispose()
+			if err := m.Restart(id); err != nil {
+				t.Fatal(err)
+			}
+			if restored := a.do(nil, 200); !restored.Active || restored.Revision != after.Revision {
+				t.Fatal("restart did not use the exact durable approval", restored)
+			}
+			a.checkDialogue("allowed", "fixture-echo", nil)
+		})
 	}
 }
 
@@ -283,17 +392,7 @@ func TestPluginRejectedInitialPublicationCleansAfterUnlock(t *testing.T) {
 	a := pluginAdmin{t, m, id, plugins.Bundled}
 	a.action("install")
 	before := a.grant(plugins.Echo)
-	registry, _ := rt.Engine.PluginHost()
-	name, err := toolruntime.PluginName(a.id, "echo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	occupied, err := registry.Register(toolruntime.Registration{Owner: toolruntime.Owner{Source: toolruntime.Plugin, ID: a.id, Generation: 1}, Tool: core.ToolBinding{Definition: core.Tool{Name: name, Parameters: map[string]any{"type": "object"}}, Execute: func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
-		return core.ToolExecutionResult{}, nil
-	}}, Check: func(context.Context) error { return nil }})
-	if err != nil {
-		t.Fatal(err)
-	}
+	occupied := occupyPluginEcho(t, rt, a.id)
 	entries, err := plugins.Read(t.Context(), m.db, id)
 	if err != nil {
 		t.Fatal(err)

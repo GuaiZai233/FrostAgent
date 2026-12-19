@@ -451,11 +451,18 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		p.retire(cmd.ID)
 		// Demo registrations may precede the save, but their calls may not.
 		// Sticker activation must wait until the opt-in is durable.
-		var ready *atomic.Bool
+		var ready atomic.Bool
+		var preflight *managedPlugin
 		if cmd.Action == "enable" && !stickerProvider && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
-			ready = new(atomic.Bool)
-			if _, err := p.activate(ctx, r, &next, ready); err != nil {
+			if _, err := p.activate(ctx, r, &next, &ready); err != nil {
 				return err
+			}
+			// A storage pause can cancel the lifetime after the scope check.
+			// Register then records intent without reserving a run. Drop that
+			// slot before saving, just as for an already paused instance.
+			preflight = p.live[cmd.ID]
+			if preflight == nil {
+				p.retire(cmd.ID)
 			}
 		}
 		if err := next.Save(ctx, p.db, p.instance); err != nil {
@@ -466,11 +473,21 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		if s := next.Status(); s.Installed && !s.Enabled && s.Error == "" && r != nil {
 			p.trackDisabled(r, next)
 		}
-		if ready != nil {
-			ready.Store(true)
-			if err := p.live[cmd.ID].run.Release(); err != nil {
+		if preflight != nil {
+			// The set lock pins this exact generation across Save. A pause
+			// during the write revokes its lifetime, not the durable intent.
+			if preflight.run.Context().Err() != nil {
 				p.retire(cmd.ID)
-				return err
+				return nil
+			}
+			ready.Store(true)
+			if err := preflight.run.Release(); err != nil {
+				ready.Store(false)
+				paused := preflight.run.Context().Err() != nil
+				p.retire(cmd.ID)
+				if !paused || !errors.Is(err, pluginlife.ErrRetired) {
+					return err
+				}
 			}
 		}
 		if cmd.Action == "uninstall" || cmd.Action == "purge" {
