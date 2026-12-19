@@ -167,10 +167,10 @@ func (d dialogueDispatcher) commit(ctx context.Context, tc ToolCall, execution c
 
 	historyRestricted := false
 	securityContent := toolResult
-	if execution.MessagePayload != "" && execution.MessagePayload != toolResult && len(execution.MessagePayload) <= MaxToolOutputBytes {
+	if execution.MessagePayload != "" && execution.MessagePayload != toolResult && len(execution.MessagePayload) <= maxDeliveryPayloadBytes {
 		securityContent += "\n" + execution.MessagePayload
 	}
-	if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != toolResult && len(execution.PlatformActionPayload) <= MaxToolOutputBytes {
+	if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != toolResult && len(execution.PlatformActionPayload) <= maxDeliveryPayloadBytes {
 		securityContent += "\n" + execution.PlatformActionPayload
 	}
 	if blocked, decision := e.securityEvaluateContext(ctx, r.runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {

@@ -45,9 +45,10 @@ const (
 	// DefaultMaxIterations is the fallback loop iteration limit for LLM execution.
 	DefaultMaxIterations = 35
 
-	MaxSingleInputTokens = 32000
-	MaxContextTokens     = 128000
-	MaxToolOutputBytes   = 65536 // 64KB
+	MaxSingleInputTokens    = 32000
+	MaxContextTokens        = 128000
+	MaxToolOutputBytes      = 128 << 10 // Per model-facing tool body, before the truncation notice and reference.
+	maxDeliveryPayloadBytes = 64 << 10
 )
 
 // ErrMaxIterationsReached indicates the agent exhausted its allowed iterations without a final response.

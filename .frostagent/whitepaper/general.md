@@ -487,7 +487,7 @@ FrostAgent 管理后台采用超轻量、零运行时 UI 框架（Vanilla TypeSc
   - **表情包确认模式（Sticker Confirmation Mode）两阶段精确决策机制**：
     - 当 `ENABLE_STICKER_CONFIRM=false`（默认）时，保持经典单阶段行为：传入 `query` 进行模糊匹配并通过加权轮盘赌算法随机选中一张，立即生成图片消息出站发送；
     - 当 `ENABLE_STICKER_CONFIRM=true` 时，开启两阶段（Query -> Compact Candidates -> Select）确认机制：
-      1. **候选检索阶段 (Query Stage)**：模型在独立工具调用批次中单独调用 `send_sticker(query: "...")`，不与 `send_message` 配对。后端匹配关键词与描述，返回最多 20 条 compact 候选（包含完整 `id`、最多 8 个各不超过 128 UTF-8 字节的 `keywords`、不超过 2048 UTF-8 字节的 `description`）。长字段在字符边界精简，完整序列化 JSON（包含选择提示与截断标志）不超过 32 KiB，计入 JSON 转义开销，避免引擎的 64 KiB 上限破坏结果；候选或字段被精简时返回 `truncated: true`，可缩小查询范围后重查。此阶段 `MessagePayload` 为空，不发送文字或贴纸，也不重置配额；
+      1. **候选检索阶段 (Query Stage)**：模型在独立工具调用批次中单独调用 `send_sticker(query: "...")`，不与 `send_message` 配对。后端匹配关键词与描述，返回最多 20 条 compact 候选（包含完整 `id`、最多 8 个各不超过 128 UTF-8 字节的 `keywords`、不超过 2048 UTF-8 字节的 `description`）。长字段在字符边界精简，完整序列化 JSON（包含选择提示与截断标志）不超过 32 KiB，计入 JSON 转义开销，避免引擎的 128 KiB 上限破坏结果；候选或字段被精简时返回 `truncated: true`，可缩小查询范围后重查。此阶段 `MessagePayload` 为空，不发送文字或贴纸，也不重置配额；
       2. **精确选择阶段 (Select Stage)**：模型根据候选描述选择 ID。需要同时发送文字时，在后续同一批工具调用中先调用 `send_message` 发送 plain，紧接着调用 `send_sticker(id: "...")`；无需文字时仅调用 `send_sticker(id: "...")`。后端验证 ID 后构建原生贴纸消息载荷，成功发送才重置表情包积极度配额；配额到期时文字与选定贴纸仍作为一个有序消息链发送，不改变既有配对失败处理；
     - 两种模式下均支持直接传入 `id` 快速发送指定表情包。该机制在轻微增加一轮模型推理开销的前提下，解决了随机挑选可能带来的语境错配问题，实现了表情包发送精度的显著提升；
   - 出站消息自动注入 `is_sticker: true` 与 `sub_type: 1` / `subType: 1` 贴纸标识，由平台适配器发送为原生聊天贴纸而非普通图片。直连 OneBot 时由 FrostAgent 读取私有贴纸文件并编码为 `base64://...`，同时双写 `sub_type: 1` 与 `subType: 1` 确保 NapCat 与 LuckyLillia 均可正确处理，避免将仅在 FrostAgent 文件系统中存在的 `file://` 路径交给独立进程或容器解析。
@@ -628,7 +628,7 @@ FrostAgent 为智能体赋予执行 Shell 命令的能力，同时严格维持�
 - **凭据隔离与有界输出保护 (Credential Isolation & Bounded Output)**：
   - 沙箱网关的 `X-Auth-Token` 仅存在于控制面 HTTP 请求头，绝不作为环境变量或参数传递给沙箱容器，日志中对令牌自动脱敏；
   - `SANDBOX_BASE_URL`、`SANDBOX_AUTH_TOKEN` 与 `SANDBOX_SESSION_NAMESPACE` 作为同一 Control Plane 配置快照加载，修改后仅在重启 FrostAgent 时整体生效；运行期只允许热切换 `SANDBOX_ENABLED`，防止网关迁移或密钥轮换期间产生混合端点与凭据泄露窗口；
-  - 针对 Agent 循环的 64 KiB（`MaxToolOutputBytes`）限制，`execute_command` 工具层在返回前对 stdout/stderr 进行双向前后截断保护（保留头部与包含报错堆栈的尾部，中间填充标记），确保模型接收到的始终是合法可解析的结构化 JSON。
+  - 针对 Agent 循环的 128 KiB（`MaxToolOutputBytes`）限制，`execute_command` 工具层在返回前对 stdout/stderr 进行双向前后截断保护（保留头部与包含报错堆栈的尾部，中间填充标记），确保模型接收到的始终是合法可解析的结构化 JSON。
 - **可观测性无脱敏与日志内存预算防御 (Observability & Memory Budget Defense)**：
   - `execute_command` 的指令正文与执行结果（stdout、stderr）在智能体工具执行日志（`logs.TOOL`）、大模型请求（`logs.LLM_REQUEST`）与响应（`logs.LLM_RESPONSE`）中完整保留真实内容，不再进行脱敏打码，保证管理员与开发者获得透明的实时排障能力；
   - 为防止多轮 Agent 对话中历史工具执行结果在每次大模型请求上下文（`LLM_REQUEST`）中反复堆积导致二次内存放大与 OOM 隐患，协议层在记录后续请求日志时对已由 `TOOL` 日志持久化的历史长输出（> 256 字节）进行引用折叠，且上游真实线缆请求与当前轮次未决输出保持 100% 原始完整传输；

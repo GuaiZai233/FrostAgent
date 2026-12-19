@@ -281,7 +281,7 @@ func TestToolHistoryResultInspectionIsPaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := toolhistory.NewStore(db, "fixture-a")
-	// Larger than the 64 KiB model output limit; every page must stay bounded.
+	// Larger than the model-facing tool output limit; every page must stay bounded.
 	large := strings.Repeat("原文一二三", 30000)
 	record := toolhistory.Record{Scope: chathistory.Scope{Platform: "qq", MessageType: "private", TargetID: "fixture-user"}, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: "fixture-user", Tool: "fixture_tool", State: "complete", OccurredAt: time.Now().UTC(),
 		ArgumentsRaw: `{"blob":"` + strings.Repeat("参", 40000) + `"}`, ResultRaw: large, ModelResultRaw: "complete"}

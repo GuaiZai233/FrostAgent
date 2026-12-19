@@ -96,7 +96,7 @@ func (s dialogueServices) prepareStickerPairTool(ctx context.Context, run *RunCo
 	if err != nil {
 		return output, e.reportToolExecutionError(call.Function.Name, err, run.SessionID), nil
 	}
-	if len(output.Content) > MaxToolOutputBytes || len(output.MessagePayload) > MaxToolOutputBytes {
+	if len(output.Content) > maxDeliveryPayloadBytes || len(output.MessagePayload) > maxDeliveryPayloadBytes {
 		// This early return skips result inspection; archived originals stay quarantined.
 		output.HistoryRestricted = true
 		return output, e.Log().ReportError(logs.TOOL, "工具执行失败：工具结果过大，配对消息未发送", nil, run.SessionID), nil
@@ -141,7 +141,7 @@ func combineStickerPairPayloads(textPayload, stickerPayload string) (string, err
 		Messages []json.RawMessage `json:"messages"`
 	}{Messages: append(textMessages.Messages, stickerMessages.Messages...)}
 	data, err := json.Marshal(combined)
-	if err != nil || len(data) > MaxToolOutputBytes {
+	if err != nil || len(data) > maxDeliveryPayloadBytes {
 		return "", fmt.Errorf("配对消息过大或无法序列化")
 	}
 	return string(data), nil

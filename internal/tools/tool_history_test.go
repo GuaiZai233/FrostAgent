@@ -515,13 +515,14 @@ func TestToolHistoryHidesTruncatedStickerSelectionAndArchivedPage(t *testing.T) 
 	if err := store.Update(id, "fixture", nil); err != nil {
 		t.Fatal(err)
 	}
+	const legacyOutputLimit = 64 << 10
 	selection, err := stickerImageResult(store, "", id)
-	if err != nil || len(selection.Content) <= llm.MaxToolOutputBytes {
+	if err != nil || len(selection.Content) <= legacyOutputLimit {
 		t.Fatal("expected an oversized Go sticker selection", err)
 	}
 	// The old dispatcher truncated inside the ASCII URL, after the private
 	// path but before is_sticker, then appended the notice and reference.
-	prefix := selection.Content[:llm.MaxToolOutputBytes]
+	prefix := selection.Content[:legacyOutputLimit]
 	if !strings.Contains(prefix, "a.png") || !strings.Contains(prefix, "%3C") || strings.Contains(prefix, "is_sticker") {
 		t.Fatal("unexpected legacy selection layout")
 	}
@@ -583,7 +584,7 @@ func TestToolHistoryOversizedStickerPairReadStaysQuarantined(t *testing.T) {
 					"send_sticker": {Content: "fixture-prepared", MessagePayload: `{"messages":[{"type":"image","path":"/fixture/sticker.png","is_sticker":true}]}`},
 				}
 				output := outputs[toolName]
-				oversized := strings.Repeat("x", llm.MaxToolOutputBytes+1) + "fixture-uninspected"
+				oversized := strings.Repeat("x", 64*1024+1) + "fixture-uninspected"
 				if field == "content" {
 					output.Content = oversized
 				} else {

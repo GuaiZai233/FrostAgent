@@ -61,7 +61,6 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 	}
 	r.messages = skillMessages
 	r.messages = e.messageGuidanceMessagesFor(r.messages, !(r.hasRunCtx && (r.runCtx.Proactive || r.runCtx.Awareness)))
-	compactArchivedToolMessages(r.messages)
 	// Attach trusted metadata only to the provider request and its trace.
 	requestMessages := withToolActivity(r.messages, r.toolActivity)
 	if r.forcedSleepGuidance != "" {

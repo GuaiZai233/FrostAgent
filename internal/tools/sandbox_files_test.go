@@ -149,8 +149,9 @@ func TestSandboxReadFileValidatesUTF8AtCutoff(t *testing.T) {
 }
 
 func TestSandboxReadFileStaysWithinOutputCap(t *testing.T) {
-	// Control characters and HTML characters expand when JSON-encoded.
-	content := strings.Repeat("\x01<&>", 48<<10/4)
+	// Two control characters per group push the encoded JSON past 128 KiB
+	// even though HTML characters are not escaped.
+	content := strings.Repeat("\x01\x02<&>", (48<<10)/5)
 	backend := &fakeSandboxBackend{execFunc: func(context.Context, sandbox.ExecRequest) (sandbox.ExecResult, error) {
 		return readResult(`{"data":"` + base64.StdEncoding.EncodeToString([]byte(content)) + `"}`), nil
 	}}
