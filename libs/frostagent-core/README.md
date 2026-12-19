@@ -1,29 +1,21 @@
 # `frostagent_core` 1.1.0：受信插件开发
 
-这个工作区包只用于 P7 显式实验构建和 P8 表情包，不发布到 npm。默认程序不加载 JS。**本地安装**仅指管理员提供仓库已审核的完整制品，不支持任意目录、第三方插件、在线下载或运行安装脚本。随程序分发也不会自动授权。
+这个工作区包用于显式实验构建和随附表情包，不发布到 npm。默认程序不加载 JS。**本地安装**仅指管理员提供仓库已审核的完整制品，不支持任意目录、第三方插件、在线下载或运行安装脚本。随程序分发也不会自动授权。
 
 ## 写一个工具
 
 插件开发仅支持 TypeScript，构建时将 `main.ts` 及其依赖编译打包为 JavaScript 入口 `main.js`，由 JS 引擎执行。
 
-以 [本地示例](examples/local/main.ts) 为例。插件只导入包的公开入口，不接触 Cordis、运行时、Go 对象或授权身份。
+以 [本地示例](examples/local/main.ts) 及其 [回显工具](examples/demo.ts) 为例。插件不接触 Cordis、运行时、Go 对象或授权身份。
 
-```ts
-import { definePlugin } from 'frostagent_core';
-
-export default definePlugin((core) =>
-  core.tool('echo', async ({ text }, call) => call.echo(text)),
-);
-```
-
-- `definePlugin` 接收同步激活函数。通过 `core.tool('echo', handler)` 注册一个工具，把返回的清理函数交回运行时。启用时 Cordis 注入服务；停用时释放 Effect 和服务。Host 负责撤销注册、旧代调用和授权。
-- `handler` 接收只读 `{ text: string }` 和本次请求的 `call`，返回 `Promise<string>`。每次成功调用只允许一次 Bridge 操作。不要缓存 `call`，不要对不确定是否已提交的操作自动重试。
-- 输入按 UTF-8 字节数校验，不按字符数。普通回显最多 4096 字节；计数版最多 4078 字节，为 ` #` 和最多 16 位十进制计数预留空间。Host 在调用前拒绝超长输入，不会增加计数。
-- `call.echo(text)` 请求 `demo.echo`，返回 Host 回显的字符串。`call.count()` 请求 `demo.count`，由 Host 对本实例、本插件的持久计数加一，返回正十进制字符串。拒绝、协议不匹配或响应异常会让调用失败；不能用本地结果伪造成功。JS 返回通用失败，不泄露底层异常；权限与提交结果以 Host 为准。
+- `definePlugin` 接收同步激活函数。`core.tool({ name, description, parameters, run })` 注册一个工具；`core.subscribe(name, handler)` 注册一个 Host 支持的事件；`core.metadata(value)` 可提供可选的激活元数据。把各注册返回的清理函数组合后交回运行时。启用时 Cordis 注入服务；停用时释放 Effect 和服务。注册与元数据本身不授予权限。
+- `run` 接收只读输入 `{ name, args, ... }` 和本次请求的 `call`，返回字符串或 `Promise<string>`。`args` 是原始 JSON 字符串；额外顶层字段由 Host 提供，与 `args` 内的模型参数分开。`call.invoke(capability, payload)` 发送字符串并返回 Host 字符串，应在当前请求结束前使用，不要缓存。回显示例各只进行一次 Bridge 操作；不要自动重试可能已经提交的操作。
+- 回显工具在调用 `demo.echo` 或 `demo.count` 之前验证参数。普通回显最多 4096 UTF-8 字节；计数版最多 4078 字节，为 ` #` 和最多 16 位十进制计数预留空间。无效参数不会增加持久计数。拒绝、协议不匹配或响应异常会让调用失败；JS 返回通用失败，不泄露底层异常。授权与提交结果以 Host 为准。
+- 所有新制品共用 `P7.dispatch`。`start` 的 `data` 是 `{ tools, subscriptions, metadata? }` 的 JSON 字符串。`invoke` 的 `payload` 是上述工具输入的 JSON 字符串。事件使用 `subscribe`，`payload` 是 `{ name, event }` 的 JSON 字符串；`invoke` 是保留方法名，不能用作订阅名。处理器返回值由运行时序列化一次，不提供能力调用。`stop` 仍返回 `disposed`。
 
 ## 表情包服务（API 1.1）
 
-[随附实现](examples/sticker/plugin.ts) 通过 `definePlugin<StickerCore>` 和 `core.register` 把工具、提示、观察和回执处理作为一个 Cordis Effect 注册。运行时按已核验制品选择服务，不信任插件自报身份。P7 示例仍然只有原有单次 Bridge 操作。表情包的 [公开类型](src/stickers.ts) 仅暴露下列窄接口：
+[随附实现](examples/sticker/plugin.ts) 通过 [表情包适配器](examples/sticker/adapter.ts) 把两个工具、`policy` / `observe` / `collected` 订阅和 `{ guidance, resumeSummaries: true }` 元数据注册在同一个 Cordis Effect 中。Host 核验包并负责授权，不信任插件自报身份。表情包工具接收顶层 `{ name, args, activity, confirm }`；[工具类型](examples/sticker/types.ts) 仅暴露下列窄接口：
 
 - `call.read(offset)` 分页读取当前实例已批准的图片元数据。单条旧素材超过页预算时，`large` 代替整条记录；从 `call.readPart(offset, 0)` 起依次读取描述和关键词，`continued` 仅表示末尾关键词在下块继续，读完后再递增 `offset`。插件滚动检索全文，仅保留匹配所需尾部和候选展示前缀。
 - `call.send(id)` 仅为当前会话准备一张库内图。检索时可用 `call.send(id, offset)`，若 ID 超出 Bridge 预算，SDK 改用本次调用中已完整读取的素材位置。确认候选时仍传回完整 ID；超过 4 KiB 的发送请求仅引用本次工具参数，由 Host 重新解析 ID 并检查素材，不沿用上轮位置。若转义后的 ID 连页头也无法容纳，`large.id` 为 `null`，仍照常检索；确认列表在该匹配项处按原预算截断。调用中可以分页，但只能请求一次发送或采集；Host 仍须检查授权、会话、来源、隔离状态和取消，并在安全检查后通过单次 Hook 交付。空结果不是 ACK。候选查询不发送，最多返回 20 条、32 KiB；`utf8Prefix` 用于按 UTF-8 预算截取完整字符。
@@ -36,17 +28,19 @@ export default definePlugin((core) =>
 
 每份示例包含 `main.ts`、[metadata.yml](examples/local/metadata.yml) 和 [permissions.yml](examples/local/permissions.yml)。`metadata.yml` 中的 `main: main.js` 指打包后的入口，不是源码路径。`permissions.yml` 的每项必须显式写 `name` 和非空 `reason`。构建仅接受这五组固定清单，拒绝重复键、额外字段和未经审核的权限；不把未知作用域静默丢弃。部署包为一个 UTF-8 JSON 对象，含 `metadata`、权限名称数组 `permissions` 和 `main.js` 字符串；说明文字留在源码供审查。来源由 Host 判定，不从清单读取。
 
-| 源码                               | 制品                 | 插件版本          | 声明                      | 对输入 `hi` 的行为                           |
-| ---------------------------------- | -------------------- | ----------------- | ------------------------- | -------------------------------------------- |
-| [随附](examples/bundled)           | `bundled.json`       | `builtin` 1.0.0   | `demo.echo`               | `hi`                                         |
-| [本地](examples/local)             | `local.json`         | `localdemo` 1.0.0 | `demo.echo`               | `hi`                                         |
-| [本地升级](examples/local-upgrade) | `local-upgrade.json` | `localdemo` 1.1.0 | `demo.echo`、`demo.count` | 仅调用 `count()`；计数初值为零时返回 `hi #1` |
+| 源码                               | 制品                 | 插件版本          | 声明                      | 对输入 `hi` 的行为                              |
+| ---------------------------------- | -------------------- | ----------------- | ------------------------- | ----------------------------------------------- |
+| [随附](examples/bundled)           | `bundled.json`       | `builtin` 1.0.0   | `demo.echo`               | `hi`                                            |
+| [本地](examples/local)             | `local.json`         | `localdemo` 1.0.0 | `demo.echo`               | `hi`                                            |
+| [本地升级](examples/local-upgrade) | `local-upgrade.json` | `localdemo` 1.1.0 | `demo.echo`、`demo.count` | 仅调用 `demo.count`；计数初值为零时返回 `hi #1` |
 
 表情包有两份独立固定摘要的随附制品。`sticker.json`（`sticker` 1.0.0）按权重随机选图，候选按库顺序列出；[替代版本](examples/sticker-upgrade) `sticker-upgrade.json`（`sticker` 1.1.0）从库末尾优先选图，候选逆序。两者均声明 `agent.tools.register`、`agent.plugin_context.modify`、`stickers.read`、`stickers.collect`、`stickers.summarize`、`messages.send`。
 
 各实例初始关闭，管理员在声明范围内显式授权后启用。升级版保留 `demo.echo` 声明是为了演示增量授权；新增 `demo.count` 或扩大范围必须重新确认，旧授权不能代替新授权。卸载撤权但保留业务数据和审计，删除业务数据需要另行确认。恢复备份后需重新验包和授权。
 
 SDK/API 按 SemVer 演进，独立于插件自己的 `version`、Host 版本、数据库版本和内部 Bridge v1。P7 样例固定 `api_version: ^1.0.0`，即兼容稳定 API `>=1.0.0 <2.0.0`。表情包两个版本都要求 `^1.1.0`；插件版本号不等于 SDK 版本。样例未加 `frostagent_version`；若清单显式约束 Host，未知的 Host 版本不能满足它。由 Host 在激活前检查兼容性。Host 接受完整 SemVer 的精确匹配（包括预发布版）；稳定版另支持 `^` 和以空格分隔的 `>=`、`>`、`<`、`<=` 比较条件交集。不支持省略版本段或 `||`。
+
+这次实验性 TypeScript 源码 API 更新与已安装制品的兼容是两回事。新 Host 对旧协议的兼容仅限 `494a0a9` 固定的五份原始制品摘要；批准绑定整包字节，不会转移给重新构建或修改后的制品，即使名称和版本未变。旧 Host 不运行新制品；新制品须通过支持它的 Host 重新核验和批准。
 
 ## 手动热重载
 
@@ -78,4 +72,4 @@ go test -tags plugins,purego ./internal/plugins
 
 只有在主动变更并审查示例、SDK 或构建依赖后，才由维护者执行 `pnpm --filter frostagent_core update-trust`，复跑上述验证，并将源码和 `trust.json` 的变更一并审核。摘要不符时先排查输入和工具版本，不要在 CI 中自动刷新。更新本地摘要不能让已构建的 Host 信任新包。
 
-`test` 在 Node 中执行生成的 `P7.dispatch` 和 `P8.dispatch` 并模拟 Bridge，覆盖 Cordis 启停、授权拒绝、异常回复、策略替换与回滚、候选字节预算、计数与宽限、采集、换目录与 CRLF 重建及篡改拒绝。`go test -tags plugins,purego ./internal/pluginpoc -run '^TestStickerVM'` 用 MoeJS 加载同一批已核验的表情包制品。它不能替代实验 Go Host 的真实实例、权限与持久化测试，也不代表可安全执行不可信代码。
+`test` 在 Node 中执行生成的 `P7.dispatch` 并模拟 Bridge，覆盖 Cordis 启停、多工具和多订阅、授权拒绝、异常回复、策略替换与回滚、候选字节预算、计数与宽限、采集、换目录与 CRLF 重建及篡改拒绝。`go test -tags plugins,purego ./internal/pluginpoc -run '^TestStickerVM'` 用 MoeJS 加载同一批已核验的表情包制品。它不能替代实验 Go Host 的真实实例、权限与持久化测试，也不代表可安全执行不可信代码。

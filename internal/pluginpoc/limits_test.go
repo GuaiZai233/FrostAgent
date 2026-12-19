@@ -243,7 +243,7 @@ func TestExceptionIsolationAndFailedTeardown(t *testing.T) {
 	if _, err := invoke(ctx, &b, nil, `{"text":"ok"}`); err != ErrRuntime {
 		t.Fatal(err)
 	}
-	if bad.Close() != ErrRuntime || bad.vm != nil {
+	if bad.Close() != ErrRuntime || bad.session.vm != nil {
 		t.Fatal("bad teardown")
 	}
 	if _, snapshot := b.Snapshot(ctx, nil); snapshot.Has(ToolName) {

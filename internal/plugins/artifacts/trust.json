@@ -1,7 +1,7 @@
 {
-  "bundled.json": "4f269c4079f26f649f8b351508ea35859c6b865f28721a0afd8f5f1f6362b37b",
-  "local.json": "cc86c97ee0fb6cf9aba8e7cad61b10cb1ad77188fa3663fcc9ea25aad5d97495",
-  "local-upgrade.json": "67be138871679d3eb9b14cc843a1e757988ce25aad05c8e5952b9df51936631f",
-  "sticker.json": "06c5c4c11639085d6b6eabc5677581f796cdb972d662c3737188a5c0484bc81a",
-  "sticker-upgrade.json": "92ea36d4ac71518cf69cb0a37df0b2bfc964e77bb13c577fa599a7456588321a"
+  "bundled.json": "7d1ae98113c875415f08da098b59d574c80060932474af74ac813a345fca1c41",
+  "local.json": "6611d5bf602970d61d3d6f76c70a561244f48b65f633fabbf1d5c5e162912cee",
+  "local-upgrade.json": "fed83b2170c5fcab4b7149aef1a98bf190b8fb77489bdadf243fbf4a2fad1846",
+  "sticker.json": "48a4d3d1a9a786d08c2bad56fbb346f677a9ef11372cc8bf8ea36eadaee8c091",
+  "sticker-upgrade.json": "c010e131a9cf9f37c2753387a4b1ffef949aecd87d2d78046f791dfc15855e8e"
 }

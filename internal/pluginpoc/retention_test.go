@@ -35,7 +35,7 @@ func BenchmarkCordisRetention(b *testing.B) {
 			b.Fatal(err)
 		}
 		_, snapshot := registry.Snapshot(ctx, nil)
-		if snapshot.Has(ToolName) || r.vm != nil || r.active || r.cancel != nil || len(r.gate) != 0 {
+		if snapshot.Has(ToolName) || r.session.vm != nil || r.active || r.session.cancel != nil || len(r.session.gate) != 0 {
 			b.Fatal("resources survived Close")
 		}
 	}
@@ -46,8 +46,8 @@ func BenchmarkCordisRetention(b *testing.B) {
 		runtime.ReadMemStats(&post)
 		var charged int64
 		if r != nil {
-			stats := r.vm.rt.Stats()
-			if stats.PendingJobs != 0 || r.cancel != nil {
+			stats := r.session.vm.rt.Stats()
+			if stats.PendingJobs != 0 || r.session.cancel != nil {
 				b.Fatal("unfinished call")
 			}
 			charged = stats.AllocatedBytes

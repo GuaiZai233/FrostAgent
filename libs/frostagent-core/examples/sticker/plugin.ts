@@ -1,10 +1,8 @@
-import {
-  definePlugin,
-  type StickerCore,
-  type StickerTool,
-} from 'frostagent_core';
+import { definePlugin } from 'frostagent_core';
+import { register as registerSticker } from './adapter';
 import { activityPolicy, level } from './activity';
 import { search, type Strategy } from './selection';
+import type { StickerTool } from './types';
 
 const guidance =
   'When sticker confirmation is enabled, first call send_sticker(query) alone in its own tool-call batch; this only retrieves candidates and sends nothing. After reviewing the candidates, if text should accompany the sticker, use a later tool-call batch with send_message (plain) immediately followed by send_sticker(id). Never pair send_message with the query-only call. If no text is needed, call send_sticker(id) alone. When confirmation is disabled, send_sticker(query) sends immediately, so text and sticker should use send_message (plain) immediately followed by send_sticker in the same batch. After successful delivery, do not repeat the sent text in the final response.';
@@ -103,8 +101,8 @@ const stealSticker: StickerTool = {
 };
 
 export function stickerPlugin(strategy: Strategy) {
-  return definePlugin<StickerCore>((core) =>
-    core.register({
+  return definePlugin((core) =>
+    registerSticker(core, {
       tools: [sendSticker(strategy), stealSticker],
       guidance,
       resumeSummaries: true,
@@ -113,7 +111,7 @@ export function stickerPlugin(strategy: Strategy) {
         return { collect: sample <= 0.25, ...collection };
       },
       collected({ id, message_id, duplicate }) {
-        return JSON.stringify({
+        return {
           success: true,
           sticker_id: id,
           message_id,
@@ -121,7 +119,7 @@ export function stickerPlugin(strategy: Strategy) {
           message: duplicate
             ? 'sticker already existed; weight incremented'
             : 'sticker collected and queued for summary',
-        });
+        };
       },
     }),
   );

@@ -76,7 +76,7 @@ func TestReceiptConcurrentIsolation(t *testing.T) {
 				r.mu.Lock()
 				defer r.mu.Unlock()
 				index, err := strconv.Atoi(id)
-				if err != nil || index < 1 || index > len(r.receipts) || r.receipts[index-1] != (receipt{s, r.handle.ID(), r.owner, id}) {
+				if err != nil || index < 1 || index > len(r.receipts) || r.receipts[index-1] != (receipt{s, r.handles[ToolName].ID(), r.owner, id}) {
 					t.Errorf("scope crossed for call %q", id)
 				}
 			})
@@ -110,10 +110,7 @@ func TestReceiptInvalidatedBeforeCommit(t *testing.T) {
 			// before admission. No registration or runtime lock spans the callback.
 			entered, resume := make(chan struct{}), make(chan struct{})
 			policy := func(context.Context, string) bool {
-				r.mu.Lock()
-				running := r.cancel != nil
-				r.mu.Unlock()
-				if !running {
+				if !r.Resources().Busy {
 					return true
 				}
 				close(entered)
@@ -136,10 +133,10 @@ func TestReceiptInvalidatedBeforeCommit(t *testing.T) {
 			case "grant":
 				r.Revoke(s)
 			case "registration":
-				r.handle.Dispose()
+				r.handles[ToolName].Dispose()
 			case "close":
 				go r.Close()
-				<-r.stopped
+				<-r.session.stopped
 			}
 			close(resume)
 			if err := <-done; err == nil {

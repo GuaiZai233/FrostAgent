@@ -27,7 +27,6 @@ type pluginSet struct {
 	mu                    sync.Mutex
 	db                    *storage.DB
 	instance, dir, prefix string
-	sticker               *stickerHost
 	stopped               bool
 	live                  map[string]*managedPlugin
 	preparing             map[string]context.CancelFunc
@@ -61,16 +60,9 @@ func (p *pluginSet) start(r *Runtime) {
 		if !s.Enabled || s.Error != "" {
 			continue
 		}
-		if s.ID == plugins.Sticker {
-			p.activateSticker(ctx, r, entry)
-			continue
+		if failure, err := p.activate(ctx, r, &entry, nil); err != nil {
+			p.failures[s.ID] = failure
 		}
-		ready, err := p.prepare(ctx, r, &entry)
-		if err != nil {
-			p.failures[s.ID] = "plugin activation failed"
-			continue
-		}
-		ready.Store(true)
 	}
 }
 
@@ -78,7 +70,12 @@ func (p *pluginSet) stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stopped = true
-	p.retireSticker()
+	// Retire host-owned service callbacks before waiting on other VMs.
+	for id, live := range p.live {
+		if _, ok := live.pluginRuntime.(pluginAdmission); ok {
+			p.retire(id)
+		}
+	}
 	for id := range p.live {
 		p.retire(id)
 	}
@@ -90,10 +87,13 @@ func (p *pluginSet) retire(id string) {
 		if cancel := p.preparing[id]; cancel != nil {
 			cancel()
 		}
+		if host, ok := live.pluginRuntime.(pluginAdmission); ok {
+			host.deactivate()
+		}
 		// Close revokes authority and cancels the in-flight VM even when
 		// Cordis disposal itself fails. Never replay the invocation.
 		if live.Close() != nil {
-			p.failures[id] = "plugin disposal failed"
+			p.failures[id] = pluginLabel(id) + " disposal failed"
 		}
 	}
 }
@@ -161,36 +161,116 @@ func pluginCache(dir, id string, remove bool) error {
 	return leaf.Close()
 }
 
+type pluginRuntime interface {
+	Close() error
+	Resources() *pluginpoc.Resources
+}
+
+// A host adapter can have a separate admission gate for business callbacks
+// that must be revoked before removing the live provider from its service.
+type pluginAdmission interface {
+	admitted() bool
+	valid() bool
+	deactivate()
+}
+
 // The immutable approval can be read during candidate construction. The
 // mutable SQL cursor is handed off under the retiring VM's commit gate, so
 // increments during preparation are never lost or overwritten by a stale CAS.
 type managedPlugin struct {
-	*pluginpoc.Runtime
+	pluginRuntime
 	approval plugins.Entry
 	counter  *plugins.Entry
 }
 
-func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry *plugins.Entry) (*atomic.Bool, error) {
-	if err := pluginCache(p.dir, entry.Status().ID, false); err != nil {
-		return nil, err
-	}
-	ready := new(atomic.Bool)
-	candidate, err := p.prepareManaged(ctx, r, *entry, entry, ready)
-	if err != nil {
-		return nil, err
-	}
-	live, err := candidate.Publish(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	p.live[entry.Status().ID] = &managedPlugin{live, *entry, entry}
-	return ready, nil
+func (p *managedPlugin) active() bool {
+	host, ok := p.pluginRuntime.(pluginAdmission)
+	return !ok || host.admitted()
 }
 
-func (p *pluginSet) prepareManaged(ctx context.Context, r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool) (*pluginpoc.Candidate, error) {
-	pkg, err := entry.Activation()
+func (p *managedPlugin) valid() bool {
+	host, ok := p.pluginRuntime.(pluginAdmission)
+	return !ok || host.valid()
+}
+
+type pluginCandidate struct {
+	approval plugins.Entry
+	counter  *plugins.Entry
+	publish  func(context.Context, pluginRuntime) (pluginRuntime, error)
+	close    func() error
+}
+
+// The caller pins the live slot. Publish the adapter's registrations and
+// admission gate before exposing the new generation to management.
+func (p *pluginSet) publish(ctx context.Context, id string, candidate pluginCandidate, old *managedPlugin) error {
+	var previous pluginRuntime
+	if old != nil {
+		previous = old.pluginRuntime
+	}
+	live, err := candidate.publish(ctx, previous)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	p.live[id] = &managedPlugin{pluginRuntime: live, approval: candidate.approval, counter: candidate.counter}
+	return nil
+}
+
+func pluginLabel(id string) string {
+	if id == plugins.Sticker {
+		return "sticker"
+	}
+	return "plugin"
+}
+
+// activate returns a status message without exposing VM or SQL details. A nil
+// ready gate means the approval is already durable.
+func (p *pluginSet) activate(ctx context.Context, r *Runtime, entry *plugins.Entry, ready *atomic.Bool) (string, error) {
+	id := entry.Status().ID
+	if err := pluginCache(p.dir, id, false); err != nil {
+		if id == plugins.Sticker {
+			return "sticker activation unavailable", err
+		}
+		return "plugin activation failed", err
+	}
+	candidate, err := p.prepare(ctx, r, *entry, entry, ready)
+	if err != nil {
+		if id == plugins.Sticker {
+			return err.Error(), err
+		}
+		return "plugin activation failed", err
+	}
+	if err := p.publish(ctx, id, candidate, nil); err != nil {
+		closeErr := candidate.close()
+		failure := "plugin activation failed"
+		if id == plugins.Sticker {
+			failure = "sticker registration failed"
+			if closeErr != nil {
+				failure = "sticker disposal failed"
+			}
+		}
+		if closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+		return failure, err
+	}
+	return "", nil
+}
+
+func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool) (pluginCandidate, error) {
+	s := entry.Status()
+	pkg, err := entry.Activation()
+	if s.ID == plugins.Sticker {
+		if err != nil {
+			return pluginCandidate{}, errors.New("sticker activation unavailable")
+		}
+		adapter, err := p.prepareSticker(ctx, r, entry, pkg, pluginGeneration.Add(1))
+		if err != nil {
+			return pluginCandidate{}, err
+		}
+		return pluginCandidate{approval: entry, publish: adapter.publish, close: adapter.Close}, nil
+	}
+	if err != nil {
+		return pluginCandidate{}, err
 	}
 	registry, resolve := r.Engine.PluginHost()
 	life := r.Scope.Context()
@@ -199,8 +279,8 @@ func (p *pluginSet) prepareManaged(ctx context.Context, r *Runtime, entry plugin
 			run, ok := resolve(ctx)
 			return pluginpoc.Scope{Instance: run.InstanceID, Actor: run.ActorUserID, Session: run.SessionID, Epoch: run.Epoch}, ok && life.Err() == nil
 		}},
-		GrantsForPackage: entry.Status().Grants,
-		Allowed:          func(s pluginpoc.Scope) bool { return ready.Load() && entry.Allows(s.Session) },
+		GrantsForPackage: s.Grants,
+		Allowed:          func(s pluginpoc.Scope) bool { return (ready == nil || ready.Load()) && entry.Allows(s.Session) },
 		Count: func(ctx context.Context, s pluginpoc.Scope) (string, error) {
 			commit, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -212,7 +292,24 @@ func (p *pluginSet) prepareManaged(ctx context.Context, r *Runtime, entry plugin
 			return counter.Increment(commit, p.db, p.instance, s.Session)
 		},
 	}
-	return pluginpoc.PrepareVerified(ctx, registry, pkg, cfg)
+	adapter, err := pluginpoc.PrepareVerified(ctx, registry, pkg, cfg)
+	if err != nil {
+		return pluginCandidate{}, err
+	}
+	return pluginCandidate{
+		approval: entry, counter: counter, close: adapter.Close,
+		publish: func(ctx context.Context, prior pluginRuntime) (pluginRuntime, error) {
+			var old *pluginpoc.Runtime
+			if prior != nil {
+				var ok bool
+				old, ok = prior.(*pluginpoc.Runtime)
+				if !ok {
+					return nil, pluginpoc.ErrDenied
+				}
+			}
+			return adapter.Publish(ctx, old)
+		},
+	}, nil
 }
 
 // change holds the set lock. Re-read after draining so an already committed
@@ -228,10 +325,8 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		}
 		defer p.changes.Add(1)
 		delete(p.failures, cmd.ID)
-		if cmd.ID == plugins.Sticker {
-			return p.changeSticker(ctx, r, next, cmd)
-		}
-		if p.live[cmd.ID] != nil {
+		stickerProvider := cmd.ID == plugins.Sticker
+		if live := p.live[cmd.ID]; live != nil && live.counter != nil {
 			p.retire(cmd.ID)
 			fresh, err := plugins.Read(ctx, p.db, p.instance)
 			if err != nil {
@@ -242,21 +337,25 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 				return err
 			}
 		}
-		var ready *atomic.Bool
 		if cmd.Action == "install" || cmd.Action == "upgrade" {
+			// Check the cache before retiring a provider without a SQL cursor.
 			if err := pluginCache(p.dir, cmd.ID, false); err != nil {
 				return err
 			}
 		}
-		if cmd.Action == "enable" && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
-			ready, err = p.prepare(ctx, r, &next)
-			if err != nil {
+		p.retire(cmd.ID)
+		// Demo registrations may precede the save, but their calls may not.
+		// Sticker activation must wait until the opt-in is durable.
+		var ready *atomic.Bool
+		if cmd.Action == "enable" && !stickerProvider && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
+			ready = new(atomic.Bool)
+			if _, err := p.activate(ctx, r, &next, ready); err != nil {
 				return err
 			}
 		}
 		if err := next.Save(ctx, p.db, p.instance); err != nil {
 			p.retire(cmd.ID)
-			p.failures[cmd.ID] = "plugin update failed; reload and retry"
+			p.failures[cmd.ID] = pluginLabel(cmd.ID) + " update failed; reload and retry"
 			return err
 		}
 		if ready != nil {
@@ -266,6 +365,9 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 			if pluginCache(p.dir, cmd.ID, true) != nil {
 				p.failures[cmd.ID] = "cache cleanup failed"
 			}
+		}
+		if stickerProvider && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
+			return p.applyStickerMode(ctx, r, &next, cmd.Action)
 		}
 		return nil
 	}
@@ -376,15 +478,9 @@ func (p *pluginSet) statuses(entries []plugins.Entry) []pluginStatus {
 		if s.Error == "" {
 			s.Error = p.failures[s.ID]
 		}
-		if s.ID == plugins.Sticker {
-			h := p.sticker
-			s.Active = h != nil && h.active.Load()
-			if s.Active && s.Error == "" && h.valid() && h.entry.SameApproval(entry) {
-				s.Resources = h.vm.Resources()
-			}
-		} else if live := p.live[s.ID]; live != nil {
-			s.Active = true
-			if s.Error == "" && live.approval.SameApproval(entry) {
+		if live := p.live[s.ID]; live != nil {
+			s.Active = live.active()
+			if s.Active && s.Error == "" && live.valid() && live.approval.SameApproval(entry) {
 				s.Resources = live.Resources()
 			}
 		}

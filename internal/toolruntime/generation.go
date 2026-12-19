@@ -2,6 +2,7 @@ package toolruntime
 
 import (
 	"context"
+	"fmt"
 	"slices"
 )
 
@@ -13,15 +14,28 @@ type PluginGroup struct {
 	published bool // guarded by registry.mu
 }
 
-func (r *Registry) PreparePlugin(reg Registration) (*PluginGroup, error) {
-	if reg.Owner.Source != Plugin {
+func (r *Registry) PreparePlugin(registrations ...Registration) (*PluginGroup, error) {
+	if len(registrations) == 0 {
 		return nil, ErrInvalid
 	}
-	e, err := prepare(reg)
-	if err != nil {
-		return nil, err
+	entries := make([]*entry, 0, len(registrations))
+	names := make(map[string]struct{}, len(registrations))
+	owner := registrations[0].Owner
+	for _, reg := range registrations {
+		if reg.Owner != owner || reg.Owner.Source != Plugin {
+			return nil, ErrInvalid
+		}
+		e, err := prepare(reg)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := names[e.name]; exists {
+			return nil, fmt.Errorf("%w: duplicate plugin tool %s", ErrConflict, e.name)
+		}
+		names[e.name] = struct{}{}
+		entries = append(entries, e)
 	}
-	return r.reservePlugin(e), nil
+	return r.reservePlugin(entries...), nil
 }
 
 // PrepareSticker is restricted to the same trusted host as RegisterStickerAlias.

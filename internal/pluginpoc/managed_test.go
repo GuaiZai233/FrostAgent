@@ -42,10 +42,7 @@ func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
 	// Pause an actual Cordis request during P1's Bridge recheck, after VM
 	// admission but before the one allowed count operation is committed.
 	pause := func(context.Context, string) bool {
-		r.mu.Lock()
-		running := r.cancel != nil
-		r.mu.Unlock()
-		if running {
+		if r.Resources().Busy {
 			close(entered)
 			<-resume
 		}
@@ -75,7 +72,7 @@ func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
 	queued := invoke(nil)
 	go r.Close()
 	select {
-	case <-r.stopped:
+	case <-r.session.stopped:
 	case <-time.After(time.Second):
 		t.Fatal("retirement blocked behind VM")
 	}
@@ -127,7 +124,7 @@ func TestManagedCanceledCandidateDisposesOnlyItsVM(t *testing.T) {
 	unpublished := candidate.live
 	ctx, view := registry.Snapshot(scopeContext(t.Context(), s), nil)
 	name := "plugin__" + pkg.ID() + "__echo"
-	if unpublished.active || unpublished.vm == nil || !view.Owns(old.handle, name) || view.Owns(unpublished.handle, name) {
+	if unpublished.active || unpublished.session.vm == nil || !view.Owns(old.handles[name], name) || view.Owns(unpublished.handles[name], name) {
 		t.Fatal("candidate acquired authority before publication")
 	}
 	canceled, cancel := context.WithCancel(t.Context())
@@ -135,7 +132,7 @@ func TestManagedCanceledCandidateDisposesOnlyItsVM(t *testing.T) {
 	if _, err := candidate.Publish(canceled, old); !errors.Is(err, context.Canceled) {
 		t.Fatal("published canceled VM", err)
 	}
-	if unpublished.vm != nil || unpublished.active || !view.Available(ctx, name) {
+	if unpublished.session.vm != nil || unpublished.active || !view.Available(ctx, name) {
 		t.Fatal("candidate cleanup leaked its VM or disturbed the live one")
 	}
 }
@@ -169,9 +166,10 @@ func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
 			return out.Content, err
 		}
 		if file == "local" {
-			text := strings.Repeat("a", 4096)
-			if out, err := invoke(text); err != nil || out != text || counter != 8 {
-				t.Fatal(len(out), err, counter)
+			for _, text := range []string{strings.Repeat("a", 4096), strings.Repeat("\x00", 4096)} {
+				if out, err := invoke(text); err != nil || out != text || counter != 8 {
+					t.Fatal(len(out), err, counter)
+				}
 			}
 			continue
 		}
@@ -180,7 +178,7 @@ func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
 				t.Fatal("counter changed on rejected input", len(input), counter)
 			}
 		}
-		for i, input := range []string{strings.Repeat("a", 4078), strings.Repeat("界", 1359) + "a", strings.Repeat("z", 4078)} {
+		for i, input := range []string{strings.Repeat("a", 4078), strings.Repeat("界", 1359) + "a", strings.Repeat("\x00", 4078)} {
 			if i == 2 {
 				counter = 1<<53 - 2
 			}

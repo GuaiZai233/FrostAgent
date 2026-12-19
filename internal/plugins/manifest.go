@@ -44,6 +44,7 @@ type Verified struct {
 	metadata    manifest
 	permissions []string
 	script      string
+	legacy      legacyDispatch
 }
 
 func (v Verified) ID() string            { return v.metadata.Name }
@@ -62,20 +63,8 @@ func verify(id, raw, host string, pins map[string]string) (Verified, error) {
 	}
 	sum := sha256.Sum256([]byte(raw))
 	digest := hex.EncodeToString(sum[:])
-	switch id {
-	case Bundled:
-		if pins["bundled.json"] != digest {
-			return Verified{}, ErrArtifact
-		}
-	case Sticker:
-		if pins["sticker.json"] != digest && pins["sticker-upgrade.json"] != digest {
-			return Verified{}, ErrArtifact
-		}
-	case Local:
-		if pins["local.json"] != digest && pins["local-upgrade.json"] != digest {
-			return Verified{}, ErrArtifact
-		}
-	default:
+	legacy, ok := dispatchProfile(id, digest, pins)
+	if !ok {
 		return Verified{}, ErrArtifact
 	}
 	var pkg struct {
@@ -101,7 +90,7 @@ func verify(id, raw, host string, pins map[string]string) (Verified, error) {
 	if !matches(APIVersion, m.API) || (m.Host != nil && (json.Unmarshal(m.Host, &hostRange) != nil || !matches(host, hostRange))) {
 		return Verified{}, ErrVersion
 	}
-	return Verified{m, pkg.Permissions, pkg.Script}, nil
+	return Verified{metadata: m, permissions: pkg.Permissions, script: pkg.Script, legacy: legacy}, nil
 }
 
 // x/mod accepts shorthand v1 and v1.2. Plugin versions must be full SemVer.

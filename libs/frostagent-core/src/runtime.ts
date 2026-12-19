@@ -1,31 +1,71 @@
 import { Context, FiberState } from 'cordis';
-import type { FrostAgentCore, Plugin, StickerCore, Tool } from './index';
+import type { FrostAgentCore, Plugin, Tool, ToolCall } from './index';
 
 declare module 'cordis' {
   interface Context {
-    frostagent_core: Readonly<FrostAgentCore | StickerCore>;
+    frostagent_core: Readonly<FrostAgentCore>;
   }
 }
 
 type Send = (wire: string) => string;
+type Subscriber = Parameters<FrostAgentCore['subscribe']>[1];
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
 export function createDispatch(activate: Plugin) {
-  let tool: Tool | undefined;
+  const tools = new Map<string, Tool>();
+  const subscriptions = new Map<string, Subscriber>();
+  let metadata: Record<string, unknown> | undefined;
   let dispose: (() => Promise<void>) | undefined;
+  let active = false;
 
   async function start() {
     const root = new Context();
     const plugin = root.inject(['frostagent_core'], (ctx) => {
-      ctx.effect(() =>
-        activate(ctx.frostagent_core as Readonly<FrostAgentCore>),
-      );
+      ctx.effect(() => activate(ctx.frostagent_core));
     });
     const core: FrostAgentCore = {
-      tool(name, run) {
-        if (name !== 'echo' || tool || typeof run !== 'function') throw Error();
-        tool = run;
+      tool(tool) {
+        const { name, description, parameters, run } = tool;
+        if (
+          typeof name !== 'string' ||
+          !/^[a-z][a-z0-9_]{0,63}$/.test(name) ||
+          tools.has(name) ||
+          typeof description !== 'string' ||
+          !description.trim() ||
+          !isObject(parameters) ||
+          parameters.type !== 'object' ||
+          typeof run !== 'function'
+        )
+          throw Error();
+        const registered = { name, description, parameters, run };
+        tools.set(name, registered);
         return () => {
-          tool = undefined;
+          if (tools.get(name) === registered) tools.delete(name);
+        };
+      },
+      subscribe(name, handler) {
+        if (
+          typeof name !== 'string' ||
+          !/^[a-z][a-z0-9_.]{0,63}$/.test(name) ||
+          name === 'invoke' ||
+          subscriptions.has(name) ||
+          typeof handler !== 'function'
+        )
+          throw Error();
+        subscriptions.set(name, handler);
+        return () => {
+          if (subscriptions.get(name) === handler) subscriptions.delete(name);
+        };
+      },
+      metadata(value) {
+        if (metadata || !isObject(value)) throw Error();
+        const registered = { ...value };
+        metadata = registered;
+        return () => {
+          if (metadata === registered) metadata = undefined;
         };
       },
     };
@@ -41,56 +81,93 @@ export function createDispatch(activate: Plugin) {
       }
       if (
         plugin.state !== FiberState.DISPOSED ||
-        tool ||
+        tools.size ||
+        subscriptions.size ||
+        metadata ||
         root.reflect.get('frostagent_core')
       )
         throw Error();
     };
     await plugin;
-    if (plugin.state !== FiberState.ACTIVE || !tool) throw Error();
-    return 'echo';
+    if (
+      plugin.state !== FiberState.ACTIVE ||
+      (!tools.size && !subscriptions.size)
+    )
+      throw Error();
+    const declaration = JSON.stringify({
+      tools: [...tools.values()].map(({ name, description, parameters }) => ({
+        name,
+        description,
+        parameters,
+      })),
+      subscriptions: [...subscriptions.keys()],
+      metadata,
+    });
+    active = true;
+    return declaration;
   }
 
   async function run(
     method: string,
-    text: string,
+    payload: string,
     requestId: string,
     send: Send,
   ) {
     if (method === 'start' && !dispose) return start();
-    if (method === 'stop' && dispose) {
+    if (method === 'stop' && active && dispose) {
+      active = false;
       await dispose();
       dispose = undefined;
       return 'disposed';
     }
-    if (method !== 'invoke' || !tool) throw Error();
-
-    let available = true;
-    async function call(method: 'demo.echo' | 'demo.count', payload: string) {
-      if (!available || typeof payload !== 'string') throw Error();
-      available = false;
-      const reply = JSON.parse(
-        send(
-          JSON.stringify({ protocolVersion: 1, requestId, method, payload }),
-        ),
+    if (!active || (method !== 'invoke' && method !== 'subscribe'))
+      throw Error();
+    const input: unknown = JSON.parse(payload);
+    if (!isObject(input) || typeof input.name !== 'string') throw Error();
+    if (method === 'subscribe') {
+      const handler = subscriptions.get(input.name);
+      if (!handler || !isObject(input.event)) throw Error();
+      return JSON.stringify(
+        (await handler(Object.freeze(input.event))) ?? null,
       );
-      if (
-        reply.protocolVersion !== 1 ||
-        reply.requestId !== requestId ||
-        reply.ok !== true ||
-        typeof reply.data !== 'string' ||
-        (method === 'demo.count' && !/^[1-9][0-9]*$/.test(reply.data))
-      )
-        throw Error();
-      return reply.data as string;
     }
+    const tool = tools.get(input.name);
+    if (!tool || typeof input.args !== 'string') throw Error();
+    let available = true;
+    const call: ToolCall = Object.freeze({
+      invoke(capability: string, args: string) {
+        if (
+          !active ||
+          !available ||
+          typeof capability !== 'string' ||
+          typeof args !== 'string'
+        )
+          throw Error();
+        const wire = send(
+          JSON.stringify({
+            protocolVersion: 1,
+            requestId,
+            method: capability,
+            payload: args,
+          }),
+        );
+        if (typeof wire !== 'string') throw Error();
+        const reply: unknown = JSON.parse(wire);
+        if (
+          !isObject(reply) ||
+          reply.protocolVersion !== 1 ||
+          reply.requestId !== requestId ||
+          reply.ok !== true ||
+          typeof reply.data !== 'string'
+        )
+          throw Error();
+        return reply.data;
+      },
+    });
     try {
-      return await tool(
-        Object.freeze({ text }),
-        Object.freeze({
-          echo: (value: string) => call('demo.echo', value),
-          count: () => call('demo.count', ''),
-        }),
+      return await tool.run(
+        Object.freeze({ ...input, name: input.name, args: input.args }),
+        call,
       );
     } finally {
       available = false;
@@ -100,11 +177,19 @@ export function createDispatch(activate: Plugin) {
   return async function dispatch(wire: string, send: Send) {
     let requestId = '';
     try {
-      const request = JSON.parse(wire);
-      if (typeof request.requestId !== 'string' || !request.requestId)
+      const request: unknown = JSON.parse(wire);
+      if (
+        !isObject(request) ||
+        typeof request.requestId !== 'string' ||
+        !request.requestId
+      )
         throw Error();
       requestId = request.requestId;
-      if (request.protocolVersion !== 1 || typeof request.payload !== 'string')
+      if (
+        request.protocolVersion !== 1 ||
+        typeof request.method !== 'string' ||
+        typeof request.payload !== 'string'
+      )
         throw Error();
       const data = await run(request.method, request.payload, requestId, send);
       if (typeof data !== 'string') throw Error();

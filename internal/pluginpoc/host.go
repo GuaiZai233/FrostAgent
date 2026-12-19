@@ -2,9 +2,10 @@ package pluginpoc
 
 import (
 	"context"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"maps"
-	"strconv"
+	"slices"
 	"sync"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -30,21 +31,8 @@ type Config struct {
 	Grants     map[Scope]Permissions
 }
 
-// The repository demo uses per-call grants. A managed instance instead
-// supplies a fixed package identity and an immutable authorization snapshot.
-type binding struct {
-	id      string
-	allowed func(Scope) bool
-	count   func(context.Context, Scope) (string, error)
-}
-
-// Count commits before JS formats the result. Reserve the longest suffix
-// (2^53-1) at admission, including when this call crosses a decimal boundary.
-func (b binding) inputLimit() int {
-	if b.count != nil {
-		return maxText - len(" #9007199254740991")
-	}
-	return maxText
+func (c Config) valid() bool {
+	return c.Instance != "" && c.Generation != 0 && c.Resolve != nil
 }
 
 type receipt struct {
@@ -54,35 +42,23 @@ type receipt struct {
 	Call         string
 }
 
-// Runtime owns its registration exclusively. Close and Revoke linearize
-// against the bounded, in-memory receipt commit under the same lock.
+// Runtime adapts a demo package to one instance's registry. Its lock
+// linearizes Close, replacement and Revoke against the native commit.
 type Runtime struct {
-	*resourceMonitor
-	config   Config
-	binding  binding
-	declared Permissions
-	owner    toolruntime.Owner
-	handle   toolruntime.Handle
-	gate     chan struct{}
-	stopped  chan struct{}
-	vm       *vm // only while holding gate
-	next     uint64
+	session *Session
+	config  Config
+	owner   toolruntime.Owner
+	handles map[string]toolruntime.Handle
+	allowed func(Scope) bool // non-nil for managed demo packages
+	count   func(context.Context, Scope) (string, error)
 
+	declared Permissions // P6 only
+	receipts []receipt   // P6 only
 	mu       sync.Mutex
 	active   bool
-	cancel   context.CancelFunc
-	receipts []receipt
-	once     sync.Once
-	closeErr error
 }
 
-func start(ctx context.Context, registry *toolruntime.Registry, cfg Config, declared Permissions, source string) (*Runtime, error) {
-	candidate, err := prepareBound(ctx, registry, cfg, declared, source, binding{id: "example"})
-	if err != nil {
-		return nil, err
-	}
-	return candidate.Publish(ctx, nil)
-}
+func (r *Runtime) Resources() *Resources { return r.session.Resources() }
 
 // Candidate is owned by one host operation until Publish consumes it. A
 // failed publication closes only the unpublished VM, never the previous one.
@@ -115,14 +91,14 @@ func (c *Candidate) Publish(ctx context.Context, old *Runtime) (*Runtime, error)
 func (c *Candidate) publish(ctx context.Context, old *Runtime) error {
 	var previous []toolruntime.Handle
 	if old != nil {
-		// A count already inside the commit gate finishes first. The old
-		// bridge cannot enter again after the registration pointer changes.
+		// Let a count already inside the commit gate finish; no old bridge
+		// can commit after the registration pointer changes.
 		old.mu.Lock()
 		defer old.mu.Unlock()
 		if !old.active || old.config.Instance != c.live.config.Instance {
 			return ErrDenied
 		}
-		previous = []toolruntime.Handle{old.handle}
+		previous = slices.Collect(maps.Values(old.handles))
 	}
 	return c.group.Publish(ctx, previous, func() {
 		if old != nil {
@@ -132,45 +108,28 @@ func (c *Candidate) publish(ctx context.Context, old *Runtime) error {
 	})
 }
 
-func prepareBound(ctx context.Context, registry *toolruntime.Registry, cfg Config, declared Permissions, source string, b binding) (*Candidate, error) {
-	if registry == nil || cfg.Instance == "" || cfg.Generation == 0 || cfg.Resolve == nil || !declared.Echo {
-		return nil, ErrDenied
+func (r *Runtime) prepare(registry *toolruntime.Registry, tools []core.Tool) (*Candidate, error) {
+	regs := make([]toolruntime.Registration, 0, len(tools))
+	for _, tool := range tools {
+		local := tool.Name
+		tool.Name = "plugin__" + r.owner.ID + "__" + local
+		regs = append(regs, toolruntime.Registration{
+			Owner: r.owner,
+			Tool: core.ToolBinding{Definition: tool, Execute: func(ctx context.Context, input core.ToolCall) (core.ToolExecutionResult, error) {
+				return r.execute(ctx, input, local)
+			}},
+			Check: r.check,
+		})
 	}
-	cfg.Grants = maps.Clone(cfg.Grants)
-	v, err := newVM(ctx, source)
-	if err != nil {
-		return nil, err
-	}
-	name, err := v.call(ctx, request{1, "start", "start", ""}, nil)
-	if err != nil {
-		return nil, err
-	}
-	if name != "echo" {
-		return nil, ErrRuntime
-	}
-	r := &Runtime{
-		resourceMonitor: v.resourceMonitor,
-		config:          cfg, declared: declared, vm: v,
-		binding: b,
-		owner:   toolruntime.Owner{Source: toolruntime.Plugin, ID: b.id, Generation: cfg.Generation},
-		gate:    make(chan struct{}, 1), stopped: make(chan struct{}),
-	}
-	definition := core.Tool{
-		Name: "plugin__" + b.id + "__echo", Description: "Return the supplied text as data (up to 4096 UTF-8 bytes).",
-		Parameters: map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"text": map[string]any{"type": "string", "maxLength": b.inputLimit()}},
-			"required":   []string{"text"}, "additionalProperties": false,
-		},
-	}
-	if b.count != nil {
-		definition.Description = "Increment this instance's demo counter and return the supplied text (up to 4078 UTF-8 bytes) with the new count."
-	}
-	group, err := registry.PreparePlugin(toolruntime.Registration{Owner: r.owner, Tool: core.ToolBinding{Definition: definition, Execute: r.execute}, Check: r.check})
+	group, err := registry.PreparePlugin(regs...)
 	if err != nil {
 		return nil, errors.Join(err, r.Close())
 	}
-	r.handle = group.Handle(definition.Name)
+	r.handles = make(map[string]toolruntime.Handle, len(regs))
+	for _, reg := range regs {
+		name := reg.Tool.Definition.Name
+		r.handles[name] = group.Handle(name)
+	}
 	return &Candidate{live: r, group: group}, nil
 }
 
@@ -183,11 +142,15 @@ func (r *Runtime) check(ctx context.Context) error {
 
 func (r *Runtime) scopeLocked(ctx context.Context) (Scope, error) {
 	s, ok := r.config.Resolve(ctx)
-	granted := r.config.Grants[s].Echo
-	if r.binding.allowed != nil {
-		granted = r.binding.allowed(s)
+	if !ok || !r.active || s.Instance != r.config.Instance || s.Actor == "" || s.Session == "" || ctx.Err() != nil {
+		return Scope{}, toolruntime.ErrUnavailable
 	}
-	if !ok || !r.active || s.Instance != r.config.Instance || s.Actor == "" || s.Session == "" || !r.declared.Echo || !granted || ctx.Err() != nil {
+	if r.allowed != nil {
+		ok = r.allowed(s)
+	} else {
+		ok = r.declared.Echo && r.config.Grants[s].Echo
+	}
+	if !ok {
 		return Scope{}, toolruntime.ErrUnavailable
 	}
 	return s, nil
@@ -199,51 +162,63 @@ func (r *Runtime) Revoke(scope Scope) {
 	delete(r.config.Grants, scope)
 }
 
-func (r *Runtime) execute(ctx context.Context, input core.ToolCall) (core.ToolExecutionResult, error) {
+func (r *Runtime) execute(ctx context.Context, input core.ToolCall, local string) (core.ToolExecutionResult, error) {
 	var empty core.ToolExecutionResult
-	var args struct {
-		Text *string `json:"text"`
-	}
-	if !decode(input.Function.Arguments, &args) || args.Text == nil || len(*args.Text) > r.binding.inputLimit() {
-		return empty, ErrInvalid
-	}
+	handle := r.handles[input.Function.Name]
 	r.mu.Lock()
 	scope, err := r.scopeLocked(ctx)
 	r.mu.Unlock()
 	if err != nil {
 		return empty, err
 	}
-	select {
-	case <-ctx.Done():
-		return empty, ctx.Err()
-	case <-r.stopped:
-		return empty, ErrDenied
-	case r.gate <- struct{}{}:
+	admit := func(ctx context.Context) error {
+		if err := handle.CheckPluginCall(ctx); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if live, err := r.scopeLocked(ctx); err != nil || live != scope {
+			return ErrDenied
+		}
+		return nil
 	}
-	defer func() { <-r.gate }()
-	if err = r.handle.CheckPluginCall(ctx); err != nil {
-		return empty, err
+	if r.allowed == nil {
+		return r.invokeP6(ctx, input.Function.Arguments, scope, handle, admit)
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	r.mu.Lock()
-	live, err := r.scopeLocked(ctx)
-	if err != nil || live != scope {
-		r.mu.Unlock()
-		return empty, ErrDenied
+	args := input.Function.Arguments
+	if len(args) > maxWire || !isJSONObject([]byte(args)) {
+		return empty, ErrInvalid
 	}
-	r.cancel = cancel
-	r.mu.Unlock()
-	defer func() { r.mu.Lock(); r.cancel = nil; r.mu.Unlock() }()
-	r.next++
-	id := strconv.FormatUint(r.next, 10)
+	if local == "echo" {
+		var fields struct {
+			Text *string `json:"text"`
+		}
+		limit := maxText
+		if r.count != nil {
+			// Reserve the longest count suffix before any irreversible commit.
+			limit -= len(" #9007199254740991")
+		}
+		if jsonv2.Unmarshal([]byte(args), &fields, jsonv2.RejectUnknownMembers(true)) != nil || fields.Text == nil || len(*fields.Text) > limit {
+			return empty, ErrInvalid
+		}
+	}
+	payload := encode(struct {
+		Name string `json:"name"`
+		Args string `json:"args"`
+	}{local, args})
 	used := false
-	data, err := r.vm.call(ctx, request{1, id, "invoke", *args.Text}, func(ctx context.Context, req request) (string, error) {
+	checks := dispatchChecks{admit: admit, complete: func(ctx context.Context) error {
+		if handle.CheckPluginCall(ctx) != nil {
+			return ErrDenied
+		}
+		return nil
+	}}
+	data, err := r.session.invoke(ctx, payload, demoLimits, checks, func(ctx context.Context, method, payload string) (string, error) {
 		if used {
 			return "", ErrQuota
 		}
 		used = true
-		if r.handle.CheckPluginCall(ctx) != nil {
+		if handle.CheckPluginCall(ctx) != nil {
 			return "", ErrDenied
 		}
 		r.mu.Lock()
@@ -252,33 +227,18 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall) (core.ToolEx
 		if err != nil || current != scope {
 			return "", ErrDenied
 		}
-		switch req.Method {
+		switch method {
 		case "demo.echo":
-			return req.Payload, nil
+			return payload, nil
 		case "demo.count":
-			if r.binding.count == nil || req.Payload != "" {
-				return "", ErrDenied
+			if local == "echo" && r.count != nil && payload == "" {
+				return r.count(ctx, current)
 			}
-			return r.binding.count(ctx, current)
-		case "demo.receipt":
-			// No arbitrary data, I/O, or persistence. Only test fixtures declare this.
-			if !r.declared.Receipt || !r.config.Grants[scope].Receipt {
-				return "", ErrDenied
-			}
-			if len(r.receipts) >= 64 {
-				return "", ErrQuota
-			}
-			r.receipts = append(r.receipts, receipt{scope, r.handle.ID(), r.owner, id})
-			return id, nil
-		default:
-			return "", ErrDenied
 		}
-	})
+		return "", ErrDenied
+	}, false)
 	if err != nil {
 		return empty, err
-	}
-	if r.binding.allowed != nil && r.handle.CheckPluginCall(ctx) != nil {
-		return empty, ErrDenied
 	}
 	return core.ToolExecutionResult{Content: data}, nil
 }
@@ -286,24 +246,12 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall) (core.ToolEx
 // Close rejects new calls before interrupting the current one. A failed JS
 // disposer cannot retain registration authority or keep the VM reachable.
 func (r *Runtime) Close() error {
-	r.once.Do(func() {
-		r.mu.Lock()
-		r.active = false
-		close(r.stopped)
-		if r.cancel != nil {
-			r.cancel()
-		}
-		r.mu.Unlock()
-		r.gate <- struct{}{}
-		defer func() { <-r.gate }()
-		r.handle.Dispose()
-		data, err := r.vm.call(context.Background(), request{1, "stop", "stop", ""}, nil)
-		r.vm = nil
-		if err != nil {
-			r.closeErr = err
-		} else if data != "disposed" {
-			r.closeErr = ErrRuntime
+	r.mu.Lock()
+	r.active = false
+	r.mu.Unlock()
+	return r.session.close(func() {
+		for _, handle := range r.handles {
+			handle.Dispose()
 		}
 	})
-	return r.closeErr
 }
