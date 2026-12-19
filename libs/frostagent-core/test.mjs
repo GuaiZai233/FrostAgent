@@ -211,6 +211,7 @@ test('invalid requests never reach Host; mismatched or malformed replies fail cl
 });
 
 for (const [filename, limit] of [
+  ['bundled.json', 4096],
   ['local.json', 4096],
   ['local-upgrade.json', 4078],
 ]) {
@@ -237,6 +238,9 @@ for (const [filename, limit] of [
       '{"text":null}',
       '{"text":4}',
       '{"text":"valid","extra":true}',
+      '{"text":"first","text":"second"}',
+      String.raw`{"text":"first","t\u0065xt":"second"}`,
+      String.raw`{"\u0074ext":"first","text":"second"}`,
       '{"text":"valid"} {}',
       JSON.stringify({ text: text + 'a' }),
     ]) {
@@ -248,7 +252,7 @@ for (const [filename, limit] of [
     assert.equal(calls, 0);
     assert.deepEqual(
       await run('invoke', respond, {
-        payload: invoke(JSON.stringify({ text })),
+        payload: invoke(`{ "t\\u0065xt": ${JSON.stringify(text)} }`),
       }),
       success(filename === 'local-upgrade.json' ? `${text} #1` : text),
     );
@@ -287,6 +291,84 @@ test('reserved invoke subscription is rejected at startup', async () => {
     failure,
   );
 });
+
+test('stale subscription disposer cannot remove a replacement with the same callback', async () => {
+  const run = await loadFixture(`(core) => {
+    const handler = () => ({ notified: true });
+    const first = core.subscribe('notice', handler);
+    first();
+    const second = core.subscribe('notice', handler);
+    first();
+    return second;
+  }`);
+  const start = await run('start');
+  assert.equal(start.ok, true);
+  assert.deepEqual(JSON.parse(start.data).subscriptions, ['notice']);
+  assert.deepEqual(
+    await run('subscribe', undefined, {
+      payload: '{"name":"notice","event":{}}',
+    }),
+    success('{"notified":true}'),
+  );
+  assert.deepEqual(await run('stop'), success('disposed'));
+});
+
+for (const mode of ['metadata-only', 'throw', 'unserializable']) {
+  test(`failed ${mode} activation is rolled back and can be retried`, async () => {
+    const run = await loadFixture(`(() => {
+      const mode = ${JSON.stringify(mode)};
+      let starts = 0;
+      let disposals = 0;
+      let previousCore;
+      return (core) => {
+        const first = ++starts === 1;
+        const metadata = core.metadata({
+          generation: first && mode === 'unserializable' ? 1n : starts,
+        });
+        if (first) previousCore = core;
+        if (first && mode === 'metadata-only') {
+          return () => { disposals++; metadata(); };
+        }
+        const tool = core.tool({
+          name: 'status', description: 'Read state', parameters: { type: 'object' },
+          run() { return JSON.stringify({ disposals, retired }); },
+        });
+        const event = core.subscribe('notice', () => ({ starts }));
+        if (first && mode === 'throw') throw Error('activation failed after registration');
+        let retired = false;
+        if (!first) {
+          try { previousCore.subscribe('stale', () => ({})); } catch { retired = true; }
+        }
+        return () => { disposals++; tool(); event(); metadata(); };
+      };
+    })()`);
+    assert.deepEqual(await run('start'), failure);
+    assert.deepEqual(
+      await run('invoke', undefined, { payload: invoke('{}', 'status') }),
+      failure,
+    );
+    const start = await run('start');
+    assert.equal(start.ok, true);
+    assert.deepEqual(JSON.parse(start.data), {
+      tools: [
+        {
+          name: 'status',
+          description: 'Read state',
+          parameters: { type: 'object' },
+        },
+      ],
+      subscriptions: ['notice'],
+      metadata: { generation: 2 },
+    });
+    assert.deepEqual(
+      await run('invoke', undefined, { payload: invoke('{}', 'status') }),
+      success(
+        JSON.stringify({ disposals: mode === 'throw' ? 0 : 1, retired: true }),
+      ),
+    );
+    assert.deepEqual(await run('stop'), success('disposed'));
+  });
+}
 
 test('generic Cordis dispatch supports multiple arbitrary tools and event subscriptions', async () => {
   const run = await loadFixture(`(core) => {

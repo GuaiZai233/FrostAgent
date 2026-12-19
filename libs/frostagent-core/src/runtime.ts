@@ -16,13 +16,14 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export function createDispatch(activate: Plugin) {
   const tools = new Map<string, Tool>();
-  const subscriptions = new Map<string, Subscriber>();
+  const subscriptions = new Map<string, { handler: Subscriber }>();
   let metadata: Record<string, unknown> | undefined;
   let dispose: (() => Promise<void>) | undefined;
   let active = false;
 
   async function start() {
     const root = new Context();
+    let retired = false;
     const plugin = root.inject(['frostagent_core'], (ctx) => {
       ctx.effect(() => activate(ctx.frostagent_core));
     });
@@ -30,6 +31,7 @@ export function createDispatch(activate: Plugin) {
       tool(tool) {
         const { name, description, parameters, run } = tool;
         if (
+          retired ||
           typeof name !== 'string' ||
           !/^[a-z][a-z0-9_]{0,63}$/.test(name) ||
           tools.has(name) ||
@@ -48,6 +50,7 @@ export function createDispatch(activate: Plugin) {
       },
       subscribe(name, handler) {
         if (
+          retired ||
           typeof name !== 'string' ||
           !/^[a-z][a-z0-9_.]{0,63}$/.test(name) ||
           name === 'invoke' ||
@@ -55,13 +58,15 @@ export function createDispatch(activate: Plugin) {
           typeof handler !== 'function'
         )
           throw Error();
-        subscriptions.set(name, handler);
+        const registered = { handler };
+        subscriptions.set(name, registered);
         return () => {
-          if (subscriptions.get(name) === handler) subscriptions.delete(name);
+          if (subscriptions.get(name) === registered)
+            subscriptions.delete(name);
         };
       },
       metadata(value) {
-        if (metadata || !isObject(value)) throw Error();
+        if (retired || metadata || !isObject(value)) throw Error();
         const registered = { ...value };
         metadata = registered;
         return () => {
@@ -74,6 +79,7 @@ export function createDispatch(activate: Plugin) {
       Object.freeze(core),
     );
     dispose = async () => {
+      retired = true;
       try {
         await plugin.dispose();
       } finally {
@@ -81,30 +87,40 @@ export function createDispatch(activate: Plugin) {
       }
       if (
         plugin.state !== FiberState.DISPOSED ||
-        tools.size ||
-        subscriptions.size ||
-        metadata ||
         root.reflect.get('frostagent_core')
       )
         throw Error();
     };
-    await plugin;
-    if (
-      plugin.state !== FiberState.ACTIVE ||
-      (!tools.size && !subscriptions.size)
-    )
-      throw Error();
-    const declaration = JSON.stringify({
-      tools: [...tools.values()].map(({ name, description, parameters }) => ({
-        name,
-        description,
-        parameters,
-      })),
-      subscriptions: [...subscriptions.keys()],
-      metadata,
-    });
-    active = true;
-    return declaration;
+    try {
+      await plugin;
+      if (
+        plugin.state !== FiberState.ACTIVE ||
+        (!tools.size && !subscriptions.size)
+      )
+        throw Error();
+      const declaration = JSON.stringify({
+        tools: [...tools.values()].map(({ name, description, parameters }) => ({
+          name,
+          description,
+          parameters,
+        })),
+        subscriptions: [...subscriptions.keys()],
+        metadata,
+      });
+      active = true;
+      return declaration;
+    } catch (error) {
+      try {
+        await dispose();
+      } finally {
+        // Activation may have failed before returning its cleanup function.
+        tools.clear();
+        subscriptions.clear();
+        metadata = undefined;
+        dispose = undefined;
+      }
+      throw error;
+    }
   }
 
   async function run(
@@ -117,6 +133,7 @@ export function createDispatch(activate: Plugin) {
     if (method === 'stop' && active && dispose) {
       active = false;
       await dispose();
+      if (tools.size || subscriptions.size || metadata) throw Error();
       dispose = undefined;
       return 'disposed';
     }
@@ -125,7 +142,7 @@ export function createDispatch(activate: Plugin) {
     const input: unknown = JSON.parse(payload);
     if (!isObject(input) || typeof input.name !== 'string') throw Error();
     if (method === 'subscribe') {
-      const handler = subscriptions.get(input.name);
+      const handler = subscriptions.get(input.name)?.handler;
       if (!handler || !isObject(input.event)) throw Error();
       return JSON.stringify(
         (await handler(Object.freeze(input.event))) ?? null,

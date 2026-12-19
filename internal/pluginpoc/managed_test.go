@@ -190,6 +190,47 @@ func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
 	}
 }
 
+func TestVerifiedCountRejectsDuplicateText(t *testing.T) {
+	raw, err := os.ReadFile("../plugins/artifacts/local-upgrade.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := plugins.Verify(plugins.Local, string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := OpenVerified(t.Context(), pkg, pkg.Permissions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	for _, tc := range []struct {
+		name, args, want string
+		wantCalls        int
+	}{
+		{"duplicate", `{"text":"first","text":"second"}`, "", 0},
+		{"escaped duplicate", `{"text":"first","te\u0078t":"second"}`, "", 0},
+		{"valid escaped text", `{"te\u0078t":"say \"hello\" \u754c"}`, `say "hello" 界 #1`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			payload := encode(map[string]string{"name": "echo", "args": tc.args})
+			out, err := s.Call(t.Context(), "invoke", payload, func(_ context.Context, method, payload string) (string, error) {
+				if method != plugins.Count || payload != "" {
+					t.Errorf("unexpected bridge request %q %q", method, payload)
+					return "", ErrDenied
+				}
+				calls++
+				return "1", nil
+			})
+			if out != tc.want || calls != tc.wantCalls || (err == nil) != (tc.wantCalls > 0) {
+				t.Fatalf("result %q, err %v, count calls %d; want %q and %d count calls", out, err, calls, tc.want, tc.wantCalls)
+			}
+		})
+	}
+}
+
 func TestManagedCordis(t *testing.T) {
 	for _, tc := range []struct {
 		id, file, output string

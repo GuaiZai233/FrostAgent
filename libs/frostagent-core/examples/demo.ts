@@ -1,5 +1,10 @@
 import { utf8Prefix, type Tool } from 'frostagent_core';
 
+// JSON.parse collapses duplicate names. Match one string member before decoding
+// its escapes and checking the actual key and UTF-8 length.
+const oneStringMember =
+  /^\s*\{\s*"(?:[^"\\]|\\.)*"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}\s*$/;
+
 export function echoTool(count = false): Tool {
   const limit = count ? 4078 : 4096;
   return {
@@ -14,21 +19,18 @@ export function echoTool(count = false): Tool {
       additionalProperties: false,
     },
     run({ args }, call) {
-      const input = JSON.parse(args);
+      if (!oneStringMember.test(args)) throw Error();
+      const { text } = JSON.parse(args);
       if (
-        !input ||
-        typeof input !== 'object' ||
-        Array.isArray(input) ||
-        typeof input.text !== 'string' ||
-        Object.keys(input).length !== 1 ||
-        utf8Prefix(input.text, limit).end !== input.text.length
+        typeof text !== 'string' ||
+        utf8Prefix(text, limit).end !== text.length
       )
         throw Error();
-      if (!count) return call.invoke('demo.echo', input.text);
+      if (!count) return call.invoke('demo.echo', text);
       // Validate before the only Bridge call; the counter is persistent.
       const value = call.invoke('demo.count', '');
       if (!/^[1-9][0-9]*$/.test(value)) throw Error();
-      return `${input.text} #${value}`;
+      return `${text} #${value}`;
     },
   };
 }
