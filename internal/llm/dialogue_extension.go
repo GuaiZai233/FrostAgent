@@ -124,8 +124,9 @@ func (r *dialogueRun) decide(event PolicyEvent) PolicyDecision {
 		return PolicyDecision{}
 	}
 	event.Attempts, event.Enforcing = s.attempts, s.enforcing
+	const maxPolicyDecisionBytes = 64 << 10
 	d, err := p.decide(s.request.ctx, event)
-	if err != nil || !valid() || d.Attempts < 0 || d.Attempts > 4 || len(d.Prompt)+len(d.Enforcement)+len(d.Block)+len(d.Reply) > MaxToolOutputBytes {
+	if err != nil || !valid() || d.Attempts < 0 || d.Attempts > 4 || len(d.Prompt)+len(d.Enforcement)+len(d.Block)+len(d.Reply) > maxPolicyDecisionBytes {
 		*s = policyTurn{}
 		return PolicyDecision{}
 	}

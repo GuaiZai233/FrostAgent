@@ -199,26 +199,3 @@ func (r toolRecorder) finish(ctx context.Context, output core.ToolExecutionResul
 	}
 	return content, nil
 }
-
-// Keep native call/result pairs intact while bounding their archived bodies.
-func compactArchivedToolMessages(messages []ChatMessage) {
-	remaining := MaxToolOutputBytes
-	newest := true
-	for i := len(messages) - 1; i >= 0; i-- {
-		msg := &messages[i]
-		if msg.Role != "tool" || !toolhistory.ValidRef(msg.ToolHistoryRefID) {
-			continue
-		}
-		body := contentToText(msg.Content)
-		if newest {
-			newest = false
-			remaining = max(0, remaining-len(body))
-			continue
-		}
-		if len(body) <= remaining {
-			remaining -= len(body)
-			continue
-		}
-		msg.Content = "【历史工具结果已归档，请用 read_tool_history 读取原文】 (ref_id: " + msg.ToolHistoryRefID + ")"
-	}
-}

@@ -144,7 +144,7 @@ func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string
 	}
 	run, ok := RunContextFromContext(ctx)
 	if ok && result.PlatformActionPayload != "" {
-		if run.Proactive || run.Mock || run.PlatformActionHook == nil || len(result.PlatformActionPayload) > MaxToolOutputBytes {
+		if run.Proactive || run.Mock || run.PlatformActionHook == nil || len(result.PlatformActionPayload) > maxDeliveryPayloadBytes {
 			return "QQ 扩展操作不可用，未发送", false, deliveryUnchanged
 		}
 		if runCanceled(ctx) {
@@ -188,10 +188,10 @@ func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string
 	// a staged plugin message never falls back to that path.
 	checked := len(pending) != 0 && pending[len(pending)-1].IsStickerSender() &&
 		(pending[len(pending)-1].StagedMessage() != "" || (run.CheckedSendHook != nil && !run.Mock && result.MessagePayload != ""))
-	if checked && (!ok || run.CheckedSendHook == nil || run.Proactive || run.Mock || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes) {
+	if checked && (!ok || run.CheckedSendHook == nil || run.Proactive || run.Mock || result.MessagePayload == "" || len(result.MessagePayload) > maxDeliveryPayloadBytes) {
 		return "消息发送取消：受控交付不可用", false, deliveryFailed
 	}
-	if !ok || (!checked && run.SendHook == nil) || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
+	if !ok || (!checked && run.SendHook == nil) || result.MessagePayload == "" || len(result.MessagePayload) > maxDeliveryPayloadBytes {
 		return content, false, deliveryUnchanged
 	}
 	if runCanceled(ctx) {

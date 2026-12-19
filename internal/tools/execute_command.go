@@ -18,7 +18,7 @@ const (
 	// executeCommandMaxStreamEncodedBytes is the maximum JSON-encoded byte size
 	// allocated to stdout or stderr after JSON escaping. 24 KiB each ensures
 	// encoded stdout (<=24 KiB) + encoded stderr (<=24 KiB) + metadata strictly
-	// stays under agent.go's MaxToolOutputBytes (64 KiB), preventing generic
+	// stays under agent.go's MaxToolOutputBytes, preventing generic
 	// truncation from corrupting structured JSON even under worst-case control
 	// character expansion (e.g. \x00 -> ) or HTML escaping (<, >, &).
 	executeCommandMaxStreamEncodedBytes = 24 * 1024

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"math/rand"
@@ -16,7 +15,7 @@ import (
 
 const (
 	stickerConfirmMaxCandidates       = 20
-	stickerConfirmMaxOutputBytes      = llm.MaxToolOutputBytes / 2
+	stickerConfirmMaxOutputBytes      = 32 << 10
 	stickerConfirmMaxDescriptionBytes = 2048
 	stickerConfirmMaxKeywords         = 8
 	stickerConfirmMaxKeywordBytes     = 128

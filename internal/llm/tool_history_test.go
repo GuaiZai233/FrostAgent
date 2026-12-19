@@ -54,19 +54,43 @@ func TestToolHistoryKeepsUntruncatedOriginalAndDeliveryResult(t *testing.T) {
 
 func mustRun(ctx context.Context) RunContext { run, _ := RunContextFromContext(ctx); return run }
 
-func TestToolHistoryContextBudgetPreservesPairsAndChat(t *testing.T) {
-	first, second := toolhistory.NewRef(), toolhistory.NewRef()
-	args := `{"value":"fixture"}`
-	messages := []ChatMessage{
-		{Role: "user", Content: "[msg_fixture] precise chat reference"},
-		{Role: "assistant", ToolCalls: []ToolCall{{ID: "fixture-call-a", Function: ToolCallFunction{Name: "fixture_tool", Arguments: args}}}},
-		{Role: "tool", ToolCallID: "fixture-call-a", ToolHistoryRefID: first, Content: strings.Repeat("a", 40000)},
-		{Role: "assistant", ToolCalls: []ToolCall{{ID: "fixture-call-b", Function: ToolCallFunction{Name: "fixture_tool", Arguments: args}}}},
-		{Role: "tool", ToolCallID: "fixture-call-b", ToolHistoryRefID: second, Content: strings.Repeat("b", 40000)},
+func TestToolHistoryKeepsEachResultUpTo128KiBInSameTurn(t *testing.T) {
+	e, ctx, _ := historyEngine(t)
+	const limit = 128 * 1024
+	// Punctuation alone exceeds the former 128,000-token estimate. Let the
+	// provider accept it and continue with the next tool call.
+	first := &staticTool{name: "fixture_first", result: strings.Repeat("!", limit)}
+	prefix := strings.Repeat("b", limit-1)
+	second := &staticTool{name: "fixture_second", result: prefix + "界tail"}
+	e.ToolRegistry = map[string]ToolExecutor{first.Name(): first, second.Name(): second}
+	provider := &scriptedSubagentProvider{reply: func(_ context.Context, call int, _ core.ChatRequest) (*core.ChatResponse, error) {
+		switch call {
+		case 0:
+			return toolCallResponse("first", first.Name(), `{}`), nil
+		case 1:
+			return toolCallResponse("second", second.Name(), `{}`), nil
+		default:
+			return textResponse("done"), nil
+		}
+	}}
+	e.Provider, e.MaxIterations = provider, 3
+	result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, mustRun(ctx))
+	if result.Error != nil || provider.calls() != 3 {
+		t.Fatalf("calls=%d err=%v", provider.calls(), result.Error)
 	}
-	compactArchivedToolMessages(messages)
-	if len(messages) != 5 || messages[0].Content != "[msg_fixture] precise chat reference" || messages[1].ToolCalls[0].Function.Arguments != args || messages[2].ToolCallID != "fixture-call-a" || !strings.Contains(contentToText(messages[2].Content), first) || messages[4].Content != strings.Repeat("b", 40000) {
-		t.Fatal("compaction broke chat references, pairs, or newest result")
+	bodies := map[string]string{}
+	for _, msg := range provider.requestAt(2).Messages {
+		if msg.Role != core.RoleTool {
+			continue
+		}
+		body, ref, ok := strings.Cut(contentToText(msg.Content), "\n(ref_id: ")
+		if !ok || !toolhistory.ValidRef(strings.TrimSuffix(ref, ")")) {
+			t.Fatalf("missing archive reference for %s", msg.ToolCallID)
+		}
+		bodies[msg.ToolCallID] = body
+	}
+	if bodies["first"] != first.result || bodies["second"] != prefix+"\n...(工具输出过长，已截断)" {
+		t.Fatalf("unexpected tool bodies: first=%d bytes, second=%d bytes", len(bodies["first"]), len(bodies["second"]))
 	}
 }
 

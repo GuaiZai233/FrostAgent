@@ -69,7 +69,7 @@ func TestStructuredMessageDeliveryUsesExplicitPayload(t *testing.T) {
 		{"explicit payload", core.ToolExecutionResult{Content: "prepared", MessagePayload: payload}, nil, 1},
 		{"JSON text is not a delivery", core.ToolExecutionResult{Content: payload}, nil, 0},
 		{"failed execution", core.ToolExecutionResult{Content: "failed", MessagePayload: payload}, errors.New("test failure"), 0},
-		{"oversize payload", core.ToolExecutionResult{Content: "oversize", MessagePayload: strings.Repeat("x", MaxToolOutputBytes+1)}, nil, 0},
+		{"oversize payload", core.ToolExecutionResult{Content: "oversize", MessagePayload: strings.Repeat("x", 64*1024+1)}, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -133,7 +133,7 @@ func TestQQPlatformActionsPassSecurityAndRunGates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			output := core.ToolExecutionResult{Content: "prepared", PlatformActionPayload: payload}
 			if tc.oversize {
-				output.PlatformActionPayload = strings.Repeat("x", MaxToolOutputBytes+1)
+				output.PlatformActionPayload = strings.Repeat("x", 64*1024+1)
 			}
 			tool := &structuredResultTool{staticTool: staticTool{name: "qq_extend_messages"}, output: output}
 			engine := &Engine{MaxIterations: 3, ToolRegistry: map[string]ToolExecutor{"qq_extend_messages": tool}, Provider: &sequentialProvider{responses: []core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "qq-fixture", Type: "function", Function: core.ToolCallFunction{Name: "qq_extend_messages", Arguments: `{}`}}}}}}}}

@@ -290,7 +290,7 @@ func TestExecuteCommandTool_FailureAndTimeoutSemantics(t *testing.T) {
 
 func TestExecuteCommandTool_LargeOutputTruncationAndJSONSafety(t *testing.T) {
 	// 15. Large output: 100 KiB stdout, 100 KiB stderr
-	// Must produce valid JSON strictly below 64 KiB without breaking JSON syntax.
+	// The encoded result must fit the model-facing tool output limit.
 	bigStdout := "HEAD_STDOUT_" + strings.Repeat("A", 100*1024) + "_TAIL_STDOUT"
 	bigStderr := "HEAD_STDERR_" + strings.Repeat("B", 100*1024) + "_TAIL_STDERR_ERROR_HERE"
 	zero := 0
@@ -315,7 +315,7 @@ func TestExecuteCommandTool_LargeOutputTruncationAndJSONSafety(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Check total byte length is safely below FrostAgent's MaxToolOutputBytes (64 KiB = 65536)
+	// Check total byte length is safely below FrostAgent's MaxToolOutputBytes
 	if len(resStr) >= llm.MaxToolOutputBytes {
 		t.Fatalf("tool result size (%d bytes) must be less than MaxToolOutputBytes (%d)", len(resStr), llm.MaxToolOutputBytes)
 	}
@@ -359,7 +359,7 @@ func TestExecuteCommandTool_LargeOutputTruncationAndJSONSafety(t *testing.T) {
 func TestExecuteCommandTool_EscapeHeavyOutputTruncationAndJSONSafety(t *testing.T) {
 	// Regression test for Finding 3: escape-heavy output (control bytes \x00, \x1f, quotes, backslashes, <, >, &)
 	// which expand up to 6x during json.Marshal.
-	// Output must strictly stay below MaxToolOutputBytes (64 KiB) and remain 100% valid JSON.
+	// Output must strictly stay below MaxToolOutputBytes and remain 100% valid JSON.
 	headStdout := "ESCAPE_HEAD_<>&_\"\\"
 	tailStdout := "_ESCAPE_TAIL_<>&"
 	escapeStdout := headStdout + strings.Repeat("\x00\"\\<>&", 20*1024) + tailStdout
@@ -389,7 +389,7 @@ func TestExecuteCommandTool_EscapeHeavyOutputTruncationAndJSONSafety(t *testing.
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Result MUST be strictly below FrostAgent's MaxToolOutputBytes (64 KiB = 65536)
+	// Result MUST be strictly below FrostAgent's MaxToolOutputBytes
 	if len(resStr) >= llm.MaxToolOutputBytes {
 		t.Fatalf("escape-heavy tool result size (%d bytes) exceeded MaxToolOutputBytes (%d)", len(resStr), llm.MaxToolOutputBytes)
 	}
