@@ -151,6 +151,38 @@ func (q toolRequest) bind(call ToolCall) (*toolruntime.Invocation, bool) {
 	return q.snapshot.Bind(core.ToolCall{ID: call.ID, Type: call.Type, Function: core.ToolCallFunction(call.Function)})
 }
 
+// ToolInstallBackup captures the tool-facing state of an engine so a failed
+// construction can drop every staged registration and restore prior owners.
+type ToolInstallBackup struct {
+	toolRegistry      *toolruntime.Registry
+	toolRegistryMap   map[string]ToolExecutor
+	subagentRegistry  map[string]ToolExecutor
+	native            []toolruntime.Handle
+	originals         []ToolExecutor
+	describeCompanion func(string) string
+	mcpDirectory      *mcp.Directory
+}
+
+func (e *Engine) BackupTools() ToolInstallBackup {
+	e.policy.mu.Lock()
+	defer e.policy.mu.Unlock()
+	return ToolInstallBackup{
+		toolRegistry: e.toolRegistry, toolRegistryMap: e.ToolRegistry, subagentRegistry: e.SubagentTools,
+		native: e.policy.native, originals: e.policy.originals, describeCompanion: e.policy.describeCompanion,
+		mcpDirectory: e.mcpDirectory,
+	}
+}
+
+func (e *Engine) RestoreTools(backup ToolInstallBackup) {
+	e.policy.mu.Lock()
+	e.policy.native, e.policy.originals = backup.native, backup.originals
+	e.policy.describeCompanion = backup.describeCompanion
+	e.policy.mu.Unlock()
+	e.ToolRegistry, e.SubagentTools = backup.toolRegistryMap, backup.subagentRegistry
+	e.toolRegistry = backup.toolRegistry
+	e.mcpDirectory = backup.mcpDirectory
+}
+
 // InstallTools runs once during construction, before publication. Build both
 // management projections only after every registration has succeeded.
 func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {

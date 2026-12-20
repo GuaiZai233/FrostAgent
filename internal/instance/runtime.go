@@ -172,6 +172,7 @@ func (r *Runtime) StartBackground() {
 		}
 		defer done()
 		r.publish()
+		r.assembly.lifecycle.Start()
 		r.plugins.start(r)
 		r.assembly.events.Start()
 		summarizer := r.assembly.services.stickers.summarizer

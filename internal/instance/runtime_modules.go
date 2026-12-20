@@ -310,9 +310,12 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 	if deps.engine == nil {
 		return errors.New("missing runtime engine")
 	}
+	toolBackup := deps.engine.BackupTools()
+	rollbackTools := func() { deps.engine.RestoreTools(toolBackup) }
 	// P1 validates schemas and duplicates across both scopes atomically. Never
 	// flatten to maps first, or install a partial registry on a later failure.
 	if err := deps.engine.InstallTools(tools, childTools); err != nil {
+		rollbackTools()
 		return fmt.Errorf("register instance tools: %w", err)
 	}
 	// The management projection is immutable once the instance is published.
@@ -320,6 +323,7 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 	for _, tool := range catalog {
 		name := tool.Name()
 		if deps.engine.ToolRegistry[name] != nil || deps.engine.SubagentTools[name] != nil {
+			rollbackTools()
 			return fmt.Errorf("duplicate native tool %s", name)
 		}
 		deps.engine.ToolRegistry[name] = tool
@@ -330,9 +334,10 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 	if !deps.enabled {
 		life = context.Background()
 	}
-	a.lifecycle = pluginlife.New(life, &pluginGeneration)
+	a.lifecycle = pluginlife.NewDeferred(life, &pluginGeneration)
 	for _, def := range definitions {
 		if err := a.lifecycle.Register(life, def, true); err != nil {
+			rollbackTools()
 			return fmt.Errorf("native plugin %s: %w", def.ID, err)
 		}
 	}
