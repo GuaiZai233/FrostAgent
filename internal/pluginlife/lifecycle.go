@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -60,6 +61,9 @@ type slot struct {
 	def             Definition
 	enabled         bool
 	failure         error
+	failureRun      *Run  // manager.mu, generation whose failure owns public status
+	cleanupErr      error // manager.mu, preserved cleanup diagnostics for this slot
+	failedDetached  bool  // manager.mu, only a failed generation was detached
 	live, preparing *Run
 	draining        int
 	removed         bool
@@ -73,7 +77,8 @@ type Manager struct {
 	slots      map[string]*slot
 	removing   map[string]*slot
 	runs       map[*Run]struct{}
-	pending    sync.WaitGroup // additions under mu, no new work after closed
+	disposing  map[uint64][]*Run // manager.mu, current cleanup chain per goroutine
+	pending    sync.WaitGroup    // additions under mu, no new work after closed
 	closed     bool
 	started    bool
 	closeOnce  sync.Once
@@ -99,7 +104,8 @@ func newManager(parent context.Context, sequence *atomic.Uint64, started bool) *
 	}
 	m := &Manager{
 		parent: parent, sequence: sequence, slots: make(map[string]*slot),
-		removing: make(map[string]*slot), runs: make(map[*Run]struct{}), started: started,
+		removing: make(map[string]*slot), runs: make(map[*Run]struct{}),
+		disposing: make(map[uint64][]*Run), started: started,
 	}
 	m.stopParent = context.AfterFunc(parent, m.parentCanceled)
 	return m
@@ -226,6 +232,8 @@ func (m *Manager) Enable(ctx context.Context, id string) error {
 	}
 	s.enabled = true
 	s.failure = nil
+	s.failureRun = nil
+	s.failedDetached = false
 	var r *Run
 	if s.live == nil {
 		r = m.reserve(s)
@@ -256,7 +264,10 @@ func (m *Manager) RemoveDeferred(id string) (func() error, error) {
 	}
 	s.enabled = false
 	s.failure = nil
-	owned := s.live != nil || s.preparing != nil
+	s.failureRun = nil
+	failedDetached := s.failedDetached
+	s.failedDetached = false
+	owned := s.live != nil || s.preparing != nil || (s.draining != 0 && !failedDetached)
 	var retired []*Run
 	m.detach(s, &retired)
 	delete(m.slots, id)
@@ -292,6 +303,8 @@ func (m *Manager) stop(id string, remove bool) error {
 	}
 	s.enabled = false
 	s.failure = nil
+	s.failureRun = nil
+	s.failedDetached = false
 	var retired []*Run
 	m.detach(s, &retired)
 	m.notifyLocked()
@@ -359,6 +372,20 @@ func (m *Manager) drain(retired []*Run) error {
 func (m *Manager) drainReport(retired []*Run, report func(*Run, error)) error {
 	var err error
 	for _, r := range retired {
+		select {
+		case <-r.finished:
+			err = errors.Join(err, r.finishErr)
+			continue
+		default:
+		}
+		if m.hasSelfDisposingWaiter(r) {
+			// A cleanup callback on this same goroutine disabled its provider.
+			// Waiting for the consumer that is currently disposing would join
+			// the cleanup stack to itself. Preserve the consumer-first barrier
+			// by scheduling the provider drain off this stack.
+			m.deferDrain(r)
+			continue
+		}
 		r.finishOnce.Do(func() {
 			m.mu.Lock()
 			waiters := slices.Clone(r.waiters)
@@ -368,7 +395,23 @@ func (m *Manager) drainReport(retired []*Run, report func(*Run, error)) error {
 					<-waiter.finished
 				}
 			}
-			r.finishErr = r.dispose()
+			gid := currentGoroutineID()
+			m.mu.Lock()
+			m.disposing[gid] = append(m.disposing[gid], r)
+			m.mu.Unlock()
+			func() {
+				defer func() {
+					m.mu.Lock()
+					stack := m.disposing[gid]
+					if len(stack) <= 1 {
+						delete(m.disposing, gid)
+					} else {
+						m.disposing[gid] = stack[:len(stack)-1]
+					}
+					m.mu.Unlock()
+				}()
+				r.finishErr = r.dispose()
+			}()
 			m.mu.Lock()
 			if report != nil {
 				report(r, r.finishErr)
@@ -383,6 +426,51 @@ func (m *Manager) drainReport(retired []*Run, report func(*Run, error)) error {
 		err = errors.Join(err, r.finishErr)
 	}
 	return err
+}
+
+// currentGoroutineID is only used to recognize a nested cleanup call on the
+// same goroutine. Cleanup callbacks have no context or caller identity.
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) {
+		return 0
+	}
+	var id uint64
+	for _, c := range buf[len(prefix):n] {
+		if c < '0' || c > '9' {
+			break
+		}
+		id = id*10 + uint64(c-'0')
+	}
+	return id
+}
+
+func (m *Manager) hasSelfDisposingWaiter(r *Run) bool {
+	m.mu.Lock()
+	waiters := slices.Clone(r.waiters)
+	m.mu.Unlock()
+	if len(waiters) == 0 {
+		return false
+	}
+	gid := currentGoroutineID()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stack := m.disposing[gid]
+	for _, waiter := range waiters {
+		if waiter != r && slices.Contains(stack, waiter) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) deferDrain(r *Run) {
+	go func() {
+		_ = m.drain([]*Run{r})
+		m.reconcile()
+	}()
 }
 
 func (m *Manager) Close() error {
@@ -482,6 +570,10 @@ func (m *Manager) launch(ctx context.Context, r *Run) error {
 	m.reconcile()
 	return err
 }
+
+// Reconcile starts any enabled generations that became runnable after a host
+// publication barrier. Callers must not hold host locks that cleanup reenters.
+func (m *Manager) Reconcile() { m.reconcile() }
 
 func (m *Manager) reconcile() {
 	for {
@@ -613,40 +705,23 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 		release()
 		return errors.Join(err, r.abort(err))
 	}
-	if r.preparePublish != nil || r.publish != nil {
-		// Adapter preparation and publication may wait for an old generation's
-		// commit gate (SQL count or collection commit). Never hold the graph lock
-		// across that wait, so unrelated Status, Enter and Fail calls progress.
+	if r.preparePublish != nil {
+		// Adapter preparation may wait for an old generation's commit gate
+		// (SQL count or collection commit). Never hold the graph lock across
+		// that wait, so unrelated Status, Enter and Fail calls progress. The
+		// actual commit remains a short nonblocking swap under the graph lock.
 		prior := s.live
 		r.publishing = true
 		m.mu.Unlock()
-		var releaseGate func()
-		var err error
-		if r.preparePublish != nil {
-			var commitFn func(context.Context, *Run) error
-			releaseGate, commitFn, err = callPrepare(ctx, prior, r.preparePublish)
-			m.mu.Lock()
-			r.publishing = false
-			if err == nil {
-				if err = validate(); err == nil && s.live != prior {
-					err = ErrRetired
-				}
-				if err == nil {
-					err = callPublish(ctx, prior, commitFn)
-				}
+		releaseGate, commitFn, err := callPrepare(ctx, prior, r.preparePublish)
+		m.mu.Lock()
+		r.publishing = false
+		if err == nil {
+			if err = validate(); err == nil && s.live != prior {
+				err = ErrRetired
 			}
-		} else {
-			// A legacy Stage callback performs the adapter publication itself.
-			// Run it without the graph lock, then validate that the expected
-			// generation is still current before making the candidate visible.
-			err = callPublish(ctx, prior, r.publish)
-			m.mu.Lock()
-			r.publishing = false
 			if err == nil {
-				err = validate()
-				if err == nil && s.live != prior {
-					err = ErrRetired
-				}
+				err = callPublish(ctx, prior, commitFn)
 			}
 		}
 		if err != nil {
@@ -661,6 +736,22 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 		}
 		if releaseGate != nil {
 			releaseGate()
+		}
+		return m.finishCommitLocked(r, unlock)
+	}
+	if r.publish != nil {
+		// An ordinary Stage performs an irreversible host publication inside
+		// its callback. Keep the graph lock across it so validation and handle
+		// replacement form one atomic step: cancellation before publication
+		// keeps the old generation, and cancellation after it cannot retract
+		// the new generation.
+		prior := s.live
+		if err := callPublish(ctx, prior, r.publish); err != nil {
+			m.mu.Unlock()
+			if unlock != nil {
+				unlock()
+			}
+			return errors.Join(err, r.abort(err))
 		}
 		return m.finishCommitLocked(r, unlock)
 	}

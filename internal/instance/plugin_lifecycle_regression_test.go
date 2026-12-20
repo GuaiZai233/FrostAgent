@@ -8,8 +8,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -633,6 +635,9 @@ func TestPluginStickerCollectionGateKeepsGraphResponsive(t *testing.T) {
 		defer rt.plugins.mu.Unlock()
 		return rt.plugins.preparing[plugins.Sticker] != nil
 	})
+	// The replacement must actually be waiting at the old collection commit
+	// gate (inside preparePublish), not merely have registered a reservation.
+	waitForGoroutineStack(t, "(*stickerCandidate).preparePublish")
 	responsive := make(chan error, 1)
 	go func() {
 		if status, ok := rt.assembly.lifecycle.Status("probe"); !ok || status.State != pluginlife.Active {
@@ -687,4 +692,548 @@ func TestPluginStickerCollectionGateKeepsGraphResponsive(t *testing.T) {
 	if card := a.do(nil, 200); !card.Active || card.Revision != a.do(nil, 200).Revision {
 		t.Fatalf("sticker card after reload: %+v", card)
 	}
+}
+
+func TestPluginPreflightReleaseReentrantCleanupRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "preflight-reentry").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	provider := pluginAdmin{t, m, id, plugins.Bundled}
+	provider.action("install")
+	provider.grant(plugins.Echo)
+	other := pluginAdmin{t, m, id, plugins.Local}
+	other.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+	other.grant(plugins.Echo, plugins.Count)
+	other.action("enable")
+	otherBefore := other.status(nil, 200)
+	var otherOld *managedPlugin
+	rt.plugins.mu.Lock()
+	otherOld = rt.plugins.live[other.id]
+	rt.plugins.mu.Unlock()
+	callbackEntered, allowReenter := make(chan struct{}), make(chan struct{})
+	allowOnce := sync.OnceFunc(func() { close(allowReenter) })
+	defer allowOnce()
+	reentryDone := make(chan error, 1)
+	if err := rt.assembly.lifecycle.Register(t.Context(), pluginlife.Definition{
+		ID: "preflight-consumer", Version: "1", Source: pluginlife.Native,
+		Requires: []pluginlife.Key{{Plugin: provider.id, Name: "resources"}},
+		Activate: func(_ context.Context, r *pluginlife.Run) error {
+			if err := r.Own(func() error {
+				close(callbackEntered)
+				<-allowReenter
+				reentryDone <- rt.reloadPlugin(t.Context(), other.id)
+				return nil
+			}); err != nil {
+				return err
+			}
+			return errors.New("fixture consumer failure")
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	providerCard := provider.do(nil, 200)
+	response := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		raw, err := json.Marshal(map[string]any{"id": provider.id, "action": "enable", "revision": providerCard.Revision})
+		if err != nil {
+			response <- httptest.NewRecorder()
+			return
+		}
+		response <- provider.post(managementauth.WithLocalAdmin(t.Context()), string(raw), "")
+	}()
+	select {
+	case <-callbackEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preflight release cleanup did not run")
+	}
+	// Cleanup reentrancy must not leave either management lock held.
+	concurrent := provider.status(nil, 200)
+	if !concurrent.Active || !concurrent.Enabled || concurrent.Revision == providerCard.Revision {
+		t.Fatalf("concurrent status during cleanup saw inconsistent provider: %+v", concurrent)
+	}
+	allowOnce()
+	select {
+	case err := <-reentryDone:
+		if err != nil {
+			t.Fatalf("reentrant reload failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reentrant cleanup deadlocked")
+	}
+	select {
+	case w := <-response:
+		if w.Code != 200 {
+			t.Fatalf("provider enable returned %d: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider enable deadlocked")
+	}
+	after := provider.do(nil, 200)
+	if !after.Active || !after.Enabled || after.Error != "" || after.Revision == providerCard.Revision {
+		t.Fatalf("provider approval after preflight: %+v", after)
+	}
+	entries, err := plugins.Read(t.Context(), m.db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Status().ID != provider.id {
+			continue
+		}
+		if s := entry.Status(); !s.Enabled || s.Revision != after.Revision {
+			t.Fatalf("durable provider approval diverged: %+v %+v", s, after)
+		}
+	}
+	otherAfter := other.status(nil, 200)
+	if !otherAfter.Active || otherAfter.Revision != otherBefore.Revision {
+		t.Fatalf("reentrant reload changed durable target status: %+v", otherAfter)
+	}
+	rt.plugins.mu.Lock()
+	otherNew := rt.plugins.live[other.id]
+	rt.plugins.mu.Unlock()
+	if otherNew == nil || otherNew == otherOld || !otherNew.run.Active() {
+		t.Fatal("reentrant cleanup did not replace target generation")
+	}
+	if status, ok := rt.assembly.lifecycle.Status("preflight-consumer"); !ok || status.State != pluginlife.Failed {
+		t.Fatalf("failing consumer state: %+v %t", status, ok)
+	}
+}
+
+func TestRuntimeStopCleanupCanQueryEngineWithoutLockRegression(t *testing.T) {
+	for _, mode := range []string{"disable", "close"} {
+		t.Run(mode, func(t *testing.T) {
+			m := testManager(t)
+			id := create(t, m, "stop-engine").ID
+			if err := m.Enable(id, true); err != nil {
+				t.Fatal(err)
+			}
+			rt := m.instances[id].runtime
+			done := make(chan struct{})
+			var engineErr error
+			if err := rt.assembly.lifecycle.Register(t.Context(), pluginlife.Definition{
+				ID: "engine-probe", Version: "1", Source: pluginlife.Native,
+				Activate: func(_ context.Context, r *pluginlife.Run) error {
+					return r.Own(func() error {
+						_, engineErr = m.Engine(id)
+						close(done)
+						return nil
+					})
+				},
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+			stopped := make(chan struct{})
+			if mode == "disable" {
+				go func() {
+					_ = m.Enable(id, false)
+					close(stopped)
+				}()
+			} else {
+				go func() {
+					m.Close()
+					close(stopped)
+				}()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("runtime stop cleanup blocked on instance lock")
+			}
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("runtime stop did not finish")
+			}
+			if engineErr != nil {
+				t.Fatalf("cleanup could not query engine: %v", engineErr)
+			}
+		})
+	}
+}
+
+func TestCounterRetireCleanupReleasesManagementLocksRegression(t *testing.T) {
+	for _, action := range []string{"disable", "uninstall"} {
+		t.Run(action, func(t *testing.T) {
+			m := testManager(t)
+			id := create(t, m, "counter-retire").ID
+			if err := m.Enable(id, true); err != nil {
+				t.Fatal(err)
+			}
+			rt := m.instances[id].runtime
+			a := pluginAdmin{t, m, id, plugins.Local}
+			a.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+			a.grant(plugins.Echo, plugins.Count)
+			before := a.action("enable")
+			cleanupStarted, release := make(chan struct{}), make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			defer releaseOnce()
+			if err := rt.assembly.lifecycle.Register(t.Context(), pluginlife.Definition{
+				ID: "counter-consumer", Version: "1", Source: pluginlife.Native,
+				Requires: []pluginlife.Key{{Plugin: a.id, Name: "resources"}},
+				Activate: func(_ context.Context, r *pluginlife.Run) error {
+					r.Service(pluginlife.Key{Plugin: a.id, Name: "resources"})
+					return r.Own(func() error {
+						close(cleanupStarted)
+						<-release
+						return nil
+					})
+				},
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(map[string]any{"id": a.id, "action": action, "revision": before.Revision})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				response <- a.post(managementauth.WithLocalAdmin(t.Context()), string(raw), "")
+			}()
+			select {
+			case <-cleanupStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("retiring counter cleanup did not start")
+			}
+			get := httptest.NewRequest(http.MethodGet, "/api/instances/"+id+"/plugins", nil)
+			get = get.WithContext(managementauth.WithLocalAdmin(get.Context()))
+			w := httptest.NewRecorder()
+			m.ServeHTTP(w, get)
+			if w.Code != 200 {
+				releaseOnce()
+				<-response
+				t.Fatalf("concurrent status during cleanup returned %d: %s", w.Code, w.Body.String())
+			}
+			if action == "disable" {
+				if !strings.Contains(w.Body.String(), `"enabled":false`) {
+					releaseOnce()
+					<-response
+					t.Fatalf("concurrent status did not observe durable disable: %s", w.Body.String())
+				}
+			}
+			releaseOnce()
+			select {
+			case w := <-response:
+				if w.Code != 200 {
+					t.Fatalf("%s returned %d: %s", action, w.Code, w.Body.String())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s deadlocked during cleanup", action)
+			}
+			after := a.do(nil, 200)
+			if after.Revision == before.Revision {
+				t.Fatalf("%s did not persist a new revision: %+v", action, after)
+			}
+			if action == "disable" {
+				if after.Enabled || after.Active {
+					t.Fatalf("disabled plugin remained active: %+v", after)
+				}
+				reenabled := a.action("enable")
+				if !reenabled.Active || !reenabled.Enabled || reenabled.Error != "" {
+					t.Fatalf("re-enable after cleanup failed: %+v", reenabled)
+				}
+			} else if after.Installed || after.Active {
+				t.Fatalf("uninstalled plugin remained visible: %+v", after)
+			}
+		})
+	}
+}
+
+func TestStickerDisabledMetadataDoesNotResurrectAfterUninstallRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "sticker-metadata").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	a := enableStickerPlugin(t, m, id)
+	cleanupStarted, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	if err := rt.assembly.lifecycle.Register(t.Context(), pluginlife.Definition{
+		ID: "sticker-dependent", Version: "1", Source: pluginlife.Native,
+		Requires: []pluginlife.Key{{Plugin: plugins.Sticker, Name: "resources"}},
+		Activate: func(_ context.Context, r *pluginlife.Run) error {
+			r.Service(pluginlife.Key{Plugin: plugins.Sticker, Name: "resources"})
+			return r.Own(func() error {
+				close(cleanupStarted)
+				<-release
+				return nil
+			})
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	before := a.do(nil, 200)
+	disableBody, err := json.Marshal(map[string]any{"id": plugins.Sticker, "action": "disable", "revision": before.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disableResponse := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		disableResponse <- a.post(managementauth.WithLocalAdmin(t.Context()), string(disableBody), "")
+	}()
+	select {
+	case <-cleanupStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dependent cleanup did not start")
+	}
+	disabled := a.do(nil, 200)
+	if disabled.Enabled || disabled.Active || disabled.Revision == before.Revision {
+		t.Fatalf("disable was not durable before cleanup: %+v", disabled)
+	}
+	uninstallBody, err := json.Marshal(map[string]any{"id": plugins.Sticker, "action": "uninstall", "revision": disabled.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uninstall := a.post(managementauth.WithLocalAdmin(t.Context()), string(uninstallBody), "")
+	if uninstall.Code != 200 {
+		releaseOnce()
+		<-disableResponse
+		t.Fatalf("concurrent uninstall returned %d: %s", uninstall.Code, uninstall.Body.String())
+	}
+	uninstalled := a.do(nil, 200)
+	if uninstalled.Installed || uninstalled.Enabled || uninstalled.Active || uninstalled.Revision == disabled.Revision {
+		releaseOnce()
+		<-disableResponse
+		t.Fatalf("uninstall was not durable: %+v", uninstalled)
+	}
+	releaseOnce()
+	select {
+	case w := <-disableResponse:
+		if w.Code != 200 {
+			t.Fatalf("disable returned %d: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("disable cleanup did not finish")
+	}
+	if status, ok := rt.assembly.lifecycle.Status(plugins.Sticker); ok {
+		releaseOnce()
+		t.Fatalf("disabled metadata resurrected after uninstall: %+v", status)
+	}
+	if card := a.do(nil, 200); card.Installed || card.Enabled || card.Active || card.Revision != uninstalled.Revision {
+		releaseOnce()
+		t.Fatalf("post-cleanup status changed uninstall: %+v", card)
+	}
+}
+
+type pauseHoldSaveSQL struct {
+	storage.SQLConnection
+	pause   func()
+	blocked chan struct{}
+}
+
+func (s pauseHoldSaveSQL) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	s.pause()
+	select {
+	case <-s.blocked:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return s.SQLConnection.BeginTx(ctx, opts)
+}
+
+func TestPluginPauseInsideActivateBeforeSaveRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "pause-activate").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	p := &rt.plugins
+	a := pluginAdmin{t, m, id, plugins.Bundled}
+	a.action("install")
+	before := a.grant(plugins.Echo)
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	p.mu.Lock()
+	p.activationHook = func(run *pluginlife.Run) {
+		close(entered)
+		<-release
+	}
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.activationHook = nil
+		p.mu.Unlock()
+	}()
+	response := make(chan *httptest.ResponseRecorder, 1)
+	body, err := json.Marshal(map[string]any{"id": a.id, "action": "enable", "revision": before.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		response <- a.post(managementauth.WithLocalAdmin(t.Context()), string(body), "")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("real TS activation did not reach pre-save pause point")
+	}
+	if entries, err := plugins.Read(t.Context(), m.db, id); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, entry := range entries {
+			if s := entry.Status(); s.ID == a.id && (s.Enabled || s.Revision != before.Revision) {
+				t.Fatalf("activation pause happened after durable save: %+v", s)
+			}
+		}
+	}
+	if state, ok := rt.assembly.lifecycle.Status(a.id); !ok || state.State != pluginlife.Starting || p.live[a.id] != nil {
+		t.Fatalf("activation pause graph state: %+v %t live=%v", state, ok, p.live[a.id])
+	}
+	reg, _ := rt.Engine.PluginHost()
+	_, snapshot := reg.Snapshot(t.Context(), nil)
+	if snapshot.Has("plugin__bundled__echo") {
+		t.Fatal("pre-save activation exposed TS tool")
+	}
+	rt.Engine.PauseOnStorageError(errors.New("fixture pause inside activation"))
+	releaseOnce()
+	select {
+	case w := <-response:
+		if w.Code != 500 {
+			t.Fatalf("paused activation returned %d: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("paused activation deadlocked")
+	}
+	after := a.do(nil, 200)
+	if after.Enabled || after.Active || after.Revision != before.Revision {
+		t.Fatalf("paused activation changed durable approval: %+v", after)
+	}
+	if state, ok := rt.assembly.lifecycle.Status(a.id); ok {
+		t.Fatalf("paused activation retained graph slot: %+v", state)
+	}
+	if p.live[a.id] != nil {
+		t.Fatal("paused activation retained live generation")
+	}
+	_, snapshot = reg.Snapshot(t.Context(), nil)
+	if snapshot.Has("plugin__bundled__echo") {
+		t.Fatal("paused activation left tool registered")
+	}
+	occupied := occupyPluginEcho(t, rt, a.id)
+	occupied.Dispose()
+	p.mu.Lock()
+	attempts := len(p.failedStarts)
+	p.mu.Unlock()
+	if attempts != 0 {
+		t.Fatalf("paused activation retained %d failed start cleanups", attempts)
+	}
+	if err := m.Restart(id); err != nil {
+		t.Fatal(err)
+	}
+	restored := a.do(nil, 200)
+	if restored.Enabled || restored.Active || restored.Revision != before.Revision {
+		t.Fatalf("restart resurrected failed activation: %+v", restored)
+	}
+	enabled := a.action("enable")
+	if !enabled.Active || !enabled.Enabled || enabled.Error != "" {
+		t.Fatalf("enable after restart failed: %+v", enabled)
+	}
+	a.checkDialogue("allowed", "fixture-echo", nil)
+}
+
+func TestPluginHeldPauseLateFailedStartCleanupRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "held-pause-late").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	p := &rt.plugins
+	a := pluginAdmin{t, m, id, plugins.Bundled}
+	a.action("install")
+	before := a.grant(plugins.Echo)
+	blocked, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	var applied atomic.Bool
+	p.mu.Lock()
+	p.activationHook = func(run *pluginlife.Run) {
+		if applied.CompareAndSwap(false, true) {
+			if err := run.Own(func() error {
+				close(blocked)
+				<-release
+				return nil
+			}); err != nil {
+				t.Errorf("register blocking cleanup: %v", err)
+			}
+		}
+	}
+	p.mu.Unlock()
+	original := p.db
+	p.db = &storage.DB{Backend: original.Backend, SQL: pauseHoldSaveSQL{
+		SQLConnection: original.SQL,
+		pause:         func() { rt.Engine.PauseOnStorageError(errors.New("fixture pause during save")) },
+		blocked:       blocked,
+	}}
+	defer func() { p.db = original }()
+	body, err := json.Marshal(map[string]any{"id": a.id, "action": "enable", "revision": before.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		response <- a.post(managementauth.WithLocalAdmin(t.Context()), string(body), "")
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("held generation cleanup did not block")
+	}
+	// parentCanceled detached the held generation before Save returned. The
+	// HTTP retire sees no owned run; unlock cleanup finishes empty while the
+	// native Own callback is still blocked before recordFailedStart.
+	select {
+	case w := <-response:
+		if w.Code != 200 {
+			releaseOnce()
+			t.Fatalf("paused save returned %d: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		releaseOnce()
+		t.Fatal("paused save did not finish while cleanup blocked")
+	}
+	afterSave := a.do(nil, 200)
+	if !afterSave.Enabled || afterSave.Active || afterSave.Revision == before.Revision {
+		releaseOnce()
+		t.Fatalf("paused save did not persist enabled intent: %+v", afterSave)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		_ = m.Enable(id, false)
+		close(stopped)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.mu.Lock()
+		stoppedIntent := p.stopped
+		p.mu.Unlock()
+		if stoppedIntent {
+			break
+		}
+		if time.Now().After(deadline) {
+			releaseOnce()
+			t.Fatal("stop did not reach plugin shutdown")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	releaseOnce()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop deadlocked waiting for late failed-start cleanup")
+	}
+	p.mu.Lock()
+	left := len(p.failedStarts)
+	p.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("late failed-start cleanup was lost: %d pending", left)
+	}
+	p.mu.Lock()
+	p.activationHook = nil
+	p.mu.Unlock()
 }

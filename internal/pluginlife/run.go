@@ -120,6 +120,17 @@ func (r *Run) Hold() error {
 }
 
 func (r *Run) Release() error {
+	if err := r.ReleasePending(); err != nil {
+		return err
+	}
+	r.manager.Reconcile()
+	return nil
+}
+
+// ReleasePending publishes the held generation without starting dependent
+// reconciliation. Hosts holding management locks use this and call Reconcile
+// after releasing them, so dependent cleanup can reenter management safely.
+func (r *Run) ReleasePending() error {
 	m := r.manager
 	m.mu.Lock()
 	if !r.held || r.owner.live != r || r.ctx.Err() != nil || m.closed {
@@ -131,7 +142,6 @@ func (r *Run) Release() error {
 	m.startRunLocked(r)
 	m.notifyLocked()
 	m.mu.Unlock()
-	m.reconcile()
 	return nil
 }
 
@@ -257,18 +267,29 @@ func (r *Run) Fail(err error) {
 		return
 	}
 	r.owner.failure = err
+	r.owner.failureRun = r
 	var retired []*Run
 	m.detach(r.owner, &retired)
+	r.owner.failedDetached = true
 	m.notifyLocked()
 	m.mu.Unlock()
-	owner := r.owner
+	owner, origin := r.owner, r
 	go func() {
 		_ = m.drainReport(retired, func(_ *Run, cleanupErr error) {
 			if cleanupErr == nil {
 				return
 			}
-			if m.slots[owner.def.ID] == owner && owner.live == nil {
-				owner.failure = errors.Join(owner.failure, fmt.Errorf("plugin cleanup: %w", cleanupErr))
+			diagnostic := fmt.Errorf("plugin cleanup: %w", cleanupErr)
+			// Keep the diagnostic on this slot even when a replacement already
+			// owns the ID or the slot was re-enabled. Never leak it into a
+			// successor's public failure state.
+			owner.cleanupErr = errors.Join(owner.cleanupErr, diagnostic)
+			if m.slots[owner.def.ID] != owner {
+				owner.failure = errors.Join(owner.failure, diagnostic)
+				return
+			}
+			if owner.failureRun == origin {
+				owner.failure = errors.Join(owner.failure, diagnostic)
 			}
 		})
 		m.reconcile()

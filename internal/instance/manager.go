@@ -526,14 +526,17 @@ func (m *Manager) Rename(id, name string) error {
 }
 func (m *Manager) stop(id string, i *managed) error {
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	if i.mcp != nil {
 		if err := i.mcp.SetRuntimeActive(false); err != nil && !errors.Is(err, mcp.ErrManagerClosed) {
 			i.logger.Warn(logs.SYSTEM, fmt.Sprintf("停止实例 MCP 连接失败: %v", err))
 		}
 	}
-	if i.runtime != nil {
-		i.runtime.Stop()
+	rt := i.runtime
+	i.mu.Unlock()
+	if rt != nil {
+		// Plugin cleanup may query m.Engine, which takes the read lock. Never
+		// hold the instance write lock while running generation disposers.
+		rt.Stop()
 	}
 	if m.security != nil {
 		m.security.RemoveInstanceProvider(id)
@@ -690,10 +693,11 @@ func (m *Manager) Close() {
 			if i.mcp != nil && i.mcp != closingMCP {
 				_ = i.mcp.Close()
 			}
-			if i.runtime != nil {
-				i.runtime.Stop()
-			}
+			rt := i.runtime
 			i.mu.Unlock()
+			if rt != nil {
+				rt.Stop()
+			}
 			i.op.Unlock()
 		}
 		_ = m.db.Close()

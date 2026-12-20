@@ -61,6 +61,14 @@ type Runtime struct {
 
 func (r *Runtime) Resources() *Resources { return r.session.Resources() }
 
+// WaitCommit waits for a count already inside the commit gate to finish. It
+// does not dispose the generation, so hosts can take a fresh SQL snapshot
+// before scheduling cleanup outside management locks.
+func (r *Runtime) WaitCommit() {
+	r.mu.Lock()
+	r.mu.Unlock()
+}
+
 // Candidate is owned by one host operation until publication succeeds.
 // Publish closes a rejected candidate. TryPublish leaves it with the caller.
 type Candidate struct {
