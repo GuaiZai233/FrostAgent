@@ -28,8 +28,12 @@ type pluginSet struct {
 	// SQL approvals and VM projections only. The instance lifecycle owns
 	// activation, generation identity, cancellation and disposal.
 	lifecycle             *pluginlife.Manager
-	failedStarts          []func() error // initial publication rollbacks, guarded by mu
+	runtime               *Runtime
+	failedStarts          []func() error // rejected initial rollbacks, guarded by failedMu
 	mu                    sync.Mutex
+	failedMu              sync.Mutex
+	retired               []func() error // deferred lifecycle drains, guarded by mu
+	afterCleanup          []func()       // metadata registrations waiting on retired cleanup, guarded by mu
 	db                    *storage.DB
 	instance, dir, prefix string
 	stopped               bool
@@ -37,6 +41,20 @@ type pluginSet struct {
 	preparing             map[string]context.CancelFunc
 	changes               atomic.Uint64 // detect administrative writes during an unlocked status read
 	failures              map[string]string
+}
+
+func (p *pluginSet) recordFailedStart(dispose func() error) {
+	p.failedMu.Lock()
+	p.failedStarts = append(p.failedStarts, dispose)
+	p.failedMu.Unlock()
+}
+
+func (p *pluginSet) takeFailedStarts() []func() error {
+	p.failedMu.Lock()
+	defer p.failedMu.Unlock()
+	closes := p.failedStarts
+	p.failedStarts = nil
+	return closes
 }
 
 func newPluginSet(h runtimeHost) pluginSet {
@@ -48,24 +66,31 @@ func newPluginSet(h runtimeHost) pluginSet {
 
 // A failed save has already unbound its preflight tools. Pin rejected VMs
 // through shutdown, releasing the set and management locks before running JS.
+// Lifecycle drains queued by normal retirement use the same path so cleanup
+// callbacks may safely reenter plugin management.
 func (p *pluginSet) unlockStarts(r *Runtime, unlock func()) {
-	closes := p.failedStarts
-	p.failedStarts = nil
-	if len(closes) == 0 {
+	retired := p.retired
+	p.retired = nil
+	actions := p.afterCleanup
+	p.afterCleanup = nil
+	closes := p.takeFailedStarts()
+	if len(retired) == 0 && len(closes) == 0 && len(actions) == 0 {
 		p.mu.Unlock()
 		if unlock != nil {
 			unlock()
 		}
 		return
 	}
-	done, ok := r.Scope.Enter()
+	var done func()
+	ok := false
+	if r != nil {
+		done, ok = r.Scope.Enter()
+	} else {
+		done = func() {}
+	}
 	cleanup := func() {
 		defer done()
-		for _, closeCandidate := range closes {
-			if err := closeResource(closeCandidate); err != nil {
-				r.Scope.Log().Warn(logs.SYSTEM, "未发布插件实例清理失败")
-			}
-		}
+		p.runDeferredCleanups(r, retired, closes, actions)
 	}
 	p.mu.Unlock()
 	if unlock != nil {
@@ -77,6 +102,85 @@ func (p *pluginSet) unlockStarts(r *Runtime, unlock func()) {
 		return
 	}
 	cleanup()
+}
+
+func (p *pluginSet) warnCleanup(r *Runtime, message string) {
+	if r != nil && r.Scope != nil {
+		r.Scope.Log().Warn(logs.SYSTEM, message)
+		return
+	}
+	if p.runtime != nil && p.runtime.Scope != nil {
+		p.runtime.Scope.Log().Warn(logs.SYSTEM, message)
+	}
+}
+
+type deferredCleanupKey struct{}
+
+func deferRetiredCleanup(ctx context.Context) bool {
+	deferred, _ := ctx.Value(deferredCleanupKey{}).(bool)
+	return deferred
+}
+
+// Direct callers hold the set lock across change. Drain retired generations
+// outside that lock so reentrant management can proceed; failedStarts stay for
+// the caller's unlock boundary and are never closed while holding the lock.
+func (p *pluginSet) flushRetiredLocked(r *Runtime) {
+	for {
+		retired := p.retired
+		p.retired = nil
+		actions := p.afterCleanup
+		p.afterCleanup = nil
+		if len(retired) == 0 && len(actions) == 0 {
+			return
+		}
+		p.mu.Unlock()
+		for _, cleanup := range retired {
+			if err := closeResource(cleanup); err != nil {
+				p.warnCleanup(r, "插件实例清理失败")
+			}
+		}
+		for _, action := range actions {
+			action()
+		}
+		p.mu.Lock()
+	}
+}
+
+func (p *pluginSet) runDeferredCleanups(r *Runtime, retired, closes []func() error, actions []func()) {
+	for {
+		for _, cleanup := range retired {
+			if err := closeResource(cleanup); err != nil {
+				p.warnCleanup(r, "插件实例清理失败")
+			}
+		}
+		for _, closeCandidate := range closes {
+			if err := closeResource(closeCandidate); err != nil {
+				p.warnCleanup(r, "未发布插件实例清理失败")
+			}
+		}
+		p.mu.Lock()
+		retired = p.retired
+		p.retired = nil
+		closes = p.takeFailedStarts()
+		p.mu.Unlock()
+		if len(retired) != 0 || len(closes) != 0 {
+			continue
+		}
+		for _, action := range actions {
+			action()
+		}
+		actions = nil
+		p.mu.Lock()
+		retired = p.retired
+		p.retired = nil
+		actions = p.afterCleanup
+		p.afterCleanup = nil
+		p.mu.Unlock()
+		closes = p.takeFailedStarts()
+		if len(retired) == 0 && len(closes) == 0 && len(actions) == 0 {
+			return
+		}
+	}
 }
 
 func (p *pluginSet) start(r *Runtime) {
@@ -107,7 +211,6 @@ func (p *pluginSet) start(r *Runtime) {
 
 func (p *pluginSet) stop() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.stopped = true
 	// Retire host-owned service callbacks before waiting on other VMs.
 	for id, live := range p.live {
@@ -117,6 +220,15 @@ func (p *pluginSet) stop() {
 	}
 	for id := range p.live {
 		p.retire(id)
+	}
+	retired := p.retired
+	p.retired = nil
+	actions := p.afterCleanup
+	p.afterCleanup = nil
+	closes := p.takeFailedStarts()
+	p.mu.Unlock()
+	if len(retired) != 0 || len(closes) != 0 || len(actions) != 0 {
+		p.runDeferredCleanups(p.runtime, retired, closes, actions)
 	}
 }
 
@@ -146,8 +258,11 @@ func (p *pluginSet) retire(id string) {
 		live.UnregisterTools()
 	}
 	if status, ok := p.lifecycle.Status(id); ok && status.Source != pluginlife.Native {
-		if p.lifecycle.Remove(id) != nil {
+		cleanup, err := p.lifecycle.RemoveDeferred(id)
+		if err != nil {
 			p.failures[id] = pluginLabel(id) + " disposal failed"
+		} else {
+			p.retired = append(p.retired, cleanup)
 		}
 	}
 }
@@ -250,10 +365,10 @@ func (p *managedPlugin) valid() bool {
 }
 
 type pluginCandidate struct {
-	approval plugins.Entry
-	counter  *plugins.Entry
-	publish  func(context.Context, pluginRuntime) (pluginRuntime, error)
-	close    func() error
+	approval       plugins.Entry
+	counter        *plugins.Entry
+	preparePublish func(context.Context, pluginRuntime) (func(), func(context.Context, pluginRuntime) (pluginRuntime, error), error)
+	close          func() error
 }
 
 // One immutable approval produces successive generations. Reload rechecks
@@ -283,7 +398,7 @@ func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins
 				dispose = live.Close
 			}
 			if first && (live == nil || ready != nil && !ready.Load()) {
-				p.failedStarts = append(p.failedStarts, dispose)
+				p.recordFailedStart(dispose)
 				return nil
 			}
 			return dispose()
@@ -298,28 +413,40 @@ func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins
 		}); err != nil {
 			return err
 		}
-		return run.Stage(func(ctx context.Context, prior *pluginlife.Run) error {
-			old := p.live[s.ID]
-			var previous pluginRuntime
-			if old != nil {
-				if old.run != prior {
-					return plugins.ErrConflict
+		if candidate.preparePublish != nil {
+			return run.StagePrepared(func(ctx context.Context, prior *pluginlife.Run) (func(), func(context.Context, *pluginlife.Run) error, error) {
+				old := p.live[s.ID]
+				var previous pluginRuntime
+				if old != nil {
+					if old.run != prior {
+						return nil, nil, plugins.ErrConflict
+					}
+					previous = old.pluginRuntime
+				} else if prior != nil {
+					return nil, nil, plugins.ErrConflict
 				}
-				previous = old.pluginRuntime
-			} else if prior != nil {
-				return plugins.ErrConflict
-			}
-			published, err := candidate.publish(ctx, previous)
-			if err != nil {
-				if s.ID == plugins.Sticker {
-					return errors.New("sticker registration failed")
+				release, commit, err := candidate.preparePublish(ctx, previous)
+				if err != nil {
+					if s.ID == plugins.Sticker {
+						return nil, nil, errors.New("sticker registration failed")
+					}
+					return nil, nil, err
 				}
-				return err
-			}
-			live = published
-			p.live[s.ID] = &managedPlugin{run: run, pluginRuntime: live, approval: candidate.approval, counter: candidate.counter}
-			return nil
-		}, r.finishReplacement)
+				return release, func(ctx context.Context, _ *pluginlife.Run) error {
+					published, err := commit(ctx, previous)
+					if err != nil {
+						if s.ID == plugins.Sticker {
+							return errors.New("sticker registration failed")
+						}
+						return err
+					}
+					live = published
+					p.live[s.ID] = &managedPlugin{run: run, pluginRuntime: live, approval: candidate.approval, counter: candidate.counter}
+					return nil
+				}, nil
+			}, r.finishReplacement)
+		}
+		return plugins.ErrConflict
 	}}
 }
 
@@ -344,8 +471,12 @@ func (p *pluginSet) activate(ctx context.Context, r *Runtime, entry *plugins.Ent
 	if err != nil {
 		// A failed start cannot become an implicit retry after an unrelated
 		// service change. The durable approval remains the source of intent.
-		if status, ok := p.lifecycle.Status(id); ok && status.State == pluginlife.Failed && ready != nil {
-			_ = p.lifecycle.Remove(id)
+		// A preflight interrupted by storage pause must not leave false intent
+		// in the graph before the approval has been saved.
+		if ready != nil {
+			if status, ok := p.lifecycle.Status(id); ok && status.State != pluginlife.Active {
+				_ = p.lifecycle.Remove(id)
+			}
 		}
 		if id == plugins.Sticker {
 			switch err.Error() {
@@ -371,7 +502,18 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 		if err != nil {
 			return pluginCandidate{}, err
 		}
-		return pluginCandidate{approval: entry, publish: adapter.publish, close: adapter.Close}, nil
+		return pluginCandidate{
+			approval: entry, close: adapter.Close,
+			preparePublish: func(ctx context.Context, prior pluginRuntime) (func(), func(context.Context, pluginRuntime) (pluginRuntime, error), error) {
+				release, commit, err := adapter.preparePublish(ctx, prior)
+				if err != nil {
+					return nil, nil, err
+				}
+				return release, func(ctx context.Context, _ pluginRuntime) (pluginRuntime, error) {
+					return commit(ctx)
+				}, nil
+			},
+		}, nil
 	}
 	if err != nil {
 		return pluginCandidate{}, err
@@ -403,16 +545,26 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 	}
 	return pluginCandidate{
 		approval: entry, counter: counter, close: adapter.Close,
-		publish: func(ctx context.Context, prior pluginRuntime) (pluginRuntime, error) {
+		preparePublish: func(ctx context.Context, prior pluginRuntime) (func(), func(context.Context, pluginRuntime) (pluginRuntime, error), error) {
 			var old *pluginpoc.Runtime
 			if prior != nil {
 				var ok bool
 				old, ok = prior.(*pluginpoc.Runtime)
 				if !ok {
-					return nil, pluginpoc.ErrDenied
+					return nil, nil, pluginpoc.ErrDenied
 				}
 			}
-			return adapter.TryPublish(ctx, old)
+			publication, err := adapter.PreparePublish(ctx, old)
+			if err != nil {
+				return nil, nil, err
+			}
+			return publication.Release, func(ctx context.Context, _ pluginRuntime) (pluginRuntime, error) {
+				live, err := publication.Commit(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return live, nil
+			}, nil
 		},
 	}, nil
 }
@@ -420,6 +572,9 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 // change holds the set lock. Re-read after draining so an already committed
 // counter increment can never be overwritten by an administrative snapshot.
 func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.Entry, cmd plugins.Command) error {
+	if !deferRetiredCleanup(ctx) {
+		defer p.flushRetiredLocked(r)
+	}
 	for idx, entry := range entries {
 		if entry.Status().ID != cmd.ID {
 			continue
@@ -433,6 +588,10 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		stickerProvider := cmd.ID == plugins.Sticker
 		if live := p.live[cmd.ID]; live != nil && live.counter != nil {
 			p.retire(cmd.ID)
+			// Drain the retiring VM's commit gate and SQL cursor before taking
+			// the fresh administrative snapshot. Cleanup runs without p.mu so
+			// a dependent Own callback can reenter plugin management.
+			p.flushRetiredLocked(r)
 			fresh, err := plugins.Read(ctx, p.db, p.instance)
 			if err != nil {
 				return err
@@ -454,6 +613,8 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		var ready atomic.Bool
 		var preflight *managedPlugin
 		if cmd.Action == "enable" && !stickerProvider && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
+			// A replacement must not race its own retired generation's tombstone.
+			p.flushRetiredLocked(r)
 			if _, err := p.activate(ctx, r, &next, &ready); err != nil {
 				return err
 			}
@@ -471,7 +632,14 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 			return err
 		}
 		if s := next.Status(); s.Installed && !s.Enabled && s.Error == "" && r != nil {
-			p.trackDisabled(r, next)
+			entry := next
+			p.afterCleanup = append(p.afterCleanup, func() {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if !p.stopped && p.lifecycle != nil {
+					p.trackDisabled(r, entry)
+				}
+			})
 		}
 		if preflight != nil {
 			// The set lock pins this exact generation across Save. A pause
@@ -496,6 +664,9 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 			}
 		}
 		if stickerProvider && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
+			if cmd.Action == "enable" {
+				p.flushRetiredLocked(r)
+			}
 			return p.applyStickerMode(ctx, r, &next, cmd.Action)
 		}
 		return nil
@@ -577,7 +748,7 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 	unlock = nil // ownership transferred to unlockStarts
 	entries, err := plugins.Read(r.Context(), m.db, id)
 	if err == nil && r.Method == http.MethodPost {
-		err = p.change(r.Context(), rt, entries, cmd)
+		err = p.change(context.WithValue(r.Context(), deferredCleanupKey{}, true), rt, entries, cmd)
 		if err == nil {
 			entries, err = plugins.Read(r.Context(), m.db, id)
 		}

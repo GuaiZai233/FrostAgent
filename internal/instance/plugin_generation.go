@@ -122,17 +122,26 @@ func (r *Runtime) replacePlugin(ctx context.Context, id string, old *managedPlug
 	p := &r.plugins
 	candidate, err := p.lifecycle.Prepare(ctx, id, old.run.Generation)
 	if err != nil {
+		if !old.valid() {
+			return errors.Join(plugins.ErrConflict, err)
+		}
 		return err
 	}
 	unlock, err := p.lockReload(guard)
 	if err != nil {
 		return errors.Join(err, candidate.Abort())
 	}
-	if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil || p.live[id] != old {
+	if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil || p.live[id] != old || !old.valid() {
 		unlock()
 		return errors.Join(plugins.ErrConflict, candidate.Abort())
 	}
-	return candidate.CommitLocked(ctx, unlock)
+	err = candidate.CommitLocked(ctx, unlock)
+	if err != nil && !old.valid() {
+		// The old generation faulted after preparation. Never replay or report
+		// this as an internal failure when the published target is already gone.
+		return errors.Join(plugins.ErrConflict, err)
+	}
+	return err
 }
 
 // Publication is irreversible. A disposer failure is diagnostic only and

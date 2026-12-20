@@ -24,6 +24,7 @@ import (
 // initialize runs before publication. Reverse connections can arrive before
 // StartBackground and must never see Go tools in an opted-in instance.
 func (p *pluginSet) initialize(r *Runtime) {
+	p.runtime = r
 	p.lifecycle = r.assembly.lifecycle
 	entries, err := plugins.Read(context.Background(), p.db, p.instance)
 	if err == nil {
@@ -184,9 +185,10 @@ func (c *stickerCandidate) prepare(registry *toolruntime.Registry, declaration p
 }
 
 // Called with the set lock. Match collection commits' lock order: host
-// admission -> collection -> policy -> registry. Neither JS nor disposal runs
-// inside publication. Failed publication cannot disturb the previous gate.
-func (c *stickerCandidate) publish(ctx context.Context, prior pluginRuntime) (pluginRuntime, error) {
+// admission -> collection -> policy -> registry. The old admission gate is
+// acquired before the lifecycle graph lock; the final swap stays nonblocking.
+// Neither JS nor disposal runs inside publication.
+func (c *stickerCandidate) preparePublish(ctx context.Context, prior pluginRuntime) (func(), func(context.Context) (pluginRuntime, error), error) {
 	h := c.stickerHost
 	var old *stickerHost
 	var previous []toolruntime.Handle
@@ -195,29 +197,43 @@ func (c *stickerCandidate) publish(ctx context.Context, prior pluginRuntime) (pl
 		var ok bool
 		old, ok = prior.(*stickerHost)
 		if !ok {
-			return nil, pluginpoc.ErrDenied
+			return nil, nil, pluginpoc.ErrDenied
 		}
 		old.commitMu.Lock()
-		defer old.commitMu.Unlock()
-		if !old.valid() {
-			return nil, pluginpoc.ErrDenied
+		if !old.valid() || ctx.Err() != nil {
+			old.commitMu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, pluginpoc.ErrDenied
 		}
 		previous = []toolruntime.Handle{old.send, old.steal}
 		collection = old.collection
+	} else if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
-	stealer := h.runtime.assembly.services.stickers.stealer
-	err := stealer.PublishPolicy(collection, h.collection, func() error {
-		return h.runtime.Engine.PublishStickerPlugin(ctx, c.group, previous, c.guidance, h.policy, func() {
-			if old != nil {
-				old.active.Store(false)
-			}
-			h.active.Store(true)
+	var once sync.Once
+	release := func() {
+		if old != nil {
+			once.Do(old.commitMu.Unlock)
+		}
+	}
+	commit := func(ctx context.Context) (pluginRuntime, error) {
+		stealer := h.runtime.assembly.services.stickers.stealer
+		err := stealer.PublishPolicy(collection, h.collection, func() error {
+			return h.runtime.Engine.PublishStickerPlugin(ctx, c.group, previous, c.guidance, h.policy, func() {
+				if old != nil {
+					old.active.Store(false)
+				}
+				h.active.Store(true)
+			})
 		})
-	})
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return h, nil
 	}
-	return h, nil
+	return release, commit, nil
 }
 
 func (h *stickerHost) check(ctx context.Context, name string) error {
