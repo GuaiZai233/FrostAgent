@@ -42,16 +42,35 @@ type pluginSet struct {
 	changes               atomic.Uint64 // detect administrative writes during an unlocked status read
 	failures              map[string]string
 	stopping              atomic.Bool
-	activationHook        func(*pluginlife.Run) // test seam: real activation paused before persistence
+	activeRelease         *releaseToken                   // guarded by mu, host lock section owning failedStarts
+	activationHook        func(*pluginlife.Run)           // test seam: real activation paused before persistence
+	failedStartHook       func(func() error) func() error // test seam: observe rejected initial rollback
+	preparePublishHook    func()                          // test seam: replacement reached adapter publication preparation
 }
 
-func (p *pluginSet) deferFailedStart(dispose func() error) bool {
-	if p.stopping.Load() {
-		return false
-	}
+// releaseToken marks the point where the host management locks that admitted a
+// rejected start have both been released. A cleanup callback that arrives
+// afterwards must dispose immediately instead of waiting for another request or
+// shutdown to flush the queue.
+type releaseToken struct {
+	released bool // guarded by pluginSet.failedMu
+}
+
+type hostReleaseKey struct{}
+
+func withHostRelease(ctx context.Context, token *releaseToken) context.Context {
+	return context.WithValue(ctx, hostReleaseKey{}, token)
+}
+
+func hostReleaseFrom(ctx context.Context) *releaseToken {
+	token, _ := ctx.Value(hostReleaseKey{}).(*releaseToken)
+	return token
+}
+
+func (p *pluginSet) deferFailedStart(dispose func() error, token *releaseToken) bool {
 	p.failedMu.Lock()
 	defer p.failedMu.Unlock()
-	if p.stopping.Load() {
+	if p.stopping.Load() || (token != nil && token.released) {
 		return false
 	}
 	p.failedStarts = append(p.failedStarts, dispose)
@@ -61,6 +80,17 @@ func (p *pluginSet) deferFailedStart(dispose func() error) bool {
 func (p *pluginSet) takeFailedStarts() []func() error {
 	p.failedMu.Lock()
 	defer p.failedMu.Unlock()
+	closes := p.failedStarts
+	p.failedStarts = nil
+	return closes
+}
+
+func (p *pluginSet) releaseFailedStarts(token *releaseToken) []func() error {
+	p.failedMu.Lock()
+	defer p.failedMu.Unlock()
+	if token != nil {
+		token.released = true
+	}
 	closes := p.failedStarts
 	p.failedStarts = nil
 	return closes
@@ -78,16 +108,21 @@ func newPluginSet(h runtimeHost) pluginSet {
 // Lifecycle drains queued by normal retirement use the same path so cleanup
 // callbacks may safely reenter plugin management.
 func (p *pluginSet) unlockStarts(r *Runtime, unlock func()) {
+	token := p.activeRelease
+	p.activeRelease = nil
 	retired := p.retired
 	p.retired = nil
 	actions := p.afterCleanup
 	p.afterCleanup = nil
-	closes := p.takeFailedStarts()
+	p.mu.Unlock()
+	if unlock != nil {
+		unlock()
+	}
+	// Mark the host operation released only after both management locks are
+	// gone, then collect starts that raced the unlock. Later callbacks observe
+	// released and dispose directly on their cleanup goroutine.
+	closes := p.releaseFailedStarts(token)
 	if len(retired) == 0 && len(closes) == 0 && len(actions) == 0 {
-		p.mu.Unlock()
-		if unlock != nil {
-			unlock()
-		}
 		return
 	}
 	var done func()
@@ -101,10 +136,7 @@ func (p *pluginSet) unlockStarts(r *Runtime, unlock func()) {
 		defer done()
 		p.runDeferredCleanups(r, retired, closes, actions)
 	}
-	p.mu.Unlock()
-	if unlock != nil {
-		unlock()
-	} else if ok {
+	if unlock == nil && ok {
 		// StartBackground can run inside an outer instance operation. It must
 		// return without waiting for a rejected VM to stop.
 		go cleanup()
@@ -204,6 +236,16 @@ func (p *pluginSet) start(r *Runtime) {
 		r.Scope.Log().Warn(logs.SYSTEM, "无法读取插件状态，跳过插件启动")
 		return
 	}
+	token := &releaseToken{}
+	p.activeRelease = token
+	ctx = withHostRelease(ctx, token)
+	reconcile := false
+	type pendingStart struct {
+		id    string
+		ready *atomic.Bool
+		live  *managedPlugin
+	}
+	var starts []pendingStart
 	for _, entry := range entries {
 		s := entry.Status()
 		if s.Installed && !s.Enabled && s.Error == "" {
@@ -212,9 +254,47 @@ func (p *pluginSet) start(r *Runtime) {
 		if !s.Enabled || s.Error != "" {
 			continue
 		}
-		if failure, err := p.activate(ctx, r, &entry, nil); err != nil {
+		ready := new(atomic.Bool)
+		failure, activateErr := p.activate(ctx, r, &entry, ready)
+		if activateErr != nil {
 			p.failures[s.ID] = failure
+			continue
 		}
+		live := p.live[s.ID]
+		if live == nil {
+			// Waiting for a dependency that might be activated later in this loop.
+			reconcile = true
+			continue
+		}
+		if live.run.Context().Err() != nil {
+			p.retire(s.ID)
+			continue
+		}
+		starts = append(starts, pendingStart{id: s.ID, ready: ready, live: live})
+	}
+	// Keep every generation held until the whole batch is registered. Otherwise
+	// the next Register reconciles waiting dependents while this loop still owns
+	// the host lock, and a failing dependent's rollback cannot reenter it.
+	for _, start := range starts {
+		if start.live.run.Context().Err() != nil {
+			p.retire(start.id)
+			continue
+		}
+		start.ready.Store(true)
+		if err := start.live.run.ReleasePending(); err != nil {
+			start.ready.Store(false)
+			paused := start.live.run.Context().Err() != nil
+			p.retire(start.id)
+			if !paused || !errors.Is(err, pluginlife.ErrRetired) {
+				p.failures[start.id] = pluginLabel(start.id) + " activation failed"
+			}
+			continue
+		}
+		reconcile = true
+	}
+	if reconcile && p.lifecycle != nil {
+		lifecycle := p.lifecycle
+		p.afterCleanup = append(p.afterCleanup, lifecycle.Reconcile)
 	}
 }
 
@@ -249,7 +329,7 @@ func (p *pluginSet) stop() {
 // a fresh enabled Entry and an exact byte-for-byte approval.
 func (p *pluginSet) trackDisabled(r *Runtime, entry plugins.Entry) {
 	if p.lifecycle != nil && !p.stopped {
-		_ = p.lifecycle.Register(r.Scope.Lifetime(), p.definition(r, entry, &entry, nil), false)
+		_ = p.lifecycle.Register(r.Scope.Lifetime(), p.definition(r, entry, &entry, nil, nil), false)
 	}
 }
 
@@ -387,8 +467,9 @@ type pluginCandidate struct {
 // One immutable approval produces successive generations. Reload rechecks
 // the durable revision first, then prepares outside the management lock. The
 // mutable counter is handed off under the VM commit gate, never copied back.
-func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool) pluginlife.Definition {
+func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool, token *releaseToken) pluginlife.Definition {
 	s := entry.Status()
+	failedStartHook := p.failedStartHook
 	// Only first activation runs inside start/change. Reload prepares without
 	// either host lock, and CommitLocked releases both before run cleanup.
 	initial := true
@@ -411,7 +492,10 @@ func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins
 				dispose = live.Close
 			}
 			if first && (live == nil || ready != nil && !ready.Load()) {
-				if p.deferFailedStart(dispose) {
+				if failedStartHook != nil {
+					dispose = failedStartHook(dispose)
+				}
+				if p.deferFailedStart(dispose, token) {
 					return nil
 				}
 				return dispose()
@@ -439,6 +523,9 @@ func (p *pluginSet) definition(r *Runtime, entry plugins.Entry, counter *plugins
 					previous = old.pluginRuntime
 				} else if prior != nil {
 					return nil, nil, plugins.ErrConflict
+				}
+				if p.preparePublishHook != nil {
+					p.preparePublishHook()
 				}
 				release, commit, err := candidate.preparePublish(ctx, previous)
 				if err != nil {
@@ -488,7 +575,7 @@ func (p *pluginSet) activate(ctx context.Context, r *Runtime, entry *plugins.Ent
 		}
 		return "plugin activation failed", err
 	}
-	err := p.lifecycle.Register(ctx, p.definition(r, *entry, entry, ready), true)
+	err := p.lifecycle.Register(ctx, p.definition(r, *entry, entry, ready, hostReleaseFrom(ctx)), true)
 	if err != nil {
 		// A failed start cannot become an implicit retry after an unrelated
 		// service change. The durable approval remains the source of intent.
@@ -714,6 +801,33 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		if stickerProvider && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
 			if cmd.Action == "enable" {
 				p.flushRetiredLocked(r)
+				disableStickers(r)
+				var ready atomic.Bool
+				if failure, err := p.activate(ctx, r, &next, &ready); err != nil {
+					p.failures[plugins.Sticker] = failure
+					return nil
+				}
+				preflight := p.live[plugins.Sticker]
+				if preflight == nil || preflight.run.Context().Err() != nil {
+					p.retire(plugins.Sticker)
+					return nil
+				}
+				ready.Store(true)
+				if err := preflight.run.ReleasePending(); err != nil {
+					ready.Store(false)
+					paused := preflight.run.Context().Err() != nil
+					p.retire(plugins.Sticker)
+					if !paused || !errors.Is(err, pluginlife.ErrRetired) {
+						p.failures[plugins.Sticker] = "sticker activation unavailable"
+					}
+					return nil
+				}
+				lifecycle := p.lifecycle
+				// Dependent activation may synchronously run cleanup that
+				// reenters plugin management. Reconcile only after the host
+				// releases the set and instance operation locks.
+				p.afterCleanup = append(p.afterCleanup, lifecycle.Reconcile)
+				return nil
 			}
 			return p.applyStickerMode(ctx, r, &next, cmd.Action)
 		}
@@ -792,11 +906,15 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 		p = &offline
 	}
 	p.mu.Lock()
+	token := &releaseToken{}
+	p.activeRelease = token
 	defer p.unlockStarts(rt, unlock)
 	unlock = nil // ownership transferred to unlockStarts
 	entries, err := plugins.Read(r.Context(), m.db, id)
 	if err == nil && r.Method == http.MethodPost {
-		err = p.change(context.WithValue(r.Context(), deferredCleanupKey{}, true), rt, entries, cmd)
+		ctx := context.WithValue(r.Context(), deferredCleanupKey{}, true)
+		ctx = withHostRelease(ctx, token)
+		err = p.change(ctx, rt, entries, cmd)
 		if err == nil {
 			entries, err = plugins.Read(r.Context(), m.db, id)
 		}

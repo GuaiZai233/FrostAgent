@@ -1,13 +1,14 @@
 // Package pluginlife manages the service graph and generations of one instance.
 // Definitions and bindings are host-owned. No guest code receives the manager.
+// A dependency grants use of a provider's exports, never authority to stop or
+// remove it. Host management initiates cascades: affected dependents are revoked
+// and cleaned up before their providers release.
 package pluginlife
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -61,11 +62,10 @@ type slot struct {
 	def             Definition
 	enabled         bool
 	failure         error
-	failureRun      *Run  // manager.mu, generation whose failure owns public status
-	cleanupErr      error // manager.mu, preserved cleanup diagnostics for this slot
-	failedDetached  bool  // manager.mu, only a failed generation was detached
+	failureRun      *Run // manager.mu, generation whose failure owns public status
 	live, preparing *Run
 	draining        int
+	ownedDraining   int // manager.mu, normal generations that keep the tombstone
 	removed         bool
 }
 
@@ -77,8 +77,7 @@ type Manager struct {
 	slots      map[string]*slot
 	removing   map[string]*slot
 	runs       map[*Run]struct{}
-	disposing  map[uint64][]*Run // manager.mu, current cleanup chain per goroutine
-	pending    sync.WaitGroup    // additions under mu, no new work after closed
+	pending    sync.WaitGroup // additions under mu, no new work after closed
 	closed     bool
 	started    bool
 	closeOnce  sync.Once
@@ -105,7 +104,7 @@ func newManager(parent context.Context, sequence *atomic.Uint64, started bool) *
 	m := &Manager{
 		parent: parent, sequence: sequence, slots: make(map[string]*slot),
 		removing: make(map[string]*slot), runs: make(map[*Run]struct{}),
-		disposing: make(map[uint64][]*Run), started: started,
+		started: started,
 	}
 	m.stopParent = context.AfterFunc(parent, m.parentCanceled)
 	return m
@@ -233,7 +232,6 @@ func (m *Manager) Enable(ctx context.Context, id string) error {
 	s.enabled = true
 	s.failure = nil
 	s.failureRun = nil
-	s.failedDetached = false
 	var r *Run
 	if s.live == nil {
 		r = m.reserve(s)
@@ -265,9 +263,7 @@ func (m *Manager) RemoveDeferred(id string) (func() error, error) {
 	s.enabled = false
 	s.failure = nil
 	s.failureRun = nil
-	failedDetached := s.failedDetached
-	s.failedDetached = false
-	owned := s.live != nil || s.preparing != nil || (s.draining != 0 && !failedDetached)
+	owned := s.live != nil || s.preparing != nil || s.ownedDraining != 0
 	var retired []*Run
 	m.detach(s, &retired)
 	delete(m.slots, id)
@@ -304,7 +300,6 @@ func (m *Manager) stop(id string, remove bool) error {
 	s.enabled = false
 	s.failure = nil
 	s.failureRun = nil
-	s.failedDetached = false
 	var retired []*Run
 	m.detach(s, &retired)
 	m.notifyLocked()
@@ -315,7 +310,7 @@ func (m *Manager) stop(id string, remove bool) error {
 }
 
 func (m *Manager) finalizeRemovalLocked(s *slot) {
-	if !s.removed || s.live != nil || s.preparing != nil || s.draining != 0 {
+	if !s.removed || s.live != nil || s.preparing != nil || s.ownedDraining != 0 {
 		return
 	}
 	s.removed = false
@@ -334,6 +329,9 @@ func (m *Manager) detach(s *slot, retired *[]*Run) {
 		if candidate.prepared && !candidate.publishing {
 			s.preparing = nil
 			s.draining++
+			if !candidate.unownedDrain {
+				s.ownedDraining++
+			}
 			*retired = append(*retired, candidate)
 		}
 	}
@@ -345,6 +343,9 @@ func (m *Manager) detach(s *slot, retired *[]*Run) {
 	old.active.Store(false)
 	old.cancel()
 	s.draining++
+	if !old.unownedDrain {
+		s.ownedDraining++
+	}
 	m.pending.Add(1)
 	for _, dep := range m.slots {
 		if dep.preparing != nil && dep.preparing.uses(old) {
@@ -370,6 +371,9 @@ func (m *Manager) drain(retired []*Run) error {
 // graph lock held before pending completion, so asynchronous fault cleanup
 // errors are visible to Status and Close waiters without a second replay.
 func (m *Manager) drainReport(retired []*Run, report func(*Run, error)) error {
+	if len(retired) == 0 {
+		return nil
+	}
 	var err error
 	for _, r := range retired {
 		select {
@@ -377,14 +381,6 @@ func (m *Manager) drainReport(retired []*Run, report func(*Run, error)) error {
 			err = errors.Join(err, r.finishErr)
 			continue
 		default:
-		}
-		if m.hasSelfDisposingWaiter(r) {
-			// A cleanup callback on this same goroutine disabled its provider.
-			// Waiting for the consumer that is currently disposing would join
-			// the cleanup stack to itself. Preserve the consumer-first barrier
-			// by scheduling the provider drain off this stack.
-			m.deferDrain(r)
-			continue
 		}
 		r.finishOnce.Do(func() {
 			m.mu.Lock()
@@ -395,82 +391,25 @@ func (m *Manager) drainReport(retired []*Run, report func(*Run, error)) error {
 					<-waiter.finished
 				}
 			}
-			gid := currentGoroutineID()
-			m.mu.Lock()
-			m.disposing[gid] = append(m.disposing[gid], r)
-			m.mu.Unlock()
-			func() {
-				defer func() {
-					m.mu.Lock()
-					stack := m.disposing[gid]
-					if len(stack) <= 1 {
-						delete(m.disposing, gid)
-					} else {
-						m.disposing[gid] = stack[:len(stack)-1]
-					}
-					m.mu.Unlock()
-				}()
-				r.finishErr = r.dispose()
-			}()
+			r.finishErr = r.dispose()
 			m.mu.Lock()
 			if report != nil {
 				report(r, r.finishErr)
 			}
 			r.owner.draining--
+			if !r.unownedDrain {
+				r.owner.ownedDraining--
+			}
 			delete(m.runs, r)
-			m.pending.Done()
 			m.finalizeRemovalLocked(r.owner)
 			m.mu.Unlock()
 			close(r.finished)
+			r.reportCleanup()
+			m.pending.Done()
 		})
 		err = errors.Join(err, r.finishErr)
 	}
 	return err
-}
-
-// currentGoroutineID is only used to recognize a nested cleanup call on the
-// same goroutine. Cleanup callbacks have no context or caller identity.
-func currentGoroutineID() uint64 {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
-	const prefix = "goroutine "
-	if n <= len(prefix) {
-		return 0
-	}
-	var id uint64
-	for _, c := range buf[len(prefix):n] {
-		if c < '0' || c > '9' {
-			break
-		}
-		id = id*10 + uint64(c-'0')
-	}
-	return id
-}
-
-func (m *Manager) hasSelfDisposingWaiter(r *Run) bool {
-	m.mu.Lock()
-	waiters := slices.Clone(r.waiters)
-	m.mu.Unlock()
-	if len(waiters) == 0 {
-		return false
-	}
-	gid := currentGoroutineID()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	stack := m.disposing[gid]
-	for _, waiter := range waiters {
-		if waiter != r && slices.Contains(stack, waiter) {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *Manager) deferDrain(r *Run) {
-	go func() {
-		_ = m.drain([]*Run{r})
-		m.reconcile()
-	}()
 }
 
 func (m *Manager) Close() error {
@@ -664,6 +603,9 @@ func (r *Run) abort(cause error) error {
 	}
 	s.preparing = nil
 	s.draining++
+	if !r.unownedDrain {
+		s.ownedDraining++
+	}
 	r.cancel()
 	m.mu.Unlock()
 	return m.drain([]*Run{r})
@@ -797,9 +739,8 @@ func (m *Manager) finishCommitLocked(r *Run, unlock func()) error {
 	}
 	defer m.pending.Done()
 	// Publication is irreversible. Never report a retired disposer failure as
-	// a failed replacement: callers might repeat a committed operation.
-	if err := m.drain(retired); err != nil && r.diagnostic != nil {
-		r.diagnostic(fmt.Errorf("retire previous generation: %w", err))
-	}
+	// a failed replacement: callers might repeat a committed operation. Each
+	// retired generation reports its own cleanup diagnostic exactly once.
+	_ = m.drain(retired)
 	return nil
 }

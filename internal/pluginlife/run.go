@@ -91,6 +91,8 @@ type Run struct {
 	preparePublish func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)
 	diagnostic     func(error)
 	cleanup        []func() error
+	unownedDrain   bool // manager.mu, fault drain that does not hold a tombstone
+	reportOnce     sync.Once
 	workers        []func(context.Context) error
 	workersStarted bool // manager.mu
 	publishing     bool // manager.mu, preparePublish runs without the graph lock
@@ -176,6 +178,13 @@ func (r *Run) Provide(name string, h Handler) error {
 	r.exports[name] = h
 	return nil
 }
+
+// Own registers cleanup for resources acquired by this generation. A disposer
+// releases only those resources. Dependency services grant use of exports, not
+// authority to manage their provider; disposers must not capture a host Manager
+// and synchronously disable, remove, or replace an upstream plugin. Host
+// management initiates those cascades outside cleanup. This is a trusted-host
+// calling convention, not a sandbox against arbitrary Go closures.
 func (r *Run) Own(dispose func() error) error {
 	if r.sealed.Load() || dispose == nil {
 		return ErrConflict
@@ -268,9 +277,9 @@ func (r *Run) Fail(err error) {
 	}
 	r.owner.failure = err
 	r.owner.failureRun = r
+	r.unownedDrain = true
 	var retired []*Run
 	m.detach(r.owner, &retired)
-	r.owner.failedDetached = true
 	m.notifyLocked()
 	m.mu.Unlock()
 	owner, origin := r.owner, r
@@ -280,10 +289,9 @@ func (r *Run) Fail(err error) {
 				return
 			}
 			diagnostic := fmt.Errorf("plugin cleanup: %w", cleanupErr)
-			// Keep the diagnostic on this slot even when a replacement already
-			// owns the ID or the slot was re-enabled. Never leak it into a
+			// Keep the failure visible on this slot while it still owns the ID
+			// and this generation owns public status. Never leak it into a
 			// successor's public failure state.
-			owner.cleanupErr = errors.Join(owner.cleanupErr, diagnostic)
 			if m.slots[owner.def.ID] != owner {
 				owner.failure = errors.Join(owner.failure, diagnostic)
 				return
@@ -321,6 +329,7 @@ func (r *Run) dispose() error {
 	r.wg.Wait()
 	var err error
 	for i := len(r.cleanup) - 1; i >= 0; i-- {
+		cleanup := r.cleanup[i]
 		func() {
 			defer func() {
 				if recovered := recover(); recovered != nil {
@@ -331,10 +340,25 @@ func (r *Run) dispose() error {
 					}
 				}
 			}()
-			err = errors.Join(err, r.cleanup[i]())
+			err = errors.Join(err, cleanup())
 		}()
 	}
 	return err
+}
+
+// reportCleanup delivers a disposal failure once to the hosting adapter outside
+// the graph lock. It is called by the owner of finishOnce after the run is
+// marked complete; other waiters observe the already-reported error.
+func (r *Run) reportCleanup() {
+	if r.finishErr == nil || r.diagnostic == nil {
+		return
+	}
+	r.reportOnce.Do(func() {
+		func() {
+			defer func() { _ = recover() }()
+			r.diagnostic(fmt.Errorf("plugin cleanup: %w", r.finishErr))
+		}()
+	})
 }
 
 type change struct {

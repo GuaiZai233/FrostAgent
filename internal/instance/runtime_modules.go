@@ -38,6 +38,7 @@ type RuntimeDependencies struct {
 	runtimeHost
 	scope      *runtimescope.Scope
 	connection wsclient.Config
+	stopping   *atomic.Bool
 	events     observation.Feed
 	runtimeServices
 }

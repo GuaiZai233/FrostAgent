@@ -137,7 +137,7 @@ func TestScheduledPreviewAllowsPauseAndStopsWithRuntime(t *testing.T) {
 		stopped <- ctx.Err()
 		return scheduledtasks.Result{}, ctx.Err()
 	}, nil, nil, nil)
-	rt.Handler = scheduledTasksHandler(service, rt.Scope, getenv)
+	rt.Handler = scheduledTasksHandler(service, rt.Scope, getenv, rt.stopping)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -191,5 +191,80 @@ func TestScheduledPreviewAllowsPauseAndStopsWithRuntime(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+func TestScheduledExecutionAuthAndUnavailableJSONRegression(t *testing.T) {
+	m := testManager(t)
+	const token = "synthetic-scheduled-admission-token"
+	m.mcpGetenv = func(key string) string {
+		if key == "CONTROL_TOKEN" {
+			return token
+		}
+		return ""
+	}
+	info := create(t, m, "scheduled-admission")
+	if err := m.Enable(info.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	taskID, runID := uuid.NewString(), uuid.NewString()
+	paths := []struct {
+		name string
+		path string
+	}{
+		{"preview", "/instances/" + info.ID + scheduledtasks.Path + "/" + taskID + "/preview"},
+		{"resend", "/instances/" + info.ID + scheduledtasks.Path + "/" + taskID + "/runs/" + runID + "/resend"},
+	}
+	request := func(path string, auth bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, nil)
+		if auth {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		m.ServeHTTP(w, r)
+		return w
+	}
+	assertJSONError := func(name string, w *httptest.ResponseRecorder, status int, message string) {
+		t.Helper()
+		if w.Code != status {
+			t.Fatalf("%s: status %d, want %d (body %q)", name, w.Code, status, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("%s: content type %q, want JSON (body %q)", name, ct, w.Body.String())
+		}
+		var body map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body["error"] != message {
+			t.Fatalf("%s: body %q, want JSON error %q", name, w.Body.String(), message)
+		}
+	}
+	assertRejected := func(stage string) {
+		t.Helper()
+		for _, item := range paths {
+			assertJSONError(stage+" "+item.name+" unauthorized", request(item.path, false), http.StatusUnauthorized, "unauthorized")
+			assertJSONError(stage+" "+item.name+" unavailable", request(item.path, true), http.StatusServiceUnavailable, "实例未运行")
+		}
+	}
+
+	// Stop starts before scope cancellation, while plugin cleanup may still run.
+	rt := m.instances[info.ID].runtime
+	rt.beginStop()
+	assertRejected("stopping")
+
+	if err := m.Enable(info.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected("stopped")
+
+	if err := m.Enable(info.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range paths {
+		w := request(item.path, true)
+		if w.Code == http.StatusUnauthorized || (w.Code == http.StatusServiceUnavailable && strings.Contains(w.Body.String(), "实例未运行")) {
+			t.Fatalf("restarted instance rejected %s: %d %s", item.name, w.Code, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("restarted %s returned non-JSON: %q %s", item.name, ct, w.Body.String())
+		}
 	}
 }

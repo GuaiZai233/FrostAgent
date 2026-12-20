@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
@@ -37,6 +38,7 @@ type Runtime struct {
 	publishOnce    sync.Once
 	assembly       *runtimeAssembly
 	plugins        pluginSet
+	stopping       *atomic.Bool
 }
 
 // Manager-owned dependencies are borrowed for a single build. Neither a
@@ -119,8 +121,9 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 	if !enabled {
 		scope.Cancel()
 	}
+	stopping := new(atomic.Bool)
 	a := new(runtimeAssembly)
-	deps := RuntimeDependencies{runtimeHost: host, scope: scope, connection: onebotConnection}
+	deps := RuntimeDependencies{runtimeHost: host, scope: scope, connection: onebotConnection, stopping: stopping}
 	if err := a.init(deps, modules); err != nil {
 		return nil, err
 	}
@@ -138,6 +141,7 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 		Scope: scope, Engine: s.engine, Handler: a.mux, Onebot: s.platform.adapter,
 		scheduledTasks: s.platform.scheduled, assembly: a,
 		plugins:      newPluginSet(host),
+		stopping:     stopping,
 		onebotClient: !onebotConnection.Disabled && onebotConnection.Mode == wsclient.Forward,
 	}
 	rt.plugins.initialize(rt)
@@ -203,7 +207,18 @@ func (r *Runtime) StartEmbeddings() {
 	}
 }
 
+func (r *Runtime) beginStop() {
+	if r != nil && r.stopping != nil {
+		r.stopping.Store(true)
+	}
+}
+
+func (r *Runtime) isStopping() bool {
+	return r != nil && r.stopping != nil && r.stopping.Load()
+}
+
 func (r *Runtime) Stop() {
+	r.beginStop()
 	r.plugins.stop()
 	_ = r.assembly.Close()
 	// Keep security available through drain. A failed or unpublished candidate

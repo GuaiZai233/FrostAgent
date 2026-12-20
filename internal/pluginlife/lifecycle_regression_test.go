@@ -9,6 +9,21 @@ import (
 	"time"
 )
 
+func waitManagerStatus(t *testing.T, m *Manager, id string, ready func(Status) bool) Status {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		status, ok := m.Status(id)
+		if ok && ready(status) {
+			return status
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s status: %+v %t", id, status, ok)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestDeferredWorkerAdmissionRegression(t *testing.T) {
 	m := NewDeferred(t.Context(), nil)
 	defer m.Close()
@@ -546,59 +561,96 @@ func TestStageCommitIsAtomicWithCancellationRegression(t *testing.T) {
 	})
 }
 
-func TestProviderDisableInsideDrainingConsumerCleanupRegression(t *testing.T) {
+func TestDisableProviderWaitsForDrainingConsumerCleanupRegression(t *testing.T) {
 	m := New(t.Context(), nil)
+	defer m.Close()
+	providerKey := Key{"provider", "value"}
 	providerCleanup := make(chan struct{})
 	var providerCleanups atomic.Int32
 	register(t, m, fixture("provider", func(ctx context.Context, r *Run) error {
-		r.Own(func() error {
+		if err := r.Own(func() error {
 			providerCleanups.Add(1)
 			close(providerCleanup)
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
 		return export(ctx, r)
 	}))
-	nestedStarted, nestedReturned := make(chan struct{}), make(chan struct{})
-	allowConsumerFinish := make(chan struct{})
-	nestedErr := make(chan error, 1)
-	consumerDone := make(chan error, 1)
+	cleanupStarted, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	var providerService Service
+	var consumerCleanups atomic.Int32
 	register(t, m, fixture("consumer", func(_ context.Context, r *Run) error {
-		r.Service(Key{"provider", "value"})
+		providerService = r.Service(providerKey)
 		return r.Own(func() error {
-			close(nestedStarted)
-			nestedErr <- m.Disable("provider")
-			close(nestedReturned)
-			<-allowConsumerFinish
+			consumerCleanups.Add(1)
+			close(cleanupStarted)
+			<-release
 			return nil
 		})
-	}, Key{"provider", "value"}))
+	}, providerKey))
+	providerBefore := state(t, m, "provider", Active)
+	if !providerService.Available() {
+		t.Fatal("fixture provider service unavailable before disable")
+	}
+	consumerDone := make(chan error, 1)
 	go func() { consumerDone <- m.Disable("consumer") }()
-	receive(t, nestedStarted)
-	receive(t, nestedReturned)
-	if err := receive(t, nestedErr); err != nil {
-		t.Fatalf("nested provider disable failed: %v", err)
+	receive(t, cleanupStarted)
+	if providerService.Available() {
+		t.Fatal("draining consumer generation remained available")
+	}
+	providerDisableDone := make(chan error, 1)
+	go func() { providerDisableDone <- m.Disable("provider") }()
+	waitManagerStatus(t, m, "provider", func(s Status) bool {
+		return !s.Enabled && s.State == Disabled
+	})
+	if status, ok := m.Status("provider"); !ok || status.Generation == providerBefore.Generation || status.Generation != 0 {
+		t.Fatalf("upstream provider was not revoked: %+v %t", status, ok)
+	}
+	if providerService.Available() {
+		t.Fatal("disabled upstream provider service remained available")
+	}
+	if status, ok := m.Status("consumer"); !ok || status.Enabled || status.State != Disabled {
+		t.Fatalf("draining consumer intent changed: %+v %t", status, ok)
+	}
+	select {
+	case err := <-providerDisableDone:
+		t.Fatalf("provider disable returned before consumer cleanup finished: %v", err)
+	default:
 	}
 	select {
 	case <-providerCleanup:
-		t.Fatal("provider disposed while consumer cleanup was still running")
+		t.Fatal("provider disposed before consumer cleanup finished")
 	default:
 	}
-	if status, ok := m.Status("provider"); !ok || status.Enabled {
-		t.Fatalf("provider intent was not cleared: %+v %t", status, ok)
+	select {
+	case err := <-consumerDone:
+		t.Fatalf("consumer disable returned before cleanup finished: %v", err)
+	default:
 	}
-	if status, ok := m.Status("consumer"); !ok || status.Enabled {
-		t.Fatalf("consumer intent was not cleared: %+v %t", status, ok)
+	// Graph queries remain responsive while the upstream disable waits on its
+	// dependent's cleanup barrier.
+	if _, ok := m.Status("provider"); !ok {
+		t.Fatal("provider status unavailable while waiting for consumer cleanup")
 	}
-	close(allowConsumerFinish)
+	releaseOnce()
 	if err := receive(t, consumerDone); err != nil {
 		t.Fatal(err)
 	}
+	if err := receive(t, providerDisableDone); err != nil {
+		t.Fatal(err)
+	}
 	receive(t, providerCleanup)
-	if providerCleanups.Load() != 1 {
-		t.Fatalf("provider cleanup ran %d times", providerCleanups.Load())
+	if providerCleanups.Load() != 1 || consumerCleanups.Load() != 1 {
+		t.Fatalf("unexpected cleanup counts: provider=%d consumer=%d", providerCleanups.Load(), consumerCleanups.Load())
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if providerCleanups.Load() != 1 || consumerCleanups.Load() != 1 {
+		t.Fatalf("cleanup replayed on close: provider=%d consumer=%d", providerCleanups.Load(), consumerCleanups.Load())
 	}
 }
 
@@ -650,16 +702,21 @@ func TestFailCleanupDiagnosticSurvivesRemoveReuseRegression(t *testing.T) {
 	cleanupStarted, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
 	defer releaseOnce()
+	diagnostic := make(chan error, 2)
 	var old *Run
 	register(t, m, Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
 		old = r
-		r.Own(func() error {
+		if err := r.Own(func() error {
 			close(cleanupStarted)
 			<-release
 			close(cleaned)
 			return errCleanupRegression
+		}); err != nil {
+			return err
+		}
+		return r.Stage(func(context.Context, *Run) error { return nil }, func(err error) {
+			diagnostic <- err
 		})
-		return nil
 	}})
 	old.Fail(errors.New("original fault"))
 	receive(t, cleanupStarted)
@@ -676,15 +733,18 @@ func TestFailCleanupDiagnosticSurvivesRemoveReuseRegression(t *testing.T) {
 	}
 	releaseOnce()
 	receive(t, cleaned)
-	m.pending.Wait()
-	if old.finishErr == nil || !errors.Is(old.finishErr, errCleanupRegression) {
-		t.Fatalf("old run did not retain cleanup diagnostic: %v", old.finishErr)
+	select {
+	case err := <-diagnostic:
+		if !errors.Is(err, errCleanupRegression) {
+			t.Fatalf("host diagnostic lost cleanup sentinel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("host diagnostic did not observe old cleanup failure")
 	}
-	if old.owner.failure == nil || !errors.Is(old.owner.failure, errCleanupRegression) {
-		t.Fatalf("removed slot did not preserve cleanup diagnostic: %v", old.owner.failure)
-	}
-	if old.owner.cleanupErr == nil || !errors.Is(old.owner.cleanupErr, errCleanupRegression) {
-		t.Fatalf("removed slot cleanup diagnostic was lost: %v", old.owner.cleanupErr)
+	select {
+	case err := <-diagnostic:
+		t.Fatalf("old cleanup diagnostic replayed: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 	if status, ok := m.Status("local"); !ok || status.State != Active || status.Err != nil || status.Generation != replacement.Generation {
 		t.Fatalf("late old cleanup disturbed replacement: %+v %t", status, ok)
@@ -699,13 +759,14 @@ func TestFailCleanupDiagnosticDoesNotPolluteReenableRegression(t *testing.T) {
 	cleanupStarted, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
 	defer releaseOnce()
+	diagnostic := make(chan error, 2)
 	var old *Run
 	var cleanups atomic.Int32
 	register(t, m, Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
 		if old == nil {
 			old = r
 		}
-		r.Own(func() error {
+		if err := r.Own(func() error {
 			cleanups.Add(1)
 			if r == old {
 				close(cleanupStarted)
@@ -714,8 +775,12 @@ func TestFailCleanupDiagnosticDoesNotPolluteReenableRegression(t *testing.T) {
 				return errCleanupRegression
 			}
 			return nil
+		}); err != nil {
+			return err
+		}
+		return r.Stage(func(context.Context, *Run) error { return nil }, func(err error) {
+			diagnostic <- err
 		})
-		return nil
 	}})
 	oldGen := state(t, m, "local", Active).Generation
 	old.Fail(errors.New("original fault"))
@@ -732,9 +797,6 @@ func TestFailCleanupDiagnosticDoesNotPolluteReenableRegression(t *testing.T) {
 			if status.Err != nil || old.owner.failure != nil {
 				t.Fatalf("old cleanup error polluted replacement: %+v failure=%v", status, old.owner.failure)
 			}
-			if old.owner.cleanupErr == nil || !errors.Is(old.owner.cleanupErr, errCleanupRegression) {
-				t.Fatalf("old cleanup diagnostic was lost: %v", old.owner.cleanupErr)
-			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -742,8 +804,18 @@ func TestFailCleanupDiagnosticDoesNotPolluteReenableRegression(t *testing.T) {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	if old.finishErr == nil || !errors.Is(old.finishErr, errCleanupRegression) {
-		t.Fatalf("old cleanup diagnostic was lost: %v", old.finishErr)
+	select {
+	case err := <-diagnostic:
+		if !errors.Is(err, errCleanupRegression) {
+			t.Fatalf("old cleanup diagnostic was lost: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("host diagnostic did not observe old cleanup failure")
+	}
+	select {
+	case err := <-diagnostic:
+		t.Fatalf("old cleanup diagnostic replayed: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 	if cleanups.Load() != 1 {
 		t.Fatalf("expected old cleanup exactly once, got %d", cleanups.Load())
@@ -753,5 +825,395 @@ func TestFailCleanupDiagnosticDoesNotPolluteReenableRegression(t *testing.T) {
 	}
 	if cleanups.Load() != 2 {
 		t.Fatalf("expected exactly one cleanup per generation, got %d", cleanups.Load())
+	}
+}
+
+func TestConcurrentDisableWaitsForTransitiveLeafCleanupRegression(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	aKey, bKey := Key{"a", "value"}, Key{"b", "value"}
+	cleanupStarted, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	order := make(chan string, 3)
+	aCleaned, bCleaned := make(chan struct{}), make(chan struct{})
+	var aCleanups, bCleanups, cCleanups atomic.Int32
+	var aActivations, bActivations atomic.Int32
+	var aService Service
+	register(t, m, fixture("a", func(ctx context.Context, r *Run) error {
+		if err := r.Own(func() error {
+			aCleanups.Add(1)
+			if aActivations.Add(1) == 1 {
+				order <- "a"
+				close(aCleaned)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return export(ctx, r)
+	}))
+	register(t, m, fixture("b", func(ctx context.Context, r *Run) error {
+		aService = r.Service(aKey)
+		if err := r.Own(func() error {
+			bCleanups.Add(1)
+			if bActivations.Add(1) == 1 {
+				order <- "b"
+				close(bCleaned)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return r.Provide("value", func(context.Context, any) (any, error) { return "b", nil })
+	}, aKey))
+	register(t, m, fixture("c", func(_ context.Context, r *Run) error {
+		r.Service(bKey)
+		return r.Own(func() error {
+			cCleanups.Add(1)
+			order <- "c"
+			close(cleanupStarted)
+			<-release
+			return nil
+		})
+	}, bKey))
+	oldA := state(t, m, "a", Active)
+	oldB := state(t, m, "b", Active)
+	oldC := state(t, m, "c", Active)
+	if !aService.Available() {
+		t.Fatal("fixture provider service unavailable before disable")
+	}
+	leafDisableDone := make(chan error, 1)
+	go func() { leafDisableDone <- m.Disable("c") }()
+	receive(t, cleanupStarted)
+	if !aService.Available() {
+		// The leaf cleanup alone must not disturb its providers.
+		t.Fatal("leaf disable revoked provider service early")
+	}
+	if status, ok := m.Status("c"); !ok || status.Enabled || status.State != Disabled || status.Generation != 0 {
+		t.Fatalf("leaf was not revoked: %+v %t", status, ok)
+	}
+	if status := state(t, m, "a", Active); status.Generation != oldA.Generation {
+		t.Fatalf("provider changed before host disable: %+v", status)
+	}
+	if status := state(t, m, "b", Active); status.Generation != oldB.Generation {
+		t.Fatalf("middle changed before host disable: %+v", status)
+	}
+	providerDisableDone := make(chan error, 1)
+	go func() { providerDisableDone <- m.Disable("a") }()
+	waitManagerStatus(t, m, "a", func(s Status) bool {
+		return !s.Enabled && s.State == Disabled
+	})
+	middle := waitManagerStatus(t, m, "b", func(s Status) bool {
+		return s.State == Waiting
+	})
+	if !middle.Enabled || middle.Generation != 0 {
+		t.Fatalf("dependent intent was lost during provider disable: %+v", middle)
+	}
+	if aService.Available() {
+		t.Fatal("disabled upstream service remained available")
+	}
+	if status, ok := m.Status("a"); !ok || status.Enabled || status.State != Disabled || status.Generation != 0 {
+		t.Fatalf("upstream provider was not revoked: %+v %t", status, ok)
+	}
+	select {
+	case err := <-providerDisableDone:
+		t.Fatalf("transitive provider disable returned before leaf cleanup finished: %v", err)
+	default:
+	}
+	select {
+	case <-aCleaned:
+		t.Fatal("upstream provider disposed while leaf cleanup was running")
+	default:
+	}
+	select {
+	case <-bCleaned:
+		t.Fatal("middle dependent disposed while leaf cleanup was running")
+	default:
+	}
+	releaseOnce()
+	if err := receive(t, leafDisableDone); err != nil {
+		t.Fatal(err)
+	}
+	if err := receive(t, providerDisableDone); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"c", "b", "a"} {
+		if got := receive(t, order); got != want {
+			t.Fatalf("cleanup order: got %q, want %q", got, want)
+		}
+	}
+	if aCleanups.Load() != 1 || bCleanups.Load() != 1 || cCleanups.Load() != 1 {
+		t.Fatalf("unexpected cleanup counts: a=%d b=%d c=%d", aCleanups.Load(), bCleanups.Load(), cCleanups.Load())
+	}
+	if status, ok := m.Status("a"); !ok || status.Enabled || status.State != Disabled {
+		t.Fatalf("provider after cleanup: %+v %t", status, ok)
+	}
+	if status, ok := m.Status("b"); !ok || !status.Enabled || status.State != Waiting {
+		t.Fatalf("dependent after cleanup: %+v %t", status, ok)
+	}
+	if status, ok := m.Status("c"); !ok || status.Enabled || status.State != Disabled || status.Generation != 0 {
+		t.Fatalf("disabled leaf after cleanup: %+v %t", status, ok)
+	}
+	if err := m.Enable(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	restoredA := state(t, m, "a", Active)
+	restoredB := state(t, m, "b", Active)
+	if restoredA.Generation == oldA.Generation || restoredB.Generation == oldB.Generation {
+		t.Fatalf("restore reused retired generations: a=%+v b=%+v", restoredA, restoredB)
+	}
+	if restoredC, ok := m.Status("c"); !ok || restoredC.Enabled || restoredC.State != Disabled || restoredC.Generation == oldC.Generation {
+		t.Fatalf("restore activated explicitly disabled leaf: %+v %t", restoredC, ok)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if aCleanups.Load() != 2 || bCleanups.Load() != 2 || cCleanups.Load() != 1 {
+		t.Fatalf("cleanup replay or loss across restore: a=%d b=%d c=%d", aCleanups.Load(), bCleanups.Load(), cCleanups.Load())
+	}
+}
+
+func TestConcurrentDisableCleanupErrorVisibleOnceRegression(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	cleanupStarted, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	aKey, bKey := Key{"a", "value"}, Key{"b", "value"}
+	diagnostic := make(chan error, 2)
+	var aCleanups, bCleanups, cCleanups atomic.Int32
+	register(t, m, fixture("a", func(ctx context.Context, r *Run) error {
+		if err := r.Own(func() error {
+			aCleanups.Add(1)
+			return errCleanupRegression
+		}); err != nil {
+			return err
+		}
+		if err := export(ctx, r); err != nil {
+			return err
+		}
+		return r.Stage(func(context.Context, *Run) error { return nil }, func(err error) {
+			_, _ = m.Status("a")
+			diagnostic <- err
+		})
+	}))
+	register(t, m, fixture("b", func(ctx context.Context, r *Run) error {
+		r.Service(aKey)
+		if err := r.Own(func() error {
+			bCleanups.Add(1)
+			return nil
+		}); err != nil {
+			return err
+		}
+		return r.Provide("value", func(context.Context, any) (any, error) { return "b", nil })
+	}, aKey))
+	register(t, m, fixture("c", func(_ context.Context, r *Run) error {
+		r.Service(bKey)
+		return r.Own(func() error {
+			cCleanups.Add(1)
+			close(cleanupStarted)
+			<-release
+			return nil
+		})
+	}, bKey))
+	leafDisableDone := make(chan error, 1)
+	go func() { leafDisableDone <- m.Disable("c") }()
+	receive(t, cleanupStarted)
+	providerDisableDone := make(chan error, 1)
+	go func() { providerDisableDone <- m.Disable("a") }()
+	waitManagerStatus(t, m, "a", func(s Status) bool {
+		return !s.Enabled && s.State == Disabled
+	})
+	middle := waitManagerStatus(t, m, "b", func(s Status) bool {
+		return s.State == Waiting
+	})
+	if !middle.Enabled {
+		t.Fatalf("dependent intent was lost during provider disable: %+v", middle)
+	}
+	select {
+	case err := <-providerDisableDone:
+		t.Fatalf("provider disable returned before leaf cleanup finished: %v", err)
+	default:
+	}
+	select {
+	case err := <-diagnostic:
+		t.Fatalf("cleanup diagnostic arrived before cleanup: %v", err)
+	default:
+	}
+	if aCleanups.Load() != 0 || bCleanups.Load() != 0 || cCleanups.Load() != 1 {
+		t.Fatalf("cleanup ran early: a=%d b=%d c=%d", aCleanups.Load(), bCleanups.Load(), cCleanups.Load())
+	}
+	releaseOnce()
+	if err := receive(t, leafDisableDone); err != nil {
+		t.Fatal(err)
+	}
+	providerErr := receive(t, providerDisableDone)
+	if !errors.Is(providerErr, errCleanupRegression) {
+		t.Fatalf("host disable did not surface cleanup failure: %v", providerErr)
+	}
+	select {
+	case err := <-diagnostic:
+		if !errors.Is(err, errCleanupRegression) {
+			t.Fatalf("host diagnostic lost cleanup sentinel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("host diagnostic did not observe cleanup failure")
+	}
+	if aCleanups.Load() != 1 || bCleanups.Load() != 1 || cCleanups.Load() != 1 {
+		t.Fatalf("unexpected cleanup counts: a=%d b=%d c=%d", aCleanups.Load(), bCleanups.Load(), cCleanups.Load())
+	}
+	if status, ok := m.Status("a"); !ok || status.Enabled || status.State != Disabled {
+		t.Fatalf("provider after failed cleanup: %+v %t", status, ok)
+	}
+	if status, ok := m.Status("b"); !ok || !status.Enabled || status.State != Waiting {
+		t.Fatalf("dependent after failed cleanup: %+v %t", status, ok)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-diagnostic:
+		t.Fatalf("cleanup diagnostic replayed: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if aCleanups.Load() != 1 || bCleanups.Load() != 1 || cCleanups.Load() != 1 {
+		t.Fatalf("cleanup replayed on close: a=%d b=%d c=%d", aCleanups.Load(), bCleanups.Load(), cCleanups.Load())
+	}
+}
+
+func TestMixedGenerationRemoveKeepsNormalTombstoneRegression(t *testing.T) {
+	m := New(t.Context(), nil)
+	blocked, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	var activations atomic.Int32
+	definition := Definition{ID: "local", Version: "1", Source: Local, Activate: func(_ context.Context, r *Run) error {
+		generation := activations.Add(1)
+		return r.Own(func() error {
+			if generation == 1 {
+				close(blocked)
+				<-release
+				close(cleaned)
+			}
+			return nil
+		})
+	}}
+	register(t, m, definition)
+	first := state(t, m, "local", Active)
+	candidate, err := m.Prepare(t.Context(), "local", first.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- candidate.Commit(t.Context()) }()
+	receive(t, blocked)
+	if current := state(t, m, "local", Active); current.Generation != candidate.Generation {
+		t.Fatalf("replacement was not published: %+v", current)
+	}
+	candidate.Fail(errors.New("replacement fault"))
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		m.mu.Lock()
+		_, draining := m.runs[candidate]
+		m.mu.Unlock()
+		if !draining {
+			break
+		}
+		if time.Now().After(deadline) {
+			releaseOnce()
+			t.Fatal("failed replacement cleanup did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := m.Remove("local"); err != nil {
+		releaseOnce()
+		t.Fatal(err)
+	}
+	replacement := Definition{ID: "local", Version: "1", Source: Local, Activate: func(context.Context, *Run) error { return nil }}
+	if err := m.Register(t.Context(), replacement, true); !errors.Is(err, ErrConflict) {
+		releaseOnce()
+		t.Fatalf("same-ID registration bypassed normal draining generation: %v", err)
+	}
+	releaseOnce()
+	receive(t, cleaned)
+	if err := receive(t, commitDone); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if err := m.Register(t.Context(), replacement, true); err == nil {
+			break
+		} else if !errors.Is(err, ErrConflict) {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("same-ID registration stayed blocked after normal cleanup")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if fresh := state(t, m, "local", Active); fresh.Generation == candidate.Generation {
+		t.Fatal("replacement reused retired generation")
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailCleanupDiagnosticReachesHostOutsideLockRegression(t *testing.T) {
+	m := New(t.Context(), nil)
+	cleanupStarted, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	diagnostic := make(chan error, 2)
+	statusVisible := make(chan bool, 1)
+	var old *Run
+	register(t, m, Definition{ID: "local", Version: "1", Source: Local, Activate: func(_ context.Context, r *Run) error {
+		old = r
+		if err := r.Own(func() error {
+			close(cleanupStarted)
+			<-release
+			close(cleaned)
+			return errCleanupRegression
+		}); err != nil {
+			return err
+		}
+		return r.Stage(func(context.Context, *Run) error { return nil }, func(err error) {
+			diagnostic <- err
+			status, _ := m.Status("local")
+			statusVisible <- status.State == Active
+		})
+	}})
+	old.Fail(errors.New("original fault"))
+	receive(t, cleanupStarted)
+	if err := m.Remove("local"); err != nil {
+		releaseOnce()
+		t.Fatal(err)
+	}
+	releaseOnce()
+	receive(t, cleaned)
+	select {
+	case err := <-diagnostic:
+		if !errors.Is(err, errCleanupRegression) {
+			t.Fatalf("host diagnostic did not preserve cleanup error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("host diagnostic callback did not observe old cleanup failure")
+	}
+	select {
+	case <-statusVisible:
+	case <-time.After(3 * time.Second):
+		t.Fatal("diagnostic callback deadlocked on manager lock")
+	}
+	select {
+	case err := <-diagnostic:
+		t.Fatalf("old cleanup diagnostic replayed: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if status, ok := m.Status("local"); ok {
+		t.Fatalf("removed slot is still visible: %+v", status)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

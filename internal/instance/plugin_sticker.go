@@ -48,11 +48,6 @@ func disableStickers(r *Runtime) {
 // activation stays opted in. Only an explicit, saved rollback restores Go.
 func (p *pluginSet) applyStickerMode(ctx context.Context, r *Runtime, next *plugins.Entry, action string) error {
 	switch action {
-	case "enable":
-		disableStickers(r)
-		if failure, err := p.activate(ctx, r, next, nil); err != nil {
-			p.failures[plugins.Sticker] = failure
-		}
 	case "rollback":
 		if err := r.Engine.RestoreGoStickerProvider(); err != nil {
 			p.failures[plugins.Sticker] = "Go sticker registration failed"

@@ -3,14 +3,12 @@
 package instance
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +22,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"github.com/gorilla/websocket"
 )
 
 func installEchoPlugin(t *testing.T, a pluginAdmin, artifact string) plugins.Status {
@@ -313,6 +312,10 @@ func TestPluginReloadOldFaultReturnsConflict(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("old count commit did not block")
 		}
+		prepareEntered := make(chan struct{})
+		var prepareOnce sync.Once
+		p.preparePublishHook = func() { prepareOnce.Do(func() { close(prepareEntered) }) }
+		defer func() { p.preparePublishHook = nil }()
 		response := make(chan *httptest.ResponseRecorder, 1)
 		go func() { response <- a.post(managementauth.WithLocalAdmin(t.Context()), reloadCommand(before), "") }()
 		deadline := time.Now().Add(5 * time.Second)
@@ -333,7 +336,11 @@ func TestPluginReloadOldFaultReturnsConflict(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		waitForGoroutineStack(t, "pluginpoc.(*Candidate).PreparePublish")
+		select {
+		case <-prepareEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("reload did not reach candidate publication preparation")
+		}
 		old.run.Fail(pluginpoc.ErrRuntime)
 		releaseOnce()
 		select {
@@ -442,22 +449,6 @@ func TestPluginPauseRevokesNativeAndTSGeneration(t *testing.T) {
 	}
 }
 
-func waitForGoroutineStack(t *testing.T, needle string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	buf := make([]byte, 4<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if bytes.Contains(buf[:n], []byte(needle)) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for goroutine stack %q", needle)
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
 func TestPluginReloadWaitsForOldSQLCommitWithoutHoldingGraph(t *testing.T) {
 	m := testManager(t)
 	id := create(t, m, "sql-publication").ID
@@ -502,6 +493,10 @@ func TestPluginReloadWaitsForOldSQLCommitWithoutHoldingGraph(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("old count commit did not block")
 	}
+	prepareEntered := make(chan struct{})
+	var prepareOnce sync.Once
+	p.preparePublishHook = func() { prepareOnce.Do(func() { close(prepareEntered) }) }
+	defer func() { p.preparePublishHook = nil }()
 	reloadDone := make(chan error, 1)
 	go func() { reloadDone <- rt.reloadPlugin(t.Context(), a.id) }()
 	waitForGeneration(t, func() bool {
@@ -509,9 +504,13 @@ func TestPluginReloadWaitsForOldSQLCommitWithoutHoldingGraph(t *testing.T) {
 		defer p.mu.Unlock()
 		return p.preparing[a.id] != nil
 	})
-	// Wait until the successor has reached the old commit gate while the
-	// graph lock is released, so the publication is actually blocked there.
-	waitForGoroutineStack(t, "pluginpoc.(*Candidate).PreparePublish")
+	// The hook fires after the graph lock is released and immediately before
+	// the candidate waits on the old commit gate.
+	select {
+	case <-prepareEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload did not reach candidate publication preparation")
+	}
 	// The graph must remain responsive while the successor waits for the old
 	// SQL count gate.
 	responsive := make(chan error, 1)
@@ -628,6 +627,10 @@ func TestPluginStickerCollectionGateKeepsGraphResponsive(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("old collection commit did not hold its gate")
 	}
+	prepareEntered := make(chan struct{})
+	var prepareOnce sync.Once
+	rt.plugins.preparePublishHook = func() { prepareOnce.Do(func() { close(prepareEntered) }) }
+	defer func() { rt.plugins.preparePublishHook = nil }()
 	reloadDone := make(chan error, 1)
 	go func() { reloadDone <- rt.reloadPlugin(t.Context(), plugins.Sticker) }()
 	waitForGeneration(t, func() bool {
@@ -635,9 +638,13 @@ func TestPluginStickerCollectionGateKeepsGraphResponsive(t *testing.T) {
 		defer rt.plugins.mu.Unlock()
 		return rt.plugins.preparing[plugins.Sticker] != nil
 	})
-	// The replacement must actually be waiting at the old collection commit
-	// gate (inside preparePublish), not merely have registered a reservation.
-	waitForGoroutineStack(t, "(*stickerCandidate).preparePublish")
+	// The hook fires after the graph lock is released and immediately before
+	// the replacement waits on the old collection commit gate.
+	select {
+	case <-prepareEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload did not reach candidate publication preparation")
+	}
 	responsive := make(chan error, 1)
 	go func() {
 		if status, ok := rt.assembly.lifecycle.Status("probe"); !ok || status.State != pluginlife.Active {
@@ -1236,4 +1243,517 @@ func TestPluginHeldPauseLateFailedStartCleanupRegression(t *testing.T) {
 	p.mu.Lock()
 	p.activationHook = nil
 	p.mu.Unlock()
+}
+
+func TestNewInboundWhileStoppingRejectedRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "stop-inbound").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	provider := pluginAdmin{t, m, id, plugins.Bundled}
+	provider.action("install")
+	provider.grant(plugins.Echo)
+	provider.action("enable")
+	cleanupStarted, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	if err := rt.assembly.lifecycle.Register(t.Context(), pluginlife.Definition{
+		ID: "stop-consumer", Version: "1", Source: pluginlife.Native,
+		Requires: []pluginlife.Key{{Plugin: provider.id, Name: "resources"}},
+		Activate: func(_ context.Context, r *pluginlife.Run) error {
+			r.Service(pluginlife.Key{Plugin: provider.id, Name: "resources"})
+			return r.Own(func() error {
+				close(cleanupStarted)
+				<-release
+				return nil
+			})
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(m)
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/instances/" + id + "/ws/onebot"
+	dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
+	stopped := make(chan error, 1)
+	go func() { stopped <- m.Enable(id, false) }()
+	select {
+	case <-cleanupStarted:
+	case <-time.After(5 * time.Second):
+		releaseOnce()
+		t.Fatal("stop cleanup did not block")
+	}
+	conn, resp, dialErr := dialer.Dial(wsURL, nil)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	releaseOnce()
+	if err := <-stopped; err != nil {
+		t.Fatalf("stop failed: %v", err)
+	}
+	if dialErr == nil {
+		t.Fatal("new inbound websocket handshake succeeded while runtime was stopping")
+	}
+	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("stopping runtime rejected handshake with %#v: %v", resp, dialErr)
+	}
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	conn, _, err := dialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("restarted runtime rejected normal websocket: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestPluginStickerEnableConsumerCleanupOutsideLocksRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "sticker-enable").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	p := &rt.plugins
+	other := pluginAdmin{t, m, id, plugins.Local}
+	other.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+	other.grant(plugins.Echo, plugins.Count)
+	other.action("enable")
+	otherBefore := other.status(nil, 200)
+	var otherOld *managedPlugin
+	p.mu.Lock()
+	otherOld = p.live[other.id]
+	p.mu.Unlock()
+	sticker := pluginAdmin{t, m, id, plugins.Sticker}
+	installed := sticker.do(map[string]any{"action": "install", "version": "1.0.0"}, 200)
+	sticker.do(map[string]any{"action": "grant", "grants": installed.Permissions, "sessions": []string{}, "allSessions": true, "confirm": true}, 200)
+	cleanup := make(chan struct{})
+	var locked, reloadErr error
+	var lockedMu sync.Mutex
+	if err := rt.assembly.lifecycle.Register(t.Context(), pluginlife.Definition{
+		ID: "sticker-enable-consumer", Version: "1", Source: pluginlife.Native,
+		Requires: []pluginlife.Key{{Plugin: plugins.Sticker, Name: "resources"}},
+		Activate: func(_ context.Context, r *pluginlife.Run) error {
+			r.Service(pluginlife.Key{Plugin: plugins.Sticker, Name: "resources"})
+			if err := r.Own(func() error {
+				if !p.mu.TryLock() {
+					lockedMu.Lock()
+					locked = errors.New("plugin set lock held during dependent rollback")
+					lockedMu.Unlock()
+				} else {
+					p.mu.Unlock()
+					err := rt.reloadPlugin(t.Context(), other.id)
+					lockedMu.Lock()
+					reloadErr = err
+					lockedMu.Unlock()
+				}
+				close(cleanup)
+				return nil
+			}); err != nil {
+				return err
+			}
+			return errors.New("fixture consumer activation failure")
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	status := sticker.do(map[string]any{"action": "enable", "confirm": true}, 200)
+	if !status.Active || !status.Enabled || status.Error != "" {
+		t.Fatalf("sticker enable failed: %+v", status)
+	}
+	select {
+	case <-cleanup:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dependent rollback cleanup did not run")
+	}
+	lockedMu.Lock()
+	lockedErr, reentryErr := locked, reloadErr
+	lockedMu.Unlock()
+	if lockedErr != nil {
+		t.Fatal(lockedErr)
+	}
+	if reentryErr != nil {
+		t.Fatalf("dependent cleanup could not reenter management: %v", reentryErr)
+	}
+	otherAfter := other.status(nil, 200)
+	if !otherAfter.Active || otherAfter.Revision != otherBefore.Revision {
+		t.Fatalf("reentrant reload changed other status: %+v", otherAfter)
+	}
+	p.mu.Lock()
+	otherNew := p.live[other.id]
+	p.mu.Unlock()
+	if otherNew == nil || otherNew == otherOld || !otherNew.run.Active() {
+		t.Fatal("dependent cleanup did not reload target generation")
+	}
+	if state, ok := rt.assembly.lifecycle.Status("sticker-enable-consumer"); !ok || state.State != pluginlife.Failed {
+		t.Fatalf("failing consumer state: %+v %t", state, ok)
+	}
+}
+
+func TestPluginLateFailedStartCleanupWithoutStopRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "held-pause-late-nostop").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	item := m.instances[id]
+	rt := item.runtime
+	p := &rt.plugins
+	a := pluginAdmin{t, m, id, plugins.Bundled}
+	a.action("install")
+	before := a.grant(plugins.Echo)
+	blocked, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	cleanupRan := make(chan error, 1)
+	var cleanups atomic.Int32
+	var applied atomic.Bool
+	p.mu.Lock()
+	p.activationHook = func(run *pluginlife.Run) {
+		if applied.CompareAndSwap(false, true) {
+			if err := run.Own(func() error {
+				close(blocked)
+				<-release
+				return nil
+			}); err != nil {
+				t.Errorf("register blocking cleanup: %v", err)
+			}
+		}
+	}
+	p.failedStartHook = func(dispose func() error) func() error {
+		return func() error {
+			cleanups.Add(1)
+			var lockErr error
+			if !p.mu.TryLock() {
+				lockErr = errors.New("plugin set lock held during late failed-start cleanup")
+			} else {
+				p.mu.Unlock()
+			}
+			if !item.op.TryRLock() {
+				lockErr = errors.Join(lockErr, errors.New("instance operation lock held during late failed-start cleanup"))
+			} else {
+				item.op.RUnlock()
+			}
+			cleanupRan <- lockErr
+			return dispose()
+		}
+	}
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.activationHook = nil
+		p.failedStartHook = nil
+		p.mu.Unlock()
+	}()
+	original := p.db
+	p.db = &storage.DB{Backend: original.Backend, SQL: pauseHoldSaveSQL{
+		SQLConnection: original.SQL,
+		pause:         func() { rt.Engine.PauseOnStorageError(errors.New("fixture pause during save")) },
+		blocked:       blocked,
+	}}
+	defer func() { p.db = original }()
+	body, err := json.Marshal(map[string]any{"id": a.id, "action": "enable", "revision": before.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		response <- a.post(managementauth.WithLocalAdmin(t.Context()), string(body), "")
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("held generation cleanup did not block")
+	}
+	select {
+	case w := <-response:
+		if w.Code != 200 {
+			releaseOnce()
+			t.Fatalf("paused save returned %d: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		releaseOnce()
+		t.Fatal("paused save did not finish while cleanup blocked")
+	}
+	afterSave := a.do(nil, 200)
+	if !afterSave.Enabled || afterSave.Active || afterSave.Revision == before.Revision {
+		releaseOnce()
+		t.Fatalf("paused save did not persist enabled intent: %+v", afterSave)
+	}
+	releaseOnce()
+	select {
+	case lockErr := <-cleanupRan:
+		if lockErr != nil {
+			t.Fatal(lockErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("late failed-start cleanup stayed queued without later request or stop")
+	}
+	if cleanups.Load() != 1 {
+		t.Fatalf("late failed-start cleanup ran %d times", cleanups.Load())
+	}
+	p.mu.Lock()
+	left := len(p.failedStarts)
+	p.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("late failed-start cleanup stayed queued: %d pending", left)
+	}
+	m.Close()
+	if cleanups.Load() != 1 {
+		t.Fatalf("late failed-start cleanup replayed on close: %d", cleanups.Load())
+	}
+}
+
+func TestStartupActivationRollbackOutsideLocksRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "startup-activation-rollback").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	bundled := pluginAdmin{t, m, id, plugins.Bundled}
+	installEchoPlugin(t, bundled, "")
+	local := pluginAdmin{t, m, id, plugins.Local}
+	local.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+	local.grant(plugins.Echo, plugins.Count)
+	local.action("enable")
+	if err := m.Enable(id, false); err != nil {
+		t.Fatal(err)
+	}
+	item := m.instances[id]
+	fresh, _, err := m.buildFresh(id, item, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fresh.Stop)
+	p := &fresh.plugins
+	cleanupDone := make(chan error, 1)
+	if err := fresh.assembly.lifecycle.Register(t.Context(), pluginlife.Definition{
+		ID: "startup-failing-consumer", Version: "1", Source: pluginlife.Native,
+		Requires: []pluginlife.Key{{Plugin: plugins.Bundled, Name: "resources"}},
+		Activate: func(_ context.Context, run *pluginlife.Run) error {
+			run.Service(pluginlife.Key{Plugin: plugins.Bundled, Name: "resources"})
+			if err := run.Own(func() error {
+				if !p.mu.TryLock() {
+					cleanupDone <- errors.New("plugin set lock held during startup dependency rollback")
+					return nil
+				}
+				p.mu.Unlock()
+				p.mu.Lock()
+				oldLocal := p.live[plugins.Local]
+				p.mu.Unlock()
+				err := fresh.reloadPlugin(t.Context(), plugins.Local)
+				p.mu.Lock()
+				newLocal := p.live[plugins.Local]
+				p.mu.Unlock()
+				if err != nil {
+					cleanupDone <- err
+					return nil
+				}
+				if oldLocal == nil || newLocal == nil || newLocal == oldLocal || !newLocal.run.Active() {
+					cleanupDone <- errors.New("startup rollback reload did not replace local generation")
+					return nil
+				}
+				cleanupDone <- nil
+				return nil
+			}); err != nil {
+				cleanupDone <- err
+				return err
+			}
+			return errors.New("fixture startup consumer failure")
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	healthyActivated := make(chan struct{}, 1)
+	if err := fresh.assembly.lifecycle.Register(t.Context(), pluginlife.Definition{
+		ID: "startup-healthy-consumer", Version: "1", Source: pluginlife.Native,
+		Requires: []pluginlife.Key{{Plugin: plugins.Bundled, Name: "resources"}},
+		Activate: func(_ context.Context, run *pluginlife.Run) error {
+			run.Service(pluginlife.Key{Plugin: plugins.Bundled, Name: "resources"})
+			select {
+			case healthyActivated <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	go func() {
+		fresh.StartBackground()
+		close(started)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup activation blocked on host locks")
+	}
+	select {
+	case err := <-cleanupDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup dependency rollback did not finish")
+	}
+	select {
+	case <-healthyActivated:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting consumer did not become visible after bulk startup")
+	}
+	for _, id := range []string{plugins.Bundled, plugins.Local} {
+		status, ok := fresh.assembly.lifecycle.Status(id)
+		if !ok || !status.Enabled || status.State != pluginlife.Active {
+			t.Fatalf("bulk startup did not publish %s: %+v %t", id, status, ok)
+		}
+		p.mu.Lock()
+		live := p.live[id]
+		p.mu.Unlock()
+		if live == nil || !live.run.Active() {
+			t.Fatalf("bulk startup mapping missing for %s", id)
+		}
+	}
+	if status, ok := fresh.assembly.lifecycle.Status("startup-failing-consumer"); !ok || !status.Enabled || status.State != pluginlife.Failed {
+		t.Fatalf("failing consumer status: %+v %t", status, ok)
+	}
+	if status, ok := fresh.assembly.lifecycle.Status("startup-healthy-consumer"); !ok || !status.Enabled || status.State != pluginlife.Active {
+		t.Fatalf("waiting consumer status: %+v %t", status, ok)
+	}
+}
+
+func TestStartupPauseLateFailedStartCleanupRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "startup-pause-failed-start").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	bundled := pluginAdmin{t, m, id, plugins.Bundled}
+	installEchoPlugin(t, bundled, "")
+	local := pluginAdmin{t, m, id, plugins.Local}
+	local.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, 200)
+	local.grant(plugins.Echo, plugins.Count)
+	local.action("enable")
+	if err := m.Enable(id, false); err != nil {
+		t.Fatal(err)
+	}
+	item := m.instances[id]
+	fresh, _, err := m.buildFresh(id, item, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fresh.Stop)
+	p := &fresh.plugins
+	blocked, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	var blockedOnce, pausedOnce atomic.Bool
+	var cleanups atomic.Int32
+	cleanupResults := make(chan error, 4)
+	var probe sync.Mutex
+	p.mu.Lock()
+	p.activationHook = func(run *pluginlife.Run) {
+		switch run.ID() {
+		case plugins.Bundled:
+			if blockedOnce.CompareAndSwap(false, true) {
+				if err := run.Own(func() error {
+					close(blocked)
+					<-release
+					return nil
+				}); err != nil {
+					t.Errorf("register blocking startup cleanup: %v", err)
+				}
+			}
+		case plugins.Local:
+			if pausedOnce.CompareAndSwap(false, true) {
+				fresh.Engine.PauseOnStorageError(errors.New("fixture pause during startup local activation"))
+				select {
+				case <-blocked:
+				case <-time.After(5 * time.Second):
+					t.Errorf("bundled startup cleanup did not block during local activation pause")
+				}
+			}
+		}
+	}
+	p.failedStartHook = func(dispose func() error) func() error {
+		return func() error {
+			cleanups.Add(1)
+			probe.Lock()
+			var lockErr error
+			if !p.mu.TryLock() {
+				lockErr = errors.New("plugin set lock held during startup failed-start cleanup")
+			} else {
+				p.mu.Unlock()
+			}
+			probe.Unlock()
+			err := dispose()
+			if lockErr != nil {
+				err = errors.Join(lockErr, err)
+			}
+			cleanupResults <- err
+			return err
+		}
+	}
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.activationHook = nil
+		p.failedStartHook = nil
+		p.mu.Unlock()
+	}()
+	started := make(chan struct{})
+	go func() {
+		fresh.StartBackground()
+		close(started)
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		releaseOnce()
+		t.Fatal("bundled startup cleanup did not reach the pause barrier")
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		releaseOnce()
+		t.Fatal("StartBackground did not return while startup cleanup was blocked")
+	}
+	releaseOnce()
+	closed := make(chan struct{})
+	go func() {
+		_ = fresh.assembly.lifecycle.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lifecycle Close did not complete after startup pause cleanup")
+	}
+	p.mu.Lock()
+	left := len(p.failedStarts)
+	p.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("late startup failed-start cleanup stayed queued: %d pending", left)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-cleanupResults:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("startup cleanup %d did not run outside host locks", i+1)
+		}
+	}
+	if got := cleanups.Load(); got != 2 {
+		t.Fatalf("startup failed-start cleanup ran %d times", got)
+	}
+	p.mu.Lock()
+	left = len(p.failedStarts)
+	p.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("startup failed-start queue was not drained: %d pending", left)
+	}
 }

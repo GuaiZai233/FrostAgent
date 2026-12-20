@@ -526,12 +526,15 @@ func (m *Manager) Rename(id, name string) error {
 }
 func (m *Manager) stop(id string, i *managed) error {
 	i.mu.Lock()
+	rt := i.runtime
+	if rt != nil {
+		rt.beginStop()
+	}
 	if i.mcp != nil {
 		if err := i.mcp.SetRuntimeActive(false); err != nil && !errors.Is(err, mcp.ErrManagerClosed) {
 			i.logger.Warn(logs.SYSTEM, fmt.Sprintf("停止实例 MCP 连接失败: %v", err))
 		}
 	}
-	rt := i.runtime
 	i.mu.Unlock()
 	if rt != nil {
 		// Plugin cleanup may query m.Engine, which takes the read lock. Never
@@ -694,6 +697,9 @@ func (m *Manager) Close() {
 				_ = i.mcp.Close()
 			}
 			rt := i.runtime
+			if rt != nil {
+				rt.beginStop()
+			}
 			i.mu.Unlock()
 			if rt != nil {
 				rt.Stop()
@@ -812,7 +818,7 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 		http.Error(w, "实例配置不可用", 503)
 		return
 	}
-	if (ws || stream || isSendMessage || isActionsCat) && rt.Scope.Context().Err() != nil {
+	if (ws || stream || isSendMessage || isActionsCat) && (rt.isStopping() || rt.Scope.Context().Err() != nil) {
 		http.Error(w, "实例未启用", 503)
 		return
 	}
