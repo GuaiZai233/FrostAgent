@@ -1217,3 +1217,596 @@ func TestFailCleanupDiagnosticReachesHostOutsideLockRegression(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func requireManagerPending(t *testing.T, ch <-chan error, what string) {
+	t.Helper()
+	select {
+	case err := <-ch:
+		t.Fatalf("%s returned before candidate rollback completed: %v", what, err)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestDisableWaitsForUnpublishedCandidateRollbackRegression(t *testing.T) {
+	t.Run("initializing", func(t *testing.T) {
+		m := New(t.Context(), nil)
+		defer m.Close()
+		activated, canceled := make(chan struct{}), make(chan struct{})
+		releaseActivation := make(chan struct{})
+		releaseActivationOnce := sync.OnceFunc(func() { close(releaseActivation) })
+		defer releaseActivationOnce()
+		cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+		releaseCleanupOnce := sync.OnceFunc(func() { close(releaseCleanup) })
+		defer releaseCleanupOnce()
+		var activations, cleanups atomic.Int32
+		d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
+			if activations.Add(1) != 1 {
+				return nil
+			}
+			close(activated)
+			<-ctx.Done()
+			close(canceled)
+			<-releaseActivation
+			return r.Own(func() error {
+				cleanups.Add(1)
+				close(cleanupStarted)
+				<-releaseCleanup
+				return nil
+			})
+		}}
+		registerDone := make(chan error, 1)
+		go func() { registerDone <- m.Register(t.Context(), d, true) }()
+		receive(t, activated)
+		disableDone := make(chan error, 1)
+		go func() { disableDone <- m.Disable("local") }()
+		receive(t, canceled)
+		requireManagerPending(t, disableDone, "disable")
+		releaseActivationOnce()
+		receive(t, cleanupStarted)
+		requireManagerPending(t, disableDone, "disable")
+		if status, ok := m.Status("local"); !ok || status.Enabled || status.State != Disabled {
+			t.Fatalf("initializing candidate was not revoked: %+v %t", status, ok)
+		}
+		releaseCleanupOnce()
+		if err := receive(t, disableDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := receive(t, registerDone); !errors.Is(err, ErrRetired) {
+			t.Fatalf("initializing registration after disable: %v", err)
+		}
+		if cleanups.Load() != 1 {
+			t.Fatalf("candidate cleanup ran %d times", cleanups.Load())
+		}
+		if err := m.Enable(t.Context(), "local"); err != nil {
+			t.Fatal(err)
+		}
+		state(t, m, "local", Active)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cleanups.Load() != 1 {
+			t.Fatalf("candidate cleanup replayed: %d", cleanups.Load())
+		}
+	})
+
+	t.Run("reloading", func(t *testing.T) {
+		m := New(t.Context(), nil)
+		defer m.Close()
+		activated, canceled := make(chan struct{}), make(chan struct{})
+		releaseActivation := make(chan struct{})
+		releaseActivationOnce := sync.OnceFunc(func() { close(releaseActivation) })
+		defer releaseActivationOnce()
+		cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+		releaseCleanupOnce := sync.OnceFunc(func() { close(releaseCleanup) })
+		defer releaseCleanupOnce()
+		var activations, oldCleanups, candidateCleanups atomic.Int32
+		d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
+			switch activations.Add(1) {
+			case 1:
+				return r.Own(func() error { oldCleanups.Add(1); return nil })
+			case 2:
+				close(activated)
+				<-ctx.Done()
+				close(canceled)
+				<-releaseActivation
+				return r.Own(func() error {
+					candidateCleanups.Add(1)
+					close(cleanupStarted)
+					<-releaseCleanup
+					return nil
+				})
+			default:
+				return nil
+			}
+		}}
+		register(t, m, d)
+		old := state(t, m, "local", Active)
+		prepareDone := make(chan error, 1)
+		go func() {
+			_, err := m.Prepare(t.Context(), "local", old.Generation)
+			prepareDone <- err
+		}()
+		receive(t, activated)
+		disableDone := make(chan error, 1)
+		go func() { disableDone <- m.Disable("local") }()
+		receive(t, canceled)
+		requireManagerPending(t, disableDone, "disable")
+		releaseActivationOnce()
+		receive(t, cleanupStarted)
+		requireManagerPending(t, disableDone, "disable")
+		if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+			t.Fatalf("cleanup counts while blocked: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+		}
+		releaseCleanupOnce()
+		if err := receive(t, disableDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := receive(t, prepareDone); !errors.Is(err, ErrRetired) {
+			t.Fatalf("reloading candidate after disable: %v", err)
+		}
+		if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+			t.Fatalf("cleanup counts after disable: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+		}
+		state(t, m, "local", Disabled)
+		if err := m.Enable(t.Context(), "local"); err != nil {
+			t.Fatal(err)
+		}
+		state(t, m, "local", Active)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+			t.Fatalf("cleanup replayed on close: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+		}
+	})
+
+	t.Run("aborting", func(t *testing.T) {
+		m := New(t.Context(), nil)
+		defer m.Close()
+		activated := make(chan struct{})
+		cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+		releaseCleanupOnce := sync.OnceFunc(func() { close(releaseCleanup) })
+		defer releaseCleanupOnce()
+		var activations, oldCleanups, candidateCleanups atomic.Int32
+		d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
+			switch activations.Add(1) {
+			case 1:
+				return r.Own(func() error { oldCleanups.Add(1); return nil })
+			case 2:
+				if err := r.Own(func() error {
+					candidateCleanups.Add(1)
+					close(cleanupStarted)
+					<-releaseCleanup
+					return nil
+				}); err != nil {
+					return err
+				}
+				close(activated)
+				<-ctx.Done()
+				return ctx.Err()
+			default:
+				return nil
+			}
+		}}
+		register(t, m, d)
+		old := state(t, m, "local", Active)
+		prepareCtx, cancelPrepare := context.WithCancel(t.Context())
+		defer cancelPrepare()
+		prepareDone := make(chan error, 1)
+		go func() {
+			_, err := m.Prepare(prepareCtx, "local", old.Generation)
+			prepareDone <- err
+		}()
+		receive(t, activated)
+		cancelPrepare()
+		receive(t, cleanupStarted)
+		disableDone := make(chan error, 1)
+		go func() { disableDone <- m.Disable("local") }()
+		requireManagerPending(t, disableDone, "disable")
+		releaseCleanupOnce()
+		if err := receive(t, disableDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := receive(t, prepareDone); !errors.Is(err, context.Canceled) {
+			t.Fatalf("aborting candidate result: %v", err)
+		}
+		if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+			t.Fatalf("cleanup counts after aborting disable: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+		}
+		state(t, m, "local", Disabled)
+		if err := m.Enable(t.Context(), "local"); err != nil {
+			t.Fatal(err)
+		}
+		state(t, m, "local", Active)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+			t.Fatalf("cleanup replayed on close: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+		}
+	})
+}
+
+func TestRemoveWaitsForAbortingCandidateRollbackRegression(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	activated := make(chan struct{})
+	cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+	releaseCleanupOnce := sync.OnceFunc(func() { close(releaseCleanup) })
+	defer releaseCleanupOnce()
+	var activations, oldCleanups, candidateCleanups atomic.Int32
+	d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
+		switch activations.Add(1) {
+		case 1:
+			return r.Own(func() error { oldCleanups.Add(1); return nil })
+		case 2:
+			if err := r.Own(func() error {
+				candidateCleanups.Add(1)
+				close(cleanupStarted)
+				<-releaseCleanup
+				return nil
+			}); err != nil {
+				return err
+			}
+			close(activated)
+			<-ctx.Done()
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}}
+	register(t, m, d)
+	old := state(t, m, "local", Active)
+	prepareCtx, cancelPrepare := context.WithCancel(t.Context())
+	defer cancelPrepare()
+	prepareDone := make(chan error, 1)
+	go func() {
+		_, err := m.Prepare(prepareCtx, "local", old.Generation)
+		prepareDone <- err
+	}()
+	receive(t, activated)
+	cancelPrepare()
+	receive(t, cleanupStarted)
+	removeDone := make(chan error, 1)
+	go func() { removeDone <- m.Remove("local") }()
+	requireManagerPending(t, removeDone, "remove")
+	replacement := Definition{ID: "local", Version: "1", Source: Local, Activate: func(context.Context, *Run) error { return nil }}
+	if err := m.Register(t.Context(), replacement, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("same-ID registration bypassed removing candidate: %v", err)
+	}
+	releaseCleanupOnce()
+	if err := receive(t, removeDone); err != nil {
+		t.Fatal(err)
+	}
+	if err := receive(t, prepareDone); !errors.Is(err, context.Canceled) {
+		t.Fatalf("aborting candidate result: %v", err)
+	}
+	if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+		t.Fatalf("cleanup counts after remove: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+	}
+	if err := m.Register(t.Context(), replacement, true); err != nil {
+		t.Fatalf("same-ID registration after candidate rollback: %v", err)
+	}
+	if fresh := state(t, m, "local", Active); fresh.Generation == old.Generation {
+		t.Fatal("replacement reused retired generation")
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+		t.Fatalf("cleanup replayed on close: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+	}
+}
+
+func TestRemoveDeferredWaitsForUnpublishedCandidateRollbackRegression(t *testing.T) {
+	t.Run("activating", func(t *testing.T) {
+		m := New(t.Context(), nil)
+		defer m.Close()
+		activated, canceled := make(chan struct{}), make(chan struct{})
+		releaseActivation := make(chan struct{})
+		releaseActivationOnce := sync.OnceFunc(func() { close(releaseActivation) })
+		defer releaseActivationOnce()
+		cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+		releaseCleanupOnce := sync.OnceFunc(func() { close(releaseCleanup) })
+		defer releaseCleanupOnce()
+		var activations, cleanups atomic.Int32
+		d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
+			if activations.Add(1) != 1 {
+				return nil
+			}
+			close(activated)
+			<-ctx.Done()
+			close(canceled)
+			<-releaseActivation
+			return r.Own(func() error {
+				cleanups.Add(1)
+				close(cleanupStarted)
+				<-releaseCleanup
+				return nil
+			})
+		}}
+		registerDone := make(chan error, 1)
+		go func() { registerDone <- m.Register(t.Context(), d, true) }()
+		receive(t, activated)
+		cleanup, err := m.RemoveDeferred("local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := m.Status("local"); ok {
+			t.Fatal("removed slot remained visible")
+		}
+		cleanupDone := make(chan error, 1)
+		go func() { cleanupDone <- cleanup() }()
+		receive(t, canceled)
+		releaseActivationOnce()
+		receive(t, cleanupStarted)
+		requireManagerPending(t, cleanupDone, "remove cleanup")
+		replacement := Definition{ID: "local", Version: "1", Source: Local, Activate: func(context.Context, *Run) error { return nil }}
+		if err := m.Register(t.Context(), replacement, true); !errors.Is(err, ErrConflict) {
+			t.Fatalf("same-ID registration bypassed rollback tombstone: %v", err)
+		}
+		releaseCleanupOnce()
+		if err := receive(t, cleanupDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := receive(t, registerDone); !errors.Is(err, ErrRetired) {
+			t.Fatalf("initializing registration after removal: %v", err)
+		}
+		if err := m.Register(t.Context(), replacement, true); err != nil {
+			t.Fatalf("same-ID registration after rollback: %v", err)
+		}
+		state(t, m, "local", Active)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cleanups.Load() != 1 {
+			t.Fatalf("candidate cleanup replayed: %d", cleanups.Load())
+		}
+	})
+
+	t.Run("reloading", func(t *testing.T) {
+		m := New(t.Context(), nil)
+		defer m.Close()
+		activated, canceled := make(chan struct{}), make(chan struct{})
+		releaseActivation := make(chan struct{})
+		releaseActivationOnce := sync.OnceFunc(func() { close(releaseActivation) })
+		defer releaseActivationOnce()
+		cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+		releaseCleanupOnce := sync.OnceFunc(func() { close(releaseCleanup) })
+		defer releaseCleanupOnce()
+		var activations, oldCleanups, candidateCleanups atomic.Int32
+		d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
+			switch activations.Add(1) {
+			case 1:
+				return r.Own(func() error { oldCleanups.Add(1); return nil })
+			case 2:
+				close(activated)
+				<-ctx.Done()
+				close(canceled)
+				<-releaseActivation
+				return r.Own(func() error {
+					candidateCleanups.Add(1)
+					close(cleanupStarted)
+					<-releaseCleanup
+					return nil
+				})
+			default:
+				return nil
+			}
+		}}
+		register(t, m, d)
+		old := state(t, m, "local", Active)
+		prepareDone := make(chan error, 1)
+		go func() {
+			_, err := m.Prepare(t.Context(), "local", old.Generation)
+			prepareDone <- err
+		}()
+		receive(t, activated)
+		cleanup, err := m.RemoveDeferred("local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanupDone := make(chan error, 1)
+		go func() { cleanupDone <- cleanup() }()
+		receive(t, canceled)
+		releaseActivationOnce()
+		receive(t, cleanupStarted)
+		requireManagerPending(t, cleanupDone, "remove cleanup")
+		replacement := Definition{ID: "local", Version: "1", Source: Local, Activate: func(context.Context, *Run) error { return nil }}
+		if err := m.Register(t.Context(), replacement, true); !errors.Is(err, ErrConflict) {
+			t.Fatalf("same-ID registration bypassed rollback tombstone: %v", err)
+		}
+		releaseCleanupOnce()
+		if err := receive(t, cleanupDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := receive(t, prepareDone); !errors.Is(err, ErrRetired) {
+			t.Fatalf("reloading candidate after removal: %v", err)
+		}
+		if err := m.Register(t.Context(), replacement, true); err != nil {
+			t.Fatalf("same-ID registration after rollback: %v", err)
+		}
+		state(t, m, "local", Active)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+			t.Fatalf("cleanup counts after close: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+		}
+	})
+
+	t.Run("aborting", func(t *testing.T) {
+		m := New(t.Context(), nil)
+		defer m.Close()
+		activated := make(chan struct{})
+		cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+		releaseCleanupOnce := sync.OnceFunc(func() { close(releaseCleanup) })
+		defer releaseCleanupOnce()
+		var activations, oldCleanups, candidateCleanups atomic.Int32
+		d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(ctx context.Context, r *Run) error {
+			switch activations.Add(1) {
+			case 1:
+				return r.Own(func() error { oldCleanups.Add(1); return nil })
+			case 2:
+				if err := r.Own(func() error {
+					candidateCleanups.Add(1)
+					close(cleanupStarted)
+					<-releaseCleanup
+					return nil
+				}); err != nil {
+					return err
+				}
+				close(activated)
+				<-ctx.Done()
+				return ctx.Err()
+			default:
+				return nil
+			}
+		}}
+		register(t, m, d)
+		old := state(t, m, "local", Active)
+		prepareCtx, cancelPrepare := context.WithCancel(t.Context())
+		defer cancelPrepare()
+		prepareDone := make(chan error, 1)
+		go func() {
+			_, err := m.Prepare(prepareCtx, "local", old.Generation)
+			prepareDone <- err
+		}()
+		receive(t, activated)
+		cancelPrepare()
+		receive(t, cleanupStarted)
+		cleanup, err := m.RemoveDeferred("local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanupDone := make(chan error, 1)
+		go func() { cleanupDone <- cleanup() }()
+		requireManagerPending(t, cleanupDone, "remove cleanup")
+		replacement := Definition{ID: "local", Version: "1", Source: Local, Activate: func(context.Context, *Run) error { return nil }}
+		if err := m.Register(t.Context(), replacement, true); !errors.Is(err, ErrConflict) {
+			t.Fatalf("same-ID registration bypassed rollback tombstone: %v", err)
+		}
+		releaseCleanupOnce()
+		if err := receive(t, cleanupDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := receive(t, prepareDone); !errors.Is(err, context.Canceled) {
+			t.Fatalf("aborting candidate result: %v", err)
+		}
+		if err := m.Register(t.Context(), replacement, true); err != nil {
+			t.Fatalf("same-ID registration after rollback: %v", err)
+		}
+		state(t, m, "local", Active)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+			t.Fatalf("cleanup counts after close: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+		}
+	})
+}
+
+func TestDisableDrainsPreparedCandidateWithoutSelfWaitRegression(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+	releaseCleanupOnce := sync.OnceFunc(func() { close(releaseCleanup) })
+	defer releaseCleanupOnce()
+	var activations, oldCleanups, candidateCleanups atomic.Int32
+	d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(_ context.Context, r *Run) error {
+		switch activations.Add(1) {
+		case 1:
+			return r.Own(func() error { oldCleanups.Add(1); return nil })
+		case 2:
+			return r.Own(func() error {
+				candidateCleanups.Add(1)
+				close(cleanupStarted)
+				<-releaseCleanup
+				return nil
+			})
+		default:
+			return nil
+		}
+	}}
+	register(t, m, d)
+	old := state(t, m, "local", Active)
+	candidate, err := m.Prepare(t.Context(), "local", old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disableDone := make(chan error, 1)
+	go func() { disableDone <- m.Disable("local") }()
+	receive(t, cleanupStarted)
+	requireManagerPending(t, disableDone, "disable")
+	releaseCleanupOnce()
+	if err := receive(t, disableDone); err != nil {
+		t.Fatal(err)
+	}
+	if err := candidate.Commit(t.Context()); !errors.Is(err, ErrConflict) {
+		t.Fatalf("prepared candidate committed after disable: %v", err)
+	}
+	if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+		t.Fatalf("cleanup counts: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+		t.Fatalf("cleanup replayed: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+	}
+}
+
+func TestDisableWaitsForPublishingCandidateRollbackRegression(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	publishingEntered, releasePublish := make(chan struct{}), make(chan struct{})
+	releasePublishOnce := sync.OnceFunc(func() { close(releasePublish) })
+	defer releasePublishOnce()
+	var activations, oldCleanups, candidateCleanups atomic.Int32
+	d := Definition{ID: "local", Version: "1", Source: Local, Activate: func(_ context.Context, r *Run) error {
+		switch activations.Add(1) {
+		case 1:
+			return r.Own(func() error { oldCleanups.Add(1); return nil })
+		case 2:
+			if err := r.Own(func() error { candidateCleanups.Add(1); return nil }); err != nil {
+				return err
+			}
+			return r.StagePrepared(func(context.Context, *Run) (func(), func(context.Context, *Run) error, error) {
+				close(publishingEntered)
+				<-releasePublish
+				return func() {}, func(context.Context, *Run) error { return nil }, nil
+			}, nil)
+		default:
+			return nil
+		}
+	}}
+	register(t, m, d)
+	old := state(t, m, "local", Active)
+	candidate, err := m.Prepare(t.Context(), "local", old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- candidate.Commit(t.Context()) }()
+	receive(t, publishingEntered)
+	disableDone := make(chan error, 1)
+	go func() { disableDone <- m.Disable("local") }()
+	requireManagerPending(t, disableDone, "disable")
+	releasePublishOnce()
+	if err := receive(t, disableDone); err != nil {
+		t.Fatal(err)
+	}
+	if err := receive(t, commitDone); !errors.Is(err, ErrRetired) {
+		t.Fatalf("publishing candidate commit result: %v", err)
+	}
+	if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+		t.Fatalf("cleanup counts: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+	}
+	state(t, m, "local", Disabled)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if oldCleanups.Load() != 1 || candidateCleanups.Load() != 1 {
+		t.Fatalf("cleanup replayed: old=%d candidate=%d", oldCleanups.Load(), candidateCleanups.Load())
+	}
+}

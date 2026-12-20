@@ -64,6 +64,7 @@ type slot struct {
 	failure         error
 	failureRun      *Run // manager.mu, generation whose failure owns public status
 	live, preparing *Run
+	candidate       *Run // manager.mu, unpublished candidate until publish or disposal finish
 	draining        int
 	ownedDraining   int // manager.mu, normal generations that keep the tombstone
 	removed         bool
@@ -263,9 +264,9 @@ func (m *Manager) RemoveDeferred(id string) (func() error, error) {
 	s.enabled = false
 	s.failure = nil
 	s.failureRun = nil
-	owned := s.live != nil || s.preparing != nil || s.ownedDraining != 0
-	var retired []*Run
-	m.detach(s, &retired)
+	owned := s.live != nil || s.preparing != nil || s.candidate != nil || s.ownedDraining != 0
+	var retired, pending []*Run
+	m.detach(s, &retired, &pending)
 	delete(m.slots, id)
 	if owned {
 		s.removed = true
@@ -274,7 +275,7 @@ func (m *Manager) RemoveDeferred(id string) (func() error, error) {
 	m.notifyLocked()
 	m.mu.Unlock()
 	return func() error {
-		err := m.drain(retired)
+		err := m.drainDetached(retired, pending)
 		m.mu.Lock()
 		m.finalizeRemovalLocked(s)
 		m.mu.Unlock()
@@ -300,17 +301,17 @@ func (m *Manager) stop(id string, remove bool) error {
 	s.enabled = false
 	s.failure = nil
 	s.failureRun = nil
-	var retired []*Run
-	m.detach(s, &retired)
+	var retired, pending []*Run
+	m.detach(s, &retired, &pending)
 	m.notifyLocked()
 	m.mu.Unlock()
-	err := m.drain(retired)
+	err := m.drainDetached(retired, pending)
 	m.reconcile()
 	return err
 }
 
 func (m *Manager) finalizeRemovalLocked(s *slot) {
-	if !s.removed || s.live != nil || s.preparing != nil || s.ownedDraining != 0 {
+	if !s.removed || s.live != nil || s.preparing != nil || s.candidate != nil || s.ownedDraining != 0 {
 		return
 	}
 	s.removed = false
@@ -322,19 +323,11 @@ func (m *Manager) finalizeRemovalLocked(s *slot) {
 // Invalidate the whole required subtree before any disposer runs. Preparing
 // consumers are canceled too, including a candidate racing a provider swap.
 // Providers publish their required consumer waiters before entering drain.
-func (m *Manager) detach(s *slot, retired *[]*Run) {
-	if s.preparing != nil {
-		candidate := s.preparing
-		candidate.cancel()
-		if candidate.prepared && !candidate.publishing {
-			s.preparing = nil
-			s.draining++
-			if !candidate.unownedDrain {
-				s.ownedDraining++
-			}
-			*retired = append(*retired, candidate)
-		}
-	}
+// Prepared non-publishing candidates are disposed by this caller; candidates
+// still activating, publishing or already aborting are left to their executor
+// and reported through pending so callers wait for the actual rollback.
+func (m *Manager) detach(s *slot, retired, pending *[]*Run) {
+	m.detachCandidate(s, retired, pending)
 	old := s.live
 	if old == nil {
 		return
@@ -348,11 +341,12 @@ func (m *Manager) detach(s *slot, retired *[]*Run) {
 	}
 	m.pending.Add(1)
 	for _, dep := range m.slots {
-		if dep.preparing != nil && dep.preparing.uses(old) {
-			dep.preparing.cancel()
-		}
 		if dep.live != nil && dep.live.uses(old) {
-			m.detach(dep, retired)
+			m.detach(dep, retired, pending)
+			continue
+		}
+		if candidate := unpublishedCandidate(dep); candidate != nil && candidate.uses(old) {
+			m.detachCandidate(dep, retired, pending)
 		}
 	}
 	*retired = append(*retired, old)
@@ -361,6 +355,42 @@ func (m *Manager) detach(s *slot, retired *[]*Run) {
 			old.waiters = append(old.waiters, r)
 		}
 	}
+}
+
+func unpublishedCandidate(s *slot) *Run {
+	if s.preparing != nil {
+		return s.preparing
+	}
+	if s.candidate != nil && s.candidate != s.live {
+		return s.candidate
+	}
+	return nil
+}
+
+func (m *Manager) detachCandidate(s *slot, retired, pending *[]*Run) {
+	candidate := unpublishedCandidate(s)
+	if candidate == nil {
+		return
+	}
+	candidate.cancel()
+	if s.preparing == candidate && candidate.prepared && !candidate.publishing {
+		s.preparing = nil
+		s.draining++
+		if !candidate.unownedDrain {
+			s.ownedDraining++
+		}
+		*retired = append(*retired, candidate)
+		return
+	}
+	*pending = append(*pending, candidate)
+}
+
+func (m *Manager) drainDetached(retired, pending []*Run) error {
+	err := m.drain(retired)
+	for _, r := range pending {
+		<-r.finished
+	}
+	return err
 }
 
 func (m *Manager) drain(retired []*Run) error {
@@ -396,6 +426,9 @@ func (m *Manager) drainReport(retired []*Run, report func(*Run, error)) error {
 			if report != nil {
 				report(r, r.finishErr)
 			}
+			if r.owner.candidate == r {
+				r.owner.candidate = nil
+			}
 			r.owner.draining--
 			if !r.unownedDrain {
 				r.owner.ownedDraining--
@@ -419,13 +452,13 @@ func (m *Manager) Close() error {
 		}
 		m.mu.Lock()
 		m.closed = true
-		var retired []*Run
+		var retired, pending []*Run
 		for _, s := range m.slots {
 			s.enabled = false
-			m.detach(s, &retired)
+			m.detach(s, &retired, &pending)
 		}
 		m.mu.Unlock()
-		m.closeErr = m.drain(retired)
+		m.closeErr = m.drainDetached(retired, pending)
 		m.pending.Wait()
 	})
 	return m.closeErr
@@ -444,18 +477,18 @@ func (m *Manager) parentCanceled() {
 		m.mu.Unlock()
 		return
 	}
-	var retired []*Run
+	var retired, pending []*Run
 	for _, s := range m.slots {
-		active := s.live != nil || s.preparing != nil
-		m.detach(s, &retired)
+		active := s.live != nil || s.preparing != nil || s.candidate != nil
+		m.detach(s, &retired, &pending)
 		if active && s.enabled && s.failure == nil {
 			s.failure = cause
 		}
 		m.finalizeRemovalLocked(s)
 	}
 	for _, s := range m.removing {
-		active := s.live != nil || s.preparing != nil
-		m.detach(s, &retired)
+		active := s.live != nil || s.preparing != nil || s.candidate != nil
+		m.detach(s, &retired, &pending)
 		if active && s.enabled && s.failure == nil {
 			s.failure = cause
 		}
@@ -463,7 +496,7 @@ func (m *Manager) parentCanceled() {
 	}
 	m.notifyLocked()
 	m.mu.Unlock()
-	_ = m.drain(retired)
+	_ = m.drainDetached(retired, pending)
 	m.reconcile()
 }
 
@@ -477,7 +510,7 @@ func (m *Manager) service(key Key) Service {
 }
 
 func (m *Manager) reserve(s *slot) *Run {
-	if m.closed || !s.enabled || s.failure != nil || s.preparing != nil || s.draining != 0 || m.parent.Err() != nil {
+	if m.closed || !s.enabled || s.failure != nil || s.preparing != nil || s.candidate != nil || s.draining != 0 || m.parent.Err() != nil {
 		return nil
 	}
 	deps := make(map[Key]Service)
@@ -491,6 +524,7 @@ func (m *Manager) reserve(s *slot) *Run {
 	ctx, cancel := context.WithCancel(m.parent)
 	r := &Run{Generation: m.sequence.Add(1), manager: m, owner: s, ctx: ctx, cancel: cancel, required: deps, exports: make(map[string]Handler), optional: make(map[Key]Service), wake: make(chan struct{}, 1), finished: make(chan struct{})}
 	s.preparing = r
+	s.candidate = r
 	m.runs[r] = struct{}{}
 	m.pending.Add(1)
 	return r
@@ -724,9 +758,12 @@ func callPublish(ctx context.Context, prior *Run, publish func(context.Context, 
 
 func (m *Manager) finishCommitLocked(r *Run, unlock func()) error {
 	s := r.owner
-	var retired []*Run
+	var retired, pending []*Run
 	s.preparing = nil
-	m.detach(s, &retired)
+	if s.candidate == r {
+		s.candidate = nil
+	}
+	m.detach(s, &retired, &pending)
 	s.live = r
 	if !r.held {
 		r.active.Store(true)
@@ -741,6 +778,6 @@ func (m *Manager) finishCommitLocked(r *Run, unlock func()) error {
 	// Publication is irreversible. Never report a retired disposer failure as
 	// a failed replacement: callers might repeat a committed operation. Each
 	// retired generation reports its own cleanup diagnostic exactly once.
-	_ = m.drain(retired)
+	_ = m.drainDetached(retired, pending)
 	return nil
 }

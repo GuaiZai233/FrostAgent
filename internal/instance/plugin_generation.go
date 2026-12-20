@@ -31,38 +31,39 @@ func (p *pluginSet) lockReload(guard reloadGuard) (func(), error) {
 }
 
 // A reload pins the exact live generation and reserves its slot until cleanup.
-func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel context.CancelFunc, guard reloadGuard) (*managedPlugin, error) {
+func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel context.CancelFunc, guard reloadGuard) (*managedPlugin, *reloadReservation, error) {
 	p := &r.plugins
 	unlock, err := p.lockReload(guard)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.stopped || p.db == nil || p.instance != r.Engine.InstanceID || r.Scope.Context().Err() != nil {
-		return nil, plugins.ErrCommand
+		return nil, nil, plugins.ErrCommand
 	}
 	if p.preparing[id] != nil {
-		return nil, plugins.ErrConflict
+		return nil, nil, plugins.ErrConflict
 	}
 	old := p.live[id]
 	if old == nil || !old.valid() {
 		// No reservation. An outdated card still needs a conflict response
 		// after disable, revocation or uninstall.
-		return nil, nil
+		return nil, nil, nil
 	}
 	if revision != "" && old.approval.Status().Revision != revision {
-		return nil, plugins.ErrConflict
+		return nil, nil, plugins.ErrConflict
 	}
 	// Serialize cache creation with uninstall. Compilation below never
 	// creates files or reopens a potentially removed directory.
 	if err := pluginCache(p.dir, id, false); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	p.preparing[id] = cancel
-	return old, nil
+	reservation := &reloadReservation{cancel: cancel}
+	p.preparing[id] = reservation
+	return old, reservation, nil
 }
 
 func (r *Runtime) reloadPlugin(ctx context.Context, id string) error {
@@ -80,15 +81,20 @@ func (r *Runtime) reloadApproved(ctx context.Context, id, revision string, guard
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(r.Scope.Context(), cancel)()
-	old, err := r.beginReload(ctx, id, revision, cancel, guard)
+	old, reservation, err := r.beginReload(ctx, id, revision, cancel, guard)
 	if err != nil {
 		return err
 	}
 	p := &r.plugins
 	if old != nil {
 		defer func() {
+			if p.reloadCleanupHook != nil {
+				p.reloadCleanupHook()
+			}
 			p.mu.Lock()
-			delete(p.preparing, id)
+			if p.preparing[id] == reservation {
+				delete(p.preparing, id)
+			}
 			p.mu.Unlock()
 			// VM initialization may wrap or discard its cancellation error.
 			if err != nil && ctx.Err() != nil {

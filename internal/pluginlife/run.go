@@ -278,8 +278,8 @@ func (r *Run) Fail(err error) {
 	r.owner.failure = err
 	r.owner.failureRun = r
 	r.unownedDrain = true
-	var retired []*Run
-	m.detach(r.owner, &retired)
+	var retired, pending []*Run
+	m.detach(r.owner, &retired, &pending)
 	m.notifyLocked()
 	m.mu.Unlock()
 	owner, origin := r.owner, r
@@ -300,6 +300,9 @@ func (r *Run) Fail(err error) {
 				owner.failure = errors.Join(owner.failure, diagnostic)
 			}
 		})
+		for _, waiting := range pending {
+			<-waiting.finished
+		}
 		m.reconcile()
 	}()
 }

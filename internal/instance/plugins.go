@@ -38,7 +38,7 @@ type pluginSet struct {
 	instance, dir, prefix string
 	stopped               bool
 	live                  map[string]*managedPlugin
-	preparing             map[string]context.CancelFunc
+	preparing             map[string]*reloadReservation
 	changes               atomic.Uint64 // detect administrative writes during an unlocked status read
 	failures              map[string]string
 	stopping              atomic.Bool
@@ -46,6 +46,7 @@ type pluginSet struct {
 	activationHook        func(*pluginlife.Run)           // test seam: real activation paused before persistence
 	failedStartHook       func(func() error) func() error // test seam: observe rejected initial rollback
 	preparePublishHook    func()                          // test seam: replacement reached adapter publication preparation
+	reloadCleanupHook     func()                          // test seam: reload reached deferred reservation release
 }
 
 // releaseToken marks the point where the host management locks that admitted a
@@ -99,7 +100,7 @@ func (p *pluginSet) releaseFailedStarts(token *releaseToken) []func() error {
 func newPluginSet(h runtimeHost) pluginSet {
 	return pluginSet{
 		db: h.db, instance: h.instanceID, dir: h.dir, prefix: h.prefix,
-		live: make(map[string]*managedPlugin), preparing: make(map[string]context.CancelFunc), failures: make(map[string]string),
+		live: make(map[string]*managedPlugin), preparing: make(map[string]*reloadReservation), failures: make(map[string]string),
 	}
 }
 
@@ -333,15 +334,23 @@ func (p *pluginSet) trackDisabled(r *Runtime, entry plugins.Entry) {
 	}
 }
 
+type reloadReservation struct {
+	cancel context.CancelFunc
+}
+
 func (p *pluginSet) retire(id string) {
+	// Cancel and unbind the exact in-flight reload reservation before the
+	// generation disappears. Its deferred identity-checked release must not
+	// keep a newly enabled generation's reservation blocked or delete it.
+	if reservation := p.preparing[id]; reservation != nil {
+		delete(p.preparing, id)
+		reservation.cancel()
+	}
 	if p.lifecycle == nil {
 		return
 	}
 	if live := p.live[id]; live != nil {
 		delete(p.live, id)
-		if cancel := p.preparing[id]; cancel != nil {
-			cancel()
-		}
 		if host, ok := live.pluginRuntime.(pluginAdmission); ok {
 			host.deactivate()
 		}
@@ -906,10 +915,24 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 		p = &offline
 	}
 	p.mu.Lock()
+	hostUnlock := unlock
+	unlock = nil // ownership transferred to unlockStarts
 	token := &releaseToken{}
 	p.activeRelease = token
-	defer p.unlockStarts(rt, unlock)
-	unlock = nil // ownership transferred to unlockStarts
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		p.unlockStarts(rt, hostUnlock)
+	}
+	defer func() {
+		if !released {
+			released = true
+			p.unlockStarts(rt, hostUnlock)
+		}
+	}()
 	entries, err := plugins.Read(r.Context(), m.db, id)
 	if err == nil && r.Method == http.MethodPost {
 		ctx := context.WithValue(r.Context(), deferredCleanupKey{}, true)
@@ -920,6 +943,9 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 		}
 	}
 	if err != nil {
+		// Revoke and flow deferred rollback cleanups before reporting a failed
+		// command too, so neither success nor failure is written under host locks.
+		release()
 		switch {
 		case errors.Is(err, plugins.ErrConflict), errors.Is(err, storage.ErrModulePayloadConflict):
 			writeError(w, ErrBusy)
@@ -932,7 +958,19 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 		}
 		return
 	}
-	writeJSON(w, map[string]any{"plugins": p.statuses(entries)})
+	// Snapshot the exact state under the set lock, then release both host
+	// management locks and wait for deferred rollback cleanups before the first
+	// successful response byte is written.
+	body, encodeErr := json.Marshal(map[string]any{"plugins": p.statuses(entries)})
+	release()
+	if encodeErr != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": "plugin operation failed; reload before retrying"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
 }
 
 type pluginStatus struct {

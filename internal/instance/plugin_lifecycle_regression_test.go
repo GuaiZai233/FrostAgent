@@ -3,6 +3,7 @@
 package instance
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1756,4 +1757,559 @@ func TestStartupPauseLateFailedStartCleanupRegression(t *testing.T) {
 	if left != 0 {
 		t.Fatalf("startup failed-start queue was not drained: %d pending", left)
 	}
+}
+
+type watchedResponseWriter struct {
+	mu        sync.Mutex
+	header    http.Header
+	status    int
+	body      bytes.Buffer
+	wrote     chan struct{}
+	wroteOnce sync.Once
+	onWrite   func()
+}
+
+func newWatchedResponseWriter(onWrite func()) *watchedResponseWriter {
+	return &watchedResponseWriter{header: make(http.Header), wrote: make(chan struct{}), onWrite: onWrite}
+}
+
+func (w *watchedResponseWriter) Header() http.Header { return w.header }
+
+func (w *watchedResponseWriter) markWrite() {
+	w.wroteOnce.Do(func() {
+		if w.onWrite != nil {
+			w.onWrite()
+		}
+		close(w.wrote)
+	})
+}
+
+func (w *watchedResponseWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = code
+	}
+	w.mu.Unlock()
+	w.markWrite()
+}
+
+func (w *watchedResponseWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	w.mu.Unlock()
+	w.markWrite()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.body.Write(p)
+}
+
+func (w *watchedResponseWriter) StatusCode() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
+}
+
+func (w *watchedResponseWriter) Body() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Clone(w.body.Bytes())
+}
+
+func (w *watchedResponseWriter) Wrote() bool {
+	select {
+	case <-w.wrote:
+		return true
+	default:
+		return false
+	}
+}
+
+func pluginManagementRequest(ctx context.Context, id, body string) *http.Request {
+	r := httptest.NewRequestWithContext(managementauth.WithLocalAdmin(ctx), http.MethodPost, "/api/instances/"+id+"/plugins", strings.NewReader(body))
+	return r
+}
+
+func readPluginStatusHTTP(t *testing.T, m *Manager, id, target string) pluginStatus {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/instances/"+id+"/plugins", nil)
+	req = req.WithContext(managementauth.WithLocalAdmin(req.Context()))
+	w := httptest.NewRecorder()
+	m.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("plugin status GET returned %d: %s", w.Code, w.Body.String())
+	}
+	return pluginStatusFromBody(t, w.Body.Bytes(), target)
+}
+
+func pluginStatusFromBody(t *testing.T, body []byte, target string) pluginStatus {
+	t.Helper()
+	var result struct {
+		Plugins []pluginStatus `json:"plugins"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatalf("decode plugin statuses: %v: %.300s", err, body)
+	}
+	for _, item := range result.Plugins {
+		if item.ID == target {
+			return item
+		}
+	}
+	t.Fatalf("plugin %s missing from response: %.300s", target, body)
+	return pluginStatus{}
+}
+
+func waitPluginDisabledSQL(t *testing.T, m *Manager, id, target string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if stored := storedPluginStatus(t, m, id, target); !stored.Enabled {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SQL did not persist disabled plugin %s", target)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func waitPluginDisabledHTTP(t *testing.T, m *Manager, id, target string) pluginStatus {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		req := httptest.NewRequest(http.MethodGet, "/api/instances/"+id+"/plugins", nil)
+		req = req.WithContext(managementauth.WithLocalAdmin(req.Context()))
+		w := httptest.NewRecorder()
+		m.ServeHTTP(w, req)
+		if w.Code == http.StatusConflict {
+			if time.Now().After(deadline) {
+				t.Fatalf("plugin status GET stayed busy: %s", w.Body.String())
+			}
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("plugin status GET returned %d: %s", w.Code, w.Body.String())
+		}
+		status := pluginStatusFromBody(t, w.Body.Bytes(), target)
+		if !status.Enabled && !status.Active {
+			return status
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plugin %s was not durably disabled: %+v", target, status)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func waitInstanceSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func storedPluginStatus(t *testing.T, m *Manager, id, target string) plugins.Status {
+	t.Helper()
+	entries, err := plugins.Read(t.Context(), m.db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if status := entry.Status(); status.ID == target {
+			return status
+		}
+	}
+	t.Fatalf("plugin %s missing from SQL", target)
+	return plugins.Status{}
+}
+
+func TestPluginDisableWaitsForReloadActivationRollbackHTTP(t *testing.T) {
+	for _, plugin := range []string{plugins.Bundled, plugins.Sticker} {
+		for _, abortBeforeDisable := range []bool{false, true} {
+			mode := "activating"
+			if abortBeforeDisable {
+				mode = "aborting"
+			}
+			t.Run(plugin+"/"+mode, func(t *testing.T) {
+				m := testManager(t)
+				id := create(t, m, "reload-disable-http").ID
+				if err := m.Enable(id, true); err != nil {
+					t.Fatal(err)
+				}
+				rt := m.instances[id].runtime
+				item := m.instances[id]
+				p := &rt.plugins
+				graph := rt.assembly.lifecycle
+				var a pluginAdmin
+				if plugin == plugins.Sticker {
+					a = enableStickerPlugin(t, m, id)
+				} else {
+					a = pluginAdmin{t, m, id, plugins.Bundled}
+					a.action("install")
+					a.grant(plugins.Echo)
+					a.action("enable")
+				}
+				before := a.do(nil, 200)
+				p.mu.Lock()
+				old := p.live[plugin]
+				p.mu.Unlock()
+				if old == nil || !old.run.Active() {
+					t.Fatal("fixture plugin generation is not live")
+				}
+				oldStatus, ok := graph.Status(plugin)
+				if !ok || oldStatus.State != pluginlife.Active {
+					t.Fatalf("fixture graph status: %+v %t", oldStatus, ok)
+				}
+				oldGen := oldStatus.Generation
+
+				activateEntered := make(chan struct{})
+				activateCanceled := make(chan struct{})
+				releaseActivate := make(chan struct{})
+				releaseActivateOnce := sync.OnceFunc(func() { close(releaseActivate) })
+				defer releaseActivateOnce()
+				ownStarted := make(chan struct{})
+				releaseOwn := make(chan struct{})
+				var cleanupReleased atomic.Bool
+				releaseOwnOnce := sync.OnceFunc(func() {
+					cleanupReleased.Store(true)
+					close(releaseOwn)
+				})
+				defer releaseOwnOnce()
+
+				var hookCalls atomic.Int32
+				p.mu.Lock()
+				p.activationHook = func(run *pluginlife.Run) {
+					if hookCalls.Add(1) != 1 {
+						return
+					}
+					if err := run.Own(func() error {
+						close(ownStarted)
+						<-releaseOwn
+						return nil
+					}); err != nil {
+						t.Errorf("register blocking rollback cleanup: %v", err)
+					}
+					close(activateEntered)
+					if abortBeforeDisable {
+						<-releaseActivate
+						return
+					}
+					<-run.Context().Done()
+					close(activateCanceled)
+					<-releaseActivate
+				}
+				p.mu.Unlock()
+				defer func() {
+					p.mu.Lock()
+					p.activationHook = nil
+					p.mu.Unlock()
+				}()
+
+				reloadCtx := t.Context()
+				var cancelReload context.CancelFunc
+				if abortBeforeDisable {
+					reloadCtx, cancelReload = context.WithCancel(t.Context())
+					defer cancelReload()
+				}
+				reloadW := newWatchedResponseWriter(nil)
+				reloadDone := make(chan struct{})
+				go func() {
+					m.ServeHTTP(reloadW, pluginManagementRequest(reloadCtx, id, reloadCommand(before)))
+					close(reloadDone)
+				}()
+				waitInstanceSignal(t, activateEntered, "reload activation pause")
+
+				var earlyWrite atomic.Bool
+				disableW := newWatchedResponseWriter(func() {
+					if !cleanupReleased.Load() {
+						earlyWrite.Store(true)
+					}
+				})
+				disableBody, err := json.Marshal(map[string]any{"id": plugin, "action": "disable", "revision": before.Revision})
+				if err != nil {
+					t.Fatal(err)
+				}
+				disableDone := make(chan struct{})
+				startDisable := func() {
+					go func() {
+						m.ServeHTTP(disableW, pluginManagementRequest(t.Context(), id, string(disableBody)))
+						close(disableDone)
+					}()
+				}
+				if abortBeforeDisable {
+					// Cancel the reload request, let Activate return, and pause in
+					// the candidate's Own rollback before invoking host disable.
+					cancelReload()
+					releaseActivateOnce()
+					waitInstanceSignal(t, ownStarted, "reload candidate abort rollback")
+					startDisable()
+				} else {
+					startDisable()
+					waitInstanceSignal(t, activateCanceled, "reload candidate cancellation")
+				}
+
+				waitPluginDisabledSQL(t, m, id, plugin)
+				disabled := waitPluginDisabledHTTP(t, m, id, plugin)
+				if disabled.Enabled || disabled.Active || disabled.Revision == before.Revision {
+					t.Fatalf("disable was not durable before rollback finished: %+v", disabled)
+				}
+				if disableW.Wrote() || earlyWrite.Load() {
+					t.Fatal("disable HTTP response was written before candidate rollback completed")
+				}
+				select {
+				case <-disableDone:
+					t.Fatal("disable completed while candidate activation was still blocked")
+				default:
+				}
+				if !item.op.TryRLock() {
+					t.Fatal("instance operation lock held while disable waited for rollback")
+				} else {
+					item.op.RUnlock()
+				}
+				if !p.mu.TryLock() {
+					t.Fatal("plugin set lock held while disable waited for rollback")
+				} else {
+					p.mu.Unlock()
+				}
+				if status, ok := graph.Status(plugin); ok {
+					t.Fatalf("disabled plugin slot remained in graph: %+v", status)
+				}
+				if old.run.Active() || old.valid() {
+					t.Fatal("old generation remained active during reload disable")
+				}
+
+				if !abortBeforeDisable {
+					releaseActivateOnce()
+					waitInstanceSignal(t, ownStarted, "candidate rollback Own cleanup")
+				}
+				if disableW.Wrote() || earlyWrite.Load() {
+					t.Fatal("disable HTTP response was written before Own rollback finished")
+				}
+				select {
+				case <-disableDone:
+					t.Fatal("disable completed while candidate Own rollback was blocked")
+				default:
+				}
+				if status := readPluginStatusHTTP(t, m, id, plugin); status.Enabled || status.Active {
+					t.Fatalf("status changed while rollback was blocked: %+v", status)
+				}
+
+				releaseOwnOnce()
+				waitInstanceSignal(t, disableDone, "disable completion after rollback")
+				if earlyWrite.Load() {
+					t.Fatal("disable wrote its HTTP response before rollback completed")
+				}
+				if disableW.StatusCode() != http.StatusOK {
+					t.Fatalf("disable returned %d: %s", disableW.StatusCode(), disableW.Body())
+				}
+				disabled = pluginStatusFromBody(t, disableW.Body(), plugin)
+				if disabled.Enabled || disabled.Active || disabled.Error != "" {
+					t.Fatalf("disable response status: %+v", disabled)
+				}
+				if stored := storedPluginStatus(t, m, id, plugin); stored.Enabled || stored.Active {
+					t.Fatalf("SQL retained enabled plugin after disable: %+v", stored)
+				}
+
+				enableCommand := map[string]any{"id": plugin, "action": "enable", "revision": disabled.Revision}
+				if plugin == plugins.Sticker {
+					enableCommand["confirm"] = true
+				}
+				enabled := a.do(enableCommand, 200)
+				if !enabled.Enabled || !enabled.Active || enabled.Error != "" {
+					t.Fatalf("immediate re-enable after rollback failed: %+v", enabled)
+				}
+				if stored := storedPluginStatus(t, m, id, plugin); !stored.Enabled {
+					t.Fatalf("SQL did not persist re-enable: %+v", stored)
+				}
+				status, ok := graph.Status(plugin)
+				if !ok || !status.Enabled || status.State != pluginlife.Active || status.Generation == oldGen {
+					t.Fatalf("graph did not publish fresh generation: %+v %t old=%d", status, ok, oldGen)
+				}
+				p.mu.Lock()
+				fresh := p.live[plugin]
+				p.mu.Unlock()
+				if fresh == nil || fresh == old || !fresh.run.Active() || fresh.run.Generation != status.Generation {
+					t.Fatalf("fresh live mapping invalid: fresh=%v old=%v", fresh, old)
+				}
+				if old.run.Active() || old.valid() {
+					t.Fatal("old generation remained valid after re-enable")
+				}
+				waitInstanceSignal(t, reloadDone, "old reload response")
+				if reloadW.StatusCode() != http.StatusConflict {
+					t.Fatalf("old reload returned %d, want 409: %s", reloadW.StatusCode(), reloadW.Body())
+				}
+				if plugin == plugins.Sticker {
+					if oldHost, ok := old.pluginRuntime.(*stickerHost); ok {
+						if oldHost.valid() || activeStickerHost(t, rt) == oldHost {
+							t.Fatal("old sticker generation retained authority")
+						}
+					}
+					stickerDialogue(t, rt, stickerRun(id), "", "", true)
+				} else {
+					a.checkDialogue("allowed", "fixture-echo", nil)
+				}
+			})
+		}
+	}
+}
+
+func TestPluginReloadReservationReleasedAcrossDisableAndReenableRegression(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "reload-reservation").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	p := &rt.plugins
+	graph := rt.assembly.lifecycle
+	a := pluginAdmin{t, m, id, plugins.Bundled}
+	installEchoPlugin(t, a, "")
+	before := a.do(nil, 200)
+
+	firstEntered := make(chan struct{})
+	firstCanceled := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	releaseFirstOnce := sync.OnceFunc(func() { close(releaseFirst) })
+	defer releaseFirstOnce()
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+	releaseHookOnce := sync.OnceFunc(func() { close(releaseHook) })
+	defer releaseHookOnce()
+	secondEntered := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	releaseSecondOnce := sync.OnceFunc(func() { close(releaseSecond) })
+	defer releaseSecondOnce()
+
+	var hookOnce sync.Once
+	p.mu.Lock()
+	p.activationHook = func(run *pluginlife.Run) {
+		close(firstEntered)
+		<-run.Context().Done()
+		close(firstCanceled)
+		<-releaseFirst
+	}
+	p.reloadCleanupHook = func() {
+		hookOnce.Do(func() {
+			close(hookEntered)
+			<-releaseHook
+		})
+	}
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.activationHook = nil
+		p.reloadCleanupHook = nil
+		p.mu.Unlock()
+	}()
+
+	reloadA := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		reloadA <- a.post(managementauth.WithLocalAdmin(t.Context()), reloadCommand(before), "")
+	}()
+	waitInstanceSignal(t, firstEntered, "old reload activation")
+
+	disableBody, err := json.Marshal(map[string]any{"id": plugins.Bundled, "action": "disable", "revision": before.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disableResponse := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		disableResponse <- a.post(managementauth.WithLocalAdmin(t.Context()), string(disableBody), "")
+	}()
+	waitInstanceSignal(t, firstCanceled, "old reload cancellation")
+	releaseFirstOnce()
+	waitInstanceSignal(t, hookEntered, "old reload deferred reservation release")
+
+	var disabledResp *httptest.ResponseRecorder
+	select {
+	case disabledResp = <-disableResponse:
+	case <-time.After(5 * time.Second):
+		t.Fatal("disable did not finish after old reload rollback")
+	}
+	if disabledResp.Code != http.StatusOK {
+		t.Fatalf("disable returned %d: %s", disabledResp.Code, disabledResp.Body.String())
+	}
+	disabled := pluginStatusFromBody(t, disabledResp.Body.Bytes(), plugins.Bundled)
+
+	p.mu.Lock()
+	p.activationHook = nil
+	p.mu.Unlock()
+	enabled := a.do(map[string]any{"id": plugins.Bundled, "action": "enable", "revision": disabled.Revision}, 200)
+	if !enabled.Enabled || !enabled.Active || enabled.Error != "" {
+		t.Fatalf("immediate re-enable failed: %+v", enabled)
+	}
+	enabledAfter := a.do(nil, 200)
+	if !enabledAfter.Enabled || !enabledAfter.Active {
+		t.Fatalf("enabled status after re-enable: %+v", enabledAfter)
+	}
+
+	p.mu.Lock()
+	p.activationHook = func(*pluginlife.Run) {
+		close(secondEntered)
+		<-releaseSecond
+	}
+	p.mu.Unlock()
+	reloadB := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		reloadB <- a.post(managementauth.WithLocalAdmin(t.Context()), reloadCommand(enabledAfter), "")
+	}()
+	select {
+	case <-secondEntered:
+	case w := <-reloadB:
+		t.Fatalf("new reload was rejected by stale cancellation reservation: %d: %s", w.Code, w.Body.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("new reload did not reach activation")
+	}
+	p.mu.Lock()
+	reserved := p.preparing[plugins.Bundled] != nil
+	p.mu.Unlock()
+	if !reserved {
+		t.Fatal("new reload reservation is missing while activation is paused")
+	}
+
+	releaseHookOnce()
+	oldResp := make(chan *httptest.ResponseRecorder, 1)
+	select {
+	case w := <-reloadA:
+		oldResp <- w
+	case <-time.After(5 * time.Second):
+		t.Fatal("old reload did not finish after deferred release")
+	}
+	if w := <-oldResp; w.Code != http.StatusConflict {
+		t.Fatalf("old canceled reload returned %d, want 409: %s", w.Code, w.Body.String())
+	}
+	p.mu.Lock()
+	stillReserved := p.preparing[plugins.Bundled] != nil
+	p.mu.Unlock()
+	if !stillReserved {
+		t.Fatal("old reload deferred cleanup deleted the newer reservation")
+	}
+
+	releaseSecondOnce()
+	select {
+	case w := <-reloadB:
+		if w.Code != http.StatusOK {
+			t.Fatalf("new reload returned %d: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("new reload did not finish")
+	}
+	p.mu.Lock()
+	left := p.preparing[plugins.Bundled]
+	p.mu.Unlock()
+	if left != nil {
+		t.Fatal("new reload reservation was not released")
+	}
+	status, ok := graph.Status(plugins.Bundled)
+	if !ok || status.State != pluginlife.Active || !status.Enabled {
+		t.Fatalf("new reload did not publish active generation: %+v %t", status, ok)
+	}
+	a.checkDialogue("allowed", "fixture-echo", nil)
 }
