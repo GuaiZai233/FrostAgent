@@ -85,13 +85,62 @@ func (c *Candidate) Publish(ctx context.Context, old *Runtime) (*Runtime, error)
 	return live, err
 }
 
-// TryPublish transfers ownership only on success. The lifecycle host owns
-// rollback and must close the candidate after releasing publication locks.
-func (c *Candidate) TryPublish(ctx context.Context, old *Runtime) (*Runtime, error) {
+// A Publication pins the old generation's commit gate before the lifecycle
+// graph lock is taken. Release must be called when the host abandons commit.
+type Publication struct {
+	candidate *Candidate
+	old       *Runtime
+	previous  []toolruntime.Handle
+	once      sync.Once
+}
+
+func (p *Publication) Release() {
+	p.once.Do(func() {
+		if p.old != nil {
+			p.old.mu.Unlock()
+		}
+	})
+}
+
+// PreparePublish waits for a count already inside the old commit gate to
+// finish, without holding the plugin lifecycle graph lock. The old bridge can
+// never commit after the registration pointer changes.
+func (c *Candidate) PreparePublish(ctx context.Context, old *Runtime) (*Publication, error) {
 	if c.live == nil {
 		return nil, ErrDenied
 	}
-	if err := c.publish(ctx, old); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p := &Publication{candidate: c, old: old}
+	if old != nil {
+		old.mu.Lock()
+		if !old.active || old.config.Instance != c.live.config.Instance || ctx.Err() != nil {
+			old.mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, ErrDenied
+		}
+		p.previous = slices.Collect(maps.Values(old.handles))
+	}
+	return p, nil
+}
+
+// Commit performs only the final registry swap. It is safe to call once; the
+// old commit gate is released on success and failure.
+func (p *Publication) Commit(ctx context.Context) (*Runtime, error) {
+	defer p.Release()
+	c := p.candidate
+	if c == nil || c.live == nil {
+		return nil, ErrDenied
+	}
+	if err := c.group.Publish(ctx, p.previous, func() {
+		if p.old != nil {
+			p.old.active = false
+		}
+		c.live.active = true
+	}); err != nil {
 		return nil, err
 	}
 	live := c.live
@@ -99,24 +148,14 @@ func (c *Candidate) TryPublish(ctx context.Context, old *Runtime) (*Runtime, err
 	return live, nil
 }
 
-func (c *Candidate) publish(ctx context.Context, old *Runtime) error {
-	var previous []toolruntime.Handle
-	if old != nil {
-		// Let a count already inside the commit gate finish; no old bridge
-		// can commit after the registration pointer changes.
-		old.mu.Lock()
-		defer old.mu.Unlock()
-		if !old.active || old.config.Instance != c.live.config.Instance {
-			return ErrDenied
-		}
-		previous = slices.Collect(maps.Values(old.handles))
+// TryPublish transfers ownership only on success. The lifecycle host owns
+// rollback and must close the candidate after releasing publication locks.
+func (c *Candidate) TryPublish(ctx context.Context, old *Runtime) (*Runtime, error) {
+	p, err := c.PreparePublish(ctx, old)
+	if err != nil {
+		return nil, err
 	}
-	return c.group.Publish(ctx, previous, func() {
-		if old != nil {
-			old.active = false
-		}
-		c.live.active = true
-	})
+	return p.Commit(ctx)
 }
 
 func (r *Runtime) prepare(registry *toolruntime.Registry, tools []core.Tool) (*Candidate, error) {

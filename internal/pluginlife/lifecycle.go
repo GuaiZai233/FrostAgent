@@ -62,24 +62,47 @@ type slot struct {
 	failure         error
 	live, preparing *Run
 	draining        int
+	removed         bool
 }
 
 type Manager struct {
-	mu        sync.Mutex
-	parent    context.Context
-	sequence  *atomic.Uint64
-	slots     map[string]*slot
-	pending   sync.WaitGroup // additions under mu, no new work after closed
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
+	mu         sync.Mutex
+	parent     context.Context
+	stopParent func() bool
+	sequence   *atomic.Uint64
+	slots      map[string]*slot
+	removing   map[string]*slot
+	runs       map[*Run]struct{}
+	pending    sync.WaitGroup // additions under mu, no new work after closed
+	closed     bool
+	started    bool
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func New(parent context.Context, sequence *atomic.Uint64) *Manager {
+	return newManager(parent, sequence, true)
+}
+
+// NewDeferred keeps registrations and passive services live while withholding
+// all workers and optional notifications until Start admits the published runtime.
+func NewDeferred(parent context.Context, sequence *atomic.Uint64) *Manager {
+	return newManager(parent, sequence, false)
+}
+
+func newManager(parent context.Context, sequence *atomic.Uint64, started bool) *Manager {
+	if parent == nil {
+		parent = context.Background()
+	}
 	if sequence == nil {
 		sequence = new(atomic.Uint64)
 	}
-	return &Manager{parent: parent, sequence: sequence, slots: make(map[string]*slot)}
+	m := &Manager{
+		parent: parent, sequence: sequence, slots: make(map[string]*slot),
+		removing: make(map[string]*slot), runs: make(map[*Run]struct{}), started: started,
+	}
+	m.stopParent = context.AfterFunc(parent, m.parentCanceled)
+	return m
 }
 
 func (m *Manager) Status(id string) (Status, bool) {
@@ -91,11 +114,22 @@ func (m *Manager) Status(id string) (Status, bool) {
 	}
 	status := Status{ID: id, Source: s.def.Source, Version: s.def.Version, Enabled: s.enabled, Err: s.failure}
 	switch {
-	case s.live != nil && s.live.held:
+	case s.live != nil && s.live.held && s.live.ctx.Err() == nil:
 		status.State = Starting
 	case s.live != nil:
-		status.State = Active
-		status.Generation = s.live.Generation
+		if s.live.Active() {
+			status.State = Active
+			status.Generation = s.live.Generation
+		} else {
+			status.State = Failed
+			if status.Err == nil {
+				if err := s.live.ctx.Err(); err != nil {
+					status.Err = err
+				} else {
+					status.Err = ErrRetired
+				}
+			}
+		}
 	case !s.enabled:
 		status.State = Disabled
 	case s.failure != nil:
@@ -106,6 +140,30 @@ func (m *Manager) Status(id string) (Status, bool) {
 		status.State = Waiting
 	}
 	return status, true
+}
+
+// Start admits workers and optional observers for already live generations.
+// Deferred managers keep passive management services available before this.
+func (m *Manager) Start() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.started {
+		return
+	}
+	m.started = true
+	for _, id := range slices.Sorted(maps.Keys(m.slots)) {
+		if s := m.slots[id]; s != nil {
+			m.startRunLocked(s.live)
+		}
+	}
+}
+
+func (m *Manager) startRunLocked(r *Run) {
+	if r == nil || !m.started || r.held || r.workersStarted {
+		return
+	}
+	r.workersStarted = true
+	r.start()
 }
 
 func (m *Manager) Register(ctx context.Context, d Definition, enabled bool) error {
@@ -122,7 +180,7 @@ func (m *Manager) Register(ctx context.Context, d Definition, enabled bool) erro
 	d.Requires = slices.Clone(d.Requires)
 	d.Optional = slices.Clone(d.Optional)
 	m.mu.Lock()
-	if m.closed || m.slots[d.ID] != nil {
+	if m.closed || m.slots[d.ID] != nil || m.removing[d.ID] != nil {
 		m.mu.Unlock()
 		return ErrConflict
 	}
@@ -176,12 +234,59 @@ func (m *Manager) Enable(ctx context.Context, id string) error {
 	return m.launch(ctx, r)
 }
 func (m *Manager) Disable(id string) error { return m.stop(id, false) }
-func (m *Manager) Remove(id string) error  { return m.stop(id, true) }
+func (m *Manager) Remove(id string) error {
+	cleanup, err := m.RemoveDeferred(id)
+	if err != nil {
+		return err
+	}
+	return cleanup()
+}
 
-func (m *Manager) stop(id string, remove bool) error {
+// RemoveDeferred revokes the slot before returning and keeps a tombstone until
+// cleanup completes, so an uninstall cannot race a same-ID registration.
+// Callers that hold host management locks run the returned cleanup after
+// releasing them. Failure-detached generations have no owned run left and keep
+// the immediate reuse path needed for fault recovery.
+func (m *Manager) RemoveDeferred(id string) (func() error, error) {
 	m.mu.Lock()
 	s := m.slots[id]
-	if m.closed || s == nil || (remove && s.def.Source == Native) {
+	if m.closed || s == nil || s.def.Source == Native {
+		m.mu.Unlock()
+		return nil, ErrConflict
+	}
+	s.enabled = false
+	s.failure = nil
+	owned := s.live != nil || s.preparing != nil
+	var retired []*Run
+	m.detach(s, &retired)
+	delete(m.slots, id)
+	if owned {
+		s.removed = true
+		m.removing[id] = s
+	}
+	m.notifyLocked()
+	m.mu.Unlock()
+	return func() error {
+		err := m.drain(retired)
+		m.mu.Lock()
+		m.finalizeRemovalLocked(s)
+		m.mu.Unlock()
+		m.reconcile()
+		return err
+	}, nil
+}
+
+func (m *Manager) stop(id string, remove bool) error {
+	if remove {
+		cleanup, err := m.RemoveDeferred(id)
+		if err != nil {
+			return err
+		}
+		return cleanup()
+	}
+	m.mu.Lock()
+	s := m.slots[id]
+	if m.closed || s == nil {
 		m.mu.Unlock()
 		return ErrConflict
 	}
@@ -189,9 +294,6 @@ func (m *Manager) stop(id string, remove bool) error {
 	s.failure = nil
 	var retired []*Run
 	m.detach(s, &retired)
-	if remove {
-		delete(m.slots, id)
-	}
 	m.notifyLocked()
 	m.mu.Unlock()
 	err := m.drain(retired)
@@ -199,13 +301,24 @@ func (m *Manager) stop(id string, remove bool) error {
 	return err
 }
 
+func (m *Manager) finalizeRemovalLocked(s *slot) {
+	if !s.removed || s.live != nil || s.preparing != nil || s.draining != 0 {
+		return
+	}
+	s.removed = false
+	if m.removing[s.def.ID] == s {
+		delete(m.removing, s.def.ID)
+	}
+}
+
 // Invalidate the whole required subtree before any disposer runs. Preparing
 // consumers are canceled too, including a candidate racing a provider swap.
+// Providers publish their required consumer waiters before entering drain.
 func (m *Manager) detach(s *slot, retired *[]*Run) {
 	if s.preparing != nil {
 		candidate := s.preparing
 		candidate.cancel()
-		if candidate.prepared {
+		if candidate.prepared && !candidate.publishing {
 			s.preparing = nil
 			s.draining++
 			*retired = append(*retired, candidate)
@@ -229,22 +342,54 @@ func (m *Manager) detach(s *slot, retired *[]*Run) {
 		}
 	}
 	*retired = append(*retired, old)
+	for r := range m.runs {
+		if r != old && r.uses(old) {
+			old.waiters = append(old.waiters, r)
+		}
+	}
 }
 
 func (m *Manager) drain(retired []*Run) error {
+	return m.drainReport(retired, nil)
+}
+
+// drainReport runs the same exact-once disposal as drain. report runs with the
+// graph lock held before pending completion, so asynchronous fault cleanup
+// errors are visible to Status and Close waiters without a second replay.
+func (m *Manager) drainReport(retired []*Run, report func(*Run, error)) error {
 	var err error
 	for _, r := range retired {
-		err = errors.Join(err, r.dispose())
-		m.mu.Lock()
-		r.owner.draining--
-		m.mu.Unlock()
-		m.pending.Done()
+		r.finishOnce.Do(func() {
+			m.mu.Lock()
+			waiters := slices.Clone(r.waiters)
+			m.mu.Unlock()
+			for _, waiter := range waiters {
+				if waiter != r {
+					<-waiter.finished
+				}
+			}
+			r.finishErr = r.dispose()
+			m.mu.Lock()
+			if report != nil {
+				report(r, r.finishErr)
+			}
+			r.owner.draining--
+			delete(m.runs, r)
+			m.pending.Done()
+			m.finalizeRemovalLocked(r.owner)
+			m.mu.Unlock()
+			close(r.finished)
+		})
+		err = errors.Join(err, r.finishErr)
 	}
 	return err
 }
 
 func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
+		if m.stopParent != nil {
+			m.stopParent()
+		}
 		m.mu.Lock()
 		m.closed = true
 		var retired []*Run
@@ -257,6 +402,42 @@ func (m *Manager) Close() error {
 		m.pending.Wait()
 	})
 	return m.closeErr
+}
+
+// Pausing the instance cancels the host lifetime. Revoke every active or
+// preparing generation, but keep enabled intent so a rebuilt runtime restores
+// the same durable approval instead of treating pause as an explicit disable.
+func (m *Manager) parentCanceled() {
+	cause := m.parent.Err()
+	if cause == nil {
+		cause = context.Canceled
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	var retired []*Run
+	for _, s := range m.slots {
+		active := s.live != nil || s.preparing != nil
+		m.detach(s, &retired)
+		if active && s.enabled && s.failure == nil {
+			s.failure = cause
+		}
+		m.finalizeRemovalLocked(s)
+	}
+	for _, s := range m.removing {
+		active := s.live != nil || s.preparing != nil
+		m.detach(s, &retired)
+		if active && s.enabled && s.failure == nil {
+			s.failure = cause
+		}
+		m.finalizeRemovalLocked(s)
+	}
+	m.notifyLocked()
+	m.mu.Unlock()
+	_ = m.drain(retired)
+	m.reconcile()
 }
 
 func (m *Manager) service(key Key) Service {
@@ -281,8 +462,9 @@ func (m *Manager) reserve(s *slot) *Run {
 		deps[key] = h
 	}
 	ctx, cancel := context.WithCancel(m.parent)
-	r := &Run{Generation: m.sequence.Add(1), manager: m, owner: s, ctx: ctx, cancel: cancel, required: deps, exports: make(map[string]Handler), optional: make(map[Key]Service), wake: make(chan struct{}, 1)}
+	r := &Run{Generation: m.sequence.Add(1), manager: m, owner: s, ctx: ctx, cancel: cancel, required: deps, exports: make(map[string]Handler), optional: make(map[Key]Service), wake: make(chan struct{}, 1), finished: make(chan struct{})}
 	s.preparing = r
+	m.runs[r] = struct{}{}
 	m.pending.Add(1)
 	return r
 }
@@ -417,39 +599,111 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 		release()
 		return ErrConflict
 	}
-	err := ctx.Err()
-	if m.closed || r.ctx.Err() != nil || !s.enabled || m.slots[s.def.ID] != s {
-		err = ErrRetired
+	validate := func() error {
+		err := ctx.Err()
+		if m.closed || r.ctx.Err() != nil || !s.enabled || m.slots[s.def.ID] != s {
+			err = ErrRetired
+		}
+		if r.held && s.live != nil {
+			err = ErrConflict
+		}
+		return err
 	}
-	if r.held && s.live != nil {
-		err = ErrConflict
-	}
-	var retired []*Run
-	// publish is a trusted adapter operation only. It commits staged handles
-	// against the expected predecessor. It cannot call plugin code or reenter.
-	if err == nil && r.publish != nil {
-		func() {
-			defer func() {
-				if recover() != nil {
-					err = errors.New("plugin publication panic")
-				}
-			}()
-			err = r.publish(ctx, s.live)
-		}()
-	}
-	if err != nil {
+	if err := validate(); err != nil {
 		release()
 		return errors.Join(err, r.abort(err))
 	}
+	if r.preparePublish != nil || r.publish != nil {
+		// Adapter preparation and publication may wait for an old generation's
+		// commit gate (SQL count or collection commit). Never hold the graph lock
+		// across that wait, so unrelated Status, Enter and Fail calls progress.
+		prior := s.live
+		r.publishing = true
+		m.mu.Unlock()
+		var releaseGate func()
+		var err error
+		if r.preparePublish != nil {
+			var commitFn func(context.Context, *Run) error
+			releaseGate, commitFn, err = callPrepare(ctx, prior, r.preparePublish)
+			m.mu.Lock()
+			r.publishing = false
+			if err == nil {
+				if err = validate(); err == nil && s.live != prior {
+					err = ErrRetired
+				}
+				if err == nil {
+					err = callPublish(ctx, prior, commitFn)
+				}
+			}
+		} else {
+			// A legacy Stage callback performs the adapter publication itself.
+			// Run it without the graph lock, then validate that the expected
+			// generation is still current before making the candidate visible.
+			err = callPublish(ctx, prior, r.publish)
+			m.mu.Lock()
+			r.publishing = false
+			if err == nil {
+				err = validate()
+				if err == nil && s.live != prior {
+					err = ErrRetired
+				}
+			}
+		}
+		if err != nil {
+			m.mu.Unlock()
+			if releaseGate != nil {
+				releaseGate()
+			}
+			if unlock != nil {
+				unlock()
+			}
+			return errors.Join(err, r.abort(err))
+		}
+		if releaseGate != nil {
+			releaseGate()
+		}
+		return m.finishCommitLocked(r, unlock)
+	}
+	return m.finishCommitLocked(r, unlock)
+}
+
+func callPrepare(ctx context.Context, prior *Run, prepare func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)) (release func(), commit func(context.Context, *Run) error, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("plugin publication preparation panic")
+		}
+	}()
+	release, commit, err = prepare(ctx, prior)
+	if err == nil && commit == nil {
+		err = ErrConflict
+	}
+	return release, commit, err
+}
+
+func callPublish(ctx context.Context, prior *Run, publish func(context.Context, *Run) error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("plugin publication panic")
+		}
+	}()
+	return publish(ctx, prior)
+}
+
+func (m *Manager) finishCommitLocked(r *Run, unlock func()) error {
+	s := r.owner
+	var retired []*Run
 	s.preparing = nil
 	m.detach(s, &retired)
 	s.live = r
 	if !r.held {
 		r.active.Store(true)
-		r.start()
+		m.startRunLocked(r)
 		m.notifyLocked()
 	}
-	release()
+	m.mu.Unlock()
+	if unlock != nil {
+		unlock()
+	}
 	defer m.pending.Done()
 	// Publication is irreversible. Never report a retired disposer failure as
 	// a failed replacement: callers might repeat a committed operation.

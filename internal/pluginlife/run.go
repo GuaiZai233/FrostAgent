@@ -3,6 +3,7 @@ package pluginlife
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -86,14 +87,21 @@ type Run struct {
 	required   map[Key]Service
 	exports    map[string]Handler
 	// Only the synchronous activation function can stage registrations.
-	publish    func(context.Context, *Run) error
-	diagnostic func(error)
-	cleanup    []func() error
-	workers    []func(context.Context) error
-	wg         sync.WaitGroup
-	optional   map[Key]Service // manager.mu
-	changes    []change        // manager.mu
-	wake       chan struct{}
+	publish        func(context.Context, *Run) error
+	preparePublish func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)
+	diagnostic     func(error)
+	cleanup        []func() error
+	workers        []func(context.Context) error
+	workersStarted bool // manager.mu
+	publishing     bool // manager.mu, preparePublish runs without the graph lock
+	wg             sync.WaitGroup
+	optional       map[Key]Service // manager.mu
+	changes        []change        // manager.mu
+	wake           chan struct{}
+	finished       chan struct{}
+	finishOnce     sync.Once
+	finishErr      error
+	waiters        []*Run // manager.mu, written before the run enters drain
 }
 
 func (r *Run) Context() context.Context { return r.ctx }
@@ -120,7 +128,7 @@ func (r *Run) Release() error {
 	}
 	r.held = false
 	r.active.Store(true)
-	r.start()
+	m.startRunLocked(r)
 	m.notifyLocked()
 	m.mu.Unlock()
 	m.reconcile()
@@ -166,10 +174,27 @@ func (r *Run) Own(dispose func() error) error {
 	return nil
 }
 func (r *Run) Stage(publish func(context.Context, *Run) error, diagnostic func(error)) error {
-	if r.sealed.Load() || publish == nil || r.publish != nil {
+	if r.sealed.Load() || publish == nil || r.publish != nil || r.preparePublish != nil {
 		return ErrConflict
 	}
 	r.publish = publish
+	r.diagnostic = diagnostic
+	return nil
+}
+
+// StagePrepared splits a potentially blocking adapter acquisition from its
+// final registry swap. prepare runs without the graph lock, so unrelated slots
+// remain responsive while an old generation commits SQL or collection state.
+// commit must be short, nonblocking and reentrancy-free; release is always
+// called exactly once before drain or abort.
+func (r *Run) StagePrepared(
+	prepare func(context.Context, *Run) (release func(), commit func(context.Context, *Run) error, err error),
+	diagnostic func(error),
+) error {
+	if r.sealed.Load() || prepare == nil || r.publish != nil || r.preparePublish != nil {
+		return ErrConflict
+	}
+	r.preparePublish = prepare
 	r.diagnostic = diagnostic
 	return nil
 }
@@ -236,7 +261,18 @@ func (r *Run) Fail(err error) {
 	m.detach(r.owner, &retired)
 	m.notifyLocked()
 	m.mu.Unlock()
-	go func() { m.drain(retired); m.reconcile() }()
+	owner := r.owner
+	go func() {
+		_ = m.drainReport(retired, func(_ *Run, cleanupErr error) {
+			if cleanupErr == nil {
+				return
+			}
+			if m.slots[owner.def.ID] == owner && owner.live == nil {
+				owner.failure = errors.Join(owner.failure, fmt.Errorf("plugin cleanup: %w", cleanupErr))
+			}
+		})
+		m.reconcile()
+	}()
 }
 
 func (r *Run) start() {
@@ -266,8 +302,12 @@ func (r *Run) dispose() error {
 	for i := len(r.cleanup) - 1; i >= 0; i-- {
 		func() {
 			defer func() {
-				if recover() != nil {
-					err = errors.Join(err, errors.New("plugin cleanup panic"))
+				if recovered := recover(); recovered != nil {
+					if failure, ok := recovered.(error); ok {
+						err = errors.Join(err, fmt.Errorf("plugin cleanup panic: %w", failure))
+					} else {
+						err = errors.Join(err, fmt.Errorf("plugin cleanup panic: %v", recovered))
+					}
 				}
 			}()
 			err = errors.Join(err, r.cleanup[i]())
