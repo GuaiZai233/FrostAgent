@@ -249,6 +249,15 @@ func (m *Manager) Remove(id string) error {
 	return cleanup()
 }
 
+// Removing reports whether id is tombstoned while deferred removal cleanup is
+// still pending. A successor with the same ID cannot register until cleanup
+// completes and releases the tombstone.
+func (m *Manager) Removing(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.removing[id] != nil
+}
+
 // RemoveDeferred revokes the slot before returning and keeps a tombstone until
 // cleanup completes, so an uninstall cannot race a same-ID registration.
 // Callers that hold host management locks run the returned cleanup after

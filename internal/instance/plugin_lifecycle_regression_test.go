@@ -2100,6 +2100,51 @@ func TestPluginDisableWaitsForReloadActivationRollbackHTTP(t *testing.T) {
 				if status := readPluginStatusHTTP(t, m, id, plugin); status.Enabled || status.Active {
 					t.Fatalf("status changed while rollback was blocked: %+v", status)
 				}
+				retiring := readPluginStatusHTTP(t, m, id, plugin)
+				storedBefore := storedPluginStatus(t, m, id, plugin)
+				if retiring.Enabled || retiring.Active || storedBefore.Enabled {
+					t.Fatalf("plugin was not disabled before conflicting writes: %+v %+v", retiring, storedBefore)
+				}
+				p.mu.Lock()
+				failureBefore := p.failures[plugin]
+				p.mu.Unlock()
+				for _, action := range []string{"enable", "disable"} {
+					body := map[string]any{"id": plugin, "action": action, "revision": retiring.Revision}
+					if action == "enable" && plugin == plugins.Sticker {
+						body["confirm"] = true
+					}
+					encoded, err := json.Marshal(body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					w := httptest.NewRecorder()
+					m.ServeHTTP(w, pluginManagementRequest(t.Context(), id, string(encoded)))
+					if w.Code != http.StatusConflict {
+						t.Errorf("%s during retiring cleanup returned %d, want 409: %s", action, w.Code, w.Body.String())
+					}
+					if disableW.Wrote() || earlyWrite.Load() {
+						t.Errorf("%s raced an early first-disable response", action)
+					}
+					select {
+					case <-disableDone:
+						t.Errorf("%s completed while first disable cleanup was blocked", action)
+					default:
+					}
+					status := readPluginStatusHTTP(t, m, id, plugin)
+					if status.Enabled || status.Active || status.Revision != retiring.Revision || status.Error != retiring.Error {
+						t.Errorf("%s changed visible status while retiring: before=%+v after=%+v", action, retiring, status)
+					}
+					stored := storedPluginStatus(t, m, id, plugin)
+					if stored.Enabled || stored.Active || stored.Revision != storedBefore.Revision || stored.Error != storedBefore.Error {
+						t.Errorf("%s changed SQL status while retiring: before=%+v after=%+v", action, storedBefore, stored)
+					}
+					p.mu.Lock()
+					failureAfter := p.failures[plugin]
+					p.mu.Unlock()
+					if failureAfter != failureBefore {
+						t.Errorf("%s changed failure record: before=%q after=%q", action, failureBefore, failureAfter)
+					}
+				}
 
 				releaseOwnOnce()
 				waitInstanceSignal(t, disableDone, "disable completion after rollback")

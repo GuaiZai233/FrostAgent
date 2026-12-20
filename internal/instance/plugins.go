@@ -700,6 +700,13 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		if err != nil {
 			return err
 		}
+		if (cmd.Action == "enable" || cmd.Action == "disable") && p.lifecycle != nil && p.lifecycle.Removing(cmd.ID) {
+			// The retired graph slot still owns this ID until deferred rollback
+			// cleanup releases its tombstone. Reject before clearing failures or
+			// touching SQL so a racing enable/disable cannot resurrect or rewrite
+			// the retiring generation's durable state.
+			return plugins.ErrConflict
+		}
 		defer p.changes.Add(1)
 		delete(p.failures, cmd.ID)
 		stickerProvider := cmd.ID == plugins.Sticker
