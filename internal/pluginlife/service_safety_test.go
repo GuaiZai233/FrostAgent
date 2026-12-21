@@ -253,3 +253,31 @@ func TestStagePreparedHonorsCallerCancellation(t *testing.T) {
 		t.Fatalf("canceled candidate committed: %+v %t", status, ok)
 	}
 }
+
+func TestPublicServiceContextPreservesDeadlineExceeded(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	var handle Service
+	consumer := Definition{
+		ID: "deadline-consumer", Version: "1", Source: Native, RequiresServices: []string{"deadline-ops"},
+		Activate: func(_ context.Context, r *Run) error {
+			handle = r.ServiceByName("deadline-ops")
+			return nil
+		},
+	}
+	register(t, m, consumer)
+	provider := publicDefinition("deadline-provider", []string{"deadline-ops"}, func(_ context.Context, r *Run) error {
+		return r.ProvideService("deadline-ops", map[string]Handler{
+			"wait": func(ctx context.Context, _ any) (any, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+	})
+	register(t, m, provider)
+	parent, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	if _, err := handle.CallOperation(parent, "wait", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline cause not preserved: %v", err)
+	}
+}

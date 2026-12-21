@@ -152,13 +152,23 @@ func detachedCallContext(parent context.Context, linked ...context.Context) (con
 		ctx, cancel = context.WithCancel(context.Background())
 	}
 	stops := make([]func() bool, 0, len(linked)+1)
-	if parent.Done() != nil {
-		stops = append(stops, context.AfterFunc(parent, cancel))
-	}
-	for _, base := range linked {
-		if base != nil && base.Done() != nil {
-			stops = append(stops, context.AfterFunc(base, cancel))
+	link := func(base context.Context) {
+		if base == nil || base.Done() == nil {
+			return
 		}
+		stops = append(stops, context.AfterFunc(base, func() {
+			// A source deadline is represented by this context's own timer so
+			// callers observe context.DeadlineExceeded instead of racing with
+			// a linked AfterFunc that would cancel it as context.Canceled.
+			if base.Err() == context.DeadlineExceeded && hasDeadline {
+				return
+			}
+			cancel()
+		}))
+	}
+	link(parent)
+	for _, base := range linked {
+		link(base)
 	}
 	if parent.Err() != nil {
 		cancel()
