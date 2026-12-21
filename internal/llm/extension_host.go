@@ -76,61 +76,16 @@ func (h *ExtensionHost) Resolve(ctx context.Context) (RunContext, bool) {
 	return h.engine.resolveForegroundExtension(ctx)
 }
 
-// Prepare stages one extension generation with host policy checks stacked on
-// top of the adapter's own live grant/scope Check. The group is invisible
-// until Publish validates the whole competing-name set atomically.
+// Prepare stages one extension generation through the host-admitted registry,
+// which applies the engine's unified foreground, switch and revalidation
+// policy to both this seam and raw registry registrations. The group is
+// invisible until Publish validates the whole competing-name set atomically.
 func (h *ExtensionHost) Prepare(owner toolruntime.ExtensionOwner, registrations ...toolruntime.ExtensionRegistration) (*toolruntime.PluginGroup, error) {
 	e := h.engine
-	if e == nil || e.toolRegistry == nil || e.InstanceID == "" || owner.Instance == "" || owner.Instance != e.InstanceID {
+	if e == nil || e.toolRegistry == nil || e.InstanceID == "" || owner.Instance == "" || owner.Instance != e.InstanceID || len(registrations) == 0 {
 		return nil, toolruntime.ErrInvalid
 	}
-	if len(registrations) == 0 {
-		return nil, toolruntime.ErrInvalid
-	}
-	wrapped := make([]toolruntime.ExtensionRegistration, len(registrations))
-	for index, registration := range registrations {
-		if registration.Check == nil {
-			return nil, toolruntime.ErrInvalid
-		}
-		name := registration.Tool.Definition.Name
-		grant := registration.Check
-		// The closure captures only immutable registration data and the engine
-		// policy seam. No caller context or authority is retained. The adapter
-		// grant may block, so both the instance switch and foreground policy
-		// are checked again after it returns; execution admission and
-		// CheckExtensionCall share this exact check.
-		check := func(ctx context.Context) error {
-			if !e.extensionExecutionAllowed(ctx, name) {
-				return toolruntime.ErrUnavailable
-			}
-			if err := grant(ctx); err != nil {
-				return err
-			}
-			if !e.extensionExecutionAllowed(ctx, name) {
-				return toolruntime.ErrUnavailable
-			}
-			return nil
-		}
-		// An optional adapter visibility filter is wrapped with the host
-		// foreground policy. Without one, the registration keeps the existing
-		// availability behavior in the request snapshot.
-		var modelVisible func(context.Context) bool
-		if registration.ModelVisible != nil {
-			visible := registration.ModelVisible
-			modelVisible = func(ctx context.Context) bool {
-				if _, ok := e.resolveForegroundExtension(ctx); !ok {
-					return false
-				}
-				return visible(ctx)
-			}
-		}
-		wrapped[index] = toolruntime.ExtensionRegistration{
-			Tool:         registration.Tool,
-			Check:        check,
-			ModelVisible: modelVisible,
-		}
-	}
-	return e.toolRegistry.PrepareExtension(owner, wrapped...)
+	return e.toolRegistry.PrepareExtension(owner, registrations...)
 }
 
 func (e *Engine) extensionExecutionAllowed(ctx context.Context, name string) bool {

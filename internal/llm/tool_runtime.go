@@ -108,9 +108,12 @@ func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (to
 			if run.Proactive && (strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "plugin__")) {
 				return false
 			}
-			// Ordinary extensions have unprefixed shared names. Enforce the same
-			// per-request policy here even if an adapter bypasses ExtensionHost.
-			if r.HasExtension(name) && (run.Proactive || run.Mock || run.TempChat != nil || !e.ToolEnabled(name)) {
+			// Ordinary extensions have unprefixed shared names. Host foreground
+			// and instance policy is enforced by the registry admission policy
+			// for both entry points; this guards the actual model catalog path as
+			// well while leaving explicitly visible tools independent of the
+			// execution switch.
+			if r.HasExtension(name) && (run.Proactive || run.Mock || run.TempChat != nil || run.InstanceID != e.InstanceID) {
 				return false
 			}
 			return name != SubagentToolName || (run.SubagentCompletion != nil && e.SubagentRouteError(run) == nil)
@@ -198,6 +201,15 @@ func (e *Engine) configureToolRegistry(r *toolruntime.Registry) error {
 		}
 	}
 	r.SetExtensionHostPolicy(reservedExtensionHostTool)
+	r.SetExtensionAccessPolicy(toolruntime.ExtensionAccessPolicy{
+		Foreground: func(ctx context.Context) bool {
+			_, ok := e.resolveForegroundExtension(ctx)
+			return ok
+		},
+		Execute: func(ctx context.Context, name string) bool {
+			return e.extensionExecutionAllowed(ctx, name)
+		},
+	})
 	return nil
 }
 

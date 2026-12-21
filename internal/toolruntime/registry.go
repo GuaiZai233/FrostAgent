@@ -62,12 +62,13 @@ type entry struct {
 }
 
 type Registry struct {
-	mu           sync.RWMutex
-	nextID       uint64
-	replacements uint64 // changes only when one active plugin generation replaces another
-	instance     string // host instance bound by the assembly
-	hostReserved func(string) bool
-	entries      map[string]*entry
+	mu              sync.RWMutex
+	nextID          uint64
+	replacements    uint64 // changes only when one active plugin generation replaces another
+	instance        string // host instance bound by the assembly
+	hostReserved    func(string) bool
+	extensionAccess ExtensionAccessPolicy
+	entries         map[string]*entry
 }
 
 // Handle is scoped to its registry and a single registration, not a name.

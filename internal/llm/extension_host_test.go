@@ -725,3 +725,211 @@ func TestExtensionHostRawRegistryInstanceBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExtensionHostRawEntryRevalidatesAfterBlockingGrant(t *testing.T) {
+	t.Run("execute", func(t *testing.T) {
+		e, config, runCtx, _ := newExtensionHostEngine(t)
+		registry := e.requestRegistry()
+		started, release := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		reg := extensionBlueprintTool("raw_exec", func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+			t.Error("raw executor entered after instance switch disabled")
+			return core.ToolExecutionResult{}, nil
+		}, func(context.Context) error {
+			if calls.Add(1) == 2 {
+				close(started)
+				<-release
+			}
+			return nil
+		})
+		group, err := registry.PrepareExtension(extensionBlueprintOwner("raw_probe", 1), reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := group.Publish(runCtx, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		request, _ := e.dialogueTools(runCtx, registry)
+		invocation, ok := request.bind(ToolCall{ID: "raw-exec", Type: "function", Function: ToolCallFunction{Name: "raw_exec", Arguments: `{}`}})
+		if !ok {
+			t.Fatal("raw extension not advertised")
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := invocation.Execute(request.ctx)
+			done <- err
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("raw grant did not reach blocking call")
+		}
+		if err := config.Update(DisabledToolsKey, `["raw_exec"]`, false); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-done; err == nil {
+			t.Fatal("disabled raw tool admitted after grant resumed")
+		}
+	})
+
+	t.Run("CheckExtensionCall", func(t *testing.T) {
+		e, config, runCtx, _ := newExtensionHostEngine(t)
+		registry := e.requestRegistry()
+		started, release := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		var handle toolruntime.Handle
+		callResult := make(chan error, 1)
+		reg := extensionBlueprintTool("raw_check", func(ctx context.Context, _ core.ToolCall) (core.ToolExecutionResult, error) {
+			callResult <- handle.CheckExtensionCall(ctx)
+			return core.ToolExecutionResult{Content: "done"}, nil
+		}, func(context.Context) error {
+			if calls.Add(1) == 3 {
+				close(started)
+				<-release
+			}
+			return nil
+		})
+		group, err := registry.PrepareExtension(extensionBlueprintOwner("raw_probe", 1), reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handle = group.Handle("raw_check")
+		if err := group.Publish(runCtx, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		request, _ := e.dialogueTools(runCtx, registry)
+		invocation, ok := request.bind(ToolCall{ID: "raw-check", Type: "function", Function: ToolCallFunction{Name: "raw_check", Arguments: `{}`}})
+		if !ok {
+			t.Fatal("raw extension not advertised")
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := invocation.Execute(request.ctx)
+			done <- err
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("raw grant did not reach blocking CheckExtensionCall")
+		}
+		if err := config.Update(DisabledToolsKey, `["raw_check"]`, false); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-callResult; !errors.Is(err, toolruntime.ErrUnavailable) {
+			t.Fatalf("raw CheckExtensionCall admitted after grant resumed: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("raw execution failed unexpectedly: %v", err)
+		}
+	})
+}
+
+func TestExtensionHostRawEntryRejectsForeignForeground(t *testing.T) {
+	e, _, runCtx, run := newExtensionHostEngine(t)
+	registry := e.requestRegistry()
+	explicit := extensionBlueprintTool("raw_explicit", nil, nil)
+	explicit.ModelVisible = func(context.Context) bool { return true }
+	group, err := registry.PrepareExtension(extensionBlueprintOwner("raw_foreground", 1),
+		extensionBlueprintTool("raw_ordinary", nil, nil), explicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Publish(runCtx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	foreignRun := run
+	foreignRun.InstanceID = "other-instance"
+	foreignCtx := WithRunContext(t.Context(), foreignRun)
+	_, rawSnapshot := registry.Snapshot(foreignCtx, nil)
+	if rawSnapshot.Has("raw_ordinary") || rawSnapshot.Has("raw_explicit") {
+		t.Fatalf("foreign request discovered raw extension: %v", rawSnapshot.Tools())
+	}
+	if _, ok := rawSnapshot.Bind(core.ToolCall{ID: "foreign", Function: core.ToolCallFunction{Name: "raw_ordinary"}}); ok {
+		t.Fatal("foreign request bound raw extension by name")
+	}
+	request, tools := e.dialogueTools(foreignCtx, registry)
+	if request.snapshot.Has("raw_ordinary") || request.snapshot.Has("raw_explicit") || len(tools) != 0 {
+		t.Fatalf("foreign dialogue catalog exposed raw extension: %v", tools)
+	}
+	if _, ok := request.bind(ToolCall{ID: "foreign-dialogue", Function: ToolCallFunction{Name: "raw_ordinary"}}); ok {
+		t.Fatal("foreign dialogue request bound raw extension")
+	}
+
+	// The same entry remains available to the owning instance foreground run.
+	request, _ = e.dialogueTools(runCtx, registry)
+	for _, name := range []string{"raw_ordinary", "raw_explicit"} {
+		invocation, ok := request.bind(ToolCall{ID: "local-" + name, Function: ToolCallFunction{Name: name}})
+		if !ok {
+			t.Fatalf("owning instance missing raw extension %s", name)
+		}
+		if _, err := invocation.Execute(request.ctx); err != nil {
+			t.Fatalf("owning instance raw extension %s failed: %v", name, err)
+		}
+	}
+}
+
+func TestExtensionHostExplicitVisibilityStaysVisibleWhenDisabled(t *testing.T) {
+	e, config, runCtx, run := newExtensionHostEngine(t)
+	registry := e.requestRegistry()
+	explicit := extensionBlueprintTool("ordinary_visible", nil, nil)
+	explicit.ModelVisible = func(context.Context) bool { return true }
+	explicitGroup, err := e.PrepareExtension(extensionBlueprintOwner("explicit_visible", 1), explicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := explicitGroup.Publish(runCtx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	defaultGroup, err := e.PrepareExtension(extensionBlueprintOwner("default_visible", 1), extensionBlueprintTool("ordinary_default", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultGroup.Publish(runCtx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Update(DisabledToolsKey, `["ordinary_visible","ordinary_default"]`, false); err != nil {
+		t.Fatal(err)
+	}
+
+	rawCtx, raw := registry.Snapshot(runCtx, nil)
+	if !raw.Has("ordinary_visible") || raw.Has("ordinary_default") {
+		t.Fatalf("raw catalog visibility wrong: %v", raw.Tools())
+	}
+	invocation, ok := raw.Bind(core.ToolCall{ID: "raw-visible", Function: core.ToolCallFunction{Name: "ordinary_visible"}})
+	if !ok {
+		t.Fatal("explicitly visible tool not bindable in raw catalog")
+	}
+	if _, err := invocation.Execute(rawCtx); !errors.Is(err, toolruntime.ErrUnavailable) {
+		t.Fatalf("disabled explicitly visible tool executed: %v", err)
+	}
+
+	request, tools := e.dialogueTools(runCtx, registry)
+	if !request.snapshot.Has("ordinary_visible") || request.snapshot.Has("ordinary_default") {
+		t.Fatalf("dialogue catalog visibility wrong: %v", tools)
+	}
+	if !slices.ContainsFunc(tools, func(tool core.Tool) bool { return tool.Name == "ordinary_visible" }) ||
+		slices.ContainsFunc(tools, func(tool core.Tool) bool { return tool.Name == "ordinary_default" }) {
+		t.Fatalf("dialogue tools wrong: %v", tools)
+	}
+	invocation, ok = request.bind(ToolCall{ID: "dialogue-visible", Function: ToolCallFunction{Name: "ordinary_visible"}})
+	if !ok {
+		t.Fatal("explicitly visible tool not bindable in dialogue catalog")
+	}
+	if _, err := invocation.Execute(request.ctx); !errors.Is(err, toolruntime.ErrUnavailable) {
+		t.Fatalf("disabled explicitly visible tool executed in dialogue: %v", err)
+	}
+	if !e.HasManagedTool("ordinary_visible") || !e.HasManagedTool("ordinary_default") {
+		t.Fatal("disabled extensions lost management entries")
+	}
+
+	// Foreground request restrictions still hide explicitly visible tools.
+	mock := run
+	mock.Mock = true
+	_, mockSnapshot := registry.Snapshot(WithRunContext(t.Context(), mock), nil)
+	if mockSnapshot.Has("ordinary_visible") {
+		t.Fatal("explicitly visible tool exposed in mock context")
+	}
+}

@@ -36,6 +36,17 @@ type ExtensionRegistration struct {
 	ModelVisible func(context.Context) bool
 }
 
+// ExtensionAccessPolicy is the host assembly's admission policy applied to
+// every ordinary extension registration, whether prepared through the high
+// level ExtensionHost seam or a raw registry handle. Foreground gates explicit
+// model visibility and Execute gates execution admission, revalidated before
+// and after the adapter grant. Policies are host-owned callbacks; the generic
+// layer adds no business names or instance assumptions.
+type ExtensionAccessPolicy struct {
+	Foreground func(context.Context) bool
+	Execute    func(context.Context, string) bool
+}
+
 // extensionName is the shared model-visible name shape for ordinary
 // extensions. It intentionally excludes the legacy plugin__ and MCP
 // namespaces. Host-owned reserved names are supplied by the host assembly
@@ -92,6 +103,32 @@ func (r *Registry) SetExtensionHostPolicy(reserved func(name string) bool) {
 	r.hostReserved = reserved
 }
 
+// SetExtensionAccessPolicy installs the host assembly's admission policy for
+// ordinary extension registrations. Policies are monotonic and restrictive:
+// a later component can add a restriction but nil never clears existing host
+// gates.
+func (r *Registry) SetExtensionAccessPolicy(policy ExtensionAccessPolicy) {
+	if policy.Foreground == nil && policy.Execute == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	previous := r.extensionAccess
+	if previous.Foreground != nil && policy.Foreground != nil {
+		oldForeground, nextForeground := previous.Foreground, policy.Foreground
+		policy.Foreground = func(ctx context.Context) bool { return oldForeground(ctx) && nextForeground(ctx) }
+	} else if policy.Foreground == nil {
+		policy.Foreground = previous.Foreground
+	}
+	if previous.Execute != nil && policy.Execute != nil {
+		oldExecute, nextExecute := previous.Execute, policy.Execute
+		policy.Execute = func(ctx context.Context, name string) bool { return oldExecute(ctx, name) && nextExecute(ctx, name) }
+	} else if policy.Execute == nil {
+		policy.Execute = previous.Execute
+	}
+	r.extensionAccess = policy
+}
+
 // PrepareExtension stages an ordinary extension generation in the shared
 // visible namespace. No entry is registered until Publish succeeds for the
 // whole group. Callers must use the host adapter that wraps Check with instance
@@ -101,10 +138,15 @@ func (r *Registry) PrepareExtension(owner ExtensionOwner, registrations ...Exten
 		return nil, ErrInvalid
 	}
 	r.mu.RLock()
-	bound, reserved := r.instance, r.hostReserved
+	bound, reserved, access := r.instance, r.hostReserved, r.extensionAccess
 	r.mu.RUnlock()
 	if bound != "" && owner.Instance != bound {
 		return nil, ErrInvalid
+	}
+	authorize := access.Execute
+	if authorize == nil && access.Foreground != nil {
+		foreground := access.Foreground
+		authorize = func(ctx context.Context, _ string) bool { return foreground(ctx) }
 	}
 	internal := Owner{Source: Extension, ID: owner.ID, Generation: owner.Generation}
 	entries := make([]*entry, 0, len(registrations))
@@ -114,7 +156,32 @@ func (r *Registry) PrepareExtension(owner ExtensionOwner, registrations ...Exten
 		if reserved != nil && reserved(name) {
 			return nil, fmt.Errorf("%w: host-reserved extension tool %s", ErrInvalid, name)
 		}
-		e, err := prepare(Registration{Owner: internal, Tool: reg.Tool, Check: reg.Check})
+		if reg.Check == nil {
+			return nil, fmt.Errorf("%w: extension tool %s missing check", ErrInvalid, name)
+		}
+		check := reg.Check
+		if authorize != nil {
+			grant := check
+			allow := authorize
+			check = func(ctx context.Context) error {
+				if !allow(ctx, name) {
+					return ErrUnavailable
+				}
+				if err := grant(ctx); err != nil {
+					return err
+				}
+				if !allow(ctx, name) {
+					return ErrUnavailable
+				}
+				return nil
+			}
+		}
+		visible := reg.ModelVisible
+		if visible != nil && access.Foreground != nil {
+			filter, foreground := visible, access.Foreground
+			visible = func(ctx context.Context) bool { return foreground(ctx) && filter(ctx) }
+		}
+		e, err := prepare(Registration{Owner: internal, Tool: reg.Tool, Check: check})
 		if err != nil {
 			return nil, err
 		}
@@ -122,7 +189,7 @@ func (r *Registry) PrepareExtension(owner ExtensionOwner, registrations ...Exten
 			return nil, fmt.Errorf("%w: duplicate extension tool %s", ErrConflict, e.name)
 		}
 		e.instance = owner.Instance
-		e.modelVisible = reg.ModelVisible
+		e.modelVisible = visible
 		names[e.name] = struct{}{}
 		entries = append(entries, e)
 	}

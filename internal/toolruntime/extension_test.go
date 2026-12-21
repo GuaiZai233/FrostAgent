@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
@@ -593,5 +594,95 @@ func TestExtensionPublishRejectsCrossInstanceAfterBinding(t *testing.T) {
 	_, snapshot := r.Snapshot(t.Context(), nil)
 	if snapshot.Has("cross_tool") {
 		t.Fatal("rejected cross-instance group became visible")
+	}
+}
+
+func TestExtensionAccessPolicyAppliesToRawPrepareAndCannotClear(t *testing.T) {
+	var r Registry
+	var executeAllowed atomic.Bool
+	executeAllowed.Store(true)
+	r.SetExtensionAccessPolicy(ExtensionAccessPolicy{
+		Execute: func(context.Context, string) bool { return executeAllowed.Load() },
+	})
+	// Empty or additional policies may only tighten; they never clear the
+	// installed host gate.
+	r.SetExtensionAccessPolicy(ExtensionAccessPolicy{})
+	r.SetExtensionAccessPolicy(ExtensionAccessPolicy{
+		Execute: func(context.Context, string) bool { return true },
+	})
+	if err := r.BindInstance("fixture-instance"); err != nil {
+		t.Fatal(err)
+	}
+	explicit := extensionRegistration("explicit_policy_tool", nil)
+	explicit.ModelVisible = func(context.Context) bool { return true }
+	_, handles := mustPublishExtension(t, &r, extensionOwner("policy", 1),
+		extensionRegistration("default_policy_tool", nil), explicit)
+
+	ctx, snapshot := r.Snapshot(t.Context(), nil)
+	if !snapshot.Has("default_policy_tool") || !snapshot.Has("explicit_policy_tool") {
+		t.Fatalf("policy-gated tools missing: %v", snapshot.Tools())
+	}
+	executeAllowed.Store(false)
+	_, snapshot = r.Snapshot(t.Context(), nil)
+	if snapshot.Has("default_policy_tool") {
+		t.Fatal("default catalog ignored execution policy")
+	}
+	if !snapshot.Has("explicit_policy_tool") {
+		t.Fatal("explicit visibility did not remain independent")
+	}
+	invocation, ok := snapshot.Bind(core.ToolCall{ID: "policy-call", Function: core.ToolCallFunction{Name: "explicit_policy_tool"}})
+	if !ok {
+		t.Fatal("explicit policy tool not bindable")
+	}
+	if _, err := invocation.Execute(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("execution policy did not deny disabled tool: %v", err)
+	}
+	handles[0].Dispose()
+}
+
+func TestExtensionAccessPolicyRevalidatesAfterBlockingGrant(t *testing.T) {
+	var r Registry
+	var executeAllowed atomic.Bool
+	executeAllowed.Store(true)
+	r.SetExtensionAccessPolicy(ExtensionAccessPolicy{
+		Foreground: func(context.Context) bool { return true },
+		Execute:    func(context.Context, string) bool { return executeAllowed.Load() },
+	})
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	reg := extensionRegistration("block_policy_tool", nil)
+	reg.Check = func(context.Context) error {
+		if calls.Add(1) == 2 {
+			close(started)
+			<-release
+		}
+		return nil
+	}
+	group, err := r.PrepareExtension(extensionOwner("policy", 1), reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Publish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, snapshot := r.Snapshot(t.Context(), nil)
+	invocation, ok := snapshot.Bind(core.ToolCall{ID: "blocking", Function: core.ToolCallFunction{Name: "block_policy_tool"}})
+	if !ok {
+		t.Fatal("policy tool not advertised")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := invocation.Execute(ctx)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("grant did not reach blocking call")
+	}
+	executeAllowed.Store(false)
+	close(release)
+	if err := <-done; !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("execution policy not revalidated after grant: %v", err)
 	}
 }
