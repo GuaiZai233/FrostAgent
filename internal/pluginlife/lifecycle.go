@@ -187,7 +187,7 @@ func (m *Manager) Status(id string) (Status, bool) {
 	}
 	status := Status{ID: id, Source: s.def.Source, Version: s.def.Version, Enabled: s.enabled, Err: s.failure}
 	switch {
-	case s.live != nil && s.live.held && s.live.ctx.Err() == nil:
+	case s.live != nil && s.live.held.Load() && s.live.ctx.Err() == nil:
 		status.State = Starting
 	case s.live != nil:
 		if s.live.Active() {
@@ -232,7 +232,7 @@ func (m *Manager) Start() {
 }
 
 func (m *Manager) startRunLocked(r *Run) {
-	if r == nil || !m.started || r.held || r.workersStarted {
+	if r == nil || !m.started || r.held.Load() || r.workersStarted {
 		return
 	}
 	r.workersStarted = true
@@ -340,6 +340,28 @@ type dependencyEdge struct {
 	to, service string
 }
 
+// serviceProvidersLocked resolves a public service name to the slot that can
+// actually satisfy a required edge. A committed live provider wins over stale
+// declarations (disabled or replaced plugins keep their static Definition).
+// When no committed provider exists, enabled healthy declarations are the
+// potential providers used to detect true waiting cycles such as A<->B.
+func (m *Manager) serviceProvidersLocked(name string) []string {
+	if provider := m.services[name]; provider != nil && provider.owner.live == provider && m.slots[provider.ID()] == provider.owner {
+		return []string{provider.ID()}
+	}
+	var ids []string
+	for _, id := range slices.Sorted(maps.Keys(m.slots)) {
+		s := m.slots[id]
+		if s == nil || !s.enabled || s.failure != nil {
+			continue
+		}
+		if slices.Contains(s.def.ProvidesServices, name) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 func (m *Manager) dependencyEdgesLocked(id string) []dependencyEdge {
 	s := m.slots[id]
 	if s == nil {
@@ -351,16 +373,9 @@ func (m *Manager) dependencyEdgesLocked(id string) []dependencyEdge {
 			edges = append(edges, dependencyEdge{to: dep.Plugin})
 		}
 	}
-	if len(s.def.RequiresServices) == 0 {
-		return edges
-	}
-	ids := slices.Sorted(maps.Keys(m.slots))
 	for _, name := range s.def.RequiresServices {
-		for _, pid := range ids {
-			provider := m.slots[pid]
-			if provider != nil && slices.Contains(provider.def.ProvidesServices, name) {
-				edges = append(edges, dependencyEdge{to: pid, service: name})
-			}
+		for _, pid := range m.serviceProvidersLocked(name) {
+			edges = append(edges, dependencyEdge{to: pid, service: name})
 		}
 	}
 	return edges
@@ -427,12 +442,20 @@ func (m *Manager) Enable(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		return ErrConflict
 	}
-	s.enabled = true
-	s.failure = nil
-	s.failureRun = nil
 	var r *Run
 	if s.live == nil {
+		previousEnabled, previousFailure, previousFailureRun := s.enabled, s.failure, s.failureRun
+		s.enabled, s.failure, s.failureRun = true, nil, nil
+		if err := m.serviceCycleLocked(id); err != nil {
+			s.enabled, s.failure, s.failureRun = previousEnabled, previousFailure, previousFailureRun
+			m.mu.Unlock()
+			return err
+		}
 		r = m.reserve(s)
+	} else {
+		s.enabled = true
+		s.failure = nil
+		s.failureRun = nil
 	}
 	m.mu.Unlock()
 	return m.launch(ctx, r)
@@ -712,7 +735,7 @@ func (m *Manager) parentCanceled() {
 }
 
 func (m *Manager) service(key Key) Service {
-	if s := m.slots[key.Plugin]; s != nil && s.live != nil && !s.live.held {
+	if s := m.slots[key.Plugin]; s != nil && s.live != nil && !s.live.held.Load() {
 		if call := s.live.exports[key.Name]; call != nil {
 			return Service{provider: s.live, call: call}
 		}
@@ -725,7 +748,7 @@ func (m *Manager) service(key Key) Service {
 // pinned to their original provider run.
 func (m *Manager) serviceByName(name string) Service {
 	provider := m.services[name]
-	if provider == nil || provider.owner.live != provider || provider.held || !provider.Active() {
+	if provider == nil || provider.owner.live != provider || provider.held.Load() || !provider.Active() {
 		return Service{}
 	}
 	operations := provider.providedServices[name]
@@ -753,7 +776,7 @@ func (m *Manager) ServiceStatus(name string) (ServiceStatus, bool) {
 		ProviderID: provider.ID(),
 		Generation: provider.Generation,
 		Operations: slices.Sorted(maps.Keys(operations)),
-		Held:       provider.held,
+		Held:       provider.held.Load(),
 	}, true
 }
 
@@ -838,7 +861,7 @@ func (m *Manager) reconcile() {
 func (m *Manager) Prepare(ctx context.Context, id string, expected uint64) (*Run, error) {
 	m.mu.Lock()
 	s := m.slots[id]
-	if s == nil || s.live == nil || s.live.held || s.live.Generation != expected {
+	if s == nil || s.live == nil || s.live.held.Load() || s.live.Generation != expected {
 		m.mu.Unlock()
 		return nil, ErrConflict
 	}
@@ -946,7 +969,7 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 		if m.closed || r.ctx.Err() != nil || !s.enabled || m.slots[s.def.ID] != s {
 			err = ErrRetired
 		}
-		if r.held && s.live != nil {
+		if r.held.Load() && s.live != nil {
 			err = ErrConflict
 		}
 		if err == nil {
@@ -966,7 +989,18 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 		prior := s.live
 		r.publishing = true
 		m.mu.Unlock()
-		releaseGate, commitFn, err := callPrepare(ctx, prior, r.preparePublish)
+		// Prepare runs outside the graph lock, but must stop when either the
+		// caller cancels or the candidate itself is revoked (for example when a
+		// provider is disabled while preparation waits on ctx.Done). Keeping the
+		// graph locked here would deadlock the revoking management call.
+		prepareCtx, cancelPrepare := context.WithCancel(ctx)
+		stopPrepare := context.AfterFunc(r.ctx, cancelPrepare)
+		if r.ctx.Err() != nil {
+			cancelPrepare()
+		}
+		releaseGate, commitFn, err := callPrepare(prepareCtx, prior, r.preparePublish)
+		stopPrepare()
+		cancelPrepare()
 		m.mu.Lock()
 		r.publishing = false
 		if err == nil {
@@ -1039,7 +1073,7 @@ func (m *Manager) validateServicePublicationLocked(r *Run) error {
 			CandidateID: r.ID(), CandidateGeneration: r.Generation,
 		}
 	}
-	return nil
+	return m.serviceCycleLocked(r.ID())
 }
 
 func callPrepare(ctx context.Context, prior *Run, prepare func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)) (release func(), commit func(context.Context, *Run) error, err error) {
@@ -1076,7 +1110,7 @@ func (m *Manager) finishCommitLocked(r *Run, unlock func()) error {
 	for name := range r.providedServices {
 		m.services[name] = r
 	}
-	if !r.held {
+	if !r.held.Load() {
 		r.active.Store(true)
 		m.startRunLocked(r)
 		m.notifyLocked()

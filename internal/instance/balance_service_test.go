@@ -7,11 +7,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 func TestNativeBalancePublicServiceReplacement(t *testing.T) {
@@ -178,5 +184,114 @@ func TestNativeBalancePublicServiceReplacement(t *testing.T) {
 	}
 	if status, _ := graph.Status("fixture-balance-bad"); status.State != pluginlife.Active {
 		t.Fatalf("bad result failed provider instead of returning error: %+v", status)
+	}
+}
+
+func TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "balance-context-boundary").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	graph := rt.assembly.lifecycle
+	if err := graph.Disable("balance"); err != nil {
+		t.Fatal(err)
+	}
+	var sawDeadline, sawScope, sawHook atomic.Bool
+	var gateMu sync.Mutex
+	var started, stop chan struct{}
+	replacement := pluginlife.Definition{
+		ID: "fixture-balance-context", Version: "1", Source: pluginlife.Native,
+		ProvidesServices: []string{balanceServiceName},
+	}
+	replacement.Activate = func(_ context.Context, r *pluginlife.Run) error {
+		return r.ProvideService(balanceServiceName, map[string]pluginlife.Handler{
+			balanceConfiguredOperation: func(ctx context.Context, _ any) (any, error) {
+				if _, ok := ctx.Deadline(); ok {
+					sawDeadline.Store(true)
+				}
+				gateMu.Lock()
+				entered, release := started, stop
+				gateMu.Unlock()
+				if entered != nil {
+					close(entered)
+					select {
+					case <-ctx.Done():
+					case <-release:
+					}
+				}
+				return true, nil
+			},
+			balanceQueryOperation: func(ctx context.Context, _ any) (any, error) {
+				if runtimescope.FromContext(ctx) == rt.Scope {
+					sawScope.Store(true)
+				}
+				if run, ok := llm.RunContextFromContext(ctx); ok && run.SendHook != nil {
+					sawHook.Store(true)
+				}
+				return "fixture-balance", nil
+			},
+		})
+	}
+	if err := graph.Register(t.Context(), replacement, true); err != nil {
+		t.Fatal(err)
+	}
+	registry := new(toolruntime.Registry)
+	if _, err := rt.Engine.RegisterBuiltin(registry, rt.Engine.ToolRegistry[balancequery.ToolName], false); err != nil {
+		t.Fatal(err)
+	}
+	parent, cancelParent := context.WithTimeout(
+		llm.WithRunContext(rt.Engine.Context(), llm.RunContext{SendHook: func(string) error { return nil }}),
+		time.Second,
+	)
+	defer cancelParent()
+	requestCtx, snapshot := registry.Snapshot(parent, nil)
+	var call core.ToolCall
+	call.Function.Name = balancequery.ToolName
+	call.Function.Arguments = "{}"
+	invocation, ok := snapshot.Bind(call)
+	if !ok {
+		t.Fatal("balance tool not advertised")
+	}
+	if _, err := invocation.Execute(requestCtx); err != nil {
+		t.Fatal(err)
+	}
+	if !sawDeadline.Load() {
+		t.Fatal("configured probe lost request deadline")
+	}
+	if sawScope.Load() || sawHook.Load() {
+		t.Fatalf("replacement inherited host values: scope=%t hook=%t", sawScope.Load(), sawHook.Load())
+	}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	gateMu.Lock()
+	started, stop = entered, release
+	gateMu.Unlock()
+	visible := make(chan bool, 1)
+	go func() {
+		_, current := registry.Snapshot(parent, nil)
+		visible <- current.Has(balancequery.ToolName)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("configured probe was not called during catalog discovery")
+	}
+	cancelParent()
+	select {
+	case ok := <-visible:
+		if ok {
+			t.Fatal("canceled catalog probe still advertised balance tool")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("configured probe ignored request cancellation")
 	}
 }

@@ -20,15 +20,34 @@ type Service struct {
 	operations         map[string]Handler // immutable public service operations
 }
 
+// Available is the dependency probe used while a generation is activating. It
+// reports whether the provider is live and the consumer is not retired; it is
+// not authority to execute an operation (see callable).
 func (s Service) Available() bool {
 	return s.provider != nil && s.provider.Active() && (s.consumer == nil || s.consumer.ctx.Err() == nil)
+}
+
+// callable is the execution boundary. A held consumer awaiting host approval
+// may probe its dependency but must not invoke public service operations, and
+// a sealed candidate that was never published has no execution authority.
+func (s Service) callable() bool {
+	if !s.Available() {
+		return false
+	}
+	if s.consumer == nil {
+		return true
+	}
+	if s.consumer.held.Load() {
+		return false
+	}
+	return !s.consumer.sealed.Load() || s.consumer.Active()
 }
 
 // Call invokes a legacy plugin-local export. Public services are addressed by
 // stable service name and operation with CallOperation.
 func (s Service) Call(parent context.Context, input any) (value any, err error) {
 	if s.call == nil {
-		if !s.Available() {
+		if !s.callable() {
 			return nil, ErrRetired
 		}
 		return nil, ErrOperation
@@ -39,7 +58,7 @@ func (s Service) Call(parent context.Context, input any) (value any, err error) 
 // CallOperation invokes one named operation of a public service. Missing
 // operations and stale or retired handles return errors, never panic.
 func (s Service) CallOperation(parent context.Context, operation string, input any) (value any, err error) {
-	if !s.Available() {
+	if !s.callable() {
 		return nil, ErrRetired
 	}
 	call := s.operations[operation]
@@ -56,31 +75,32 @@ func (s Service) invoke(parent context.Context, call Handler, input any) (value 
 	if call == nil {
 		return nil, ErrOperation
 	}
-	if !s.Available() {
+	if !s.callable() {
 		return nil, ErrRetired
 	}
 	// Pin both lifetimes until the call returns. Teardown cancels first,
 	// then waits outside the graph lock before releasing resources.
 	m := s.provider.manager
 	m.mu.Lock()
-	if !s.Available() {
+	if !s.callable() {
 		m.mu.Unlock()
 		return nil, ErrRetired
 	}
 	s.provider.wg.Add(1)
 	defer s.provider.wg.Done()
+	var consumerCtx context.Context
 	if s.consumer != nil {
 		s.consumer.wg.Add(1)
 		defer s.consumer.wg.Done()
+		consumerCtx = s.consumer.ctx
 	}
 	m.mu.Unlock()
-	ctx, cancel := context.WithCancel(parent)
+	// Never pass the caller's private context values (instance scope, send
+	// hooks or request credentials) to another plugin generation. Keep only
+	// cancellation and deadline, linked to both lifecycle contexts.
+	ctx, cancel := detachedCallContext(parent, s.provider.ctx, consumerCtx)
 	defer cancel()
-	defer context.AfterFunc(s.provider.ctx, cancel)()
-	if s.consumer != nil {
-		defer context.AfterFunc(s.consumer.ctx, cancel)()
-	}
-	if !s.Available() {
+	if !s.callable() {
 		return nil, ErrRetired
 	}
 	if err := ctx.Err(); err != nil {
@@ -94,13 +114,67 @@ func (s Service) invoke(parent context.Context, call Handler, input any) (value 
 		}
 	}()
 	value, err = call(ctx, input)
-	if !s.Available() {
+	if !s.callable() {
 		return nil, ErrRetired
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return value, err
+}
+
+// detachedCallContext preserves deadlines and cancellation from parent and the
+// lifecycle contexts while discarding every context value. Values carry host
+// scope, credentials and run hooks that must not cross a plugin boundary.
+func detachedCallContext(parent context.Context, linked ...context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	var earliest time.Time
+	hasDeadline := false
+	consider := func(ctx context.Context) {
+		if ctx == nil {
+			return
+		}
+		if deadline, ok := ctx.Deadline(); ok && (!hasDeadline || deadline.Before(earliest)) {
+			earliest, hasDeadline = deadline, true
+		}
+	}
+	consider(parent)
+	for _, ctx := range linked {
+		consider(ctx)
+	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if hasDeadline {
+		ctx, cancel = context.WithDeadline(context.Background(), earliest)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
+	stops := make([]func() bool, 0, len(linked)+1)
+	if parent.Done() != nil {
+		stops = append(stops, context.AfterFunc(parent, cancel))
+	}
+	for _, base := range linked {
+		if base != nil && base.Done() != nil {
+			stops = append(stops, context.AfterFunc(base, cancel))
+		}
+	}
+	if parent.Err() != nil {
+		cancel()
+	}
+	for _, base := range linked {
+		if base != nil && base.Err() != nil {
+			cancel()
+			break
+		}
+	}
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
 }
 
 type Run struct {
@@ -110,7 +184,7 @@ type Run struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	active           atomic.Bool
-	held             bool // activation waits for a host persistence barrier
+	held             atomic.Bool // activation waits for a host persistence barrier
 	sealed           atomic.Bool
 	prepared         bool // manager.mu
 	required         map[Key]Service
@@ -149,7 +223,7 @@ func (r *Run) Hold() error {
 	if r.sealed.Load() {
 		return ErrConflict
 	}
-	r.held = true
+	r.held.Store(true)
 	return nil
 }
 
@@ -167,11 +241,11 @@ func (r *Run) Release() error {
 func (r *Run) ReleasePending() error {
 	m := r.manager
 	m.mu.Lock()
-	if !r.held || r.owner.live != r || r.ctx.Err() != nil || m.closed {
+	if !r.held.Load() || r.owner.live != r || r.ctx.Err() != nil || m.closed {
 		m.mu.Unlock()
 		return ErrRetired
 	}
-	r.held = false
+	r.held.Store(false)
 	r.active.Store(true)
 	m.startRunLocked(r)
 	m.notifyLocked()
@@ -452,7 +526,7 @@ type change struct {
 func (m *Manager) notifyLocked() {
 	for _, s := range m.slots {
 		r := s.live
-		if r == nil || r.held {
+		if r == nil || r.held.Load() {
 			continue
 		}
 		if s.def.Changed != nil {

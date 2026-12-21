@@ -57,12 +57,12 @@ func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
 	// The console projection is stable. Actual dispatch pins the generation
 	// advertised to the model, even during replacement or a dependency outage.
 	bind := func(load func() *binding) tools.Tool {
-		return tools.BalanceQueryBinding(func() bool {
+		return tools.BalanceQueryBindingContext(func(ctx context.Context) bool {
 			b := load()
 			if b == nil {
 				return false
 			}
-			value, err := b.run.ServiceByName(balanceServiceName).CallOperation(context.Background(), balanceConfiguredOperation, nil)
+			value, err := b.run.ServiceByName(balanceServiceName).CallOperation(ctx, balanceConfiguredOperation, nil)
 			return err == nil && value == true
 		}, func(ctx context.Context) (string, error) {
 			b := load()
