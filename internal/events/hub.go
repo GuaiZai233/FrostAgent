@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,34 +47,48 @@ var (
 // Handler is an in-process listener. Language adapters own wire conversion.
 type Handler func(context.Context, *Call) (any, error)
 
-// Call is one listener invocation. Args is a private copy; serial and bail
-// listeners ignore Next, while waterfall listeners can continue the chain once.
+// callControl is shared by every copy of a Call so a retained or copied
+// handle cannot repeat Next or outlive its dispatch state.
+type callControl struct {
+	nexted atomic.Bool
+	done   atomic.Bool
+}
+
+// Call is one listener invocation. Args is a private deep copy; serial and
+// bail listeners ignore Next, while waterfall listeners can continue once.
 type Call struct {
 	Name string
 	Mode Mode
 	Args []any
 
-	root   context.Context
-	ctx    context.Context
-	sub    *subscription
-	next   func(context.Context, []any) (any, error)
-	chain  *chainControl
-	nexted atomic.Bool
-	done   atomic.Bool
+	origin  context.Context
+	sources []context.Context
+	root    context.Context
+	ctx     context.Context
+	sub     *subscription
+	next    func(context.Context, []any) (any, error)
+	chain   *chainControl
+	control *callControl
 }
 
 // Next continues a waterfall chain. Calling it without arguments forwards the
 // current Args (including mutations made before the call); passing arguments
 // replaces them for downstream listeners. A retained or repeated Next never
-// replays downstream listeners.
+// replays downstream listeners. The explicit context contributes cancellation
+// and deadline only; it can never detach downstream work from the upstream
+// listener's revocation.
 func (c *Call) Next(ctx context.Context, args ...any) (any, error) {
 	if c == nil || c.next == nil {
 		return nil, ErrNextUnavailable
 	}
-	if !c.nexted.CompareAndSwap(false, true) {
+	control := c.control
+	if control == nil {
+		control = &callControl{}
+	}
+	if !control.nexted.CompareAndSwap(false, true) {
 		return nil, ErrNextRepeated
 	}
-	if c.done.Load() {
+	if control.done.Load() {
 		return nil, ErrDispatchDone
 	}
 	if c.sub != nil && c.sub.disposed.Load() {
@@ -96,21 +109,41 @@ func (c *Call) Next(ctx context.Context, args ...any) (any, error) {
 	if ctx == nil {
 		ctx = c.root
 	}
-	if c.root != nil {
-		if err := c.root.Err(); err != nil {
+	// The detached contexts below propagate cancellation asynchronously.
+	// Check every direct source synchronously so a callback that cancels and
+	// calls Next in the same turn cannot start downstream work.
+	if err := firstEventContextError(ctx); err != nil {
+		return nil, err
+	}
+	for _, base := range c.sources {
+		if err := firstEventContextError(base); err != nil {
 			return nil, err
 		}
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	nextArgs := slices.Clone(c.Args)
+	var nextArgs []any
+	var err error
 	if len(args) > 0 {
-		nextArgs = slices.Clone(args)
+		nextArgs, err = cloneArgs(args)
+	} else {
+		nextArgs, err = cloneArgs(c.Args)
 	}
-	return c.next(ctx, nextArgs)
+	if err != nil {
+		return nil, err
+	}
+	nextCtx, cancelNext := detachedContext(ctx, c.ctx, c.origin, c.root)
+	defer cancelNext()
+	return c.next(nextCtx, nextArgs)
+}
+
+func firstEventContextError(contexts ...context.Context) error {
+	for _, ctx := range contexts {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type subscription struct {
@@ -178,8 +211,11 @@ type Hub struct {
 	mu        sync.Mutex
 	started   bool
 	closed    bool
+	lifecycle *pluginlife.Manager
 	stopScope func() bool // hub.mu
 	subs      map[string][]*subscription
+	active    int
+	waitCh    chan struct{}
 }
 
 func New(scope *runtimescope.Scope) *Hub {
@@ -224,10 +260,30 @@ func (b *Hub) Subscribe(owner, name string, listener Handler, prepend bool) (Han
 	return b.subscribe(owner, name, listener, prepend, nil)
 }
 
-// SubscribeRun binds a listener to an exact plugin generation. During
-// activation it is registered through Run.Own; an active, already sealed run
-// is also supported and watched until its generation context ends. Unpublished,
-// held and failed generations remain invisible until they become active.
+// BindLifecycle binds this hub to the one lifecycle manager whose runs may
+// subscribe through SubscribeRun. It is called once during assembly before any
+// module activation; a hub cannot be rebound to another instance manager.
+func (b *Hub) BindLifecycle(m *pluginlife.Manager) error {
+	if b == nil || m == nil {
+		return ErrInvalid
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.lifecycle != nil {
+		if b.lifecycle == m {
+			return nil
+		}
+		return pluginlife.ErrConflict
+	}
+	b.lifecycle = m
+	return nil
+}
+
+// SubscribeRun binds a listener to an exact plugin generation owned by this
+// hub's bound lifecycle manager. During activation it is registered through
+// Run.Own; an active, already sealed run is also supported and watched until
+// its generation context ends. Unpublished, held, failed and cross-instance
+// generations remain invisible until they become active.
 func (b *Hub) SubscribeRun(run *pluginlife.Run, name string, listener Handler, prepend bool) (Handle, error) {
 	if b == nil || run == nil || run.ID() == "" || !validEventName(name) || listener == nil {
 		return Handle{}, ErrInvalid
@@ -271,6 +327,11 @@ func (b *Hub) subscribe(owner, name string, listener Handler, prepend bool, run 
 		cancel()
 		return Handle{}, context.Canceled
 	}
+	if run != nil && (b.lifecycle == nil || !b.lifecycle.OwnsRun(run)) {
+		b.mu.Unlock()
+		cancel()
+		return Handle{}, pluginlife.ErrConflict
+	}
 	s := &subscription{
 		hub: b, owner: owner, name: name, run: run, listener: listener,
 		ctx: ctx, cancel: cancel,
@@ -282,6 +343,56 @@ func (b *Hub) subscribe(owner, name string, listener Handler, prepend bool, run 
 	}
 	b.mu.Unlock()
 	return Handle{sub: s}, nil
+}
+
+// beginCallback counts one in-flight listener invocation. Close prevents new
+// callbacks from starting, while callbacks already admitted finish normally.
+func (b *Hub) beginCallback() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.ctx.Err() != nil {
+		return false
+	}
+	b.active++
+	return true
+}
+
+func (b *Hub) endCallback() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.active > 0 {
+		b.active--
+	}
+	if b.active == 0 && b.waitCh != nil {
+		close(b.waitCh)
+		b.waitCh = nil
+	}
+	b.mu.Unlock()
+}
+
+// Wait blocks until every callback admitted before Close has returned. Close
+// itself remains nonblocking and safe to call from a listener; assemblies call
+// Wait before releasing resources that listeners may still use.
+func (b *Hub) Wait() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	for b.active > 0 {
+		if b.waitCh == nil {
+			b.waitCh = make(chan struct{})
+		}
+		ch := b.waitCh
+		b.mu.Unlock()
+		<-ch
+		b.mu.Lock()
+	}
+	b.mu.Unlock()
 }
 
 func (b *Hub) Start() {
@@ -378,15 +489,19 @@ func (s *subscription) pin() (func(), bool) {
 }
 
 // invoke executes one listener without holding the hub or lifecycle graph
-// lock. root and parent contribute cancellation and deadline only; all context
-// values are discarded before crossing into listener code.
-func (s *subscription) invoke(root, parent context.Context, name string, mode Mode, args []any, next func(context.Context, []any) (any, error), chain *chainControl) (value any, err error) {
+// lock. origin, root and parent contribute cancellation and deadline only; all
+// context values are discarded before crossing into listener code.
+func (s *subscription) invoke(origin, root, parent context.Context, name string, mode Mode, args []any, next func(context.Context, []any) (any, error), chain *chainControl) (value any, err error) {
 	if s == nil || s.hub == nil {
 		return nil, errStale
 	}
 	if s.disposed.Load() {
 		return nil, errStale
 	}
+	if !s.hub.beginCallback() {
+		return nil, errStale
+	}
+	defer s.hub.endCallback()
 	run := s.run
 	var runCtx context.Context
 	if run != nil {
@@ -405,27 +520,35 @@ func (s *subscription) invoke(root, parent context.Context, name string, mode Mo
 	}
 	ctx, cancel := detachedContext(parent, root, s.hub.ctx, s.ctx, runCtx)
 	defer cancel()
+	sources := []context.Context{origin, root, parent, s.hub.ctx, s.ctx, runCtx}
 	if s.disposed.Load() || (run != nil && !run.Active()) {
 		return nil, errStale
 	}
-	if err := ctx.Err(); err != nil {
+	if err := firstEventContextError(sources...); err != nil {
 		if s.disposed.Load() || (run != nil && !run.Active()) {
 			return nil, errStale
 		}
 		return nil, err
 	}
+	callArgs, err := cloneArgs(args)
+	if err != nil {
+		return nil, err
+	}
 	call := &Call{
-		Name: name, Mode: mode, Args: slices.Clone(args),
-		root: root, ctx: ctx, sub: s, next: next, chain: chain,
+		Name: name, Mode: mode, Args: callArgs,
+		origin: origin, sources: sources, root: root, ctx: ctx, sub: s, next: next, chain: chain,
+		control: &callControl{},
 	}
 	ran := false
 	defer func() {
-		call.done.Store(true)
+		call.control.done.Store(true)
 		recovered := recover()
 		if recovered != nil {
 			value, err = nil, ErrListenerPanic
 			s.hub.logFault(s.owner, name, "panic")
-		} else if ran && (s.disposed.Load() || (run != nil && !run.Active())) {
+			return
+		}
+		if ran && (s.disposed.Load() || (run != nil && !run.Active())) {
 			value, err = nil, errStaleAfter
 			return
 		}
@@ -433,16 +556,12 @@ func (s *subscription) invoke(root, parent context.Context, name string, mode Mo
 			value, err = nil, errStale
 			return
 		}
-		if root != nil && root.Err() != nil {
-			value, err = nil, root.Err()
-			return
-		}
-		if parent != nil && parent.Err() != nil {
-			value, err = nil, parent.Err()
+		if contextErr := firstEventContextError(sources...); contextErr != nil {
+			value, err = nil, contextErr
 			return
 		}
 		if err != nil {
-			if recovered == nil && ctx.Err() == nil && !errors.Is(err, ErrListenerPanic) && !errors.Is(err, errStale) && !errors.Is(err, errStaleAfter) {
+			if ctx.Err() == nil && !errors.Is(err, ErrListenerPanic) && !errors.Is(err, errStale) && !errors.Is(err, errStaleAfter) && !errors.Is(err, ErrPayload) {
 				s.hub.logFault(s.owner, name, "error")
 			}
 			return
@@ -455,7 +574,6 @@ func (s *subscription) invoke(root, parent context.Context, name string, mode Mo
 	value, err = s.listener(ctx, call)
 	return value, err
 }
-
 func (b *Hub) logFault(owner, name, fault string) {
 	if b == nil || b.log == nil {
 		return
@@ -480,7 +598,10 @@ func (b *Hub) Emit(ctx context.Context, name string, args ...any) {
 	if !ok || len(subs) == 0 {
 		return
 	}
-	argsCopy := slices.Clone(args)
+	argsCopy, err := cloneArgs(args)
+	if err != nil {
+		return
+	}
 	for _, s := range subs {
 		if s.disposed.Load() || (s.run != nil && !s.run.Active()) {
 			continue
@@ -493,7 +614,7 @@ func (b *Hub) Emit(ctx context.Context, name string, args ...any) {
 		}
 		if !b.goWorker(func() {
 			defer pin()
-			_, _ = s.invoke(ctx, ctx, name, ModeEmit, argsCopy, nil, nil)
+			_, _ = s.invoke(ctx, ctx, ctx, name, ModeEmit, argsCopy, nil, nil)
 		}) {
 			pin()
 			break
@@ -517,7 +638,10 @@ func (b *Hub) Parallel(ctx context.Context, name string, args ...any) ([]any, er
 	if !ok || len(subs) == 0 {
 		return nil, nil
 	}
-	argsCopy := slices.Clone(args)
+	argsCopy, err := cloneArgs(args)
+	if err != nil {
+		return nil, err
+	}
 	results := make([]any, len(subs))
 	errs := make([]error, len(subs))
 	var launchErr error
@@ -529,7 +653,7 @@ func (b *Hub) Parallel(ctx context.Context, name string, args ...any) ([]any, er
 		wg.Add(1)
 		if !b.goWorker(func() {
 			defer wg.Done()
-			value, err := s.invoke(ctx, ctx, name, ModeParallel, argsCopy, nil, nil)
+			value, err := s.invoke(ctx, ctx, ctx, name, ModeParallel, argsCopy, nil, nil)
 			if errors.Is(err, errStale) || errors.Is(err, errStaleAfter) {
 				return
 			}
@@ -593,12 +717,15 @@ func (b *Hub) sequence(ctx context.Context, mode Mode, name string, args []any) 
 	if !ok || len(subs) == 0 {
 		return nil, nil
 	}
-	argsCopy := slices.Clone(args)
+	argsCopy, err := cloneArgs(args)
+	if err != nil {
+		return nil, err
+	}
 	for _, s := range subs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		value, err := s.invoke(ctx, ctx, name, mode, argsCopy, nil, nil)
+		value, err := s.invoke(ctx, ctx, ctx, name, mode, argsCopy, nil, nil)
 		if errors.Is(err, errStale) || errors.Is(err, errStaleAfter) {
 			continue
 		}
@@ -677,13 +804,17 @@ func (b *Hub) Waterfall(ctx context.Context, name string, args ...any) (any, err
 	if !ok {
 		return nil, nil
 	}
+	origin := ctx
 	root, cancelRoot := detachedContext(ctx, b.ctx)
 	defer cancelRoot()
-	argsCopy := slices.Clone(args)
+	argsCopy, err := cloneArgs(args)
+	if err != nil {
+		return nil, err
+	}
 	chain := &chainControl{}
 	var runAt func(index int, nextCtx context.Context, current []any) (any, error)
 	runAt = func(index int, nextCtx context.Context, current []any) (any, error) {
-		if err := root.Err(); err != nil {
+		if err := firstEventContextError(origin, b.ctx, root); err != nil {
 			return nil, err
 		}
 		for index < len(subs) {
@@ -696,7 +827,7 @@ func (b *Hub) Waterfall(ctx context.Context, name string, args ...any) (any, err
 			next := func(callCtx context.Context, nextArgs []any) (any, error) {
 				return runAt(nextIndex, callCtx, nextArgs)
 			}
-			value, err := sub.invoke(root, nextCtx, name, ModeWaterfall, current, next, chain)
+			value, err := sub.invoke(origin, root, nextCtx, name, ModeWaterfall, current, next, chain)
 			if errors.Is(err, errStale) {
 				continue
 			}
@@ -712,8 +843,8 @@ func (b *Hub) Waterfall(ctx context.Context, name string, args ...any) (any, err
 	}
 	value, err := runAt(0, root, argsCopy)
 	chain.finish()
-	if rootErr := root.Err(); rootErr != nil {
-		value, err = nil, rootErr
+	if contextErr := firstEventContextError(origin, b.ctx, root); contextErr != nil {
+		value, err = nil, contextErr
 	}
 	return value, err
 }

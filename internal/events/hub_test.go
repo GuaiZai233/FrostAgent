@@ -34,6 +34,9 @@ func testRunHub(t *testing.T) (*Hub, *pluginlife.Manager, *runtimescope.Scope) {
 	hub := New(scope)
 	hub.Start()
 	m := pluginlife.New(scope.Lifetime(), nil)
+	if err := hub.BindLifecycle(m); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		_ = m.Close()
 		hub.Close()
@@ -845,6 +848,9 @@ func TestHandlerRunsOutsideHubAndGraphLocks(t *testing.T) {
 	}
 
 	m := pluginlife.New(scope.Lifetime(), nil)
+	if err := hub.BindLifecycle(m); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.Close() })
 	graphEntered := make(chan struct{})
 	graphRelease := make(chan struct{})

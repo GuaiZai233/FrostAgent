@@ -103,7 +103,7 @@ func (s Service) invoke(parent context.Context, call Handler, input any) (value 
 	if !s.callable() {
 		return nil, ErrRetired
 	}
-	if err := ctx.Err(); err != nil {
+	if err := firstContextError(parent, s.provider.ctx, consumerCtx, ctx); err != nil {
 		return nil, err
 	}
 	defer func() {
@@ -117,10 +117,24 @@ func (s Service) invoke(parent context.Context, call Handler, input any) (value 
 	if !s.callable() {
 		return nil, ErrRetired
 	}
-	if err := ctx.Err(); err != nil {
+	// The detached context links cancellation asynchronously. Recheck every
+	// source synchronously so a callback that cancels and returns a value in
+	// the same turn cannot deliver a late result.
+	if err := firstContextError(parent, s.provider.ctx, consumerCtx, ctx); err != nil {
 		return nil, err
 	}
 	return value, err
+}
+
+func firstContextError(contexts ...context.Context) error {
+	for _, ctx := range contexts {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // detachedCallContext preserves deadlines and cancellation from parent and the

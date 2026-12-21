@@ -341,6 +341,10 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 		life = context.Background()
 	}
 	a.lifecycle = pluginlife.NewDeferred(life, &pluginGeneration)
+	if err := a.eventHub.BindLifecycle(a.lifecycle); err != nil {
+		rollbackTools()
+		return fmt.Errorf("bind runtime event hub: %w", err)
+	}
 	for _, def := range definitions {
 		if err := a.lifecycle.Register(life, def, true); err != nil {
 			rollbackTools()
@@ -371,6 +375,7 @@ func (a *runtimeAssembly) Close() error {
 			a.closeErr = errors.Join(a.closeErr, a.lifecycle.Close())
 		}
 		a.eventHub.Close()
+		a.eventHub.Wait()
 		a.events.Close()
 		for i := len(a.modules) - 1; i >= 0; i-- {
 			owner := &a.modules[i]

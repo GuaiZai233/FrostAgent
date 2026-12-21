@@ -128,7 +128,8 @@ type slot struct {
 	failure         error
 	failureRun      *Run // manager.mu, generation whose failure owns public status
 	live, preparing *Run
-	candidate       *Run // manager.mu, unpublished candidate until publish or disposal finish
+	candidate       *Run        // manager.mu, unpublished candidate until publish or disposal finish
+	cycle           *CycleError // manager.mu, waiting dependency diagnosis, not a failure
 	draining        int
 	ownedDraining   int // manager.mu, normal generations that keep the tombstone
 	removed         bool
@@ -181,6 +182,7 @@ func newManager(parent context.Context, sequence *atomic.Uint64, started bool) *
 func (m *Manager) Status(id string) (Status, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.refreshCyclesLocked()
 	s := m.slots[id]
 	if s == nil {
 		return Status{}, false
@@ -211,8 +213,18 @@ func (m *Manager) Status(id string) (Status, bool) {
 		status.State = Starting
 	default:
 		status.State = Waiting
+		if status.Err == nil && s.cycle != nil {
+			status.Err = s.cycle
+		}
 	}
 	return status, true
+}
+
+// OwnsRun reports whether r belongs to this exact manager generation graph.
+// It is an assembly-binding check for host event subscriptions, not a grant of
+// execution authority.
+func (m *Manager) OwnsRun(r *Run) bool {
+	return m != nil && r != nil && r.manager == m
 }
 
 // Start admits workers and optional observers for already live generations.
@@ -381,11 +393,15 @@ func (m *Manager) dependencyEdgesLocked(id string) []dependencyEdge {
 	return edges
 }
 
-// serviceCycleLocked checks the combined legacy/service required graph from a
-// newly registered plugin. Existing registrations were already acyclic, so any
-// newly completed cycle must be reachable from this vertex.
-func (m *Manager) serviceCycleLocked(start string) error {
-	state := make(map[string]uint8) // 0 unseen, 1 on stack, 2 complete
+// cycleFromLocked finds a required dependency cycle that contains start. A
+// cycle among unrelated waiting declarations is a condition of those slots and
+// must not reject a new compatible registration. Existing registrations were
+// validated when added, so a new rejection only needs cycles through start.
+func (m *Manager) cycleFromLocked(start string) *CycleError {
+	if start == "" || m.slots[start] == nil {
+		return nil
+	}
+	state := make(map[string]uint8) // 0 unseen, 1 on current path, 2 complete
 	var stack, labels []string
 	var found *CycleError
 	var visit func(string) bool
@@ -393,36 +409,46 @@ func (m *Manager) serviceCycleLocked(start string) error {
 		state[id] = 1
 		stack = append(stack, id)
 		for _, edge := range m.dependencyEdgesLocked(id) {
-			switch state[edge.to] {
-			case 1:
-				idx := slices.Index(stack, edge.to)
-				if idx < 0 {
-					continue
-				}
-				path := append(slices.Clone(stack[idx:]), edge.to)
-				services := make([]string, len(path)-1)
-				for j := idx; j < len(stack)-1; j++ {
-					services[j-idx] = labels[j]
+			if edge.to == start {
+				path := append(slices.Clone(stack), start)
+				services := make([]string, len(stack))
+				for j := 0; j < len(stack)-1; j++ {
+					services[j] = labels[j]
 				}
 				services[len(services)-1] = edge.service
 				found = &CycleError{Path: path, Services: services}
 				stack = stack[:len(stack)-1]
 				return true
-			case 0:
-				labels = append(labels, edge.service)
-				if visit(edge.to) {
-					labels = labels[:len(labels)-1]
-					stack = stack[:len(stack)-1]
-					return true
-				}
-				labels = labels[:len(labels)-1]
 			}
+			if state[edge.to] != 0 {
+				// A closed or in-progress cycle that does not contain start
+				// belongs to waiting slots elsewhere in the graph.
+				continue
+			}
+			labels = append(labels, edge.service)
+			if visit(edge.to) {
+				labels = labels[:len(labels)-1]
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			labels = labels[:len(labels)-1]
 		}
 		state[id] = 2
 		stack = stack[:len(stack)-1]
 		return false
 	}
-	if !visit(start) || found == nil {
+	if !visit(start) {
+		return nil
+	}
+	return found
+}
+
+// serviceCycleLocked checks the combined legacy/service required graph from a
+// newly registered or enabled plugin. Only a cycle through start blocks that
+// participant; unrelated waiting cycles are diagnosed without blocking others.
+func (m *Manager) serviceCycleLocked(start string) error {
+	found := m.cycleFromLocked(start)
+	if found == nil {
 		return nil
 	}
 	for _, service := range found.Services {
@@ -431,6 +457,35 @@ func (m *Manager) serviceCycleLocked(start string) error {
 		}
 	}
 	return ErrCycle
+}
+
+// refreshCyclesLocked refreshes waiting diagnostics for enabled healthy slots
+// that are not currently activating. Diagnostics are cleared when a live
+// provider, disable, removal or alternative provider resolves the wait.
+func (m *Manager) refreshCyclesLocked() {
+	for id, s := range m.slots {
+		if s == nil {
+			continue
+		}
+		if !s.enabled || s.failure != nil || s.live != nil || s.preparing != nil || s.candidate != nil {
+			s.cycle = nil
+			continue
+		}
+		cycle := m.cycleFromLocked(id)
+		if cycle != nil {
+			hasService := false
+			for _, service := range cycle.Services {
+				if service != "" {
+					hasService = true
+					break
+				}
+			}
+			if !hasService {
+				cycle = nil
+			}
+		}
+		s.cycle = cycle
+	}
 }
 
 // Enable also permits an explicit retry of a failed activation. An unrelated
@@ -836,6 +891,7 @@ func (m *Manager) Reconcile() { m.reconcile() }
 func (m *Manager) reconcile() {
 	for {
 		m.mu.Lock()
+		m.refreshCyclesLocked()
 		var next *Run
 		for _, id := range slices.Sorted(maps.Keys(m.slots)) {
 			s := m.slots[id]
