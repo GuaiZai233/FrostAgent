@@ -27,10 +27,7 @@ type ChatMessage struct {
 	ImageKeys        []string `json:"-"`
 	ToolHistoryRefID string   `json:"tool_history_ref_id,omitempty"`
 	ToolHistoryRunID string   `json:"tool_history_run_id,omitempty"`
-	// ToolHistoryPrivate marks a tool message whose archived model-facing copy
-	// is only a restricted notice. Its live result cannot be recovered through
-	// read_tool_history, so context compaction must keep a usable fragment for
-	// this turn instead of replacing it with a read hint.
+	// Private results cannot be recovered from their archive after compaction.
 	ToolHistoryPrivate bool                `json:"-"`
 	Role               string              `json:"role"`
 	Content            any                 `json:"content"`

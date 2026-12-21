@@ -69,6 +69,22 @@ func TestToolHistoryContextBudgetPreservesPairsAndChat(t *testing.T) {
 	}
 }
 
+func TestToolHistoryPrivateCompactionUsesNormalBudgetAndRetryHint(t *testing.T) {
+	private := strings.Repeat("p", MaxToolOutputBytes)
+	messages := []ChatMessage{
+		{Role: "tool", ToolHistoryRefID: toolhistory.NewRef(), ToolHistoryPrivate: true, Content: private},
+		{Role: "tool", ToolHistoryRefID: toolhistory.NewRef(), Content: "latest ordinary result"},
+	}
+	compactArchivedToolMessages(messages)
+	hint := contentToText(messages[0].Content)
+	if !strings.Contains(hint, "缩小查询范围后重新检索") || strings.Contains(hint, "read_tool_history") {
+		t.Fatalf("unexpected private result hint: %q", hint)
+	}
+	if messages[1].Content != "latest ordinary result" {
+		t.Fatal("private history displaced the newest tool result")
+	}
+}
+
 type historySlowTool struct {
 	staticTool
 	entered chan struct{}
