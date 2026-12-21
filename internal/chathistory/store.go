@@ -64,8 +64,8 @@ func (s *Store) Search(ctx context.Context, scope Scope, query Query) ([]Record,
 			seen[term] = true
 		}
 	}
-	if len(keywords) == 0 || len(keywords) > 6 {
-		return nil, fmt.Errorf("search requires 1 to 6 keywords")
+	if query.Keywords != nil && (len(keywords) == 0 || len(keywords) > 6) {
+		return nil, fmt.Errorf("provide 1 to 6 keywords or omit the filter")
 	}
 	if !query.After.IsZero() && !query.Before.IsZero() && !query.After.Before(query.Before) {
 		return nil, fmt.Errorf("after must precede before")
@@ -86,11 +86,13 @@ func (s *Store) Search(ctx context.Context, scope Scope, query Query) ([]Record,
 		clauses = append(clauses, `search_text LIKE ? ESCAPE '!'`)
 		args = append(args, "%"+term+"%")
 	}
-	join := " AND "
-	if query.Match == "any" {
-		join = " OR "
+	if len(clauses) > 0 {
+		join := " AND "
+		if query.Match == "any" {
+			join = " OR "
+		}
+		where += " AND (" + strings.Join(clauses, join) + ")"
 	}
-	where += " AND (" + strings.Join(clauses, join) + ")"
 	if !query.After.IsZero() {
 		where += " AND occurred_at >= ?"
 		args = append(args, query.After.UnixMilli())

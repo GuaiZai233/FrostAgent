@@ -202,19 +202,50 @@ func TestChatHistoryCrossSessionIdentityComesFromTrustedRun(t *testing.T) {
 	}
 }
 
+func TestChatHistoryCrossSessionWithoutKeywords(t *testing.T) {
+	env := csFixture(t)
+	tool := NewChatHistoryTool(env.engine)
+	run := csGroupRun("cs-alice")
+	run.MemorySource.Content = "帮我回顾一下我的私聊记录"
+	for _, tc := range []struct {
+		filter string
+		want   []string
+	}{
+		{`"after":"2026-01-02T11:04:05+08:00","before":"2026-01-02T11:05:05+08:00",`, []string{"cs-a-1"}},
+		{`"limit":1,`, []string{"cs-a-2"}},
+		{"", []string{"cs-a-2", "cs-a-1"}},
+	} {
+		args := fmt.Sprintf(`{%s"cross_session":true,"request":%q}`, tc.filter, run.MemorySource.Content)
+		body, err := csSearch(t, tool, run, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hits := csDecode(t, body).Records
+		if len(hits) != len(tc.want) {
+			t.Fatalf("%s: unexpected records: %s", args, body)
+		}
+		for i, hit := range hits {
+			if hit.ID != tc.want[i] || len(hit.ToolRefs) != 0 {
+				t.Fatalf("%s: wrong private hit or exposed refs: %s", args, body)
+			}
+		}
+	}
+}
+
 func TestChatHistoryCrossSessionRequestValidation(t *testing.T) {
 	env := csFixture(t)
 	tool := NewChatHistoryTool(env.engine)
 	run := csGroupRun("cs-alice")
 
 	for name, args := range map[string]string{
-		"missing request":    `{"keywords":["needle"],"cross_session":true}`,
-		"blank request":      csCrossArgs("   "),
-		"not in message":     csCrossArgs("查一下 Bob 的私聊记录"),
-		"wrong type":         `{"keywords":["needle"],"cross_session":"yes","request":"帮我查一下"}`,
-		"trailing json":      csCrossArgs(csPrivateRequest) + ` {}`,
-		"request no opt-in":  fmt.Sprintf(`{"keywords":["needle"],"request":%q}`, csPrivateRequest),
-		"request no keyword": fmt.Sprintf(`{"cross_session":true,"request":%q}`, csPrivateRequest),
+		"missing request":   `{"keywords":["needle"],"cross_session":true}`,
+		"blank request":     csCrossArgs("   "),
+		"not in message":    csCrossArgs("查一下 Bob 的私聊记录"),
+		"wrong type":        `{"keywords":["needle"],"cross_session":"yes","request":"帮我查一下"}`,
+		"trailing json":     csCrossArgs(csPrivateRequest) + ` {}`,
+		"request no opt-in": fmt.Sprintf(`{"keywords":["needle"],"request":%q}`, csPrivateRequest),
+		"no request":        `{"cross_session":true,"limit":1}`,
+		"empty keywords":    fmt.Sprintf(`{"cross_session":true,"request":%q,"keywords":[]}`, csPrivateRequest),
 	} {
 		if _, err := csSearch(t, tool, run, args); err == nil {
 			t.Fatalf("%s: accepted %s", name, args)
