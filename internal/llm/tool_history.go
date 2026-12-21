@@ -168,21 +168,52 @@ func (e *Engine) finishToolHistory(ctx context.Context, output core.ToolExecutio
 	return content, nil
 }
 
+const (
+	privateToolTruncatedNote = "\n...(本次跨会话检索结果过长，已截断；请缩小查询范围、减少关键词或降低 limit 后重试)"
+	privateToolOmittedNote   = "【本次跨会话检索结果因工具上下文预算不足未能展示，请缩小查询范围后重试】"
+)
+
 // Keep native call/result pairs intact while bounding their archived bodies.
+// Results whose archive only holds a restricted notice cannot be recovered via
+// read_tool_history, so they are budgeted first (fairly, newest first) and keep
+// a fragment of their live output instead of an unusable read hint.
 func compactArchivedToolMessages(messages []ChatMessage) {
 	remaining := MaxToolOutputBytes
+	protected := make([]int, 0)
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := &messages[i]
+		if msg.Role == "tool" && msg.ToolHistoryPrivate && toolhistory.ValidRef(msg.ToolHistoryRefID) {
+			protected = append(protected, i)
+		}
+	}
+	for n, i := range protected {
+		msg := &messages[i]
+		body := contentToText(msg.Content)
+		slot := remaining / (len(protected) - n)
+		if len(body) <= slot {
+			remaining -= len(body)
+			continue
+		}
+		if slot <= len(privateToolTruncatedNote) {
+			msg.Content = privateToolOmittedNote
+			continue
+		}
+		msg.Content = truncateUTF8(body, slot-len(privateToolTruncatedNote), privateToolTruncatedNote)
+		remaining -= len(contentToText(msg.Content))
+	}
 	newest := true
 	for i := len(messages) - 1; i >= 0; i-- {
 		msg := &messages[i]
-		if msg.Role != "tool" || !toolhistory.ValidRef(msg.ToolHistoryRefID) {
+		if msg.Role != "tool" || msg.ToolHistoryPrivate || !toolhistory.ValidRef(msg.ToolHistoryRefID) {
 			continue
 		}
 		body := contentToText(msg.Content)
-		if newest {
+		if newest && len(protected) == 0 {
 			newest = false
 			remaining = max(0, remaining-len(body))
 			continue
 		}
+		newest = false
 		if len(body) <= remaining {
 			remaining -= len(body)
 			continue

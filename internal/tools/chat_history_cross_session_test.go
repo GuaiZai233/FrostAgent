@@ -440,3 +440,107 @@ func TestChatHistorySameSessionSearchStaysReplayable(t *testing.T) {
 		t.Fatalf("ordinary same-session search must stay readable from tool history: %+v", visible)
 	}
 }
+
+func TestChatHistoryCrossSessionBatchKeepsEveryResultVisible(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	const instanceID = "cs-batch-instance"
+	if err := db.CreateInstance(ctx, storage.InstanceRecord{ID: instanceID, Name: "Batch Fixture", CreatedAt: time.Now()}, 2); err != nil {
+		t.Fatal(err)
+	}
+	store := chathistory.NewStore(db, instanceID)
+	calls := toolhistory.NewStore(db, instanceID)
+	private := chathistory.Scope{Platform: "qq", MessageType: "private", TargetID: "cs-alice"}
+	keywords := []string{"alpha", "bravo", "charlie"}
+	base := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	for k, keyword := range keywords {
+		for i := 0; i < 7; i++ {
+			record := chathistory.Record{
+				Scope: private, ID: fmt.Sprintf("cs-batch-%d-%d", k, i), MessageID: fmt.Sprintf("cs-batch-m-%d-%d", k, i),
+				SenderID: "cs-alice", SenderName: "Alice", Role: "user",
+				Content:    strings.Repeat("中", 1190) + " " + keyword,
+				OccurredAt: base.Add(time.Duration(k*10+i) * time.Minute), DeliveryStatus: "received",
+			}
+			if err := store.Save(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	engine := &llm.Engine{ChatHistory: chathistory.NewRecorder(store, nil, nil), ToolHistory: calls, SessionManager: llm.NewSessionManager()}
+	searchTool := NewChatHistoryTool(engine)
+	readTool := NewToolHistoryTool(engine)
+	engine.ToolRegistry = map[string]llm.ToolExecutor{searchTool.Name(): searchTool, readTool.Name(): readTool}
+	run := csGroupRun("cs-alice")
+	run.MemorySource.MessageID = "cs-batch-source"
+	run.MemorySource.Content = csCurrentPrompt
+	idToKeyword := map[string]string{}
+	batchCalls := make([]core.ToolCall, 0, len(keywords))
+	for k, keyword := range keywords {
+		id := fmt.Sprintf("cs-batch-call-%d", k)
+		idToKeyword[id] = keyword
+		args := fmt.Sprintf(`{"keywords":[%q],"cross_session":true,"request":%q}`, keyword, csCurrentPrompt)
+		batchCalls = append(batchCalls, core.ToolCall{ID: id, Type: "function", Function: core.ToolCallFunction{Name: searchTool.Name(), Arguments: args}})
+	}
+	providerCalls := 0
+	seenByKeyword := map[string]string{}
+	engine.Provider = specificReplyProvider{chat: func(req core.ChatRequest) core.ChatMessage {
+		providerCalls++
+		if providerCalls == 1 {
+			return core.ChatMessage{Role: core.RoleAssistant, ToolCalls: batchCalls}
+		}
+		for _, msg := range req.Messages {
+			if msg.Role != core.RoleTool {
+				continue
+			}
+			if keyword, ok := idToKeyword[msg.ToolCallID]; ok {
+				seenByKeyword[keyword] = csContentText(msg.Content)
+			}
+		}
+		return core.ChatMessage{Role: core.RoleAssistant, Content: "cs-batch-final"}
+	}}
+	if result := engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: csCurrentPrompt}}, run); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	if providerCalls != 2 || len(seenByKeyword) != len(keywords) {
+		t.Fatalf("provider calls=%d, tool messages seen=%d", providerCalls, len(seenByKeyword))
+	}
+	total := 0
+	for _, keyword := range keywords {
+		body, ok := seenByKeyword[keyword]
+		if !ok || !strings.Contains(body, keyword) || !strings.Contains(body, "已截断") || strings.Contains(body, "请用 read_tool_history 读取原文") || len(body) < 8000 {
+			t.Fatalf("batched cross-session result %q lost its first delivery: len=%d body=%.300q", keyword, len(body), body)
+		}
+		total += len(body)
+	}
+	if total > llm.MaxToolOutputBytes {
+		t.Fatalf("batched tool context = %d bytes, want <= %d", total, llm.MaxToolOutputBytes)
+	}
+
+	groupScope, _ := llm.ToolHistoryScope(run)
+	refs, err := calls.References(ctx, groupScope, "cs-batch-source")
+	if err != nil || len(refs) != len(keywords) {
+		t.Fatalf("expected three archived batch calls: %v %v", refs, err)
+	}
+	for _, ref := range refs {
+		archived, err := calls.Read(ctx, groupScope, ref)
+		if err != nil || !archived.Restricted || !strings.Contains(archived.ModelResultRaw, "已受限") {
+			t.Fatalf("archived batch call must be restricted: %+v %v", archived, err)
+		}
+		if !strings.Contains(archived.ResultRaw, "中中中中中") || strings.Contains(archived.ModelResultRaw, "中中中中中") {
+			t.Fatalf("archive originals or model copy are wrong: %+v", archived)
+		}
+		visible := readFixtureRecord(t, engine, csGroupRun("cs-bob"), ref)
+		if !visible.Restricted || visible.ResultRaw != "" || !strings.Contains(visible.ModelResultRaw, "已受限") {
+			t.Fatalf("next group member could read a batch result: %+v", visible)
+		}
+		for _, keyword := range keywords {
+			if strings.Contains(visible.ModelResultRaw, keyword) || strings.Contains(visible.ModelResultRaw, "中中中中中") {
+				t.Fatalf("next group member read private batch content: %q", visible.ModelResultRaw)
+			}
+		}
+	}
+}

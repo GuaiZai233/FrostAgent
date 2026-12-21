@@ -24,14 +24,19 @@ type ChatMessage struct {
 	RecordedAt time.Time `json:"-"`
 	// ImageKeys lists console preview keys per image placeholder in Content
 	// ("" when unavailable). Checkpointed separately, never sent to a model.
-	ImageKeys        []string            `json:"-"`
-	ToolHistoryRefID string              `json:"tool_history_ref_id,omitempty"`
-	ToolHistoryRunID string              `json:"tool_history_run_id,omitempty"`
-	Role             string              `json:"role"`
-	Content          any                 `json:"content"`
-	ToolCalls        []ToolCall          `json:"tool_calls,omitempty"`
-	ToolCallID       string              `json:"tool_call_id,omitempty"`
-	ProviderState    *core.ProviderState `json:"provider_state,omitempty"`
+	ImageKeys        []string `json:"-"`
+	ToolHistoryRefID string   `json:"tool_history_ref_id,omitempty"`
+	ToolHistoryRunID string   `json:"tool_history_run_id,omitempty"`
+	// ToolHistoryPrivate marks a tool message whose archived model-facing copy
+	// is only a restricted notice. Its live result cannot be recovered through
+	// read_tool_history, so context compaction must keep a usable fragment for
+	// this turn instead of replacing it with a read hint.
+	ToolHistoryPrivate bool                `json:"-"`
+	Role               string              `json:"role"`
+	Content            any                 `json:"content"`
+	ToolCalls          []ToolCall          `json:"tool_calls,omitempty"`
+	ToolCallID         string              `json:"tool_call_id,omitempty"`
+	ProviderState      *core.ProviderState `json:"provider_state,omitempty"`
 }
 
 type ToolCallFunction struct {
