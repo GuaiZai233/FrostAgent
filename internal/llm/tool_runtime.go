@@ -108,6 +108,11 @@ func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (to
 			if run.Proactive && (strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "plugin__")) {
 				return false
 			}
+			// Ordinary extensions have unprefixed shared names. Enforce the same
+			// per-request policy here even if an adapter bypasses ExtensionHost.
+			if r.HasExtension(name) && (run.Proactive || run.Mock || run.TempChat != nil || !e.ToolEnabled(name)) {
+				return false
+			}
 			return name != SubagentToolName || (run.SubagentCompletion != nil && e.SubagentRouteError(run) == nil)
 		})
 		if provider == e.policyProvider() || ctx.Err() != nil {
@@ -138,6 +143,9 @@ func (e *Engine) childTools(ctx context.Context, r *toolruntime.Registry, names 
 	names = slices.Clone(names)
 	ctx = context.WithValue(ctx, subagentCatalogKey{}, true)
 	ctx, snapshot := r.Snapshot(ctx, func(ctx context.Context, name string) bool {
+		if r.HasExtension(name) {
+			return false
+		}
 		return slices.Contains(names, name) && (!sandboxToolNames[name] || sandboxReady) && !tempChatToolBlocked(name, run.TempChat) && e.validToolRun(ctx, run)
 	})
 	// Keep the profile's order and deduplicate repeated grants.

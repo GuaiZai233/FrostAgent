@@ -1,0 +1,457 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
+)
+
+const extensionTestInstance = "fixture-instance"
+
+func extensionBlueprintTool(name string, execute func(context.Context, core.ToolCall) (core.ToolExecutionResult, error), check toolruntime.Check) toolruntime.ExtensionRegistration {
+	if execute == nil {
+		execute = func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+			return core.ToolExecutionResult{Content: "extension-result"}, nil
+		}
+	}
+	if check == nil {
+		check = func(context.Context) error { return nil }
+	}
+	return toolruntime.ExtensionRegistration{
+		Tool: core.ToolBinding{
+			Definition: core.Tool{Name: name, Description: "extension " + name, Parameters: map[string]any{"type": "object"}},
+			Execute:    execute,
+		},
+		Check: check,
+	}
+}
+
+func extensionBlueprintOwner(id string, generation uint64) toolruntime.ExtensionOwner {
+	return toolruntime.ExtensionOwner{Instance: extensionTestInstance, ID: id, Generation: generation}
+}
+
+func TestExtensionHostPolicyAndManagement(t *testing.T) {
+	ctx := t.Context()
+	config, err := instanceconfig.Open(filepath.Join(t.TempDir(), "fixture.env"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := runtimescope.New(config, nil, nil)
+	scope.SetInstanceID(extensionTestInstance)
+	e := &Engine{InstanceID: extensionTestInstance, Scope: scope}
+	if err := e.InstallTools([]ToolExecutor{newToggleTool("send_message")}, []ToolExecutor{newToggleTool("sandbox_read_file")}); err != nil {
+		t.Fatal(err)
+	}
+	run := RunContext{InstanceID: extensionTestInstance, SessionID: "fixture-session", ActorPlatform: "fixture", ActorUserID: "fixture-actor"}
+	runCtx := WithRunContext(ctx, run)
+
+	if _, err := e.ExtensionHost().Prepare(toolruntime.ExtensionOwner{Instance: "other-instance", ID: "ext", Generation: 1},
+		extensionBlueprintTool("ext_echo", nil, nil)); !errors.Is(err, toolruntime.ErrInvalid) {
+		t.Fatalf("cross-instance extension prepare: %v", err)
+	}
+	if _, err := (&Engine{InstanceID: extensionTestInstance}).PrepareExtension(extensionBlueprintOwner("ext", 1),
+		extensionBlueprintTool("ext_echo", nil, nil)); !errors.Is(err, toolruntime.ErrInvalid) {
+		t.Fatalf("uninstalled extension host accepted: %v", err)
+	}
+	if _, err := e.ExtensionHost().Prepare(extensionBlueprintOwner("ext", 1),
+		extensionBlueprintTool("send_message", nil, nil)); !errors.Is(err, toolruntime.ErrInvalid) {
+		t.Fatalf("reserved host tool accepted: %v", err)
+	}
+
+	var adapterAllowed atomic.Bool
+	adapterAllowed.Store(true)
+	var handle toolruntime.Handle
+	var sawRun atomic.Bool
+	var callAuthErr atomic.Value
+	group, err := e.ExtensionHost().Prepare(extensionBlueprintOwner("ext", 1), extensionBlueprintTool("ext_echo", func(ctx context.Context, _ core.ToolCall) (core.ToolExecutionResult, error) {
+		if resolved, ok := e.ExtensionHost().Resolve(ctx); !ok || resolved.SessionID != run.SessionID {
+			t.Error("executor lost foreground run")
+		} else {
+			sawRun.Store(true)
+		}
+		if err := handle.CheckExtensionCall(ctx); err != nil {
+			callAuthErr.Store(err)
+		}
+		return core.ToolExecutionResult{Content: "extension-result", RawResult: "wire", MessagePayload: "must-not-deliver"}, nil
+	}, func(context.Context) error {
+		if !adapterAllowed.Load() {
+			return toolruntime.ErrUnavailable
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle = group.Handle("ext_echo")
+	if err := group.Publish(ctx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	visible := func(ctx context.Context, name string) bool {
+		t.Helper()
+		_, tools := e.dialogueTools(ctx, e.requestRegistry())
+		return slices.ContainsFunc(tools, func(tool core.Tool) bool { return tool.Name == name })
+	}
+	execute := func(ctx context.Context) error {
+		t.Helper()
+		request, _ := e.dialogueTools(ctx, e.requestRegistry())
+		invocation, ok := request.bind(ToolCall{ID: "fixture-call", Type: "function", Function: ToolCallFunction{Name: "ext_echo", Arguments: `{}`}})
+		if !ok {
+			return toolruntime.ErrUnavailable
+		}
+		result, err := invocation.Execute(request.ctx)
+		if err == nil && result.Content != "extension-result" {
+			return fmt.Errorf("unexpected content %q", result.Content)
+		}
+		return err
+	}
+
+	if !visible(runCtx, "ext_echo") || !visible(runCtx, "send_message") {
+		t.Fatal("normal foreground run did not advertise extension")
+	}
+	if err := execute(runCtx); err != nil {
+		t.Fatal(err)
+	}
+	if !sawRun.Load() {
+		t.Fatal("extension executor did not run")
+	}
+	if value := callAuthErr.Load(); value != nil {
+		t.Fatalf("extension call authorization: %v", value)
+	}
+
+	// Temporary, mock, proactive, subagent and cross-instance contexts are
+	// hidden both by the host wrapper check and the request policy.
+	for name, forbid := range map[string]func() context.Context{
+		"proactive": func() context.Context {
+			copyRun := run
+			copyRun.Proactive = true
+			return WithRunContext(ctx, copyRun)
+		},
+		"temporary": func() context.Context {
+			copyRun := run
+			copyRun.TempChat = &TempChat{}
+			return WithRunContext(ctx, copyRun)
+		},
+		"mock": func() context.Context {
+			copyRun := run
+			copyRun.Mock = true
+			return WithRunContext(ctx, copyRun)
+		},
+		"wrong instance": func() context.Context {
+			copyRun := run
+			copyRun.InstanceID = "other-instance"
+			return WithRunContext(ctx, copyRun)
+		},
+		"subagent": func() context.Context {
+			return context.WithValue(runCtx, subagentCatalogKey{}, true)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forbiddenCtx := forbid()
+			if _, raw := e.requestRegistry().Snapshot(forbiddenCtx, nil); raw.Has("ext_echo") {
+				t.Fatal("raw snapshot advertised in forbidden context")
+			}
+			if _, ok := e.ExtensionHost().Resolve(forbiddenCtx); ok {
+				t.Fatal("resolved forbidden context")
+			}
+			if name == "subagent" {
+				// dialogueTools builds the main-agent catalog and resets the
+				// subagent marker; childTools is the subagent catalog path.
+				return
+			}
+			if visible(forbiddenCtx, "ext_echo") {
+				t.Fatal("advertised in forbidden context")
+			}
+			if err := execute(forbiddenCtx); !errors.Is(err, toolruntime.ErrUnavailable) {
+				t.Fatalf("executed in forbidden context: %v", err)
+			}
+		})
+	}
+	childRequest, _ := e.childTools(WithRunContext(ctx, run), e.requestRegistry(), []string{"ext_echo"}, true)
+	if childRequest.snapshot.Has("ext_echo") {
+		t.Fatal("extension advertised to child even when explicitly requested")
+	}
+
+	// Adapter grant and the instance DISABLED_TOOLS switch independently gate
+	// visibility/execution. Management sees the registration either way.
+	adapterAllowed.Store(false)
+	if visible(runCtx, "ext_echo") || execute(runCtx) == nil {
+		t.Fatal("adapter denial did not hide extension")
+	}
+	if !e.HasManagedTool("ext_echo") {
+		t.Fatal("adapter denial removed management entry")
+	}
+	adapterAllowed.Store(true)
+	disabled, _ := json.Marshal([]string{"ext_echo"})
+	if err := config.Update(DisabledToolsKey, string(disabled), false); err != nil {
+		t.Fatal(err)
+	}
+	if visible(runCtx, "ext_echo") || execute(runCtx) == nil {
+		t.Fatal("disabled switch did not hide extension")
+	}
+	var managed *ManagedTool
+	for _, entry := range e.ManagedTools() {
+		if entry.Name == "ext_echo" {
+			copyEntry := entry
+			managed = &copyEntry
+		}
+	}
+	if managed == nil || !managed.Available || managed.Description != "extension ext_echo" || managed.SubagentOnly {
+		t.Fatalf("management projection: %+v", managed)
+	}
+	if err := config.Update(DisabledToolsKey, "[]", false); err != nil {
+		t.Fatal(err)
+	}
+	if !visible(runCtx, "ext_echo") || execute(runCtx) != nil {
+		t.Fatal("re-enabled extension did not recover without re-registration")
+	}
+
+	// Changing run authority after the request snapshot never reuses its grant.
+	request, _ := e.dialogueTools(runCtx, e.requestRegistry())
+	invocation, ok := request.bind(ToolCall{ID: "changed", Type: "function", Function: ToolCallFunction{Name: "ext_echo", Arguments: `{}`}})
+	if !ok {
+		t.Fatal("missing extension invocation")
+	}
+	changed := run
+	changed.ActorUserID = "other-actor"
+	if _, err := invocation.Execute(WithRunContext(ctx, changed)); !errors.Is(err, toolruntime.ErrUnavailable) {
+		t.Fatalf("changed authority executed: %v", err)
+	}
+	// Cancellation and an unavailable scope config also fail closed.
+	canceled, cancel := context.WithCancel(runCtx)
+	cancel()
+	if visible(canceled, "ext_echo") {
+		t.Fatal("canceled request advertised extension")
+	}
+	if err := config.Update(DisabledToolsKey, "{broken", false); err != nil {
+		t.Fatal(err)
+	}
+	if visible(runCtx, "ext_echo") {
+		t.Fatal("broken switch config advertised extension")
+	}
+}
+
+func TestExtensionHostDialogueAndLifecycleRuns(t *testing.T) {
+	e, ctx, _ := historyEngine(t)
+	e.InstanceID = extensionTestInstance
+	e.MaxIterations = 2
+	if err := e.InstallTools([]ToolExecutor{newToggleTool("send_message")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	run := mustRun(ctx)
+	run.InstanceID = extensionTestInstance
+	run.SessionID = "fixture-session"
+
+	var lifecycleMu sync.Mutex
+	var live []toolruntime.Handle
+	manager := pluginlife.New(t.Context(), nil)
+	t.Cleanup(func() { _ = manager.Close() })
+	definition := pluginlife.Definition{
+		ID: "fixture_extension", Version: "1", Source: pluginlife.Local,
+		Activate: func(activateCtx context.Context, generation *pluginlife.Run) error {
+			owner := toolruntime.ExtensionOwner{Instance: extensionTestInstance, ID: "fixture_extension", Generation: generation.Generation}
+			group, err := e.ExtensionHost().Prepare(owner, extensionBlueprintTool("ext_echo", func(ctx context.Context, _ core.ToolCall) (core.ToolExecutionResult, error) {
+				if value, ok := ctx.Value(extensionTestInstance).(string); ok && value != "" {
+					t.Error("extension inherited foreign context value")
+				}
+				runValue, ok := RunContextFromContext(ctx)
+				if !ok || runValue.SessionID != run.SessionID || runValue.InstanceID != extensionTestInstance {
+					t.Error("extension executor lacked foreground run")
+				}
+				return core.ToolExecutionResult{Content: "extension-result"}, nil
+			}, nil))
+			if err != nil {
+				return err
+			}
+			handle := group.Handle("ext_echo")
+			if err := generation.Own(func() error {
+				handle.Dispose()
+				return nil
+			}); err != nil {
+				return err
+			}
+			var previous []toolruntime.Handle
+			if generation != nil {
+				lifecycleMu.Lock()
+				if len(live) == 1 {
+					previous = slices.Clone(live)
+				}
+				lifecycleMu.Unlock()
+			}
+			return generation.Stage(func(publishCtx context.Context, prior *pluginlife.Run) error {
+				if prior == nil {
+					previous = nil
+				}
+				return group.Publish(publishCtx, previous, func() {
+					lifecycleMu.Lock()
+					live = []toolruntime.Handle{handle}
+					lifecycleMu.Unlock()
+				})
+			}, nil)
+		},
+	}
+	if err := manager.Register(t.Context(), definition, true); err != nil {
+		t.Fatal(err)
+	}
+	status, ok := manager.Status("fixture_extension")
+	if !ok || !status.Enabled || status.State != pluginlife.Active || status.Generation == 0 {
+		t.Fatalf("extension did not activate: %+v", status)
+	}
+	firstGeneration := status.Generation
+	_, snapshot := e.requestRegistry().Snapshot(WithRunContext(t.Context(), run), nil)
+	if !snapshot.Has("ext_echo") {
+		t.Fatal("lifecycle extension not visible")
+	}
+	oldRequest, _ := e.dialogueTools(WithRunContext(t.Context(), run), e.requestRegistry())
+	oldInvocation, ok := oldRequest.bind(ToolCall{ID: "old", Type: "function", Function: ToolCallFunction{Name: "ext_echo", Arguments: `{}`}})
+	if !ok {
+		t.Fatal("stale lifecycle invocation missing")
+	}
+
+	// A candidate generation colliding with an existing normal extension fails
+	// at commit without replacing or removing the published tool.
+	occupied, err := e.ExtensionHost().Prepare(toolruntime.ExtensionOwner{Instance: extensionTestInstance, ID: "occupied", Generation: 1},
+		extensionBlueprintTool("occupied_name", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupiedHandle := occupied.Handle("occupied_name")
+	if err := occupied.Publish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	conflict := pluginlife.Definition{
+		ID: "conflicting_extension", Version: "1", Source: pluginlife.Local,
+		Activate: func(activateCtx context.Context, run *pluginlife.Run) error {
+			group, err := e.ExtensionHost().Prepare(toolruntime.ExtensionOwner{Instance: extensionTestInstance, ID: "conflicting_extension", Generation: run.Generation},
+				extensionBlueprintTool("occupied_name", nil, nil))
+			if err != nil {
+				return err
+			}
+			handle := group.Handle("occupied_name")
+			if err := run.Own(func() error { handle.Dispose(); return nil }); err != nil {
+				return err
+			}
+			return run.Stage(func(publishCtx context.Context, prior *pluginlife.Run) error {
+				return group.Publish(publishCtx, nil, nil)
+			}, nil)
+		},
+	}
+	if err := manager.Register(t.Context(), conflict, true); err == nil {
+		t.Fatal("conflicting extension candidate published")
+	}
+	occupiedCtx, occupiedSnapshot := e.requestRegistry().Snapshot(WithRunContext(t.Context(), run), nil)
+	if !occupiedSnapshot.Has("occupied_name") || !occupiedSnapshot.Has("ext_echo") {
+		t.Fatal("failed conflict candidate disturbed existing extensions")
+	}
+	occupiedInvocation, ok := occupiedSnapshot.Bind(core.ToolCall{ID: "occupied", Type: "function", Function: core.ToolCallFunction{Name: "occupied_name", Arguments: `{}`}})
+	if !ok {
+		t.Fatal("occupied extension missing after conflict")
+	}
+	if _, err := occupiedInvocation.Execute(occupiedCtx); err != nil {
+		t.Fatalf("occupied extension broke after conflict: %v", err)
+	}
+	occupiedHandle.Dispose()
+
+	// A prepared but aborted candidate leaves the current generation and its
+	// tools untouched.
+	candidate, err := manager.Prepare(t.Context(), "fixture_extension", firstGeneration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := candidate.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if _, snapshot := e.requestRegistry().Snapshot(WithRunContext(t.Context(), run), nil); !snapshot.Has("ext_echo") {
+		t.Fatal("aborted candidate disturbed active extension")
+	}
+
+	// A real Run replacement revokes the previous snapshot atomically.
+	candidate, err = manager.Prepare(t.Context(), "fixture_extension", firstGeneration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := candidate.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = manager.Status("fixture_extension")
+	if status.Generation <= firstGeneration || status.State != pluginlife.Active {
+		t.Fatalf("replacement generation: %+v", status)
+	}
+	if _, err := oldInvocation.Execute(oldRequest.ctx); !errors.Is(err, toolruntime.ErrUnavailable) {
+		t.Fatalf("old lifecycle snapshot survived replacement: %v", err)
+	}
+	if oldRequest.snapshot.Available(WithRunContext(t.Context(), run), "ext_echo") {
+		t.Fatal("old snapshot reported replacement extension available")
+	}
+
+	// The replacement is the actual tool advertised to and executed by a full
+	// dialogue turn.
+	var rounds atomic.Int32
+	e.Provider = injectionProvider(func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		switch rounds.Add(1) {
+		case 1:
+			if !slices.ContainsFunc(req.Tools, func(tool core.Tool) bool { return tool.Name == "ext_echo" }) {
+				t.Error("extension tool missing from model catalog")
+			}
+			return toolCallResponse("ext-call", "ext_echo", `{}`), nil
+		case 2:
+			last := req.Messages[len(req.Messages)-1]
+			if last.Role != core.RoleTool || last.ToolCallID != "ext-call" || !strings.Contains(fmt.Sprint(last.Content), "extension-result") {
+				t.Errorf("extension result not returned to model: %+v", last)
+			}
+			return textResponse("done"), nil
+		default:
+			return nil, errors.New("unexpected extra model round")
+		}
+	})
+	result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "fixture input"}}, run)
+	if result.Error != nil || result.Content != "done" || rounds.Load() != 2 {
+		t.Fatalf("extension dialogue: %+v rounds=%d", result, rounds.Load())
+	}
+
+	// Disabling the owning Run revokes the active generation and registry
+	// entry; no unrelated host tool is disturbed.
+	if err := manager.Disable("fixture_extension"); err != nil {
+		t.Fatal(err)
+	}
+	if _, snapshot := e.requestRegistry().Snapshot(WithRunContext(t.Context(), run), nil); snapshot.Has("ext_echo") || !snapshot.Has("send_message") {
+		t.Fatalf("disable left extension or removed host tool: %v", snapshot.Tools())
+	}
+	request, _ := e.dialogueTools(WithRunContext(t.Context(), run), e.requestRegistry())
+	if request.snapshot.Has("ext_echo") || !request.snapshot.Has("send_message") {
+		t.Fatal("disabled extension still advertised")
+	}
+	if e.HasManagedTool("ext_echo") {
+		t.Fatal("disabled extension still managed")
+	}
+
+	// Re-enabling creates a fresh generation in the same shared visible name.
+	if err := manager.Enable(t.Context(), "fixture_extension"); err != nil {
+		t.Fatal(err)
+	}
+	_, snapshot = e.requestRegistry().Snapshot(WithRunContext(t.Context(), run), nil)
+	if !snapshot.Has("ext_echo") {
+		t.Fatal("re-enabled extension missing")
+	}
+	request, _ = e.dialogueTools(WithRunContext(t.Context(), run), e.requestRegistry())
+	invocation, ok := request.bind(ToolCall{ID: "fresh", Type: "function", Function: ToolCallFunction{Name: "ext_echo", Arguments: `{}`}})
+	if !ok {
+		t.Fatal("re-enabled invocation missing")
+	}
+	if result, err := invocation.Execute(request.ctx); err != nil || result.Content != "extension-result" {
+		t.Fatalf("re-enabled extension execution: %+v %v", result, err)
+	}
+}

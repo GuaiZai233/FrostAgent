@@ -120,7 +120,7 @@ func (g *PluginGroup) Publish(ctx context.Context, previous []Handle, activate f
 			}
 			continue
 		}
-		if old == nil || old.owner.Source != next.owner.Source || old.owner.ID != next.owner.ID || old.owner.Generation == next.owner.Generation || (owner != (Owner{}) && owner != old.owner) {
+		if old == nil || old.owner.Source != next.owner.Source || old.owner.ID != next.owner.ID || old.owner.Generation == next.owner.Generation || old.instance != next.instance || (owner != (Owner{}) && owner != old.owner) {
 			return ErrConflict
 		}
 		owner = old.owner
