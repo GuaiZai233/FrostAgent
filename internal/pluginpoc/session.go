@@ -195,7 +195,7 @@ func (s *Session) invoke(ctx context.Context, payload string, limits dispatchLim
 	if reportBridgeError {
 		// Sticker calls preserve host rejections rather than treating them as
 		// VM failures. A guest cannot turn a rejected capability into success.
-		if rejected != nil && err == nil {
+		if rejected != nil {
 			return "", rejected
 		}
 		return out, err
