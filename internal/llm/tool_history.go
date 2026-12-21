@@ -155,7 +155,13 @@ func (e *Engine) finishToolHistory(ctx context.Context, output core.ToolExecutio
 	}
 	content += "\n(ref_id: " + record.RefID + ")"
 	record.ModelResultRaw, record.Restricted, record.State = content, restricted || output.HistoryRestricted || output.HistoryModelPrivate, "complete"
-	record.ModelResultPrivate = output.HistoryModelPrivate
+	if output.HistoryModelPrivate {
+		// The producing turn already received content. Only the fixed notice is
+		// persisted as the model-facing copy, so restricted-aware readers -
+		// including baseline versions that keep ModelResultRaw of restricted
+		// records - never replay the private hits. ResultRaw stays for admins.
+		record.ModelResultRaw = toolhistory.PrivateModelResultNotice + "\n(ref_id: " + record.RefID + ")"
+	}
 	if err := e.saveToolHistory(ctx, record); err != nil {
 		return "", err
 	}

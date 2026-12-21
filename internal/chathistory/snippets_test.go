@@ -2,6 +2,7 @@ package chathistory
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -120,5 +121,52 @@ func TestSnippetsDoNotAlterStoredOriginals(t *testing.T) {
 	exported, err := store.Export(ctx)
 	if err != nil || len(exported) != 1 || exported[0].Content != original.Content || exported[0].ImageDescription != original.ImageDescription {
 		t.Fatalf("database originals changed after Snippets: %+v %v", exported, err)
+	}
+}
+
+func TestSnippetsKeepKeywordWhenRemainingBudgetIsSmall(t *testing.T) {
+	records := make([]Record, 0, 8)
+	for i := 0; i < 6; i++ {
+		record := fixtureRecord("fixture-tight-full-"+fmt.Sprint(i), "needle")
+		record.ImageDescription = strings.Repeat("图", 1194)
+		records = append(records, record)
+	}
+	seventh := fixtureRecord("fixture-tight-seventh", "needle")
+	seventh.ImageDescription = strings.Repeat("图", 744)
+	records = append(records, seventh)
+	records = append(records, fixtureRecord("fixture-tight-last", strings.Repeat("A", 200)+"needle"))
+
+	hits := Snippets(records, []string{"needle"})
+	if len(hits) != 8 {
+		t.Fatalf("expected all eight hits, got %d", len(hits))
+	}
+	last := hits[7]
+	if !last.Truncated || last.Content != strings.Repeat("A", 44)+"needle" {
+		t.Fatalf("remaining 50-rune budget must reserve room for the keyword: %q", last.Content)
+	}
+	total := 0
+	for _, hit := range hits {
+		total += len([]rune(hit.Content)) + len([]rune(hit.ImageDescription))
+	}
+	if total != 8000 {
+		t.Fatalf("total snippet budget = %d, want 8000", total)
+	}
+}
+
+func TestSnippetsDoNotReturnUnrelatedPrefixWhenKeywordDoesNotFit(t *testing.T) {
+	records := make([]Record, 0, 8)
+	for i := 0; i < 6; i++ {
+		records = append(records, fixtureRecord("fixture-tiny-full-"+fmt.Sprint(i), strings.Repeat("正", 1200)))
+	}
+	records = append(records, fixtureRecord("fixture-tiny-seventh", strings.Repeat("文", 797)))
+	records = append(records, fixtureRecord("fixture-tiny-last", strings.Repeat("A", 200)+"needle"))
+
+	hits := Snippets(records, []string{"needle"})
+	if len(hits) != 8 {
+		t.Fatalf("expected all eight hits, got %d", len(hits))
+	}
+	last := hits[7]
+	if !last.Truncated || last.Content != "nee" {
+		t.Fatalf("3-rune budget cannot fit needle and must return its leading part, got %q", last.Content)
 	}
 }

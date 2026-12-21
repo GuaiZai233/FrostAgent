@@ -17,6 +17,13 @@ import (
 
 const Prefix = "fa_toolcall_"
 
+// PrivateModelResultNotice is persisted as ModelResultRaw for calls whose
+// result may only be used in the producing turn (cross-session chat search).
+// Older readers ignore unknown fields but keep Restricted records'
+// ModelResultRaw, so the notice - not the private result - must be what is
+// stored. The producing turn still receives the real result.
+const PrivateModelResultNotice = "跨会话聊天检索的结果已受限，历史回查不保留原文。"
+
 func NewRef() string { return Prefix + uuid.NewString() }
 
 func ValidRef(ref string) bool {
@@ -29,25 +36,20 @@ func ValidRef(ref string) bool {
 
 type Record struct {
 	chathistory.Scope
-	RefID           string `json:"ref_id"`
-	RunID           string `json:"run_id"`
-	SourceMessageID string `json:"source_message_id,omitempty"`
-	ActorID         string `json:"actor_id"`
-	Tool            string `json:"tool"`
-	ArgumentsRaw    string `json:"arguments_raw"`
-	ResultRaw       string `json:"result_raw"`
-	MCPResultRaw    string `json:"mcp_result_raw,omitempty"`
-	ModelResultRaw  string `json:"model_result_raw"`
-	Error           string `json:"error,omitempty"`
-	State           string `json:"state"`
-	Restricted      bool   `json:"restricted"`
-	// ModelResultPrivate marks archives whose original ModelResultRaw was only
-	// meant for the turn that produced it (cross-session chat searches). The
-	// authenticated inspector can still read the original; model-facing reads
-	// get a fixed notice instead of the result.
-	ModelResultPrivate bool      `json:"model_result_private,omitempty"`
-	OccurredAt         time.Time `json:"occurred_at"`
-	CompletedAt        time.Time `json:"completed_at,omitempty"`
+	RefID           string    `json:"ref_id"`
+	RunID           string    `json:"run_id"`
+	SourceMessageID string    `json:"source_message_id,omitempty"`
+	ActorID         string    `json:"actor_id"`
+	Tool            string    `json:"tool"`
+	ArgumentsRaw    string    `json:"arguments_raw"`
+	ResultRaw       string    `json:"result_raw"`
+	MCPResultRaw    string    `json:"mcp_result_raw,omitempty"`
+	ModelResultRaw  string    `json:"model_result_raw"`
+	Error           string    `json:"error,omitempty"`
+	State           string    `json:"state"`
+	Restricted      bool      `json:"restricted"`
+	OccurredAt      time.Time `json:"occurred_at"`
+	CompletedAt     time.Time `json:"completed_at,omitempty"`
 }
 
 func (r Record) Validate() error {
@@ -73,10 +75,6 @@ func (r Record) ForModel() Record {
 	body, hasRef := strings.CutSuffix(r.ModelResultRaw, refSuffix)
 	if !hasRef {
 		refSuffix = ""
-	}
-	if r.ModelResultPrivate {
-		r.Restricted = true
-		r.ModelResultRaw = "跨会话聊天检索的结果已受限，历史回查不保留原文。" + refSuffix
 	}
 	switch {
 	case r.Tool == "send_rich_image" && (r.Error != "" && strings.HasPrefix(r.ModelResultRaw, "工具执行失败：") ||

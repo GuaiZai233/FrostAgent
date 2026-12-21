@@ -366,8 +366,17 @@ func TestChatHistoryCrossSessionResultIsNotReplayableByLaterTurns(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if archived.State != "complete" || !archived.Restricted || !archived.ModelResultPrivate {
-		t.Fatalf("cross-session search archive must be marked restricted and private: %+v", archived)
+	if archived.State != "complete" || !archived.Restricted {
+		t.Fatalf("cross-session search archive must be marked restricted: %+v", archived)
+	}
+	// The persisted ModelResultRaw must already be the fixed notice: baseline
+	// readers (13305b5) ignore unknown fields and keep restricted records'
+	// stored ModelResultRaw, so read-side redaction alone would not protect them.
+	if !strings.Contains(archived.ModelResultRaw, "已受限") || !strings.Contains(archived.ModelResultRaw, "不保留原文") || !strings.Contains(archived.ModelResultRaw, ref) {
+		t.Fatalf("persisted model result is not the fixed restricted notice: %q", archived.ModelResultRaw)
+	}
+	if strings.Contains(archived.ModelResultRaw, privateA) || strings.Contains(archived.ModelResultRaw, privateReply) || strings.Contains(archived.ModelResultRaw, "cs-alice") {
+		t.Fatalf("persisted model result kept private search text: %q", archived.ModelResultRaw)
 	}
 	// The authenticated inspector archive keeps the original call and result.
 	if !strings.Contains(archived.ResultRaw, privateA) || !strings.Contains(archived.ArgumentsRaw, `"cross_session":true`) {
@@ -423,7 +432,7 @@ func TestChatHistorySameSessionSearchStaysReplayable(t *testing.T) {
 	searchTool := NewChatHistoryTool(env.engine)
 	env.engine.ToolRegistry = map[string]llm.ToolExecutor{searchTool.Name(): searchTool}
 	archived := archiveFixtureCall(t, env.engine, csGroupRun("cs-alice"), searchTool.Name(), `{"keywords":["needle"]}`)
-	if archived.Restricted || archived.ModelResultPrivate || !strings.Contains(archived.ResultRaw, "needle 当前群的公开消息") {
+	if archived.Restricted || !strings.Contains(archived.ResultRaw, "needle 当前群的公开消息") {
 		t.Fatalf("ordinary same-session search must stay unrestricted: %+v", archived)
 	}
 	visible := readFixtureRecord(t, env.engine, csGroupRun("cs-bob"), archived.RefID)

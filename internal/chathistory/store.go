@@ -152,18 +152,30 @@ func Snippets(records []Record, keywords []string) []Hit {
 		contentTruncated := len(text) > limit
 		if contentTruncated {
 			lower := []rune(strings.ToLower(record.Content))
-			start := 0
+			keywordStart, keywordRunes := -1, 0
 			for _, keyword := range keywords {
 				keyword = strings.ToLower(strings.TrimSpace(keyword))
 				if keyword == "" {
 					continue
 				}
 				if index := strings.Index(string(lower), keyword); index >= 0 {
-					start = max(0, len([]rune(string(lower)[:index]))-100)
+					keywordStart = len([]rune(string(lower)[:index]))
+					keywordRunes = len([]rune(keyword))
 					break
 				}
 			}
-			start = min(start, len(text)-limit)
+			start := 0
+			switch {
+			case keywordStart >= 0 && limit < keywordRunes:
+				// The budget cannot hold one complete keyword. Do not spend it
+				// on unrelated prefix text; return the keyword's leading part.
+				start = min(keywordStart, len(text)-limit)
+			case keywordStart >= 0:
+				// Reserve room for the whole keyword first, then spend what is
+				// left of this record's budget on preceding context (at most 100).
+				before := min(100, limit-keywordRunes, keywordStart)
+				start = min(keywordStart-before, len(text)-limit)
+			}
 			record.Content = string(text[start : start+limit])
 		}
 		kept := len([]rune(record.Content))

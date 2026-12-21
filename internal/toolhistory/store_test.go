@@ -100,22 +100,6 @@ func TestToolHistoryReferencesAndQuarantine(t *testing.T) {
 	}
 }
 
-func TestForModelReplacesPrivateModelResult(t *testing.T) {
-	r := Record{ArgumentsRaw: "private args", ResultRaw: "private raw", MCPResultRaw: "private mcp", Error: "private error",
-		ModelResultRaw: "private model\n(ref_id: " + NewRef() + ")", State: "complete", Restricted: true, ModelResultPrivate: true}
-	original := r
-	got := r.ForModel()
-	if !got.Restricted || got.ArgumentsRaw != "" || got.ResultRaw != "" || got.MCPResultRaw != "" || got.Error != "" {
-		t.Fatalf("private model result did not clear raw archive fields: %+v", got)
-	}
-	if !strings.Contains(got.ModelResultRaw, "已受限") || strings.Contains(got.ModelResultRaw, "private") {
-		t.Fatalf("model-facing copy leaked private content: %q", got.ModelResultRaw)
-	}
-	if r != original {
-		t.Fatal("ForModel modified the archived original")
-	}
-}
-
 func TestRecentBySourceSelectsPerSourceWithoutCrowding(t *testing.T) {
 	ctx := context.Background()
 	db, err := storage.Open(ctx, t.TempDir())
