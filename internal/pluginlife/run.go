@@ -137,9 +137,86 @@ func firstContextError(contexts ...context.Context) error {
 	return nil
 }
 
+// CallPathMarker is an opaque, non-authorizing marker used only to reject a
+// reentrant call back into the same extension VM. It carries no identity,
+// pointer or authority and is safe to preserve across detached boundaries.
+type CallPathMarker uint64
+
+type callPathMarkerKey struct{}
+
+// WithCallPathMarker returns a context carrying the marker chain plus one
+// marker. A marker never grants access and is unexported from guest code.
+func WithCallPathMarker(ctx context.Context, marker CallPathMarker) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if marker == 0 || HasCallPathMarker(ctx, marker) {
+		return ctx
+	}
+	existing := callPathMarkers(ctx)
+	next := make([]CallPathMarker, len(existing)+1)
+	copy(next, existing)
+	next[len(existing)] = marker
+	return context.WithValue(ctx, callPathMarkerKey{}, next)
+}
+
+func callPathMarkers(ctx context.Context) []CallPathMarker {
+	if ctx == nil {
+		return nil
+	}
+	markers, _ := ctx.Value(callPathMarkerKey{}).([]CallPathMarker)
+	return markers
+}
+
+// HasCallPathMarker reports whether the marker chain contains marker.
+func HasCallPathMarker(ctx context.Context, marker CallPathMarker) bool {
+	if marker == 0 {
+		return false
+	}
+	for _, existing := range callPathMarkers(ctx) {
+		if existing == marker {
+			return true
+		}
+	}
+	return false
+}
+
+// CarryCallPathMarkers copies only the internal anti-recursion marker chains
+// from the direct sources into target, merging duplicates. Every other context
+// value stays discarded.
+func CarryCallPathMarkers(target context.Context, sources ...context.Context) context.Context {
+	if target == nil {
+		target = context.Background()
+	}
+	var merged []CallPathMarker
+	for _, source := range sources {
+		for _, marker := range callPathMarkers(source) {
+			if marker == 0 {
+				continue
+			}
+			found := false
+			for _, existing := range merged {
+				if existing == marker {
+					found = true
+					break
+				}
+			}
+			if !found {
+				merged = append(merged, marker)
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return target
+	}
+	return context.WithValue(target, callPathMarkerKey{}, merged)
+}
+
 // detachedCallContext preserves deadlines and cancellation from parent and the
 // lifecycle contexts while discarding every context value. Values carry host
-// scope, credentials and run hooks that must not cross a plugin boundary.
+// scope, credentials and run hooks that must not cross a plugin boundary. Only
+// the non-authorizing anti-recursion marker chain is explicitly carried from
+// the direct parent.
 func detachedCallContext(parent context.Context, linked ...context.Context) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
@@ -193,6 +270,7 @@ func detachedCallContext(parent context.Context, linked ...context.Context) (con
 			break
 		}
 	}
+	ctx = CarryCallPathMarkers(ctx, parent)
 	return ctx, func() {
 		for _, stop := range stops {
 			stop()

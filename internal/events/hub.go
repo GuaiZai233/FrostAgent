@@ -924,7 +924,9 @@ func (b *Hub) Waterfall(ctx context.Context, name string, args ...any) (any, err
 }
 
 // detachedContext preserves cancellation and deadlines from parent and linked
-// contexts without carrying any host context value into plugin callbacks.
+// contexts without carrying any host context value into plugin callbacks. Only
+// the internal non-authorizing anti-recursion marker chain is explicitly
+// preserved from parent and linked sources.
 func detachedContext(parent context.Context, linked ...context.Context) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
@@ -978,6 +980,10 @@ func detachedContext(parent context.Context, linked ...context.Context) (context
 			break
 		}
 	}
+	markerSources := make([]context.Context, 0, len(linked)+1)
+	markerSources = append(markerSources, parent)
+	markerSources = append(markerSources, linked...)
+	ctx = pluginlife.CarryCallPathMarkers(ctx, markerSources...)
 	return ctx, func() {
 		for _, stop := range stops {
 			stop()
