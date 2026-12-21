@@ -111,12 +111,21 @@ func (c *Call) Next(ctx context.Context, args ...any) (any, error) {
 	}
 	// The detached contexts below propagate cancellation asynchronously.
 	// Check every direct source synchronously so a callback that cancels and
-	// calls Next in the same turn cannot start downstream work.
+	// calls Next in the same turn cannot start downstream work. Explicit
+	// contexts from every hop stay in the dispatch's source chain; they never
+	// pass values to listeners and are discarded when the dispatch finishes.
 	if err := firstEventContextError(ctx); err != nil {
 		return nil, err
 	}
 	for _, base := range c.sources {
 		if err := firstEventContextError(base); err != nil {
+			return nil, err
+		}
+	}
+	if c.chain != nil {
+		source := c.chain.addSource(ctx)
+		defer c.chain.removeSource(source)
+		if err := c.chain.contextError(); err != nil {
 			return nil, err
 		}
 	}
@@ -530,6 +539,14 @@ func (s *subscription) invoke(origin, root, parent context.Context, name string,
 		}
 		return nil, err
 	}
+	if chain != nil {
+		if err := chain.contextError(); err != nil {
+			if s.disposed.Load() || (run != nil && !run.Active()) {
+				return nil, errStale
+			}
+			return nil, err
+		}
+	}
 	callArgs, err := cloneArgs(args)
 	if err != nil {
 		return nil, err
@@ -559,6 +576,12 @@ func (s *subscription) invoke(origin, root, parent context.Context, name string,
 		if contextErr := firstEventContextError(sources...); contextErr != nil {
 			value, err = nil, contextErr
 			return
+		}
+		if chain != nil {
+			if contextErr := chain.contextError(); contextErr != nil {
+				value, err = nil, contextErr
+				return
+			}
 		}
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, ErrListenerPanic) && !errors.Is(err, errStale) && !errors.Is(err, errStaleAfter) && !errors.Is(err, ErrPayload) {
@@ -745,11 +768,16 @@ func (b *Hub) sequence(ctx context.Context, mode Mode, name string, args []any) 
 	return nil, nil
 }
 
+type chainSource struct {
+	ctx context.Context // chainControl.mu; nil once its Next call returned
+}
+
 type chainControl struct {
 	mu       sync.Mutex
 	finished bool
 	inFlight int
 	wait     chan struct{}
+	sources  []*chainSource // active Next contexts; cleared at finish
 }
 
 func (c *chainControl) begin() bool {
@@ -772,10 +800,50 @@ func (c *chainControl) end() {
 	c.mu.Unlock()
 }
 
+func (c *chainControl) addSource(ctx context.Context) *chainSource {
+	if c == nil {
+		return nil
+	}
+	source := &chainSource{ctx: ctx}
+	c.mu.Lock()
+	if !c.finished {
+		c.sources = append(c.sources, source)
+	}
+	c.mu.Unlock()
+	return source
+}
+
+func (c *chainControl) removeSource(source *chainSource) {
+	if c == nil || source == nil {
+		return
+	}
+	c.mu.Lock()
+	source.ctx = nil
+	c.mu.Unlock()
+}
+
+func (c *chainControl) contextError() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, source := range c.sources {
+		if source == nil || source.ctx == nil {
+			continue
+		}
+		if err := source.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *chainControl) finish() {
 	c.mu.Lock()
 	c.finished = true
 	if c.inFlight == 0 {
+		c.sources = nil
 		c.mu.Unlock()
 		return
 	}
@@ -783,6 +851,9 @@ func (c *chainControl) finish() {
 	c.wait = ch
 	c.mu.Unlock()
 	<-ch
+	c.mu.Lock()
+	c.sources = nil
+	c.mu.Unlock()
 }
 
 // Waterfall executes nested middleware through Next. The innermost default
@@ -815,6 +886,9 @@ func (b *Hub) Waterfall(ctx context.Context, name string, args ...any) (any, err
 	var runAt func(index int, nextCtx context.Context, current []any) (any, error)
 	runAt = func(index int, nextCtx context.Context, current []any) (any, error) {
 		if err := firstEventContextError(origin, b.ctx, root); err != nil {
+			return nil, err
+		}
+		if err := chain.contextError(); err != nil {
 			return nil, err
 		}
 		for index < len(subs) {

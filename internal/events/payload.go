@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"time"
 )
 
 // ErrPayload reports that event arguments cannot be isolated safely for each
@@ -60,6 +61,12 @@ func (s *cloneState) value(v reflect.Value, depth int) (reflect.Value, error) {
 	if s.nodes > maxPayloadNodes {
 		return reflect.Value{}, fmt.Errorf("%w: size limit", ErrPayload)
 	}
+	// time.Time is an immutable instant value. Copy it without descending into
+	// its unexported representation (which includes a shared Location pointer
+	// that is never mutated), at every nesting depth.
+	if v.Type() == timeType {
+		return v, nil
+	}
 	switch v.Kind() {
 	case reflect.Bool,
 		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
@@ -90,6 +97,11 @@ func (s *cloneState) value(v reflect.Value, depth int) (reflect.Value, error) {
 			return seen, nil
 		}
 		out := reflect.New(v.Type().Elem())
+		if out.Type() != v.Type() {
+			// Preserve a defined pointer type (for example type Number *int)
+			// while still allocating a fresh, isolated element.
+			out = out.Convert(v.Type())
+		}
 		s.seen[key] = out
 		elem, err := s.value(v.Elem(), depth+1)
 		if err != nil {
@@ -192,8 +204,10 @@ func (s *cloneState) value(v reflect.Value, depth int) (reflect.Value, error) {
 	}
 }
 
+var timeType = reflect.TypeOf(time.Time{})
+
 func shallowSafe(t reflect.Type) bool {
-	if t.PkgPath() == "time" && t.Name() == "Time" {
+	if t == timeType {
 		return true // immutable instant; its location pointer is never mutated
 	}
 	switch t.Kind() {
