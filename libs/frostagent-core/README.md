@@ -4,9 +4,32 @@
 
 ## 受控扩展实验入口（非稳定第三方 SDK）
 
-仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。它只服务仓库内固定摘要的受控 fixture：宿主持有并校验服务、操作、事件、工具与能力声明，脚本启动时报告的声明必须与宿主规格一致；脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力，激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next`（仅瀑布流中间件可调用一次）和宿主能力调用都经过窄桥接，不接触原始宿主对象；宿主能力由门禁逐项授权并绑定实例、插件、制品、运行代与请求标识，可独立撤销，撤销后取消在途调用并拒收迟到结果。
+仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内两份固定摘要 fixture，`extension-provider` 与 `extension-consumer`。宿主通过 `LoadControlledExtension` 只接受这两个 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
 
-受控 TypeScript 通道只接受仓库维护并通过摘要校验的 fixture，不提供任意目录或第三方脚本加载、在线安装或通用制品加载器。内部线路属于本阶段私有实验协议，可能调整，不能当作长期跨语言契约。普通工具仍须由宿主适配器发布到实例级共享工具目录，遵守保留名、冲突、运行代、模型可见性与执行授权边界；模型可见性可与启用开关、执行授权独立过滤，隐藏的工具不会进入模型目录，也不能凭名称直接绑定。旧的 P7 工具、五份原始制品摘要及原有插件管理/授权流程保持原样；在后续阶段确定稳定 SDK、跨语言契约和第三方信任边界之前，不要基于这个实验入口编写可分发插件。
+宿主能力由 `CapabilityGate` 的 `Stage` 与 `Commit` 管理。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只收到宿主签发的 `CapabilityScope`，包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。
+
+实例适配器要求宿主提供 `SessionAllowed`。工具展示和执行均须通过前台请求、会话、平台及操作人身份检查。字段缺失或回调拒绝时，宿主不会调用工具。受控适配器的工具入口还会通过 `Handle.CheckExtensionCall` 复核精确发布句柄和当前授权。`CallTool` 进入 VM 前与取得 VM gate 后、每次桥接副作用前以及接受结果前都会再次复核。通用工具运行时在准入时验证请求快照、策略和注册检查，不自动为所有 Go 工具的结果再执行检查。
+
+真实 `balance_query` 替换已有集成测试覆盖。停用内置 `balance` 后，`balance-query` 进入等待。启动受控 TS provider 后，`balance` 由其提供，`balance-query` 以新运行代恢复，`balance_query` 返回 provider 结果。停用该 provider 并重新启用内置 `balance` 后，原提供方与工具恢复。原生 `balance` 仍活跃时，新 provider 声明 `balance` 返回冲突且不扰动原提供方。显式停用后旧句柄失效，不能调用新 provider。
+
+`ModelVisible` 是可选目录策略。未提供时沿用原注册检查决定目录可见性，默认行为不变。显式提供时，前台限制与会话授权仍然生效，目录发现按该策略独立决定。显式可见工具即使实例工具开关停用仍可进入模型目录，但执行会重新通过完整检查并因停用被拒绝。隐藏工具既不进入模型目录，也不能凭名称直接绑定。
+
+普通工具仍须由宿主适配器发布到实例级共享工具目录，遵守保留名、冲突、运行代与执行授权边界。旧的 `plugin__<PluginID>__<LocalName>` 工具名和已有配置继续保留。同一本地名可在不同插件 ID 下共存。旧工具的实例工具开关和已有配置按原名称生效，不因普通扩展或服务迁移而重命名、合并或改写。五份原始 P7 制品摘要及原有插件管理、信任与授权流程保持原样。
+
+安装工作区依赖并生成 Go 协议代码（`buf generate --template buf.gen.yaml`）后，在仓库根目录执行以下命令。`build` 会准备 Go 插件测试需要嵌入的原有受信制品，不会修改信任清单。
+
+```sh
+pnpm --filter frostagent_core typecheck
+pnpm --filter frostagent_core build
+pnpm --filter frostagent_core test
+go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'
+go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist'
+go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
+```
+
+`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle) 与 [fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle) 是否与已提交内容一致。两份 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/` 或 `src/extension.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
+
+受控 TypeScript 通道不提供任意目录或第三方脚本加载、在线安装或通用制品加载器。内部线路属于本阶段私有实验协议，可能调整，不能当作长期跨语言契约。普通第三方安装、稳定 SDK/API 兼容承诺和正式第三方信任边界尚未开放。在后续阶段确定稳定 SDK、跨语言契约和第三方信任边界之前，不要基于这个实验入口编写可分发插件。
 
 ## 写一个工具
 
