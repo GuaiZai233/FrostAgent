@@ -32,7 +32,7 @@ func BalanceQueryBindingContext(configured func(context.Context) bool, query fun
 		description:          "查询管理员配置的 API 账户额度。请求端点、参数和 API key 由 FrostAgent 后端管理，不接受模型传入。返回查询接口的原始响应正文。",
 		parameter:            map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		configuredForContext: configured,
-		executeContext:       func(ctx context.Context, args string) (string, error) {
+		executeContext: func(ctx context.Context, args string) (string, error) {
 			var input map[string]json.RawMessage
 			if json.Unmarshal([]byte(args), &input) != nil || input == nil || len(input) != 0 {
 				return "", errors.New("balance_query 不接受参数")
