@@ -13,6 +13,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/events"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
@@ -40,6 +41,7 @@ type RuntimeDependencies struct {
 	connection wsclient.Config
 	stopping   *atomic.Bool
 	events     observation.Feed
+	eventHub   *events.Hub
 	runtimeServices
 }
 
@@ -109,6 +111,7 @@ type runtimeAssembly struct {
 	lifecycle *pluginlife.Manager
 	scope     *runtimescope.Scope
 	events    *observation.Bus
+	eventHub  *events.Hub
 	modules   []moduleInstance
 	services  runtimeServices
 	mux       *http.ServeMux
@@ -275,6 +278,8 @@ func (c RuntimeContribution) stage(name string, deps *RuntimeDependencies, mux *
 func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule) error {
 	a.scope = deps.scope
 	a.events = observation.New(deps.scope)
+	a.eventHub = events.New(deps.scope)
+	deps.eventHub = a.eventHub
 	complete := false
 	defer func() {
 		if !complete {
@@ -365,6 +370,7 @@ func (a *runtimeAssembly) Close() error {
 		if a.lifecycle != nil {
 			a.closeErr = errors.Join(a.closeErr, a.lifecycle.Close())
 		}
+		a.eventHub.Close()
 		a.events.Close()
 		for i := len(a.modules) - 1; i >= 0; i-- {
 			owner := &a.modules[i]
