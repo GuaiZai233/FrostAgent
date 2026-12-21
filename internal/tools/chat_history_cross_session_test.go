@@ -471,3 +471,45 @@ func TestChatHistorySameSessionSearchStaysReplayable(t *testing.T) {
 		t.Fatalf("ordinary same-session search must stay readable from tool history: %+v", visible)
 	}
 }
+
+func TestChatHistoryToolRendersOccurredAtInServerLocalZone(t *testing.T) {
+	env := csFixture(t)
+	previous := time.Local
+	time.Local = time.FixedZone("CST", 8*60*60)
+	t.Cleanup(func() { time.Local = previous })
+
+	tool := NewChatHistoryTool(env.engine)
+	for _, tc := range []struct {
+		name string
+		args string
+		want []string // newest first
+	}{
+		{"current group", `{"keywords":["needle"]}`, []string{"2026-01-02T11:04:05+08:00"}},
+		{"own private conversation", csCrossArgs(csPrivateRequest), []string{"2026-01-02T11:05:05+08:00", "2026-01-02T11:04:05+08:00"}},
+	} {
+		body, err := csSearch(t, tool, csGroupRun("cs-alice"), tc.args)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var payload struct {
+			Records []struct {
+				OccurredAt string `json:"occurred_at"`
+			} `json:"records"`
+		}
+		if err := json.Unmarshal([]byte(body), &payload); err != nil {
+			t.Fatalf("%s: %v (%s)", tc.name, err, body)
+		}
+		if len(payload.Records) != len(tc.want) {
+			t.Fatalf("%s: got %d records, want %d: %s", tc.name, len(payload.Records), len(tc.want), body)
+		}
+		for i, want := range tc.want {
+			got := payload.Records[i].OccurredAt
+			if got != want {
+				t.Fatalf("%s: occurred_at[%d] = %q, want %q", tc.name, i, got, want)
+			}
+			if _, err := time.Parse(time.RFC3339Nano, got); err != nil {
+				t.Fatalf("%s: occurred_at[%d] is not RFC3339: %q", tc.name, i, got)
+			}
+		}
+	}
+}
