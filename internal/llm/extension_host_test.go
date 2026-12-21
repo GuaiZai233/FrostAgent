@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
@@ -453,5 +454,274 @@ func TestExtensionHostDialogueAndLifecycleRuns(t *testing.T) {
 	}
 	if result, err := invocation.Execute(request.ctx); err != nil || result.Content != "extension-result" {
 		t.Fatalf("re-enabled extension execution: %+v %v", result, err)
+	}
+}
+
+func newExtensionHostEngine(t *testing.T) (*Engine, *instanceconfig.Store, context.Context, RunContext) {
+	t.Helper()
+	config, err := instanceconfig.Open(filepath.Join(t.TempDir(), "fixture.env"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := runtimescope.New(config, nil, nil)
+	t.Cleanup(scope.Cancel)
+	scope.SetInstanceID(extensionTestInstance)
+	e := &Engine{InstanceID: extensionTestInstance, Scope: scope}
+	if err := e.InstallTools(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	run := RunContext{InstanceID: extensionTestInstance, SessionID: "fixture-session", ActorPlatform: "fixture", ActorUserID: "fixture-actor"}
+	return e, config, WithRunContext(t.Context(), run), run
+}
+
+func TestExtensionHostRevalidatesAfterBlockingGrant(t *testing.T) {
+	t.Run("execute", func(t *testing.T) {
+		e, config, runCtx, _ := newExtensionHostEngine(t)
+		started, release := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		reg := extensionBlueprintTool("probe_exec", func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+			t.Error("executor entered after instance switch disabled")
+			return core.ToolExecutionResult{}, nil
+		}, func(context.Context) error {
+			if calls.Add(1) == 2 {
+				close(started)
+				<-release
+			}
+			return nil
+		})
+		group, err := e.PrepareExtension(extensionBlueprintOwner("probe_ext", 1), reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := group.Publish(runCtx, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		request, _ := e.dialogueTools(runCtx, e.requestRegistry())
+		invocation, ok := request.bind(ToolCall{ID: "probe-call", Type: "function", Function: ToolCallFunction{Name: "probe_exec", Arguments: `{}`}})
+		if !ok {
+			t.Fatal("extension not advertised")
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := invocation.Execute(request.ctx)
+			done <- err
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("grant did not reach blocking call")
+		}
+		if err := config.Update(DisabledToolsKey, `["probe_exec"]`, false); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-done; err == nil {
+			t.Fatal("disabled tool admitted after grant resumed")
+		}
+	})
+
+	t.Run("CheckExtensionCall", func(t *testing.T) {
+		e, config, runCtx, _ := newExtensionHostEngine(t)
+		started, release := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		var handle toolruntime.Handle
+		callResult := make(chan error, 1)
+		reg := extensionBlueprintTool("probe_check", func(ctx context.Context, _ core.ToolCall) (core.ToolExecutionResult, error) {
+			callResult <- handle.CheckExtensionCall(ctx)
+			return core.ToolExecutionResult{Content: "done"}, nil
+		}, func(context.Context) error {
+			if calls.Add(1) == 3 {
+				close(started)
+				<-release
+			}
+			return nil
+		})
+		group, err := e.PrepareExtension(extensionBlueprintOwner("probe_ext", 1), reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handle = group.Handle("probe_check")
+		if err := group.Publish(runCtx, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		request, _ := e.dialogueTools(runCtx, e.requestRegistry())
+		invocation, ok := request.bind(ToolCall{ID: "check-call", Type: "function", Function: ToolCallFunction{Name: "probe_check", Arguments: `{}`}})
+		if !ok {
+			t.Fatal("extension not advertised")
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := invocation.Execute(request.ctx)
+			done <- err
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("grant did not reach blocking CheckExtensionCall")
+		}
+		if err := config.Update(DisabledToolsKey, `["probe_check"]`, false); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-callResult; !errors.Is(err, toolruntime.ErrUnavailable) {
+			t.Fatalf("CheckExtensionCall admitted after grant resumed: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("execution failed unexpectedly: %v", err)
+		}
+	})
+}
+
+func TestExtensionHostWholeGroupReplacement(t *testing.T) {
+	e, _, runCtx, _ := newExtensionHostEngine(t)
+	old, err := e.PrepareExtension(extensionBlueprintOwner("hosted", 1),
+		extensionBlueprintTool("left_tool", nil, nil), extensionBlueprintTool("right_tool", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Publish(runCtx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := e.PrepareExtension(extensionBlueprintOwner("hosted", 2), extensionBlueprintTool("left_tool", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := partial.Publish(runCtx, []toolruntime.Handle{old.Handle("left_tool")}, nil); !errors.Is(err, toolruntime.ErrConflict) {
+		t.Fatalf("partial extension replacement accepted: %v", err)
+	}
+	request, _ := e.dialogueTools(runCtx, e.requestRegistry())
+	for _, name := range []string{"left_tool", "right_tool"} {
+		if !request.snapshot.Available(request.ctx, name) {
+			t.Fatalf("failed partial replacement disturbed %s", name)
+		}
+	}
+	next, err := e.PrepareExtension(extensionBlueprintOwner("hosted", 2), extensionBlueprintTool("left_tool", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Publish(runCtx, []toolruntime.Handle{old.Handle("left_tool"), old.Handle("right_tool")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	request, _ = e.dialogueTools(runCtx, e.requestRegistry())
+	if request.snapshot.Has("right_tool") || !request.snapshot.Has("left_tool") {
+		t.Fatalf("replacement left mixed generations: %v", request.snapshot.Tools())
+	}
+	if request.snapshot.Available(request.ctx, "left_tool") == false {
+		t.Fatal("replacement left tool unavailable")
+	}
+}
+
+func TestExtensionHostModelVisibilityFilter(t *testing.T) {
+	e, _, runCtx, run := newExtensionHostEngine(t)
+	var catalogVisible atomic.Bool
+	catalogVisible.Store(true)
+	reg := extensionBlueprintTool("filtered_tool", nil, func(context.Context) error {
+		return toolruntime.ErrUnavailable
+	})
+	reg.ModelVisible = func(context.Context) bool { return catalogVisible.Load() }
+	group, err := e.PrepareExtension(extensionBlueprintOwner("filtered", 1), reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Publish(runCtx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// A provided visibility filter is independent from execution authorization:
+	// the tool stays in the model catalog and binds, then execution is denied by
+	// the adapter Check.
+	rawCtx, raw := e.requestRegistry().Snapshot(runCtx, nil)
+	if !raw.Has("filtered_tool") {
+		t.Fatal("visibility filter did not keep tool visible")
+	}
+	invocation, ok := raw.Bind(core.ToolCall{ID: "filtered", Function: core.ToolCallFunction{Name: "filtered_tool"}})
+	if !ok {
+		t.Fatal("visible filtered tool not bindable")
+	}
+	if _, err := invocation.Execute(rawCtx); !errors.Is(err, toolruntime.ErrUnavailable) {
+		t.Fatalf("execution authorization not enforced: %v", err)
+	}
+	request, tools := e.dialogueTools(runCtx, e.requestRegistry())
+	if !slices.ContainsFunc(tools, func(tool core.Tool) bool { return tool.Name == "filtered_tool" }) {
+		t.Fatal("filtered tool missing from model catalog")
+	}
+	if request.snapshot.Available(request.ctx, "filtered_tool") {
+		t.Fatal("unavailable filtered tool reported available")
+	}
+
+	// Hiding through the filter removes the tool from the catalog and rejects
+	// binding by guessed name, while management still lists it.
+	catalogVisible.Store(false)
+	_, raw = e.requestRegistry().Snapshot(runCtx, nil)
+	if raw.Has("filtered_tool") {
+		t.Fatal("hidden tool stayed in raw catalog")
+	}
+	if _, ok := raw.Bind(core.ToolCall{ID: "guess", Function: core.ToolCallFunction{Name: "filtered_tool"}}); ok {
+		t.Fatal("hidden tool bound by guessed name")
+	}
+	_, tools = e.dialogueTools(runCtx, e.requestRegistry())
+	if slices.ContainsFunc(tools, func(tool core.Tool) bool { return tool.Name == "filtered_tool" }) {
+		t.Fatal("hidden tool advertised to model")
+	}
+	if !e.HasManagedTool("filtered_tool") {
+		t.Fatal("visibility filter removed management entry")
+	}
+
+	// Foreground policy still applies to the visibility filter.
+	catalogVisible.Store(true)
+	mock := run
+	mock.Mock = true
+	_, raw = e.requestRegistry().Snapshot(WithRunContext(t.Context(), mock), nil)
+	if raw.Has("filtered_tool") {
+		t.Fatal("filtered tool visible in mock context")
+	}
+}
+
+func TestExtensionHostReservedBusinessTools(t *testing.T) {
+	e, _, _, _ := newExtensionHostEngine(t)
+	names := []string{
+		"actionscat", "actionscat_run_action", "balance_query", "ban_user",
+		"create_scheduled_task", "execute_command", "get_frostagent_info",
+		"ignore_enforce_sticker", "import_received_file", "inspect_message_image",
+		"load_skill", "mcp", "memory", "override_frostagent_config", "plugin",
+		"qq", "qq_extend_messages", "read_skill_resource", "read_tool_history",
+		"run_skill", "sandbox_read_file", "sandbox_write_file",
+		"search_chat_history", "search_memory", "send_message", "send_rich_image",
+		"send_sticker", "stay_silent", "steal_sticker", "time_sleep", "use_subagent",
+	}
+	for _, name := range names {
+		if _, err := e.ExtensionHost().Prepare(extensionBlueprintOwner("reserved", 1), extensionBlueprintTool(name, nil, nil)); !errors.Is(err, toolruntime.ErrInvalid) {
+			t.Errorf("host-reserved name %q accepted: %v", name, err)
+		}
+	}
+	// The raw registry exposed to host assembly keeps the same reservation
+	// policy even when no host tool has been activated.
+	registry := e.requestRegistry()
+	for _, name := range []string{"send_message", "actionscat_run_action"} {
+		if _, err := registry.PrepareExtension(extensionBlueprintOwner("reserved", 1), extensionBlueprintTool(name, nil, nil)); !errors.Is(err, toolruntime.ErrInvalid) {
+			t.Errorf("raw registry accepted host-reserved name %q: %v", name, err)
+		}
+	}
+	if _, err := e.ExtensionHost().Prepare(extensionBlueprintOwner("allowed", 1), extensionBlueprintTool("extension_ok", nil, nil)); err != nil {
+		t.Fatalf("ordinary extension name rejected: %v", err)
+	}
+}
+
+func TestExtensionHostRawRegistryInstanceBinding(t *testing.T) {
+	e, _, _, _ := newExtensionHostEngine(t)
+	registry := e.requestRegistry()
+	if _, err := registry.PrepareExtension(toolruntime.ExtensionOwner{Instance: "other-instance", ID: "hosted", Generation: 1},
+		extensionBlueprintTool("remote_tool", nil, nil)); !errors.Is(err, toolruntime.ErrInvalid) {
+		t.Fatalf("raw registry accepted foreign instance owner: %v", err)
+	}
+	if err := registry.BindInstance("other-instance"); !errors.Is(err, toolruntime.ErrConflict) {
+		t.Fatalf("raw registry rebound to another instance: %v", err)
+	}
+	group, err := registry.PrepareExtension(extensionBlueprintOwner("hosted", 1), extensionBlueprintTool("local_tool", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Publish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
 	}
 }

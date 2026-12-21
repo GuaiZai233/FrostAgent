@@ -191,10 +191,23 @@ func (e *Engine) RestoreTools(backup ToolInstallBackup) {
 	e.mcpDirectory = backup.mcpDirectory
 }
 
+func (e *Engine) configureToolRegistry(r *toolruntime.Registry) error {
+	if e.InstanceID != "" {
+		if err := r.BindInstance(e.InstanceID); err != nil {
+			return err
+		}
+	}
+	r.SetExtensionHostPolicy(reservedExtensionHostTool)
+	return nil
+}
+
 // InstallTools runs once during construction, before publication. Build both
 // management projections only after every registration has succeeded.
 func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
 	r := new(toolruntime.Registry)
+	if err := e.configureToolRegistry(r); err != nil {
+		return err
+	}
 	mainTools, childTools := make(map[string]ToolExecutor), make(map[string]ToolExecutor)
 	var native []toolruntime.Handle
 	var originals []ToolExecutor
@@ -233,6 +246,9 @@ func (e *Engine) builtinRegistry(child bool) *toolruntime.Registry {
 	r := e.toolRegistry
 	if r == nil {
 		r = new(toolruntime.Registry)
+		if err := e.configureToolRegistry(r); err != nil {
+			e.Log().Warn(logs.TOOL, err.Error())
+		}
 		for name, tool := range e.ToolRegistry {
 			// Legacy child maps could override a shared tool for this profile.
 			if child && e.SubagentTools[name] != nil {

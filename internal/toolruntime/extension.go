@@ -1,6 +1,7 @@
 package toolruntime
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -25,63 +26,24 @@ type ExtensionOwner struct {
 
 // ExtensionRegistration is one shared-namespace tool supplied by an ordinary
 // extension adapter. Check verifies the adapter's live grant or scope.
+// ModelVisible is an optional independent model catalog filter; nil applies no
+// additional visibility filter. When provided it decides catalog discovery
+// without consulting Check, so hiding or showing a tool is independent of
+// execution authorization and the instance switch.
 type ExtensionRegistration struct {
-	Tool  core.ToolBinding
-	Check Check
+	Tool         core.ToolBinding
+	Check        Check
+	ModelVisible func(context.Context) bool
 }
 
-// ExtensionName is the shared model-visible name shape for ordinary
+// extensionName is the shared model-visible name shape for ordinary
 // extensions. It intentionally excludes the legacy plugin__ and MCP
-// namespaces and every host-reserved tool name.
+// namespaces. Host-owned reserved names are supplied by the host assembly
+// through SetExtensionHostPolicy.
 var extensionName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
-// reservedHostTools includes host capabilities that may be temporarily
-// unregistered or represented only by an internal marker. Reserving the full
-// host surface prevents an extension from later shadowing one of them.
-var reservedHostTools = map[string]struct{}{
-	"actionscat":                 {},
-	"balance_query":              {},
-	"ban_user":                   {},
-	"create_scheduled_task":      {},
-	"execute_command":            {},
-	"get_frostagent_info":        {},
-	"ignore_enforce_sticker":     {},
-	"import_received_file":       {},
-	"inspect_message_image":      {},
-	"load_skill":                 {},
-	"mcp":                        {},
-	"memory":                     {},
-	"override_frostagent_config": {},
-	"plugin":                     {},
-	"qq":                         {},
-	"qq_extend_messages":         {},
-	"read_skill_resource":        {},
-	"read_tool_history":          {},
-	"run_skill":                  {},
-	"sandbox_read_file":          {},
-	"sandbox_write_file":         {},
-	"search_chat_history":        {},
-	"search_memory":              {},
-	"send_message":               {},
-	"send_rich_image":            {},
-	"send_sticker":               {},
-	"stay_silent":                {},
-	"steal_sticker":              {},
-	"time_sleep":                 {},
-	"use_subagent":               {},
-}
-
-// ReservedHostTool reports whether name belongs to the host or a reserved
-// namespace and therefore cannot be used by an ordinary extension.
-func ReservedHostTool(name string) bool {
-	if _, ok := reservedHostTools[name]; ok {
-		return true
-	}
-	return strings.HasPrefix(name, "actionscat_")
-}
-
 func validExtensionName(name string) bool {
-	return extensionName.MatchString(name) && !ReservedHostTool(name) &&
+	return extensionName.MatchString(name) &&
 		!strings.HasPrefix(name, "mcp__") && !strings.HasPrefix(name, "plugin__")
 }
 
@@ -92,18 +54,66 @@ func validExtensionIdentity(value string) bool {
 	return strings.IndexFunc(value, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) < 0
 }
 
+// BindInstance pins this registry to the host instance. Raw registry handles
+// exposed by a host must not accept ordinary extension owners from another
+// instance. The first non-empty binding wins; rebinding to another instance is
+// rejected.
+func (r *Registry) BindInstance(instance string) error {
+	if !validExtensionIdentity(instance) {
+		return ErrInvalid
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.instance != "" && r.instance != instance {
+		return ErrConflict
+	}
+	r.instance = instance
+	return nil
+}
+
+// SetExtensionHostPolicy installs the host assembly's reserved extension tool
+// policy. The predicate returns true when a name belongs to the host (including
+// host capabilities that are not currently activated) and must not be used by
+// an ordinary extension. Reserved names are monotonic: a later policy can add
+// reservations but never clears or narrows existing protection, and nil is
+// ignored once a policy is installed or when no policy is being supplied.
+func (r *Registry) SetExtensionHostPolicy(reserved func(name string) bool) {
+	if reserved == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if previous := r.hostReserved; previous != nil {
+		r.hostReserved = func(name string) bool {
+			return previous(name) || reserved(name)
+		}
+		return
+	}
+	r.hostReserved = reserved
+}
+
 // PrepareExtension stages an ordinary extension generation in the shared
 // visible namespace. No entry is registered until Publish succeeds for the
 // whole group. Callers must use the host adapter that wraps Check with instance
-// and runtime authorization; this method enforces identity and names only.
+// and runtime authorization; this method enforces identity, binding and names.
 func (r *Registry) PrepareExtension(owner ExtensionOwner, registrations ...ExtensionRegistration) (*PluginGroup, error) {
 	if len(registrations) == 0 || !validExtensionIdentity(owner.Instance) || !validExtensionIdentity(owner.ID) || owner.Generation == 0 {
+		return nil, ErrInvalid
+	}
+	r.mu.RLock()
+	bound, reserved := r.instance, r.hostReserved
+	r.mu.RUnlock()
+	if bound != "" && owner.Instance != bound {
 		return nil, ErrInvalid
 	}
 	internal := Owner{Source: Extension, ID: owner.ID, Generation: owner.Generation}
 	entries := make([]*entry, 0, len(registrations))
 	names := make(map[string]struct{}, len(registrations))
 	for _, reg := range registrations {
+		name := reg.Tool.Definition.Name
+		if reserved != nil && reserved(name) {
+			return nil, fmt.Errorf("%w: host-reserved extension tool %s", ErrInvalid, name)
+		}
 		e, err := prepare(Registration{Owner: internal, Tool: reg.Tool, Check: reg.Check})
 		if err != nil {
 			return nil, err
@@ -112,6 +122,7 @@ func (r *Registry) PrepareExtension(owner ExtensionOwner, registrations ...Exten
 			return nil, fmt.Errorf("%w: duplicate extension tool %s", ErrConflict, e.name)
 		}
 		e.instance = owner.Instance
+		e.modelVisible = reg.ModelVisible
 		names[e.name] = struct{}{}
 		entries = append(entries, e)
 	}

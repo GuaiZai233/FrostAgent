@@ -57,13 +57,16 @@ type entry struct {
 	schema            []byte
 	execute           core.ToolExecutor
 	check             Check
-	catalogVisible    bool // visibility captured in an atomic discovery batch
+	modelVisible      func(context.Context) bool // optional independent catalog filter
+	catalogVisible    bool                       // visibility captured in an atomic discovery batch
 }
 
 type Registry struct {
 	mu           sync.RWMutex
 	nextID       uint64
 	replacements uint64 // changes only when one active plugin generation replaces another
+	instance     string // host instance bound by the assembly
+	hostReserved func(string) bool
 	entries      map[string]*entry
 }
 

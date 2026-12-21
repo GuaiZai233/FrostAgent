@@ -80,16 +80,31 @@ func TestExtensionSharedNamespaceAndReservedNames(t *testing.T) {
 	if _, err := r.Register(direct); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("direct extension register: %v", err)
 	}
-	// Reserved names are rejected even when the host tool is not registered.
 	for _, name := range []string{
-		"send_message", "send_sticker", "steal_sticker", "ignore_enforce_sticker",
-		"create_scheduled_task", "actionscat", "actionscat_run_action",
-		"load_skill", "read_skill_resource", "run_skill", "override_frostagent_config",
-		"plugin", "mcp", "plugin__other__read", "mcp__server__read",
+		"plugin__other__read", "mcp__server__read",
 		"Upper", "_leading", "1digit", "dash-name", "", strings.Repeat("a", 65),
 	} {
 		if _, err := r.PrepareExtension(extensionOwner("ext", 1), extensionRegistration(name, nil)); !errors.Is(err, ErrInvalid) {
-			t.Errorf("reserved/invalid name %q accepted: %v", name, err)
+			t.Errorf("invalid namespace/form name %q accepted: %v", name, err)
+		}
+	}
+	// Host-owned reserved names are supplied by the host assembly rather than
+	// hardcoded in the generic registry. The policy applies even though the
+	// reserved host tools are not registered in this registry.
+	r.SetExtensionHostPolicy(func(name string) bool {
+		return name == "reserved_host_tool" || strings.HasPrefix(name, "reserved_prefix_")
+	})
+	for _, name := range []string{"reserved_host_tool", "reserved_prefix_action"} {
+		if _, err := r.PrepareExtension(extensionOwner("ext", 1), extensionRegistration(name, nil)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("host-reserved name %q accepted: %v", name, err)
+		}
+	}
+	// Later policies can add reservations but cannot clear existing ones.
+	r.SetExtensionHostPolicy(nil)
+	r.SetExtensionHostPolicy(func(name string) bool { return name == "second_reserved_tool" })
+	for _, name := range []string{"reserved_host_tool", "reserved_prefix_action", "second_reserved_tool"} {
+		if _, err := r.PrepareExtension(extensionOwner("ext", 1), extensionRegistration(name, nil)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("monotonic host-reserved name %q accepted: %v", name, err)
 		}
 	}
 	for _, owner := range []ExtensionOwner{
@@ -395,5 +410,188 @@ func TestExtensionManagementMetadataAndConcurrentSnapshots(t *testing.T) {
 	current[0].Dispose()
 	if r2.HasExtension("stable_tool") {
 		t.Fatal("dispose left extension registered")
+	}
+}
+
+func TestExtensionRegistryInstanceBindingAndHostPolicy(t *testing.T) {
+	var r Registry
+	if err := r.BindInstance("fixture-instance"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.BindInstance("fixture-instance"); err != nil {
+		t.Fatalf("idempotent bind: %v", err)
+	}
+	if err := r.BindInstance("other-instance"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rebind accepted: %v", err)
+	}
+	if _, err := r.PrepareExtension(ExtensionOwner{Instance: "other-instance", ID: "ext", Generation: 1},
+		extensionRegistration("remote_tool", nil)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("foreign instance owner accepted: %v", err)
+	}
+	group, err := r.PrepareExtension(extensionOwner("ext", 1), extensionRegistration("local_tool", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Publish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtensionPublishRequiresWholePreviousGroup(t *testing.T) {
+	var r Registry
+	_, first := mustPublishExtension(t, &r, extensionOwner("ext", 1),
+		extensionRegistration("left_tool", nil), extensionRegistration("right_tool", nil))
+	oldCtx, oldSnapshot := r.Snapshot(t.Context(), nil)
+
+	partial, err := r.PrepareExtension(extensionOwner("ext", 2), extensionRegistration("left_tool", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activated atomic.Bool
+	if err := partial.Publish(t.Context(), []Handle{first[0]}, func() { activated.Store(true) }); !errors.Is(err, ErrConflict) {
+		t.Fatalf("partial replacement accepted: %v", err)
+	}
+	if activated.Load() {
+		t.Fatal("failed partial replacement activated")
+	}
+	// The failed candidate leaves both old generation members untouched.
+	for _, name := range []string{"left_tool", "right_tool"} {
+		if !oldSnapshot.Has(name) {
+			t.Fatalf("old snapshot missing %s", name)
+		}
+		invocation, ok := oldSnapshot.Bind(core.ToolCall{ID: "old-" + name, Function: core.ToolCallFunction{Name: name}})
+		if !ok {
+			t.Fatalf("old %s not bindable", name)
+		}
+		if _, err := invocation.Execute(oldCtx); err != nil {
+			t.Fatalf("failed partial replacement disturbed %s: %v", name, err)
+		}
+	}
+	// Extra, duplicate and foreign handles are also rejected atomically.
+	if err := partial.Publish(t.Context(), []Handle{first[0], first[1], first[0]}, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate previous handles accepted: %v", err)
+	}
+	// A new generation cannot publish alongside the live one without previous.
+	freshSameOwner, err := r.PrepareExtension(extensionOwner("ext", 3), extensionRegistration("other_tool", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := freshSameOwner.Publish(t.Context(), nil, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("coexisting generation accepted: %v", err)
+	}
+
+	// Passing the exact whole old group atomically retires every old member,
+	// including names absent from the new generation.
+	next, err := r.PrepareExtension(extensionOwner("ext", 2), extensionRegistration("left_tool", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Publish(t.Context(), first, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, snapshot := r.Snapshot(t.Context(), nil)
+	if !snapshot.Has("left_tool") || snapshot.Has("right_tool") {
+		t.Fatalf("whole-group replacement left coexistence: %v", snapshot.Tools())
+	}
+	if snapshot.Owns(first[0], "left_tool") || !snapshot.Owns(next.Handle("left_tool"), "left_tool") {
+		t.Fatal("replacement did not replace old handle")
+	}
+	invocation, ok := snapshot.Bind(core.ToolCall{ID: "new", Function: core.ToolCallFunction{Name: "left_tool"}})
+	if !ok {
+		t.Fatal("new generation missing")
+	}
+	if _, err := invocation.Execute(ctx); err != nil {
+		t.Fatalf("new generation execution: %v", err)
+	}
+	if oldSnapshot.Available(ctx, "right_tool") {
+		t.Fatal("retired old member remained available")
+	}
+}
+
+func TestExtensionIndependentModelVisibilityFilter(t *testing.T) {
+	var r Registry
+	var filteredChecks atomic.Int32
+	regs := []ExtensionRegistration{
+		extensionRegistration("default_visible", nil),
+		extensionRegistration("default_denied", nil),
+		extensionRegistration("filtered_tool", nil),
+	}
+	regs[1].Check = func(context.Context) error { return ErrUnavailable }
+	regs[2].Check = func(context.Context) error {
+		filteredChecks.Add(1)
+		return ErrUnavailable
+	}
+	var hiddenFiltered atomic.Bool
+	hiddenFiltered.Store(true)
+	regs[2].ModelVisible = func(context.Context) bool { return hiddenFiltered.Load() }
+	_, handles := mustPublishExtension(t, &r, extensionOwner("ext", 1), regs...)
+
+	// nil ModelVisible keeps existing catalog availability behavior; denied
+	// tools stay hidden. A provided filter controls discovery independently.
+	ctx, snapshot := r.Snapshot(t.Context(), nil)
+	if !snapshot.Has("default_visible") || snapshot.Has("default_denied") {
+		t.Fatalf("default catalog behavior changed: %v", snapshot.Tools())
+	}
+	if !snapshot.Has("filtered_tool") {
+		t.Fatal("visible filter hid tool")
+	}
+	if filteredChecks.Load() != 0 {
+		t.Fatalf("visibility filter consulted execution check %d times", filteredChecks.Load())
+	}
+	invocation, ok := snapshot.Bind(core.ToolCall{ID: "filtered", Function: core.ToolCallFunction{Name: "filtered_tool"}})
+	if !ok {
+		t.Fatal("advertised filtered tool not bindable")
+	}
+	// Discovery is independent from execution authorization: the call binds,
+	// then fails at execution because the adapter Check denies it.
+	if _, err := invocation.Execute(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("execution authorization not enforced: %v", err)
+	}
+	if filteredChecks.Load() != 1 {
+		t.Fatalf("execution check calls = %d", filteredChecks.Load())
+	}
+	if snapshot.Available(t.Context(), "filtered_tool") {
+		t.Fatal("unavailable filtered tool reported available")
+	}
+
+	// Hiding removes the tool from the catalog and makes guessing its name
+	// impossible to bind.
+	hiddenFiltered.Store(false)
+	ctx, snapshot = r.Snapshot(t.Context(), nil)
+	if snapshot.Has("filtered_tool") {
+		t.Fatal("hidden tool stayed visible")
+	}
+	if _, ok := snapshot.Bind(core.ToolCall{ID: "guess", Function: core.ToolCallFunction{Name: "filtered_tool"}}); ok {
+		t.Fatal("hidden tool bindable by name")
+	}
+	if snapshot.Available(ctx, "filtered_tool") {
+		t.Fatal("hidden tool reported available")
+	}
+	if filteredChecks.Load() != 1 {
+		t.Fatalf("hidden tool ran execution check %d times", filteredChecks.Load())
+	}
+	handles[0].Dispose()
+}
+
+func TestExtensionPublishRejectsCrossInstanceAfterBinding(t *testing.T) {
+	var r Registry
+	group, err := r.PrepareExtension(ExtensionOwner{Instance: "other-instance", ID: "ext", Generation: 1},
+		extensionRegistration("cross_tool", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.BindInstance("fixture-instance"); err != nil {
+		t.Fatal(err)
+	}
+	var activated atomic.Bool
+	if err := group.Publish(t.Context(), nil, func() { activated.Store(true) }); !errors.Is(err, ErrConflict) {
+		t.Fatalf("cross-instance group published after binding: %v", err)
+	}
+	if activated.Load() {
+		t.Fatal("cross-instance group activated")
+	}
+	_, snapshot := r.Snapshot(t.Context(), nil)
+	if snapshot.Has("cross_tool") {
+		t.Fatal("rejected cross-instance group became visible")
 	}
 }

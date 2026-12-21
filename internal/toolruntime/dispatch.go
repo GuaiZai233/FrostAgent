@@ -63,6 +63,16 @@ func (s *Snapshot) filter(ctx context.Context) {
 			delete(entries, name)
 			continue
 		}
+		// Ordinary extensions may supply an independent model catalog filter.
+		// When provided it alone decides discovery for that request, so hiding
+		// or showing a tool is independent of execution authorization and the
+		// instance switch. Invocation.check still revalidates at execution.
+		if e.owner.Source == Extension && e.modelVisible != nil {
+			if !e.modelVisible(ctx) {
+				delete(entries, name)
+			}
+			continue
+		}
 		// Catalog visibility was captured for all siblings together. Reading
 		// live revisions here would splice two catalogs during a refresh.
 		// Invocation.check still revalidates every entry at execution time.

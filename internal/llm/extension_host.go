@@ -2,9 +2,55 @@ package llm
 
 import (
 	"context"
+	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+// hostReservedExtensionTools is the host assembly compatibility list of
+// business tool names that ordinary extensions may never occupy. It is kept
+// here, outside the generic toolruntime layer, and includes capabilities that
+// are currently unregistered or inactive so a later activation cannot be
+// shadowed. New business reservations are added by the host assembly.
+var hostReservedExtensionTools = map[string]struct{}{
+	"actionscat":                 {},
+	"balance_query":              {},
+	"ban_user":                   {},
+	"create_scheduled_task":      {},
+	"execute_command":            {},
+	"get_frostagent_info":        {},
+	"ignore_enforce_sticker":     {},
+	"import_received_file":       {},
+	"inspect_message_image":      {},
+	"load_skill":                 {},
+	"mcp":                        {},
+	"memory":                     {},
+	"override_frostagent_config": {},
+	"plugin":                     {},
+	"qq":                         {},
+	"qq_extend_messages":         {},
+	"read_skill_resource":        {},
+	"read_tool_history":          {},
+	"run_skill":                  {},
+	"sandbox_read_file":          {},
+	"sandbox_write_file":         {},
+	"search_chat_history":        {},
+	"search_memory":              {},
+	"send_message":               {},
+	"send_rich_image":            {},
+	"send_sticker":               {},
+	"stay_silent":                {},
+	"steal_sticker":              {},
+	"time_sleep":                 {},
+	"use_subagent":               {},
+}
+
+func reservedExtensionHostTool(name string) bool {
+	if _, ok := hostReservedExtensionTools[name]; ok {
+		return true
+	}
+	return strings.HasPrefix(name, "actionscat_")
+}
 
 // ExtensionHost is the controlled host seam for ordinary extension tools
 // shared by Go and trusted TS adapters. It does not expose the raw registry:
@@ -49,21 +95,50 @@ func (h *ExtensionHost) Prepare(owner toolruntime.ExtensionOwner, registrations 
 		name := registration.Tool.Definition.Name
 		grant := registration.Check
 		// The closure captures only immutable registration data and the engine
-		// policy seam. No caller context or authority is retained.
-		wrapped[index] = toolruntime.ExtensionRegistration{
-			Tool: registration.Tool,
-			Check: func(ctx context.Context) error {
-				if !e.ToolEnabled(name) {
-					return toolruntime.ErrUnavailable
-				}
+		// policy seam. No caller context or authority is retained. The adapter
+		// grant may block, so both the instance switch and foreground policy
+		// are checked again after it returns; execution admission and
+		// CheckExtensionCall share this exact check.
+		check := func(ctx context.Context) error {
+			if !e.extensionExecutionAllowed(ctx, name) {
+				return toolruntime.ErrUnavailable
+			}
+			if err := grant(ctx); err != nil {
+				return err
+			}
+			if !e.extensionExecutionAllowed(ctx, name) {
+				return toolruntime.ErrUnavailable
+			}
+			return nil
+		}
+		// An optional adapter visibility filter is wrapped with the host
+		// foreground policy. Without one, the registration keeps the existing
+		// availability behavior in the request snapshot.
+		var modelVisible func(context.Context) bool
+		if registration.ModelVisible != nil {
+			visible := registration.ModelVisible
+			modelVisible = func(ctx context.Context) bool {
 				if _, ok := e.resolveForegroundExtension(ctx); !ok {
-					return toolruntime.ErrUnavailable
+					return false
 				}
-				return grant(ctx)
-			},
+				return visible(ctx)
+			}
+		}
+		wrapped[index] = toolruntime.ExtensionRegistration{
+			Tool:         registration.Tool,
+			Check:        check,
+			ModelVisible: modelVisible,
 		}
 	}
 	return e.toolRegistry.PrepareExtension(owner, wrapped...)
+}
+
+func (e *Engine) extensionExecutionAllowed(ctx context.Context, name string) bool {
+	if !e.ToolEnabled(name) {
+		return false
+	}
+	_, ok := e.resolveForegroundExtension(ctx)
+	return ok
 }
 
 // PrepareExtension is the convenience form of ExtensionHost.Prepare.
