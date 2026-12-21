@@ -111,6 +111,13 @@ func (r *Registry) SetExtensionAccessPolicy(policy ExtensionAccessPolicy) {
 	if policy.Foreground == nil && policy.Execute == nil {
 		return
 	}
+	// A foreground-only policy also gates default execution checks. Resolve
+	// that derived Execute gate at install time so later additions merge with
+	// the same restriction regardless of the order policies are supplied.
+	if policy.Execute == nil && policy.Foreground != nil {
+		foreground := policy.Foreground
+		policy.Execute = func(ctx context.Context, _ string) bool { return foreground(ctx) }
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	previous := r.extensionAccess

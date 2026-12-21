@@ -686,3 +686,40 @@ func TestExtensionAccessPolicyRevalidatesAfterBlockingGrant(t *testing.T) {
 		t.Fatalf("execution policy not revalidated after grant: %v", err)
 	}
 }
+
+func TestExtensionAccessPolicyTightensInEitherOrder(t *testing.T) {
+	for name, first := range map[string]ExtensionAccessPolicy{
+		"foreground_then_execute": {
+			Foreground: func(context.Context) bool { return false },
+		},
+		"execute_then_foreground": {
+			Execute: func(context.Context, string) bool { return true },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var r Registry
+			r.SetExtensionAccessPolicy(first)
+			if name == "foreground_then_execute" {
+				r.SetExtensionAccessPolicy(ExtensionAccessPolicy{
+					Execute: func(context.Context, string) bool { return true },
+				})
+			} else {
+				r.SetExtensionAccessPolicy(ExtensionAccessPolicy{
+					Foreground: func(context.Context) bool { return false },
+				})
+			}
+			group, err := r.PrepareExtension(extensionOwner("tighten", 1),
+				extensionRegistration("default_tighten_tool", nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := group.Publish(t.Context(), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			_, snapshot := r.Snapshot(t.Context(), nil)
+			if snapshot.Has("default_tighten_tool") {
+				t.Fatalf("later policy widened prior foreground denial: %v", snapshot.Tools())
+			}
+		})
+	}
+}
