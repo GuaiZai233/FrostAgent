@@ -102,6 +102,23 @@ func TestRecordingPolicy(t *testing.T) {
 	}
 }
 
+func TestRecentHistoryDefaultLimit(t *testing.T) {
+	db, _, _ := historyDB(t, storage.SQLite)
+	store := NewStore(db, "fixture-instance")
+	ctx := context.Background()
+	for i := 0; i < 12; i++ {
+		r := fixtureRecord(fmt.Sprintf("recent-%d", i), "消息")
+		r.OccurredAt = r.OccurredAt.Add(time.Duration(i) * time.Second)
+		if err := store.Save(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := store.Search(ctx, Scope{"qq", "private", "fixture-user"}, Query{})
+	if err != nil || len(got) != 10 || got[0].ID != "recent-11" || got[9].ID != "recent-2" {
+		t.Fatalf("expected latest ten records, got %+v, %v", got, err)
+	}
+}
+
 func TestStoreKeywordIsolationAndRestart(t *testing.T) {
 	for _, backend := range []storage.Backend{storage.SQLite, storage.Postgres} {
 		t.Run(string(backend), func(t *testing.T) {
@@ -158,7 +175,17 @@ func TestStoreKeywordIsolationAndRestart(t *testing.T) {
 			assert(Query{Keywords: []string{"你好"}, After: second.OccurredAt}, second.ID)
 			assert(Query{Keywords: []string{"你好"}, Before: second.OccurredAt}, first.ID)
 			assert(Query{Keywords: []string{"你好"}, Limit: 1}, second.ID)
-			for _, q := range []Query{{}, {Keywords: []string{" "}}, {Keywords: []string{"x"}, Match: "vector"}, {Keywords: []string{"x"}, After: second.OccurredAt, Before: first.OccurredAt}} {
+			assert(Query{}, second.ID, first.ID)
+			assert(Query{Limit: 1}, second.ID)
+			assert(Query{After: second.OccurredAt}, second.ID)
+			assert(Query{Before: second.OccurredAt}, first.ID)
+			assert(Query{After: first.OccurredAt, Before: second.OccurredAt}, first.ID)
+			assert(Query{Before: first.OccurredAt})
+			for _, q := range []Query{
+				{Keywords: []string{}}, {Keywords: []string{" "}}, {Keywords: []string{"x"}, Match: "vector"},
+				{After: second.OccurredAt, Before: first.OccurredAt}, {After: first.OccurredAt, Before: first.OccurredAt},
+				{Keywords: []string{"x"}, After: second.OccurredAt, Before: first.OccurredAt},
+			} {
 				if _, err := store.Search(ctx, first.Scope, q); err == nil {
 					t.Fatalf("accepted query %#v", q)
 				}
