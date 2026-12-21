@@ -192,12 +192,46 @@ func (s *Session) invoke(ctx context.Context, payload string, limits dispatchLim
 		rejected = err
 		return data, err
 	})
-	if rejected != nil && (reportBridgeError || err == nil) {
+	if reportBridgeError {
 		// Sticker calls preserve host rejections rather than treating them as
 		// VM failures. A guest cannot turn a rejected capability into success.
-		return "", rejected
+		if rejected != nil && err == nil {
+			return "", rejected
+		}
+		return out, err
+	}
+	if rejected != nil {
+		// Managed calls preserve safe host outcomes such as cancellation and
+		// denial even when guest code catches the rejection and converts it to
+		// its generic runtime_failed response. Other host details (for example
+		// database failures) are redacted as a generic runtime failure. A real
+		// VM failure without a bridge rejection stays untouched and retires.
+		safe, ok := safeBridgeRejection(rejected)
+		if ok && (err == nil || errors.Is(err, ErrRuntime)) {
+			return "", safe
+		}
+		if err == nil {
+			return "", ErrRuntime
+		}
 	}
 	return out, err
+}
+
+func safeBridgeRejection(err error) (error, bool) {
+	switch {
+	case errors.Is(err, ErrDenied):
+		return ErrDenied, true
+	case errors.Is(err, ErrQuota):
+		return ErrQuota, true
+	case errors.Is(err, ErrInvalid):
+		return ErrInvalid, true
+	case errors.Is(err, context.Canceled):
+		return context.Canceled, true
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded, true
+	default:
+		return nil, false
+	}
 }
 
 // Managed tools recheck authority after waiting for the VM gate and again
