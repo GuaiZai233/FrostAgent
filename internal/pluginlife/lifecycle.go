@@ -8,10 +8,13 @@ package pluginlife
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 )
 
 type Source string
@@ -29,8 +32,18 @@ type Definition struct {
 	ID, Version        string
 	Source             Source
 	Requires, Optional []Key
-	Activate           func(context.Context, *Run) error
-	Changed            func(*Run, Key, Service)
+	// ProvidesServices, RequiresServices and OptionalServices address stable
+	// public service names instead of plugin-local exports. A public service
+	// name is independent of the plugin ID and of its operation names.
+	// ProvidesServices is a static declaration: activation must publish each
+	// declared service exactly once, and conflict/cycle checks use the
+	// declaration before any irreversible publication stage runs.
+	ProvidesServices []string
+	RequiresServices []string
+	OptionalServices []string
+	Activate         func(context.Context, *Run) error
+	Changed          func(*Run, Key, Service)
+	ChangedService   func(*Run, string, Service)
 }
 
 type State string
@@ -56,7 +69,58 @@ var (
 	ErrRetired  = errors.New("plugin generation no longer available")
 	ErrConflict = errors.New("plugin lifecycle conflict")
 	ErrCycle    = errors.New("required service dependency cycle")
+	// ErrOperation is returned when a public service handle has no matching
+	// operation. Call errors are ordinary values; malformed calls never panic.
+	ErrOperation = errors.New("service operation unavailable")
 )
+
+// ServiceConflict is the structured diagnosis for an occupied public service
+// name. It wraps ErrConflict so existing lifecycle callers keep working.
+type ServiceConflict struct {
+	Service             string
+	ProviderID          string
+	ProviderGeneration  uint64
+	CandidateID         string
+	CandidateGeneration uint64
+}
+
+func (e *ServiceConflict) Error() string {
+	return fmt.Sprintf("public service %q is already provided by %s generation %d; candidate %s generation %d conflicts", e.Service, e.ProviderID, e.ProviderGeneration, e.CandidateID, e.CandidateGeneration)
+}
+func (e *ServiceConflict) Unwrap() error { return ErrConflict }
+
+// CycleError reports the plugin path and required service edges that form a
+// dependency cycle. It wraps ErrCycle.
+type CycleError struct {
+	Path     []string
+	Services []string // one edge label per Path hop; empty for legacy Key edges
+}
+
+func (e *CycleError) Error() string {
+	parts := make([]string, 0, len(e.Path)*2)
+	for i, id := range e.Path {
+		if i > 0 {
+			if service := e.Services[i-1]; service != "" {
+				parts = append(parts, " -["+service+"]-> ")
+			} else {
+				parts = append(parts, " -> ")
+			}
+		}
+		parts = append(parts, id)
+	}
+	return fmt.Sprintf("%v: %s", ErrCycle, strings.Join(parts, ""))
+}
+func (e *CycleError) Unwrap() error { return ErrCycle }
+
+// ServiceStatus describes the actual live provider and generation of one
+// public service name. Operations are returned sorted for stable diagnostics.
+type ServiceStatus struct {
+	Name       string
+	ProviderID string
+	Generation uint64
+	Operations []string
+	Held       bool
+}
 
 type slot struct {
 	def             Definition
@@ -77,12 +141,15 @@ type Manager struct {
 	sequence   *atomic.Uint64
 	slots      map[string]*slot
 	removing   map[string]*slot
-	runs       map[*Run]struct{}
-	pending    sync.WaitGroup // additions under mu, no new work after closed
-	closed     bool
-	started    bool
-	closeOnce  sync.Once
-	closeErr   error
+	// services maps a public service name to its actual provider generation.
+	// Entries are added only at commit and removed before dependents drain.
+	services  map[string]*Run
+	runs      map[*Run]struct{}
+	pending   sync.WaitGroup // additions under mu, no new work after closed
+	closed    bool
+	started   bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func New(parent context.Context, sequence *atomic.Uint64) *Manager {
@@ -104,8 +171,8 @@ func newManager(parent context.Context, sequence *atomic.Uint64, started bool) *
 	}
 	m := &Manager{
 		parent: parent, sequence: sequence, slots: make(map[string]*slot),
-		removing: make(map[string]*slot), runs: make(map[*Run]struct{}),
-		started: started,
+		removing: make(map[string]*slot), services: make(map[string]*Run),
+		runs: make(map[*Run]struct{}), started: started,
 	}
 	m.stopParent = context.AfterFunc(parent, m.parentCanceled)
 	return m
@@ -183,8 +250,14 @@ func (m *Manager) Register(ctx context.Context, d Definition, enabled bool) erro
 		}
 		seen[key] = true
 	}
+	if err := validateDefinitionServices(d); err != nil {
+		return err
+	}
 	d.Requires = slices.Clone(d.Requires)
 	d.Optional = slices.Clone(d.Optional)
+	d.ProvidesServices = slices.Clone(d.ProvidesServices)
+	d.RequiresServices = slices.Clone(d.RequiresServices)
+	d.OptionalServices = slices.Clone(d.OptionalServices)
 	m.mu.Lock()
 	if m.closed || m.slots[d.ID] != nil || m.removing[d.ID] != nil {
 		m.mu.Unlock()
@@ -216,9 +289,133 @@ func (m *Manager) Register(ctx context.Context, d Definition, enabled bool) erro
 			return ErrCycle
 		}
 	}
+	if err := m.serviceCycleLocked(d.ID); err != nil {
+		delete(m.slots, d.ID)
+		m.mu.Unlock()
+		return err
+	}
 	r := m.reserve(m.slots[d.ID])
 	m.mu.Unlock()
 	return m.launch(ctx, r)
+}
+
+func validServiceName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateDefinitionServices(d Definition) error {
+	provided := make(map[string]bool, len(d.ProvidesServices))
+	for _, name := range d.ProvidesServices {
+		if !validServiceName(name) || provided[name] {
+			return ErrConflict
+		}
+		provided[name] = true
+	}
+	required := make(map[string]bool, len(d.RequiresServices))
+	for _, name := range d.RequiresServices {
+		if !validServiceName(name) || required[name] {
+			return ErrConflict
+		}
+		required[name] = true
+	}
+	optional := make(map[string]bool, len(d.OptionalServices))
+	for _, name := range d.OptionalServices {
+		if !validServiceName(name) || required[name] || optional[name] {
+			return ErrConflict
+		}
+		optional[name] = true
+	}
+	return nil
+}
+
+type dependencyEdge struct {
+	to, service string
+}
+
+func (m *Manager) dependencyEdgesLocked(id string) []dependencyEdge {
+	s := m.slots[id]
+	if s == nil {
+		return nil
+	}
+	edges := make([]dependencyEdge, 0, len(s.def.Requires)+len(s.def.RequiresServices))
+	for _, dep := range s.def.Requires {
+		if m.slots[dep.Plugin] != nil {
+			edges = append(edges, dependencyEdge{to: dep.Plugin})
+		}
+	}
+	if len(s.def.RequiresServices) == 0 {
+		return edges
+	}
+	ids := slices.Sorted(maps.Keys(m.slots))
+	for _, name := range s.def.RequiresServices {
+		for _, pid := range ids {
+			provider := m.slots[pid]
+			if provider != nil && slices.Contains(provider.def.ProvidesServices, name) {
+				edges = append(edges, dependencyEdge{to: pid, service: name})
+			}
+		}
+	}
+	return edges
+}
+
+// serviceCycleLocked checks the combined legacy/service required graph from a
+// newly registered plugin. Existing registrations were already acyclic, so any
+// newly completed cycle must be reachable from this vertex.
+func (m *Manager) serviceCycleLocked(start string) error {
+	state := make(map[string]uint8) // 0 unseen, 1 on stack, 2 complete
+	var stack, labels []string
+	var found *CycleError
+	var visit func(string) bool
+	visit = func(id string) bool {
+		state[id] = 1
+		stack = append(stack, id)
+		for _, edge := range m.dependencyEdgesLocked(id) {
+			switch state[edge.to] {
+			case 1:
+				idx := slices.Index(stack, edge.to)
+				if idx < 0 {
+					continue
+				}
+				path := append(slices.Clone(stack[idx:]), edge.to)
+				services := make([]string, len(path)-1)
+				for j := idx; j < len(stack)-1; j++ {
+					services[j-idx] = labels[j]
+				}
+				services[len(services)-1] = edge.service
+				found = &CycleError{Path: path, Services: services}
+				stack = stack[:len(stack)-1]
+				return true
+			case 0:
+				labels = append(labels, edge.service)
+				if visit(edge.to) {
+					labels = labels[:len(labels)-1]
+					stack = stack[:len(stack)-1]
+					return true
+				}
+				labels = labels[:len(labels)-1]
+			}
+		}
+		state[id] = 2
+		stack = stack[:len(stack)-1]
+		return false
+	}
+	if !visit(start) || found == nil {
+		return nil
+	}
+	for _, service := range found.Services {
+		if service != "" {
+			return found
+		}
+	}
+	return ErrCycle
 }
 
 // Enable also permits an explicit retry of a failed activation. An unrelated
@@ -342,6 +539,11 @@ func (m *Manager) detach(s *slot, retired, pending *[]*Run) {
 		return
 	}
 	s.live = nil
+	for name := range old.providedServices {
+		if m.services[name] == old {
+			delete(m.services, name)
+		}
+	}
 	old.active.Store(false)
 	old.cancel()
 	s.draining++
@@ -518,6 +720,43 @@ func (m *Manager) service(key Key) Service {
 	return Service{}
 }
 
+// serviceByName is called with manager.mu held. A held or retired provider is
+// never visible to a new consumer or optional observer; existing handles remain
+// pinned to their original provider run.
+func (m *Manager) serviceByName(name string) Service {
+	provider := m.services[name]
+	if provider == nil || provider.owner.live != provider || provider.held || !provider.Active() {
+		return Service{}
+	}
+	operations := provider.providedServices[name]
+	if len(operations) == 0 {
+		return Service{}
+	}
+	return Service{provider: provider, operations: operations}
+}
+
+// ServiceStatus reports the mapped provider generation for a public service
+// name, including a held generation whose services are not visible yet.
+func (m *Manager) ServiceStatus(name string) (ServiceStatus, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	provider := m.services[name]
+	if provider == nil || provider.owner.live != provider || provider.owner.def.ID != provider.ID() {
+		return ServiceStatus{}, false
+	}
+	operations := provider.providedServices[name]
+	if len(operations) == 0 {
+		return ServiceStatus{}, false
+	}
+	return ServiceStatus{
+		Name:       name,
+		ProviderID: provider.ID(),
+		Generation: provider.Generation,
+		Operations: slices.Sorted(maps.Keys(operations)),
+		Held:       provider.held,
+	}, true
+}
+
 func (m *Manager) reserve(s *slot) *Run {
 	if m.closed || !s.enabled || s.failure != nil || s.preparing != nil || s.candidate != nil || s.draining != 0 || m.parent.Err() != nil {
 		return nil
@@ -530,8 +769,22 @@ func (m *Manager) reserve(s *slot) *Run {
 		}
 		deps[key] = h
 	}
+	serviceDeps := make(map[string]Service, len(s.def.RequiresServices))
+	for _, name := range s.def.RequiresServices {
+		h := m.serviceByName(name)
+		if h.provider == nil {
+			return nil
+		}
+		serviceDeps[name] = h
+	}
 	ctx, cancel := context.WithCancel(m.parent)
-	r := &Run{Generation: m.sequence.Add(1), manager: m, owner: s, ctx: ctx, cancel: cancel, required: deps, exports: make(map[string]Handler), optional: make(map[Key]Service), wake: make(chan struct{}, 1), finished: make(chan struct{})}
+	r := &Run{
+		Generation: m.sequence.Add(1), manager: m, owner: s, ctx: ctx, cancel: cancel,
+		required: deps, requiredServices: serviceDeps, exports: make(map[string]Handler),
+		providedServices: make(map[string]map[string]Handler),
+		optional:         make(map[Key]Service), optionalServices: make(map[string]Service),
+		wake: make(chan struct{}, 1), finished: make(chan struct{}),
+	}
 	s.preparing = r
 	s.candidate = r
 	m.runs[r] = struct{}{}
@@ -599,12 +852,24 @@ func (m *Manager) Prepare(ctx context.Context, id string, expected uint64) (*Run
 		return nil, err
 	}
 	m.mu.Lock()
-	r.prepared = true
 	invalid := r.ctx.Err() != nil || ctx.Err() != nil
+	var conflict error
+	if !invalid {
+		conflict = m.validateServicePublicationLocked(r)
+	}
+	if !invalid && conflict == nil {
+		r.prepared = true
+	}
 	m.mu.Unlock()
 	if invalid {
 		_ = r.Abort()
 		return nil, ErrRetired
+	}
+	if conflict != nil {
+		if cleanupErr := r.Abort(); cleanupErr != nil {
+			conflict = errors.Join(conflict, cleanupErr)
+		}
+		return nil, conflict
 	}
 	return r, nil
 }
@@ -684,6 +949,9 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 		if r.held && s.live != nil {
 			err = ErrConflict
 		}
+		if err == nil {
+			err = m.validateServicePublicationLocked(r)
+		}
 		return err
 	}
 	if err := validate(); err != nil {
@@ -743,6 +1011,37 @@ func (r *Run) commit(ctx context.Context, unlock func()) error {
 	return m.finishCommitLocked(r, unlock)
 }
 
+// validateServicePublicationLocked is called under manager.mu before any
+// irreversible stage callback. It verifies the activation published exactly
+// its static service declaration and that no other plugin generation owns a
+// declared name. Same-ID replacement is the only allowed overlap with the
+// current provider because detach and rebind happen atomically at commit.
+func (m *Manager) validateServicePublicationLocked(r *Run) error {
+	declared := r.owner.def.ProvidesServices
+	if len(r.providedServices) != len(declared) {
+		return fmt.Errorf("%w: plugin %s service declarations do not match publications", ErrConflict, r.ID())
+	}
+	for _, name := range declared {
+		if len(r.providedServices[name]) == 0 {
+			return fmt.Errorf("%w: plugin %s declared service %q was not provided", ErrConflict, r.ID(), name)
+		}
+	}
+	for _, name := range declared {
+		owner := m.services[name]
+		if owner == nil || owner == r || owner.owner == r.owner {
+			continue
+		}
+		if owner.owner.live != owner {
+			continue
+		}
+		return &ServiceConflict{
+			Service: name, ProviderID: owner.ID(), ProviderGeneration: owner.Generation,
+			CandidateID: r.ID(), CandidateGeneration: r.Generation,
+		}
+	}
+	return nil
+}
+
 func callPrepare(ctx context.Context, prior *Run, prepare func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)) (release func(), commit func(context.Context, *Run) error, err error) {
 	defer func() {
 		if recover() != nil {
@@ -774,6 +1073,9 @@ func (m *Manager) finishCommitLocked(r *Run, unlock func()) error {
 	}
 	m.detach(s, &retired, &pending)
 	s.live = r
+	for name := range r.providedServices {
+		m.services[name] = r
+	}
 	if !r.held {
 		r.active.Store(true)
 		m.startRunLocked(r)

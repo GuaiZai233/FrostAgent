@@ -16,17 +16,46 @@ type Handler func(context.Context, any) (any, error)
 
 type Service struct {
 	provider, consumer *Run
-	call               Handler
+	call               Handler            // legacy private Key export
+	operations         map[string]Handler // immutable public service operations
 }
 
 func (s Service) Available() bool {
 	return s.provider != nil && s.provider.Active() && (s.consumer == nil || s.consumer.ctx.Err() == nil)
 }
 
-// Call ties the operation to both generations. A stale handle can never
+// Call invokes a legacy plugin-local export. Public services are addressed by
+// stable service name and operation with CallOperation.
+func (s Service) Call(parent context.Context, input any) (value any, err error) {
+	if s.call == nil {
+		if !s.Available() {
+			return nil, ErrRetired
+		}
+		return nil, ErrOperation
+	}
+	return s.invoke(parent, s.call, input)
+}
+
+// CallOperation invokes one named operation of a public service. Missing
+// operations and stale or retired handles return errors, never panic.
+func (s Service) CallOperation(parent context.Context, operation string, input any) (value any, err error) {
+	if !s.Available() {
+		return nil, ErrRetired
+	}
+	call := s.operations[operation]
+	if call == nil {
+		return nil, ErrOperation
+	}
+	return s.invoke(parent, call, input)
+}
+
+// invoke ties one operation to both generations. A stale handle can never
 // acquire a replacement provider's authority. Results are checked again after
 // blocking, including when an implementation ignored cancellation.
-func (s Service) Call(parent context.Context, input any) (value any, err error) {
+func (s Service) invoke(parent context.Context, call Handler, input any) (value any, err error) {
+	if call == nil {
+		return nil, ErrOperation
+	}
 	if !s.Available() {
 		return nil, ErrRetired
 	}
@@ -64,7 +93,7 @@ func (s Service) Call(parent context.Context, input any) (value any, err error) 
 			value = nil
 		}
 	}()
-	value, err = s.call(ctx, input)
+	value, err = call(ctx, input)
 	if !s.Available() {
 		return nil, ErrRetired
 	}
@@ -75,35 +104,38 @@ func (s Service) Call(parent context.Context, input any) (value any, err error) 
 }
 
 type Run struct {
-	Generation uint64
-	manager    *Manager
-	owner      *slot
-	ctx        context.Context
-	cancel     context.CancelFunc
-	active     atomic.Bool
-	held       bool // activation waits for a host persistence barrier
-	sealed     atomic.Bool
-	prepared   bool // manager.mu
-	required   map[Key]Service
-	exports    map[string]Handler
+	Generation       uint64
+	manager          *Manager
+	owner            *slot
+	ctx              context.Context
+	cancel           context.CancelFunc
+	active           atomic.Bool
+	held             bool // activation waits for a host persistence barrier
+	sealed           atomic.Bool
+	prepared         bool // manager.mu
+	required         map[Key]Service
+	requiredServices map[string]Service            // required public service handles by name
+	exports          map[string]Handler            // private plugin-local exports
+	providedServices map[string]map[string]Handler // public service operations, immutable after activation
 	// Only the synchronous activation function can stage registrations.
-	publish        func(context.Context, *Run) error
-	preparePublish func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)
-	diagnostic     func(error)
-	cleanup        []func() error
-	unownedDrain   bool // manager.mu, fault drain that does not hold a tombstone
-	reportOnce     sync.Once
-	workers        []func(context.Context) error
-	workersStarted bool // manager.mu
-	publishing     bool // manager.mu, preparePublish runs without the graph lock
-	wg             sync.WaitGroup
-	optional       map[Key]Service // manager.mu
-	changes        []change        // manager.mu
-	wake           chan struct{}
-	finished       chan struct{}
-	finishOnce     sync.Once
-	finishErr      error
-	waiters        []*Run // manager.mu, written before the run enters drain
+	publish          func(context.Context, *Run) error
+	preparePublish   func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)
+	diagnostic       func(error)
+	cleanup          []func() error
+	unownedDrain     bool // manager.mu, fault drain that does not hold a tombstone
+	reportOnce       sync.Once
+	workers          []func(context.Context) error
+	workersStarted   bool // manager.mu
+	publishing       bool // manager.mu, preparePublish runs without the graph lock
+	wg               sync.WaitGroup
+	optional         map[Key]Service    // manager.mu
+	optionalServices map[string]Service // manager.mu
+	changes          []change           // manager.mu
+	wake             chan struct{}
+	finished         chan struct{}
+	finishOnce       sync.Once
+	finishErr        error
+	waiters          []*Run // manager.mu, written before the run enters drain
 }
 
 func (r *Run) Context() context.Context { return r.ctx }
@@ -166,6 +198,11 @@ func (r *Run) uses(old *Run) bool {
 			return true
 		}
 	}
+	for _, s := range r.requiredServices {
+		if s.provider == old {
+			return true
+		}
+	}
 	return false
 }
 
@@ -176,6 +213,26 @@ func (r *Run) Provide(name string, h Handler) error {
 		return ErrConflict
 	}
 	r.exports[name] = h
+	return nil
+}
+
+// ProvideService publishes one public service contract with named operations.
+// The service name must be declared in Definition.ProvidesServices; every
+// declared service must be provided exactly once before activation returns.
+// Publication itself is atomic at commit, so a later conflict leaves no partial
+// service registration.
+func (r *Run) ProvideService(name string, operations map[string]Handler) error {
+	if r.sealed.Load() || !validServiceName(name) || !slices.Contains(r.owner.def.ProvidesServices, name) || len(operations) == 0 || r.providedServices[name] != nil {
+		return ErrConflict
+	}
+	published := make(map[string]Handler, len(operations))
+	for operation, h := range operations {
+		if !validServiceName(operation) || h == nil {
+			return ErrConflict
+		}
+		published[operation] = h
+	}
+	r.providedServices[name] = published
 	return nil
 }
 
@@ -263,6 +320,25 @@ func (r *Run) Service(key Key) Service {
 	return s
 }
 
+// ServiceByName returns the generation-pinned handle for a required or optional
+// public service dependency. Optional lookups are live views; required lookups
+// stay bound to the provider generation captured at activation.
+func (r *Run) ServiceByName(name string) Service {
+	if s, ok := r.requiredServices[name]; ok {
+		s.consumer = r
+		return s
+	}
+	if !slices.Contains(r.owner.def.OptionalServices, name) {
+		return Service{}
+	}
+	m := r.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.serviceByName(name)
+	s.consumer = r
+	return s
+}
+
 // Fail is safe from inside a worker or service. Revoke immediately and
 // perform teardown off the failing callback's stack so it never joins itself.
 func (r *Run) Fail(err error) {
@@ -308,7 +384,8 @@ func (r *Run) Fail(err error) {
 }
 
 func (r *Run) start() {
-	if len(r.owner.def.Optional) != 0 && r.owner.def.Changed != nil {
+	if (len(r.owner.def.Optional) != 0 && r.owner.def.Changed != nil) ||
+		(len(r.owner.def.OptionalServices) != 0 && r.owner.def.ChangedService != nil) {
 		r.workers = append(r.workers, r.observe)
 	}
 	for _, worker := range r.workers {
@@ -365,28 +442,47 @@ func (r *Run) reportCleanup() {
 }
 
 type change struct {
-	key     Key
-	service Service
+	key         Key
+	service     Service
+	serviceName string
+	public      bool
 }
 
 // Queue notifications while committing. No observer runs under manager.mu.
 func (m *Manager) notifyLocked() {
 	for _, s := range m.slots {
 		r := s.live
-		if r == nil || r.held || s.def.Changed == nil {
+		if r == nil || r.held {
 			continue
 		}
-		for _, key := range s.def.Optional {
-			next := m.service(key)
-			if r.optional[key].provider == next.provider {
-				continue
+		if s.def.Changed != nil {
+			for _, key := range s.def.Optional {
+				next := m.service(key)
+				if r.optional[key].provider == next.provider {
+					continue
+				}
+				next.consumer = r
+				r.optional[key] = next
+				r.changes = append(r.changes, change{key: key, service: next})
+				select {
+				case r.wake <- struct{}{}:
+				default:
+				}
 			}
-			next.consumer = r
-			r.optional[key] = next
-			r.changes = append(r.changes, change{key, next})
-			select {
-			case r.wake <- struct{}{}:
-			default:
+		}
+		if s.def.ChangedService != nil {
+			for _, name := range s.def.OptionalServices {
+				next := m.serviceByName(name)
+				if r.optionalServices[name].provider == next.provider {
+					continue
+				}
+				next.consumer = r
+				r.optionalServices[name] = next
+				r.changes = append(r.changes, change{service: next, serviceName: name, public: true})
+				select {
+				case r.wake <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -405,7 +501,15 @@ func (r *Run) observe(ctx context.Context) error {
 				if !r.Active() {
 					return nil
 				}
-				r.owner.def.Changed(r, c.key, c.service)
+				if c.public {
+					if r.owner.def.ChangedService != nil {
+						r.owner.def.ChangedService(r, c.serviceName, c.service)
+					}
+					continue
+				}
+				if r.owner.def.Changed != nil {
+					r.owner.def.Changed(r, c.key, c.service)
+				}
 			}
 		}
 	}
