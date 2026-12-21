@@ -154,7 +154,14 @@ func (e *Engine) finishToolHistory(ctx context.Context, output core.ToolExecutio
 		return "", errToolHistoryStorage
 	}
 	content += "\n(ref_id: " + record.RefID + ")"
-	record.ModelResultRaw, record.Restricted, record.State = content, restricted || output.HistoryRestricted, "complete"
+	record.ModelResultRaw, record.Restricted, record.State = content, restricted || output.HistoryRestricted || output.HistoryModelPrivate, "complete"
+	if output.HistoryModelPrivate {
+		// The producing turn already received content. Only the fixed notice is
+		// persisted as the model-facing copy, so restricted-aware readers -
+		// including baseline versions that keep ModelResultRaw of restricted
+		// records - never replay the private hits. ResultRaw stays for admins.
+		record.ModelResultRaw = toolhistory.PrivateModelResultNotice + "\n(ref_id: " + record.RefID + ")"
+	}
 	if err := e.saveToolHistory(ctx, record); err != nil {
 		return "", err
 	}
@@ -178,6 +185,10 @@ func compactArchivedToolMessages(messages []ChatMessage) {
 		}
 		if len(body) <= remaining {
 			remaining -= len(body)
+			continue
+		}
+		if msg.ToolHistoryPrivate {
+			msg.Content = "【跨会话检索结果因上下文预算限制已省略，请缩小查询范围后重新检索】"
 			continue
 		}
 		msg.Content = "【历史工具结果已归档，请用 read_tool_history 读取原文】 (ref_id: " + msg.ToolHistoryRefID + ")"

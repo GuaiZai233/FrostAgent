@@ -28,3 +28,18 @@ func RestrictToolHistory(ctx context.Context) {
 		receive()
 	}
 }
+
+type toolHistoryModelPrivateKey struct{}
+
+// WithToolHistoryModelPrivateReceiver observes executors that allow only the
+// current turn to see their result and require the archived model-facing copy
+// to be replaced by a fixed notice.
+func WithToolHistoryModelPrivateReceiver(ctx context.Context, receive func()) context.Context {
+	return context.WithValue(ctx, toolHistoryModelPrivateKey{}, receive)
+}
+
+func MarkToolHistoryModelPrivate(ctx context.Context) {
+	if receive, ok := ctx.Value(toolHistoryModelPrivateKey{}).(func()); ok {
+		receive()
+	}
+}

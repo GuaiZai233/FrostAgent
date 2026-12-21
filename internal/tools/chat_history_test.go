@@ -32,12 +32,15 @@ func TestChatHistoryToolTrustedScope(t *testing.T) {
 		{Platform: "telegram", MessageType: "group", TargetID: "fixture-group"},
 	} {
 		r := chathistory.Record{Scope: scope, ID: scope.Platform + scope.MessageType + scope.TargetID,
-			Role: "user", Content: "needle " + scope.TargetID, OccurredAt: time.Now(), DeliveryStatus: "received"}
+			Role: "user", Content: "needle " + scope.TargetID, OccurredAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), DeliveryStatus: "received"}
 		if err := store.Save(ctx, r); err != nil {
 			t.Fatal(err)
 		}
 	}
 	tool := NewChatHistoryTool(&llm.Engine{ChatHistory: chathistory.NewRecorder(store, nil, nil)})
+	if required, ok := tool.Parameters()["required"]; ok {
+		t.Fatalf("recent history should require no filters, got %v", required)
+	}
 	for _, tc := range []struct {
 		name string
 		run  llm.RunContext
@@ -48,14 +51,22 @@ func TestChatHistoryToolTrustedScope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runCtx := llm.WithRunContext(ctx, tc.run)
-			result, err := tool.ExecuteContext(runCtx, `{"keywords":["needle"]}`)
-			var payload struct {
-				Records []chathistory.Hit `json:"records"`
+			for _, args := range []string{
+				`{"keywords":["needle"]}`, `{}`, `{"limit":1}`,
+				`{"after":"2026-01-02T03:04:05Z","before":"2026-01-02T03:04:06Z"}`,
+			} {
+				result, err := tool.ExecuteContext(runCtx, args)
+				var payload struct {
+					Records []chathistory.Hit `json:"records"`
+				}
+				if err != nil || json.Unmarshal([]byte(result), &payload) != nil || len(payload.Records) != 1 || payload.Records[0].TargetID != tc.want {
+					t.Fatalf("%s: scope leak: %s %v", args, result, err)
+				}
 			}
-			if err != nil || json.Unmarshal([]byte(result), &payload) != nil || len(payload.Records) != 1 || payload.Records[0].TargetID != tc.want {
-				t.Fatalf("scope leak: %s %v", result, err)
-			}
-			for _, args := range []string{`{"keywords":["needle"],"target_id":"fixture-other"}`, `{"keywords":["needle"],"platform":"telegram"}`, `{"keywords":["needle"]} {}`, `{"keywords":[]}`, `{"keywords":["needle"],"before":"yesterday"}`} {
+			for _, args := range []string{
+				`{"keywords":["needle"],"target_id":"fixture-other"}`, `{"platform":"telegram"}`, `{"keywords":["needle"]} {}`,
+				`null`, `{"keywords":null}`, `{"keywords":[]}`, `{"keywords":[" "]}`, `{"before":"yesterday"}`, `{"limit":21}`,
+			} {
 				if _, err := tool.ExecuteContext(runCtx, args); err == nil {
 					t.Fatalf("accepted invalid/foreign scope: %s", args)
 				}

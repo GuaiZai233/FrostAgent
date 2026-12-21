@@ -1608,7 +1608,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 						if archiveErr != nil {
 							return AgentRunResult{Error: archiveErr}
 						}
-						messages = append(messages, ChatMessage{Role: "tool", Content: toolResult, ToolCallID: tc.ID, ToolHistoryRefID: execution.HistoryRefID})
+						messages = append(messages, ChatMessage{Role: "tool", Content: toolResult, ToolCallID: tc.ID, ToolHistoryRefID: execution.HistoryRefID, ToolHistoryPrivate: execution.HistoryModelPrivate})
 						continue
 					}
 				}
@@ -1643,10 +1643,11 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 				return AgentRunResult{Error: archiveErr}
 			}
 			toolMsg := ChatMessage{
-				ToolHistoryRefID: execution.HistoryRefID,
-				Role:             "tool",
-				Content:          toolResult,
-				ToolCallID:       tc.ID,
+				ToolHistoryRefID:   execution.HistoryRefID,
+				ToolHistoryPrivate: execution.HistoryModelPrivate,
+				Role:               "tool",
+				Content:            toolResult,
+				ToolCallID:         tc.ID,
 			}
 			messages = append(messages, toolMsg)
 		}

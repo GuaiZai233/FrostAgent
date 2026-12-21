@@ -64,8 +64,8 @@ func (s *Store) Search(ctx context.Context, scope Scope, query Query) ([]Record,
 			seen[term] = true
 		}
 	}
-	if len(keywords) == 0 || len(keywords) > 6 {
-		return nil, fmt.Errorf("search requires 1 to 6 keywords")
+	if query.Keywords != nil && (len(keywords) == 0 || len(keywords) > 6) {
+		return nil, fmt.Errorf("provide 1 to 6 keywords or omit the filter")
 	}
 	if !query.After.IsZero() && !query.Before.IsZero() && !query.After.Before(query.Before) {
 		return nil, fmt.Errorf("after must precede before")
@@ -86,11 +86,13 @@ func (s *Store) Search(ctx context.Context, scope Scope, query Query) ([]Record,
 		clauses = append(clauses, `search_text LIKE ? ESCAPE '!'`)
 		args = append(args, "%"+term+"%")
 	}
-	join := " AND "
-	if query.Match == "any" {
-		join = " OR "
+	if len(clauses) > 0 {
+		join := " AND "
+		if query.Match == "any" {
+			join = " OR "
+		}
+		where += " AND (" + strings.Join(clauses, join) + ")"
 	}
-	where += " AND (" + strings.Join(clauses, join) + ")"
 	if !query.After.IsZero() {
 		where += " AND occurred_at >= ?"
 		args = append(args, query.After.UnixMilli())
@@ -137,6 +139,9 @@ type Hit struct {
 }
 
 // Snippets limits the tool result while preserving exact original text slices.
+// A hit's matched text and its image description share one per-record budget;
+// matched text is kept first and the image description receives what remains
+// of both the per-record and overall budgets. The source records stay intact.
 func Snippets(records []Record, keywords []string) []Hit {
 	result := make([]Hit, 0, len(records))
 	remaining := 8000
@@ -146,25 +151,45 @@ func Snippets(records []Record, keywords []string) []Hit {
 		}
 		text := []rune(record.Content)
 		limit := min(1200, remaining)
-		hit := Hit{Record: record, Truncated: len(text) > limit}
-		if hit.Truncated {
+		contentTruncated := len(text) > limit
+		if contentTruncated {
 			lower := []rune(strings.ToLower(record.Content))
-			start := 0
+			keywordStart, keywordRunes := -1, 0
 			for _, keyword := range keywords {
 				keyword = strings.ToLower(strings.TrimSpace(keyword))
 				if keyword == "" {
 					continue
 				}
 				if index := strings.Index(string(lower), keyword); index >= 0 {
-					start = max(0, len([]rune(string(lower)[:index]))-100)
+					keywordStart = len([]rune(string(lower)[:index]))
+					keywordRunes = len([]rune(keyword))
 					break
 				}
 			}
-			start = min(start, len(text)-limit)
-			hit.Content = string(text[start : start+limit])
+			start := 0
+			switch {
+			case keywordStart >= 0 && limit < keywordRunes:
+				// The budget cannot hold one complete keyword. Do not spend it
+				// on unrelated prefix text; return the keyword's leading part.
+				start = min(keywordStart, len(text)-limit)
+			case keywordStart >= 0:
+				// Reserve room for the whole keyword first, then spend what is
+				// left of this record's budget on preceding context (at most 100).
+				before := min(100, limit-keywordRunes, keywordStart)
+				start = min(keywordStart-before, len(text)-limit)
+			}
+			record.Content = string(text[start : start+limit])
 		}
-		remaining -= len([]rune(hit.Content))
-		result = append(result, hit)
+		kept := len([]rune(record.Content))
+		remaining -= kept
+		description := []rune(record.ImageDescription)
+		imageLimit := min(1200-kept, remaining)
+		imageTruncated := len(description) > imageLimit
+		if imageTruncated {
+			record.ImageDescription = string(description[:imageLimit])
+		}
+		remaining -= len([]rune(record.ImageDescription))
+		result = append(result, Hit{Record: record, Truncated: contentTruncated || imageTruncated})
 	}
 	return result
 }

@@ -17,6 +17,13 @@ import (
 
 const Prefix = "fa_toolcall_"
 
+// PrivateModelResultNotice is persisted as ModelResultRaw for calls whose
+// result may only be used in the producing turn (cross-session chat search).
+// Older readers ignore unknown fields but keep Restricted records'
+// ModelResultRaw, so the notice - not the private result - must be what is
+// stored. The producing turn still receives the real result.
+const PrivateModelResultNotice = "跨会话聊天检索的结果已受限，历史回查不保留原文。"
+
 func NewRef() string { return Prefix + uuid.NewString() }
 
 func ValidRef(ref string) bool {
