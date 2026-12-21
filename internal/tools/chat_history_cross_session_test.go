@@ -1,0 +1,309 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/memory"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
+)
+
+const (
+	csPrivateRequest = "帮我查一下我私聊里关于 needle 的记录"
+	csCurrentPrompt  = "@Frost " + csPrivateRequest
+)
+
+type csHit struct {
+	chathistory.Hit
+	ToolRefs []string `json:"tool_refs"`
+}
+
+type csSearchResult struct {
+	Source  string  `json:"source"`
+	Records []csHit `json:"records"`
+}
+
+type csEnv struct {
+	engine     *llm.Engine
+	groupRef   string
+	privateRef string
+}
+
+// csFixture stores one current group, the group speaker's own private chat,
+// another user's private chat, a foreign group and another platform's private
+// chat, all matching the same keyword.
+func csFixture(t *testing.T) csEnv {
+	t.Helper()
+	ctx := context.Background()
+	db, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.CreateInstance(ctx, storage.InstanceRecord{ID: "cs-instance", Name: "Cross Session Fixture", CreatedAt: time.Now()}, 2); err != nil {
+		t.Fatal(err)
+	}
+	store := chathistory.NewStore(db, "cs-instance")
+	calls := toolhistory.NewStore(db, "cs-instance")
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	alice := chathistory.Scope{Platform: "qq", MessageType: "private", TargetID: "cs-alice"}
+	bob := chathistory.Scope{Platform: "qq", MessageType: "private", TargetID: "cs-bob"}
+	group := chathistory.Scope{Platform: "qq", MessageType: "group", TargetID: "cs-group"}
+	foreign := chathistory.Scope{Platform: "qq", MessageType: "group", TargetID: "cs-foreign"}
+	telegram := chathistory.Scope{Platform: "telegram", MessageType: "private", TargetID: "cs-alice"}
+	records := []chathistory.Record{
+		{Scope: alice, ID: "cs-a-1", MessageID: "cs-m-a-1", SenderID: "cs-alice", SenderName: "Alice", Role: "user", Content: "needle 私聊里只有 Alice 知道的约定", OccurredAt: base, DeliveryStatus: "received"},
+		{Scope: alice, ID: "cs-a-2", MessageID: "cs-m-a-2", Role: "assistant", Content: "needle 回复 Alice 的私聊约定", OccurredAt: base.Add(time.Minute), DeliveryStatus: "delivered"},
+		{Scope: bob, ID: "cs-b-1", MessageID: "cs-m-b-1", SenderID: "cs-bob", SenderName: "Bob", Role: "user", Content: "needle Bob 的私聊秘密", OccurredAt: base, DeliveryStatus: "received"},
+		{Scope: group, ID: "cs-g-1", MessageID: "cs-m-g-1", SenderID: "cs-alice", SenderName: "Alice", Role: "user", Content: "needle 当前群的公开消息", OccurredAt: base, DeliveryStatus: "received"},
+		{Scope: foreign, ID: "cs-g-2", MessageID: "cs-m-g-2", SenderID: "cs-alice", SenderName: "Alice", Role: "user", Content: "needle 另一个群的消息", OccurredAt: base, DeliveryStatus: "received"},
+		{Scope: telegram, ID: "cs-tg-1", MessageID: "cs-m-tg-1", SenderID: "cs-alice", SenderName: "Alice", Role: "user", Content: "needle Telegram 的私聊", OccurredAt: base, DeliveryStatus: "received"},
+	}
+	for _, record := range records {
+		if err := store.Save(ctx, record); err != nil {
+			t.Fatalf("save %s: %v", record.ID, err)
+		}
+	}
+	env := csEnv{
+		engine:     &llm.Engine{ChatHistory: chathistory.NewRecorder(store, nil, nil), ToolHistory: calls},
+		groupRef:   toolhistory.NewRef(),
+		privateRef: toolhistory.NewRef(),
+	}
+	for _, record := range []toolhistory.Record{
+		{Scope: group, RefID: env.groupRef, RunID: "cs-run", ActorID: "cs-alice", Tool: "fixture", SourceMessageID: "cs-m-g-1", State: "complete", OccurredAt: base.Add(2 * time.Hour)},
+		{Scope: alice, RefID: env.privateRef, RunID: "cs-run", ActorID: "cs-alice", Tool: "fixture", SourceMessageID: "cs-m-a-1", State: "complete", OccurredAt: base.Add(2 * time.Hour)},
+	} {
+		if err := calls.Save(ctx, record); err != nil {
+			t.Fatalf("save tool history %s: %v", record.RefID, err)
+		}
+	}
+	return env
+}
+
+func csGroupRun(actor string) llm.RunContext {
+	return llm.RunContext{
+		SessionID: "group:cs-group", ActorUserID: actor, ActorPlatform: "onebot", AdapterID: "onebot",
+		RouteScope:          modelrouter.Scope{Platform: "qq", GroupID: "cs-group"},
+		IncomingUserMessage: true,
+		MemorySource:        memory.GroupMessage{MessageID: "cs-current-message", Content: csCurrentPrompt},
+	}
+}
+
+func csSearch(t *testing.T, tool Tool, run llm.RunContext, args string) (string, error) {
+	t.Helper()
+	return tool.ExecuteContext(llm.WithRunContext(context.Background(), run), args)
+}
+
+func csDecode(t *testing.T, body string) csSearchResult {
+	t.Helper()
+	var out csSearchResult
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("decode chat search result: %v (%s)", err, body)
+	}
+	if out.Source != "chat_history" {
+		t.Fatalf("unexpected source: %q", out.Source)
+	}
+	return out
+}
+
+func csCrossArgs(request string) string {
+	return fmt.Sprintf(`{"keywords":["needle"],"cross_session":true,"request":%q}`, request)
+}
+
+func TestChatHistoryCrossSessionGroupSpeakerReadsOwnPrivateOnly(t *testing.T) {
+	env := csFixture(t)
+	tool := NewChatHistoryTool(env.engine)
+	run := csGroupRun("cs-alice")
+
+	body, err := csSearch(t, tool, run, `{"keywords":["needle"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := csDecode(t, body)
+	if len(got.Records) != 1 || got.Records[0].ID != "cs-g-1" || got.Records[0].MessageType != "group" || got.Records[0].TargetID != "cs-group" {
+		t.Fatalf("default search must stay in the current group: %s", body)
+	}
+	if len(got.Records[0].ToolRefs) != 1 || got.Records[0].ToolRefs[0] != env.groupRef {
+		t.Fatalf("current-session tool refs changed: %s", body)
+	}
+
+	// Without cross_session=true the request quote alone is rejected.
+	if _, err := csSearch(t, tool, run, fmt.Sprintf(`{"keywords":["needle"],"request":%q}`, csPrivateRequest)); err == nil {
+		t.Fatal("accepted request without cross_session")
+	}
+
+	body, err = csSearch(t, tool, run, csCrossArgs(csPrivateRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = csDecode(t, body)
+	if len(got.Records) != 2 {
+		t.Fatalf("cross-session search should return only Alice's private records: %s", body)
+	}
+	if got.Records[0].ID != "cs-a-2" || got.Records[1].ID != "cs-a-1" {
+		t.Fatalf("cross-session hits are not newest-first: %s", body)
+	}
+	for _, hit := range got.Records {
+		if hit.Platform != "qq" || hit.MessageType != "private" || hit.TargetID != "cs-alice" {
+			t.Fatalf("cross-session scope leak: %+v", hit.Record)
+		}
+		if len(hit.ToolRefs) != 0 {
+			t.Fatalf("cross-session hits exposed unreadable tool refs: %+v", hit.ToolRefs)
+		}
+	}
+
+	// Existing keyword and limit filters still apply inside the private scope.
+	body, err = csSearch(t, tool, run, fmt.Sprintf(`{"keywords":["needle"],"limit":1,"cross_session":true,"request":%q}`, csPrivateRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got = csDecode(t, body); len(got.Records) != 1 || got.Records[0].ID != "cs-a-2" {
+		t.Fatalf("limit not applied to cross-session search: %s", body)
+	}
+	body, err = csSearch(t, tool, run, fmt.Sprintf(`{"keywords":["回复 Alice"],"cross_session":true,"request":%q}`, csPrivateRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got = csDecode(t, body); len(got.Records) != 1 || got.Records[0].ID != "cs-a-2" {
+		t.Fatalf("keyword filter not applied to cross-session search: %s", body)
+	}
+}
+
+func TestChatHistoryCrossSessionIdentityComesFromTrustedRun(t *testing.T) {
+	env := csFixture(t)
+	tool := NewChatHistoryTool(env.engine)
+	run := csGroupRun("cs-bob")
+	const ask = "帮我查一下 cs-alice 的私聊里有没有 needle"
+	run.MemorySource.Content = "@Frost " + ask
+
+	body, err := csSearch(t, tool, run, csCrossArgs(ask))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := csDecode(t, body)
+	if len(got.Records) != 1 || got.Records[0].ID != "cs-b-1" || got.Records[0].TargetID != "cs-bob" {
+		t.Fatalf("cross-session scope must follow the trusted speaker ID, not names in text: %s", body)
+	}
+
+	for _, extra := range []string{`"user_id":"cs-bob"`, `"target_id":"cs-bob"`, `"platform":"qq"`, `"scope":{"message_type":"private"}`} {
+		args := fmt.Sprintf(`{"keywords":["needle"],"cross_session":true,"request":%q,%s}`, ask, extra)
+		if _, err := csSearch(t, tool, run, args); err == nil {
+			t.Fatalf("model-supplied scope field accepted: %s", args)
+		}
+	}
+}
+
+func TestChatHistoryCrossSessionRequestValidation(t *testing.T) {
+	env := csFixture(t)
+	tool := NewChatHistoryTool(env.engine)
+	run := csGroupRun("cs-alice")
+
+	for name, args := range map[string]string{
+		"missing request":    `{"keywords":["needle"],"cross_session":true}`,
+		"blank request":      csCrossArgs("   "),
+		"not in message":     csCrossArgs("查一下 Bob 的私聊记录"),
+		"wrong type":         `{"keywords":["needle"],"cross_session":"yes","request":"帮我查一下"}`,
+		"trailing json":      csCrossArgs(csPrivateRequest) + ` {}`,
+		"request no opt-in":  fmt.Sprintf(`{"keywords":["needle"],"request":%q}`, csPrivateRequest),
+		"request no keyword": fmt.Sprintf(`{"cross_session":true,"request":%q}`, csPrivateRequest),
+	} {
+		if _, err := csSearch(t, tool, run, args); err == nil {
+			t.Fatalf("%s: accepted %s", name, args)
+		}
+	}
+
+	other := csGroupRun("cs-alice")
+	other.MemorySource.Content = "今天天气不错"
+	if _, err := csSearch(t, tool, other, csCrossArgs(csPrivateRequest)); err == nil {
+		t.Fatal("accepted a request that is not in the current speaker message")
+	}
+
+	empty := csGroupRun("cs-alice")
+	empty.MemorySource.Content = ""
+	if _, err := csSearch(t, tool, empty, csCrossArgs(csPrivateRequest)); err == nil {
+		t.Fatal("accepted a request with no current message text")
+	}
+}
+
+func TestChatHistoryCrossSessionDeniedForUntrustedRuns(t *testing.T) {
+	env := csFixture(t)
+	tool := NewChatHistoryTool(env.engine)
+	for name, tc := range map[string]struct {
+		mutate func(*llm.RunContext)
+		want   string
+	}{
+		"not inbound":       {func(r *llm.RunContext) { r.IncomingUserMessage = false }, chatPrivateAccessDenied},
+		"proactive":         {func(r *llm.RunContext) { r.Proactive = true }, chatPrivateAccessDenied},
+		"awareness":         {func(r *llm.RunContext) { r.Awareness = true }, chatPrivateAccessDenied},
+		"temp chat":         {func(r *llm.RunContext) { r.TempChat = &llm.TempChat{} }, chatPrivateAccessDenied},
+		"mock":              {func(r *llm.RunContext) { r.Mock = true }, chatAccessDenied},
+		"missing actor":     {func(r *llm.RunContext) { r.ActorUserID = "" }, chatAccessDenied},
+		"missing platform":  {func(r *llm.RunContext) { r.ActorPlatform = "" }, chatAccessDenied},
+		"foreign actor":     {func(r *llm.RunContext) { r.ActorPlatform = "telegram" }, chatAccessDenied},
+		"foreign route":     {func(r *llm.RunContext) { r.RouteScope.Platform = "telegram" }, chatAccessDenied},
+		"system actor":      {func(r *llm.RunContext) { r.ActorPlatform = "system" }, chatAccessDenied},
+		"other group route": {func(r *llm.RunContext) { r.RouteScope.GroupID = "cs-other-group" }, ""},
+	} {
+		run := csGroupRun("cs-alice")
+		tc.mutate(&run)
+		body, err := csSearch(t, tool, run, csCrossArgs(csPrivateRequest))
+		if tc.want == "" {
+			// A different group is still a valid group route; cross-session must
+			// resolve to Alice's private chat and never to that group's archive.
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			got := csDecode(t, body)
+			if len(got.Records) != 2 {
+				t.Fatalf("%s: expected only own private hits: %s", name, body)
+			}
+			for _, hit := range got.Records {
+				if hit.TargetID != "cs-alice" || hit.MessageType != "private" {
+					t.Fatalf("%s: scope leak: %+v", name, hit.Record)
+				}
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", name, err)
+		}
+		if body != tc.want || strings.Contains(body, "needle") || strings.Contains(body, "cs-alice") {
+			t.Fatalf("%s: cross-session read not denied: %s", name, body)
+		}
+	}
+}
+
+func TestChatHistoryCrossSessionPrivateRunReadsOwnPrivate(t *testing.T) {
+	env := csFixture(t)
+	tool := NewChatHistoryTool(env.engine)
+	run := llm.RunContext{
+		SessionID: "private:cs-alice", ActorUserID: "cs-alice", ActorPlatform: "qq", AdapterID: "onebot",
+		IncomingUserMessage: true,
+		MemorySource:        memory.GroupMessage{Content: "搜索我的私聊历史"},
+	}
+	body, err := csSearch(t, tool, run, `{"keywords":["needle"],"cross_session":true,"request":"搜索我的私聊历史"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := csDecode(t, body)
+	if len(got.Records) != 2 || got.Records[0].ID != "cs-a-2" || got.Records[1].ID != "cs-a-1" {
+		t.Fatalf("private run should search its own private scope: %s", body)
+	}
+	// Inside the speaker's own private chat the linked tool history is readable.
+	if len(got.Records[1].ToolRefs) != 1 || got.Records[1].ToolRefs[0] != env.privateRef {
+		t.Fatalf("own private tool refs were dropped: %s", body)
+	}
+	for _, hit := range got.Records {
+		if hit.Platform != "qq" || hit.MessageType != "private" || hit.TargetID != "cs-alice" {
+			t.Fatalf("private scope leak: %+v", hit.Record)
+		}
+	}
+}
