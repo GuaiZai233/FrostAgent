@@ -137,6 +137,9 @@ type Hit struct {
 }
 
 // Snippets limits the tool result while preserving exact original text slices.
+// A hit's matched text and its image description share one per-record budget;
+// matched text is kept first and the image description receives what remains
+// of both the per-record and overall budgets. The source records stay intact.
 func Snippets(records []Record, keywords []string) []Hit {
 	result := make([]Hit, 0, len(records))
 	remaining := 8000
@@ -146,8 +149,8 @@ func Snippets(records []Record, keywords []string) []Hit {
 		}
 		text := []rune(record.Content)
 		limit := min(1200, remaining)
-		hit := Hit{Record: record, Truncated: len(text) > limit}
-		if hit.Truncated {
+		contentTruncated := len(text) > limit
+		if contentTruncated {
 			lower := []rune(strings.ToLower(record.Content))
 			start := 0
 			for _, keyword := range keywords {
@@ -161,10 +164,18 @@ func Snippets(records []Record, keywords []string) []Hit {
 				}
 			}
 			start = min(start, len(text)-limit)
-			hit.Content = string(text[start : start+limit])
+			record.Content = string(text[start : start+limit])
 		}
-		remaining -= len([]rune(hit.Content))
-		result = append(result, hit)
+		kept := len([]rune(record.Content))
+		remaining -= kept
+		description := []rune(record.ImageDescription)
+		imageLimit := min(1200-kept, remaining)
+		imageTruncated := len(description) > imageLimit
+		if imageTruncated {
+			record.ImageDescription = string(description[:imageLimit])
+		}
+		remaining -= len([]rune(record.ImageDescription))
+		result = append(result, Hit{Record: record, Truncated: contentTruncated || imageTruncated})
 	}
 	return result
 }

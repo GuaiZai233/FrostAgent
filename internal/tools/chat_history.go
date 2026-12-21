@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 )
@@ -116,6 +117,9 @@ func NewChatHistoryTool(engine *llm.Engine) Tool {
 				// The private scope is keyed by the trusted speaker ID on the
 				// same canonical platform as this run; no model input selects it.
 				scope = chathistory.Scope{Platform: run.ActorPlatform, MessageType: "private", TargetID: run.ActorUserID}.Canonical()
+				// The current turn may use the result, but later turns in the
+				// shared conversation must not read it back from tool history.
+				core.MarkToolHistoryModelPrivate(ctx)
 			} else if strings.TrimSpace(params.Request) != "" {
 				return "", fmt.Errorf("request 仅在 cross_session=true 时使用")
 			}

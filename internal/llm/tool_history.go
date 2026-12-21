@@ -154,7 +154,8 @@ func (e *Engine) finishToolHistory(ctx context.Context, output core.ToolExecutio
 		return "", errToolHistoryStorage
 	}
 	content += "\n(ref_id: " + record.RefID + ")"
-	record.ModelResultRaw, record.Restricted, record.State = content, restricted || output.HistoryRestricted, "complete"
+	record.ModelResultRaw, record.Restricted, record.State = content, restricted || output.HistoryRestricted || output.HistoryModelPrivate, "complete"
+	record.ModelResultPrivate = output.HistoryModelPrivate
 	if err := e.saveToolHistory(ctx, record); err != nil {
 		return "", err
 	}

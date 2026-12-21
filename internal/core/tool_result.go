@@ -7,6 +7,10 @@ import "context"
 // requested delivery, whose success still depends on the adapter acknowledgement.
 type ToolExecutionResult struct {
 	HistoryRestricted bool
+	// HistoryModelPrivate marks that the model-facing copy kept in tool history
+	// must be replaced by a fixed notice. The current turn still receives
+	// Content; only later archive reads are denied the original text.
+	HistoryModelPrivate bool
 	// RawResult preserves the logical MCP response before display formatting.
 	RawResult      string
 	HistoryRefID   string

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
@@ -73,7 +74,7 @@ func csFixture(t *testing.T) csEnv {
 		}
 	}
 	env := csEnv{
-		engine:     &llm.Engine{ChatHistory: chathistory.NewRecorder(store, nil, nil), ToolHistory: calls},
+		engine:     &llm.Engine{ChatHistory: chathistory.NewRecorder(store, nil, nil), ToolHistory: calls, SessionManager: llm.NewSessionManager()},
 		groupRef:   toolhistory.NewRef(),
 		privateRef: toolhistory.NewRef(),
 	}
@@ -305,5 +306,128 @@ func TestChatHistoryCrossSessionPrivateRunReadsOwnPrivate(t *testing.T) {
 		if hit.Platform != "qq" || hit.MessageType != "private" || hit.TargetID != "cs-alice" {
 			t.Fatalf("private scope leak: %+v", hit.Record)
 		}
+	}
+}
+
+func csContentText(content any) string {
+	switch value := content.(type) {
+	case string:
+		return value
+	case []core.ContentPart:
+		var b strings.Builder
+		for _, part := range value {
+			if part.Type == string(core.ContentPartTypeText) {
+				b.WriteString(part.Text)
+			}
+		}
+		return b.String()
+	default:
+		return fmt.Sprint(value)
+	}
+}
+
+func TestChatHistoryCrossSessionResultIsNotReplayableByLaterTurns(t *testing.T) {
+	env := csFixture(t)
+	engine := env.engine
+	searchTool := NewChatHistoryTool(engine)
+	readTool := NewToolHistoryTool(engine)
+	engine.ToolRegistry = map[string]llm.ToolExecutor{searchTool.Name(): searchTool, readTool.Name(): readTool}
+	ctx := context.Background()
+	const privateA, privateReply = "Alice 知道的约定", "回复 Alice 的私聊约定"
+
+	// Turn A: the speaker explicitly asks for their own private history.
+	runA := csGroupRun("cs-alice")
+	runA.MemorySource.MessageID = "cs-source-a"
+	calls, seenByA := 0, ""
+	engine.Provider = specificReplyProvider{chat: func(req core.ChatRequest) core.ChatMessage {
+		calls++
+		if calls == 1 {
+			return core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{
+				ID: "cs-call-a", Type: "function", Function: core.ToolCallFunction{Name: searchTool.Name(), Arguments: csCrossArgs(csPrivateRequest)},
+			}}}
+		}
+		seenByA = csContentText(req.Messages[len(req.Messages)-1].Content)
+		return core.ChatMessage{Role: core.RoleAssistant, Content: "cs-final-a"}
+	}}
+	if result := engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: csCurrentPrompt}}, runA); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	if !strings.Contains(seenByA, privateA) || !strings.Contains(seenByA, privateReply) {
+		t.Fatalf("the requesting turn must still receive its own private hits: %s", seenByA)
+	}
+
+	groupScope, _ := llm.ToolHistoryScope(runA)
+	refs, err := engine.ToolHistory.References(ctx, groupScope, "cs-source-a")
+	if err != nil || len(refs) != 1 {
+		t.Fatalf("expected one archived cross-session search in the group scope: %v %v", refs, err)
+	}
+	ref := refs[0]
+	archived, err := engine.ToolHistory.Read(ctx, groupScope, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if archived.State != "complete" || !archived.Restricted || !archived.ModelResultPrivate {
+		t.Fatalf("cross-session search archive must be marked restricted and private: %+v", archived)
+	}
+	// The authenticated inspector archive keeps the original call and result.
+	if !strings.Contains(archived.ResultRaw, privateA) || !strings.Contains(archived.ArgumentsRaw, `"cross_session":true`) {
+		t.Fatalf("admin archive lost the original call: %+v", archived)
+	}
+	visible := archived.ForModel()
+	if !visible.Restricted || visible.ArgumentsRaw != "" || visible.ResultRaw != "" || visible.MCPResultRaw != "" || visible.Error != "" {
+		t.Fatalf("model projection kept raw archive fields: %+v", visible)
+	}
+	if !strings.Contains(visible.ModelResultRaw, "已受限") || strings.Contains(visible.ModelResultRaw, "Alice") || strings.Contains(visible.ModelResultRaw, "cs-alice") || strings.Contains(visible.ModelResultRaw, "约定") {
+		t.Fatalf("model projection kept private search text: %q", visible.ModelResultRaw)
+	}
+
+	// Turn B: another member of the same group discovers A's archived call via
+	// recent_tool_activity and tries to read it back with read_tool_history.
+	runB := csGroupRun("cs-bob")
+	runB.MemorySource.Content = "随便聊聊"
+	runB.MemorySource.MessageID = "cs-source-b"
+	calls, seenByB, activitySeenByB := 0, "", ""
+	engine.Provider = specificReplyProvider{chat: func(req core.ChatRequest) core.ChatMessage {
+		calls++
+		if calls == 1 {
+			for _, message := range req.Messages {
+				if text := csContentText(message.Content); strings.Contains(text, "recent_tool_activity") && strings.Contains(text, ref) {
+					activitySeenByB = text
+				}
+			}
+			return core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{
+				ID: "cs-call-b", Type: "function", Function: core.ToolCallFunction{Name: readTool.Name(), Arguments: fmt.Sprintf(`{"read_target_ref_id":%q}`, ref)},
+			}}}
+		}
+		seenByB = csContentText(req.Messages[len(req.Messages)-1].Content)
+		return core.ChatMessage{Role: core.RoleAssistant, Content: "cs-final-b"}
+	}}
+	if result := engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "随便聊聊"}}, runB); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	if activitySeenByB == "" {
+		t.Fatal("later same-group turn did not receive the archived ref through recent_tool_activity")
+	}
+	for _, forbidden := range []string{privateA, privateReply, "私聊里只有", "回复 Alice", "私聊约定"} {
+		if strings.Contains(activitySeenByB, forbidden) || strings.Contains(seenByB, forbidden) {
+			t.Fatalf("later same-group turn read A's private history (%q): %s", forbidden, seenByB)
+		}
+	}
+	if !strings.Contains(seenByB, "已受限") || !strings.Contains(seenByB, "不保留原文") {
+		t.Fatalf("read_tool_history did not return the restricted notice: %s", seenByB)
+	}
+}
+
+func TestChatHistorySameSessionSearchStaysReplayable(t *testing.T) {
+	env := csFixture(t)
+	searchTool := NewChatHistoryTool(env.engine)
+	env.engine.ToolRegistry = map[string]llm.ToolExecutor{searchTool.Name(): searchTool}
+	archived := archiveFixtureCall(t, env.engine, csGroupRun("cs-alice"), searchTool.Name(), `{"keywords":["needle"]}`)
+	if archived.Restricted || archived.ModelResultPrivate || !strings.Contains(archived.ResultRaw, "needle 当前群的公开消息") {
+		t.Fatalf("ordinary same-session search must stay unrestricted: %+v", archived)
+	}
+	visible := readFixtureRecord(t, env.engine, csGroupRun("cs-bob"), archived.RefID)
+	if visible.Restricted || !strings.Contains(visible.ModelResultRaw, "needle 当前群的公开消息") || !strings.Contains(visible.ResultRaw, "needle 当前群的公开消息") {
+		t.Fatalf("ordinary same-session search must stay readable from tool history: %+v", visible)
 	}
 }
