@@ -108,7 +108,13 @@ func (g *PluginGroup) Publish(ctx context.Context, previous []Handle, activate f
 	r := g.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if g.published || len(previous) != 0 && len(previous) != len(g.entries) {
+	if g.published {
+		return ErrConflict
+	}
+	if g.isExtensionGroup() {
+		return g.publishExtensionLocked(ctx, previous, activate)
+	}
+	if len(previous) != 0 && len(previous) != len(g.entries) {
 		return ErrConflict
 	}
 	var owner Owner
@@ -120,7 +126,7 @@ func (g *PluginGroup) Publish(ctx context.Context, previous []Handle, activate f
 			}
 			continue
 		}
-		if old == nil || old.owner.Source != next.owner.Source || old.owner.ID != next.owner.ID || old.owner.Generation == next.owner.Generation || (owner != (Owner{}) && owner != old.owner) {
+		if old == nil || old.owner.Source != next.owner.Source || old.owner.ID != next.owner.ID || old.owner.Generation == next.owner.Generation || old.instance != next.instance || (owner != (Owner{}) && owner != old.owner) {
 			return ErrConflict
 		}
 		owner = old.owner
@@ -133,6 +139,115 @@ func (g *PluginGroup) Publish(ctx context.Context, previous []Handle, activate f
 	}
 	if r.entries == nil {
 		r.entries = make(map[string]*entry)
+	}
+	for name, next := range g.entries {
+		r.entries[name] = next
+	}
+	g.published = true
+	if len(previous) != 0 {
+		r.replacements++
+	}
+	if activate != nil {
+		activate()
+	}
+	return nil
+}
+
+func (g *PluginGroup) isExtensionGroup() bool {
+	for _, entry := range g.entries {
+		return entry.owner.Source == Extension
+	}
+	return false
+}
+
+// publishExtensionLocked replaces the complete previous extension generation.
+// The caller must pass every live handle of that generation: a partial handle
+// set is rejected so old and new generations can never coexist. All validation
+// happens before any registry mutation or activation.
+func (g *PluginGroup) publishExtensionLocked(ctx context.Context, previous []Handle, activate func()) error {
+	r := g.registry
+	var nextOwner ExtensionOwner
+	first := true
+	for _, next := range g.entries {
+		if next.owner.Source != Extension || next.owner.Generation == 0 || !validExtensionIdentity(next.instance) || !validExtensionIdentity(next.owner.ID) {
+			return ErrConflict
+		}
+		owner := ExtensionOwner{Instance: next.instance, ID: next.owner.ID, Generation: next.owner.Generation}
+		if first {
+			nextOwner, first = owner, false
+		} else if owner != nextOwner {
+			return ErrConflict
+		}
+	}
+	if r.instance != "" && nextOwner.Instance != r.instance {
+		return ErrConflict
+	}
+	if len(previous) == 0 {
+		for name := range g.entries {
+			if r.entries[name] != nil {
+				return ErrConflict
+			}
+		}
+		// A new generation cannot coexist with another live generation of the
+		// same extension instance without naming its exact previous handles.
+		for _, entry := range r.entries {
+			if entry.owner.Source == Extension && entry.owner.ID == nextOwner.ID && entry.instance == nextOwner.Instance {
+				return ErrConflict
+			}
+		}
+	} else {
+		seen := make(map[Handle]struct{}, len(previous))
+		var oldOwner Owner
+		for _, handle := range previous {
+			if handle.registry != r {
+				return ErrConflict
+			}
+			if _, duplicate := seen[handle]; duplicate {
+				return ErrConflict
+			}
+			old := r.entries[handle.name]
+			if old == nil || old.id != handle.id || old.owner.Source != Extension ||
+				old.owner.ID != nextOwner.ID || old.instance != nextOwner.Instance || old.owner.Generation == nextOwner.Generation {
+				return ErrConflict
+			}
+			if oldOwner == (Owner{}) {
+				oldOwner = old.owner
+			} else if old.owner != oldOwner {
+				return ErrConflict
+			}
+			seen[handle] = struct{}{}
+		}
+		// Every live member of the old generation must be present. This also
+		// rejects stale, foreign and partial handle lists.
+		for _, current := range r.entries {
+			if current.owner.Source != Extension || current.owner.ID != nextOwner.ID || current.instance != nextOwner.Instance || current.owner.Generation == nextOwner.Generation {
+				continue
+			}
+			if current.owner.Generation != oldOwner.Generation || current.owner != oldOwner {
+				return ErrConflict
+			}
+			if _, ok := seen[Handle{registry: r, name: current.name, id: current.id}]; !ok {
+				return ErrConflict
+			}
+		}
+		for name := range g.entries {
+			if old := r.entries[name]; old != nil {
+				if old.owner.Source != Extension || old.owner.ID != nextOwner.ID || old.instance != nextOwner.Instance || old.owner.Generation == nextOwner.Generation || old.owner != oldOwner {
+					return ErrConflict
+				}
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.entries == nil {
+		r.entries = make(map[string]*entry)
+	}
+	for _, old := range previous {
+		if current := r.entries[old.name]; current != nil && current.id == old.id {
+			delete(r.entries, old.name)
+		}
 	}
 	for name, next := range g.entries {
 		r.entries[name] = next

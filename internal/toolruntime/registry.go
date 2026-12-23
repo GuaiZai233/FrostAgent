@@ -52,18 +52,23 @@ var (
 type entry struct {
 	id                uint64
 	owner             Owner
+	instance          string // ordinary extension instance; empty for legacy entries
 	name, description string
 	schema            []byte
 	execute           core.ToolExecutor
 	check             Check
-	catalogVisible    bool // visibility captured in an atomic discovery batch
+	modelVisible      func(context.Context) bool // optional independent catalog filter
+	catalogVisible    bool                       // visibility captured in an atomic discovery batch
 }
 
 type Registry struct {
-	mu           sync.RWMutex
-	nextID       uint64
-	replacements uint64 // changes only when one active plugin generation replaces another
-	entries      map[string]*entry
+	mu              sync.RWMutex
+	nextID          uint64
+	replacements    uint64 // changes only when one active plugin generation replaces another
+	instance        string // host instance bound by the assembly
+	hostReserved    func(string) bool
+	extensionAccess ExtensionAccessPolicy
+	entries         map[string]*entry
 }
 
 // Handle is scoped to its registry and a single registration, not a name.
@@ -112,6 +117,11 @@ func prepare(reg Registration) (*entry, error) {
 }
 
 func (r *Registry) Register(reg Registration) (Handle, error) {
+	// Ordinary extensions are always staged as one generation group so a
+	// failed candidate cannot leave a half-published visible registration.
+	if reg.Owner.Source == Extension {
+		return Handle{}, fmt.Errorf("%w: extension owner requires PrepareExtension", ErrInvalid)
+	}
 	e, err := prepare(reg)
 	if err != nil {
 		return Handle{}, err
@@ -225,6 +235,8 @@ func validName(owner Owner, name string) bool {
 	case Plugin:
 		return !strings.Contains(owner.ID, "__") && !strings.HasSuffix(owner.ID, "_") &&
 			strings.HasPrefix(name, "plugin__"+owner.ID+"__") && externalName.MatchString(name)
+	case Extension:
+		return validExtensionName(name) && validExtensionIdentity(owner.ID)
 	default:
 		return false
 	}

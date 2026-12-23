@@ -16,45 +16,94 @@ type Handler func(context.Context, any) (any, error)
 
 type Service struct {
 	provider, consumer *Run
-	call               Handler
+	call               Handler            // legacy private Key export
+	operations         map[string]Handler // immutable public service operations
 }
 
+// Available is the dependency probe used while a generation is activating. It
+// reports whether the provider is live and the consumer is not retired; it is
+// not authority to execute an operation (see callable).
 func (s Service) Available() bool {
 	return s.provider != nil && s.provider.Active() && (s.consumer == nil || s.consumer.ctx.Err() == nil)
 }
 
-// Call ties the operation to both generations. A stale handle can never
+// callable is the execution boundary. A held consumer awaiting host approval
+// may probe its dependency but must not invoke public service operations, and
+// a sealed candidate that was never published has no execution authority.
+func (s Service) callable() bool {
+	if !s.Available() {
+		return false
+	}
+	if s.consumer == nil {
+		return true
+	}
+	if s.consumer.held.Load() {
+		return false
+	}
+	return !s.consumer.sealed.Load() || s.consumer.Active()
+}
+
+// Call invokes a legacy plugin-local export. Public services are addressed by
+// stable service name and operation with CallOperation.
+func (s Service) Call(parent context.Context, input any) (value any, err error) {
+	if s.call == nil {
+		if !s.callable() {
+			return nil, ErrRetired
+		}
+		return nil, ErrOperation
+	}
+	return s.invoke(parent, s.call, input)
+}
+
+// CallOperation invokes one named operation of a public service. Missing
+// operations and stale or retired handles return errors, never panic.
+func (s Service) CallOperation(parent context.Context, operation string, input any) (value any, err error) {
+	if !s.callable() {
+		return nil, ErrRetired
+	}
+	call := s.operations[operation]
+	if call == nil {
+		return nil, ErrOperation
+	}
+	return s.invoke(parent, call, input)
+}
+
+// invoke ties one operation to both generations. A stale handle can never
 // acquire a replacement provider's authority. Results are checked again after
 // blocking, including when an implementation ignored cancellation.
-func (s Service) Call(parent context.Context, input any) (value any, err error) {
-	if !s.Available() {
+func (s Service) invoke(parent context.Context, call Handler, input any) (value any, err error) {
+	if call == nil {
+		return nil, ErrOperation
+	}
+	if !s.callable() {
 		return nil, ErrRetired
 	}
 	// Pin both lifetimes until the call returns. Teardown cancels first,
 	// then waits outside the graph lock before releasing resources.
 	m := s.provider.manager
 	m.mu.Lock()
-	if !s.Available() {
+	if !s.callable() {
 		m.mu.Unlock()
 		return nil, ErrRetired
 	}
 	s.provider.wg.Add(1)
 	defer s.provider.wg.Done()
+	var consumerCtx context.Context
 	if s.consumer != nil {
 		s.consumer.wg.Add(1)
 		defer s.consumer.wg.Done()
+		consumerCtx = s.consumer.ctx
 	}
 	m.mu.Unlock()
-	ctx, cancel := context.WithCancel(parent)
+	// Never pass the caller's private context values (instance scope, send
+	// hooks or request credentials) to another plugin generation. Keep only
+	// cancellation and deadline, linked to both lifecycle contexts.
+	ctx, cancel := detachedCallContext(parent, s.provider.ctx, consumerCtx)
 	defer cancel()
-	defer context.AfterFunc(s.provider.ctx, cancel)()
-	if s.consumer != nil {
-		defer context.AfterFunc(s.consumer.ctx, cancel)()
-	}
-	if !s.Available() {
+	if !s.callable() {
 		return nil, ErrRetired
 	}
-	if err := ctx.Err(); err != nil {
+	if err := firstContextError(parent, s.provider.ctx, consumerCtx, ctx); err != nil {
 		return nil, err
 	}
 	defer func() {
@@ -64,46 +113,205 @@ func (s Service) Call(parent context.Context, input any) (value any, err error) 
 			value = nil
 		}
 	}()
-	value, err = s.call(ctx, input)
-	if !s.Available() {
+	value, err = call(ctx, input)
+	if !s.callable() {
 		return nil, ErrRetired
 	}
-	if err := ctx.Err(); err != nil {
+	// The detached context links cancellation asynchronously. Recheck every
+	// source synchronously so a callback that cancels and returns a value in
+	// the same turn cannot deliver a late result.
+	if err := firstContextError(parent, s.provider.ctx, consumerCtx, ctx); err != nil {
 		return nil, err
 	}
 	return value, err
 }
 
+func firstContextError(contexts ...context.Context) error {
+	for _, ctx := range contexts {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// CallPathMarker is an opaque, non-authorizing marker used only to reject a
+// reentrant call back into the same extension VM. It carries no identity,
+// pointer or authority and is safe to preserve across detached boundaries.
+type CallPathMarker uint64
+
+type callPathMarkerKey struct{}
+
+// WithCallPathMarker returns a context carrying the marker chain plus one
+// marker. A marker never grants access and is unexported from guest code.
+func WithCallPathMarker(ctx context.Context, marker CallPathMarker) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if marker == 0 || HasCallPathMarker(ctx, marker) {
+		return ctx
+	}
+	existing := callPathMarkers(ctx)
+	next := make([]CallPathMarker, len(existing)+1)
+	copy(next, existing)
+	next[len(existing)] = marker
+	return context.WithValue(ctx, callPathMarkerKey{}, next)
+}
+
+func callPathMarkers(ctx context.Context) []CallPathMarker {
+	if ctx == nil {
+		return nil
+	}
+	markers, _ := ctx.Value(callPathMarkerKey{}).([]CallPathMarker)
+	return markers
+}
+
+// HasCallPathMarker reports whether the marker chain contains marker.
+func HasCallPathMarker(ctx context.Context, marker CallPathMarker) bool {
+	if marker == 0 {
+		return false
+	}
+	for _, existing := range callPathMarkers(ctx) {
+		if existing == marker {
+			return true
+		}
+	}
+	return false
+}
+
+// CarryCallPathMarkers copies only the internal anti-recursion marker chains
+// from the direct sources into target, merging duplicates. Every other context
+// value stays discarded.
+func CarryCallPathMarkers(target context.Context, sources ...context.Context) context.Context {
+	if target == nil {
+		target = context.Background()
+	}
+	var merged []CallPathMarker
+	for _, source := range sources {
+		for _, marker := range callPathMarkers(source) {
+			if marker == 0 {
+				continue
+			}
+			found := false
+			for _, existing := range merged {
+				if existing == marker {
+					found = true
+					break
+				}
+			}
+			if !found {
+				merged = append(merged, marker)
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return target
+	}
+	return context.WithValue(target, callPathMarkerKey{}, merged)
+}
+
+// detachedCallContext preserves deadlines and cancellation from parent and the
+// lifecycle contexts while discarding every context value. Values carry host
+// scope, credentials and run hooks that must not cross a plugin boundary. Only
+// the non-authorizing anti-recursion marker chain is explicitly carried from
+// the direct parent.
+func detachedCallContext(parent context.Context, linked ...context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	var earliest time.Time
+	hasDeadline := false
+	consider := func(ctx context.Context) {
+		if ctx == nil {
+			return
+		}
+		if deadline, ok := ctx.Deadline(); ok && (!hasDeadline || deadline.Before(earliest)) {
+			earliest, hasDeadline = deadline, true
+		}
+	}
+	consider(parent)
+	for _, ctx := range linked {
+		consider(ctx)
+	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if hasDeadline {
+		ctx, cancel = context.WithDeadline(context.Background(), earliest)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
+	stops := make([]func() bool, 0, len(linked)+1)
+	link := func(base context.Context) {
+		if base == nil || base.Done() == nil {
+			return
+		}
+		stops = append(stops, context.AfterFunc(base, func() {
+			// A source deadline is represented by this context's own timer so
+			// callers observe context.DeadlineExceeded instead of racing with
+			// a linked AfterFunc that would cancel it as context.Canceled.
+			if base.Err() == context.DeadlineExceeded && hasDeadline {
+				return
+			}
+			cancel()
+		}))
+	}
+	link(parent)
+	for _, base := range linked {
+		link(base)
+	}
+	if parent.Err() != nil {
+		cancel()
+	}
+	for _, base := range linked {
+		if base != nil && base.Err() != nil {
+			cancel()
+			break
+		}
+	}
+	ctx = CarryCallPathMarkers(ctx, parent)
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
+}
+
 type Run struct {
-	Generation uint64
-	manager    *Manager
-	owner      *slot
-	ctx        context.Context
-	cancel     context.CancelFunc
-	active     atomic.Bool
-	held       bool // activation waits for a host persistence barrier
-	sealed     atomic.Bool
-	prepared   bool // manager.mu
-	required   map[Key]Service
-	exports    map[string]Handler
+	Generation       uint64
+	manager          *Manager
+	owner            *slot
+	ctx              context.Context
+	cancel           context.CancelFunc
+	active           atomic.Bool
+	held             atomic.Bool // activation waits for a host persistence barrier
+	sealed           atomic.Bool
+	prepared         bool // manager.mu
+	required         map[Key]Service
+	requiredServices map[string]Service            // required public service handles by name
+	exports          map[string]Handler            // private plugin-local exports
+	providedServices map[string]map[string]Handler // public service operations, immutable after activation
 	// Only the synchronous activation function can stage registrations.
-	publish        func(context.Context, *Run) error
-	preparePublish func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)
-	diagnostic     func(error)
-	cleanup        []func() error
-	unownedDrain   bool // manager.mu, fault drain that does not hold a tombstone
-	reportOnce     sync.Once
-	workers        []func(context.Context) error
-	workersStarted bool // manager.mu
-	publishing     bool // manager.mu, preparePublish runs without the graph lock
-	wg             sync.WaitGroup
-	optional       map[Key]Service // manager.mu
-	changes        []change        // manager.mu
-	wake           chan struct{}
-	finished       chan struct{}
-	finishOnce     sync.Once
-	finishErr      error
-	waiters        []*Run // manager.mu, written before the run enters drain
+	publish          func(context.Context, *Run) error
+	preparePublish   func(context.Context, *Run) (func(), func(context.Context, *Run) error, error)
+	diagnostic       func(error)
+	cleanup          []func() error
+	unownedDrain     bool // manager.mu, fault drain that does not hold a tombstone
+	reportOnce       sync.Once
+	workers          []func(context.Context) error
+	workersStarted   bool // manager.mu
+	publishing       bool // manager.mu, preparePublish runs without the graph lock
+	wg               sync.WaitGroup
+	optional         map[Key]Service    // manager.mu
+	optionalServices map[string]Service // manager.mu
+	changes          []change           // manager.mu
+	wake             chan struct{}
+	finished         chan struct{}
+	finishOnce       sync.Once
+	finishErr        error
+	waiters          []*Run // manager.mu, written before the run enters drain
 }
 
 func (r *Run) Context() context.Context { return r.ctx }
@@ -117,7 +325,7 @@ func (r *Run) Hold() error {
 	if r.sealed.Load() {
 		return ErrConflict
 	}
-	r.held = true
+	r.held.Store(true)
 	return nil
 }
 
@@ -135,11 +343,11 @@ func (r *Run) Release() error {
 func (r *Run) ReleasePending() error {
 	m := r.manager
 	m.mu.Lock()
-	if !r.held || r.owner.live != r || r.ctx.Err() != nil || m.closed {
+	if !r.held.Load() || r.owner.live != r || r.ctx.Err() != nil || m.closed {
 		m.mu.Unlock()
 		return ErrRetired
 	}
-	r.held = false
+	r.held.Store(false)
 	r.active.Store(true)
 	m.startRunLocked(r)
 	m.notifyLocked()
@@ -166,6 +374,11 @@ func (r *Run) uses(old *Run) bool {
 			return true
 		}
 	}
+	for _, s := range r.requiredServices {
+		if s.provider == old {
+			return true
+		}
+	}
 	return false
 }
 
@@ -176,6 +389,26 @@ func (r *Run) Provide(name string, h Handler) error {
 		return ErrConflict
 	}
 	r.exports[name] = h
+	return nil
+}
+
+// ProvideService publishes one public service contract with named operations.
+// The service name must be declared in Definition.ProvidesServices; every
+// declared service must be provided exactly once before activation returns.
+// Publication itself is atomic at commit, so a later conflict leaves no partial
+// service registration.
+func (r *Run) ProvideService(name string, operations map[string]Handler) error {
+	if r.sealed.Load() || !validServiceName(name) || !slices.Contains(r.owner.def.ProvidesServices, name) || len(operations) == 0 || r.providedServices[name] != nil {
+		return ErrConflict
+	}
+	published := make(map[string]Handler, len(operations))
+	for operation, h := range operations {
+		if !validServiceName(operation) || h == nil {
+			return ErrConflict
+		}
+		published[operation] = h
+	}
+	r.providedServices[name] = published
 	return nil
 }
 
@@ -263,6 +496,25 @@ func (r *Run) Service(key Key) Service {
 	return s
 }
 
+// ServiceByName returns the generation-pinned handle for a required or optional
+// public service dependency. Optional lookups are live views; required lookups
+// stay bound to the provider generation captured at activation.
+func (r *Run) ServiceByName(name string) Service {
+	if s, ok := r.requiredServices[name]; ok {
+		s.consumer = r
+		return s
+	}
+	if !slices.Contains(r.owner.def.OptionalServices, name) {
+		return Service{}
+	}
+	m := r.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.serviceByName(name)
+	s.consumer = r
+	return s
+}
+
 // Fail is safe from inside a worker or service. Revoke immediately and
 // perform teardown off the failing callback's stack so it never joins itself.
 func (r *Run) Fail(err error) {
@@ -308,7 +560,8 @@ func (r *Run) Fail(err error) {
 }
 
 func (r *Run) start() {
-	if len(r.owner.def.Optional) != 0 && r.owner.def.Changed != nil {
+	if (len(r.owner.def.Optional) != 0 && r.owner.def.Changed != nil) ||
+		(len(r.owner.def.OptionalServices) != 0 && r.owner.def.ChangedService != nil) {
 		r.workers = append(r.workers, r.observe)
 	}
 	for _, worker := range r.workers {
@@ -365,28 +618,47 @@ func (r *Run) reportCleanup() {
 }
 
 type change struct {
-	key     Key
-	service Service
+	key         Key
+	service     Service
+	serviceName string
+	public      bool
 }
 
 // Queue notifications while committing. No observer runs under manager.mu.
 func (m *Manager) notifyLocked() {
 	for _, s := range m.slots {
 		r := s.live
-		if r == nil || r.held || s.def.Changed == nil {
+		if r == nil || r.held.Load() {
 			continue
 		}
-		for _, key := range s.def.Optional {
-			next := m.service(key)
-			if r.optional[key].provider == next.provider {
-				continue
+		if s.def.Changed != nil {
+			for _, key := range s.def.Optional {
+				next := m.service(key)
+				if r.optional[key].provider == next.provider {
+					continue
+				}
+				next.consumer = r
+				r.optional[key] = next
+				r.changes = append(r.changes, change{key: key, service: next})
+				select {
+				case r.wake <- struct{}{}:
+				default:
+				}
 			}
-			next.consumer = r
-			r.optional[key] = next
-			r.changes = append(r.changes, change{key, next})
-			select {
-			case r.wake <- struct{}{}:
-			default:
+		}
+		if s.def.ChangedService != nil {
+			for _, name := range s.def.OptionalServices {
+				next := m.serviceByName(name)
+				if r.optionalServices[name].provider == next.provider {
+					continue
+				}
+				next.consumer = r
+				r.optionalServices[name] = next
+				r.changes = append(r.changes, change{service: next, serviceName: name, public: true})
+				select {
+				case r.wake <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -405,7 +677,15 @@ func (r *Run) observe(ctx context.Context) error {
 				if !r.Active() {
 					return nil
 				}
-				r.owner.def.Changed(r, c.key, c.service)
+				if c.public {
+					if r.owner.def.ChangedService != nil {
+						r.owner.def.ChangedService(r, c.serviceName, c.service)
+					}
+					continue
+				}
+				if r.owner.def.Changed != nil {
+					r.owner.def.Changed(r, c.key, c.service)
+				}
 			}
 		}
 	}

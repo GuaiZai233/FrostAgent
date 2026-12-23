@@ -651,9 +651,24 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 			stop := context.AfterFunc(life, cancel)
 			defer stop()
 			if life.Err() != nil {
+				cancel()
+			}
+			if commit.Err() != nil || life.Err() != nil {
 				return "", pluginpoc.ErrDenied
 			}
-			return counter.Increment(commit, p.db, p.instance, s.Session)
+			value, err := counter.Increment(commit, p.db, p.instance, s.Session)
+			if err != nil {
+				// Revocation cancellation is a safe host outcome. Other storage
+				// failures stay internal; the tool boundary redacts them.
+				if cause := commit.Err(); cause != nil {
+					return "", cause
+				}
+				if cause := life.Err(); cause != nil {
+					return "", cause
+				}
+				return "", err
+			}
+			return value, nil
 		},
 	}
 	adapter, err := pluginpoc.PrepareVerified(ctx, registry, pkg, cfg)

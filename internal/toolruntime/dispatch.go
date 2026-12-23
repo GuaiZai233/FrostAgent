@@ -63,6 +63,16 @@ func (s *Snapshot) filter(ctx context.Context) {
 			delete(entries, name)
 			continue
 		}
+		// Ordinary extensions may supply an independent model catalog filter.
+		// When provided it alone decides discovery for that request, so hiding
+		// or showing a tool is independent of execution authorization and the
+		// instance switch. Invocation.check still revalidates at execution.
+		if e.owner.Source == Extension && e.modelVisible != nil {
+			if !e.modelVisible(ctx) {
+				delete(entries, name)
+			}
+			continue
+		}
 		// Catalog visibility was captured for all siblings together. Reading
 		// live revisions here would splice two catalogs during a refresh.
 		// Invocation.check still revalidates every entry at execution time.
@@ -85,6 +95,14 @@ func (s *Snapshot) filter(ctx context.Context) {
 func (s *Snapshot) Rejection(name string) error { return s.rejected[name] }
 
 func (s *Snapshot) Has(name string) bool { return s != nil && s.entries[name] != nil }
+
+// Source reports the registration source captured by this request snapshot.
+func (s *Snapshot) Source(name string) (Source, bool) {
+	if !s.Has(name) {
+		return "", false
+	}
+	return s.entries[name].owner.Source, true
+}
 
 // Tools returns fresh model-facing definitions. UseNumber preserves schema
 // integers beyond the float64 range, including enum and default literals.
@@ -212,7 +230,7 @@ func (i *Invocation) execute(ctx context.Context, start func() error, observer E
 		defer func() { complete(failed) }()
 	}
 	var call *pluginCall
-	if i.entry.owner.Source == Plugin {
+	if i.entry.owner.Source == Plugin || i.entry.owner.Source == Extension {
 		call = &pluginCall{invocation: i}
 		defer call.finished.Store(true)
 		ctx = context.WithValue(ctx, pluginCallKey{}, call)
@@ -243,15 +261,25 @@ type pluginCall struct {
 	sticker    atomic.Pointer[stagedSticker]
 }
 
-// CheckPluginCall revalidates the actual executing plugin, including the
-// original request policy. A handle or model-provided call ID alone is inert.
+// CheckPluginCall revalidates the actual executing legacy plugin, including
+// the original request policy. A handle or model-provided call ID alone is inert.
 func (h Handle) CheckPluginCall(ctx context.Context) error {
+	return h.checkCall(ctx, Plugin)
+}
+
+// CheckExtensionCall revalidates the actual executing ordinary extension tool.
+// The adapter uses its own grant/scope check in addition to host request policy.
+func (h Handle) CheckExtensionCall(ctx context.Context) error {
+	return h.checkCall(ctx, Extension)
+}
+
+func (h Handle) checkCall(ctx context.Context, source Source) error {
 	call, _ := ctx.Value(pluginCallKey{}).(*pluginCall)
 	if call == nil || call.finished.Load() {
 		return ErrUnavailable
 	}
 	i := call.invocation
-	if i.snapshot.registry != h.registry || i.entry.id != h.id || i.entry.name != h.name {
+	if i.snapshot.registry != h.registry || i.entry.id != h.id || i.entry.name != h.name || i.entry.owner.Source != source {
 		return ErrUnavailable
 	}
 	if err := i.check(ctx); err != nil {

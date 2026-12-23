@@ -5,6 +5,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 const DisabledToolsKey = "DISABLED_TOOLS"
@@ -30,6 +31,7 @@ func (e *Engine) ManagedTools() []ManagedTool {
 		guidance = p.guidance
 	}
 	entries := make([]ManagedTool, 0, len(e.ToolRegistry)+len(e.SubagentTools))
+	seen := make(map[string]bool, len(e.ToolRegistry)+len(e.SubagentTools))
 	add := func(t ToolExecutor, child bool) {
 		entry := ManagedTool{Name: t.Name(), Description: t.Description(), Available: true, SubagentOnly: child}
 		if p.legacy == nil && stickerTool(entry.Name) {
@@ -45,6 +47,7 @@ func (e *Engine) ManagedTools() []ManagedTool {
 		if p.legacy == nil && entry.Name == "send_message" && !child {
 			entry.Description = e.companionDescription(entry.Description, guidance)
 		}
+		seen[entry.Name] = true
 		entries = append(entries, entry)
 	}
 	for _, tool := range e.ToolRegistry {
@@ -55,7 +58,30 @@ func (e *Engine) ManagedTools() []ManagedTool {
 			add(tool, true)
 		}
 	}
+	// Ordinary extension tools are dynamic host registrations, not legacy map
+	// entries. Their management availability is independent of DISABLED_TOOLS.
+	for _, tool := range e.toolRegistry.RegisteredTools(toolruntime.Extension) {
+		if seen[tool.Name] {
+			continue
+		}
+		entries = append(entries, ManagedTool{Name: tool.Name, Description: tool.Description, Available: true})
+	}
 	return entries
+}
+
+// HasManagedTool reports whether name is a console-manageable registered tool,
+// including dynamically published ordinary extension tools.
+func (e *Engine) HasManagedTool(name string) bool {
+	if e == nil {
+		return false
+	}
+	if _, ok := e.ToolRegistry[name]; ok {
+		return true
+	}
+	if _, ok := e.SubagentTools[name]; ok {
+		return true
+	}
+	return e.toolRegistry != nil && e.toolRegistry.HasExtension(name)
 }
 
 // ToolEnabled is the instance-level switch, independent of prerequisite checks.

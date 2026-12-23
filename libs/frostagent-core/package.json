@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node build.mjs",
     "update-trust": "node build.mjs --update-trust",
-    "test": "node --test test.mjs sticker.test.mjs"
+    "test": "node --test test.mjs sticker.test.mjs extension.test.mjs"
   },
   "dependencies": {
     "cordis": "4.0.0-rc.15"

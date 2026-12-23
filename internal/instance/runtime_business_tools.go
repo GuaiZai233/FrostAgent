@@ -15,6 +15,12 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
+const (
+	balanceServiceName         = "balance"
+	balanceConfiguredOperation = "configured"
+	balanceQueryOperation      = "query"
+)
+
 // The native provider owns credential resolution. Consumers get revocable
 // calls, never the router, configuration store, API key or endpoint.
 func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
@@ -23,14 +29,26 @@ func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
 		credential, err := router.EndpointCredential(endpointID)
 		return balancequery.ProviderCredential{APIKey: credential.APIKey, BaseURL: credential.BaseURL}, err
 	}
-	configured := pluginlife.Key{Plugin: "balance", Name: "configured"}
-	query := pluginlife.Key{Plugin: "balance", Name: "query"}
-	provider := pluginlife.Definition{ID: query.Plugin, Source: pluginlife.Native, Version: d.engine.Version, Activate: func(_ context.Context, r *pluginlife.Run) error {
-		if err := r.Provide(configured.Name, func(context.Context, any) (any, error) { return balancequery.Configured(get, resolve), nil }); err != nil {
-			return err
-		}
-		return r.Provide(query.Name, func(ctx context.Context, _ any) (any, error) { return balancequery.Query(ctx, get, resolve) })
-	}}
+	configured := func(context.Context, any) (any, error) { return balancequery.Configured(get, resolve), nil }
+	query := func(ctx context.Context, _ any) (any, error) { return balancequery.Query(ctx, get, resolve) }
+	provider := pluginlife.Definition{
+		ID: "balance", Source: pluginlife.Native, Version: d.engine.Version,
+		ProvidesServices: []string{balanceServiceName},
+		Activate: func(_ context.Context, r *pluginlife.Run) error {
+			// Keep the phase 1 private exports available for existing native
+			// consumers while public consumers depend on the stable service name.
+			if err := r.Provide("configured", configured); err != nil {
+				return err
+			}
+			if err := r.Provide("query", query); err != nil {
+				return err
+			}
+			return r.ProvideService(balanceServiceName, map[string]pluginlife.Handler{
+				balanceConfiguredOperation: configured,
+				balanceQueryOperation:      query,
+			})
+		},
+	}
 	type binding struct {
 		run    *pluginlife.Run
 		handle toolruntime.Handle
@@ -39,26 +57,30 @@ func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
 	// The console projection is stable. Actual dispatch pins the generation
 	// advertised to the model, even during replacement or a dependency outage.
 	bind := func(load func() *binding) tools.Tool {
-		return tools.BalanceQueryBinding(func() bool {
+		return tools.BalanceQueryBindingContext(func(ctx context.Context) bool {
 			b := load()
 			if b == nil {
 				return false
 			}
-			value, err := b.run.Service(configured).Call(context.Background(), nil)
+			value, err := b.run.ServiceByName(balanceServiceName).CallOperation(ctx, balanceConfiguredOperation, nil)
 			return err == nil && value == true
 		}, func(ctx context.Context) (string, error) {
 			b := load()
 			if b == nil {
 				return "", toolruntime.ErrUnavailable
 			}
-			value, err := b.run.Service(query).Call(ctx, nil)
+			value, err := b.run.ServiceByName(balanceServiceName).CallOperation(ctx, balanceQueryOperation, nil)
 			if err != nil {
 				return "", err
 			}
-			return value.(string), nil
+			text, ok := value.(string)
+			if !ok {
+				return "", pluginlife.ErrOperation
+			}
+			return text, nil
 		})
 	}
-	consumer := pluginlife.Definition{ID: "balance-query", Source: pluginlife.Native, Version: d.engine.Version, Requires: []pluginlife.Key{configured, query}}
+	consumer := pluginlife.Definition{ID: "balance-query", Source: pluginlife.Native, Version: d.engine.Version, RequiresServices: []string{balanceServiceName}}
 	consumer.Activate = func(_ context.Context, r *pluginlife.Run) error {
 		next := &binding{run: r}
 		group, err := d.engine.PrepareNativeTool(bind(func() *binding { return next }), "balance-query", r.Generation)

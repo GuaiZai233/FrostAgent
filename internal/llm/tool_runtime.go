@@ -108,6 +108,14 @@ func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (to
 			if run.Proactive && (strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "plugin__")) {
 				return false
 			}
+			// Ordinary extensions have unprefixed shared names. Host foreground
+			// and instance policy is enforced by the registry admission policy
+			// for both entry points; this guards the actual model catalog path as
+			// well while leaving explicitly visible tools independent of the
+			// execution switch.
+			if r.HasExtension(name) && (run.Proactive || run.Mock || run.TempChat != nil || run.InstanceID != e.InstanceID) {
+				return false
+			}
 			return name != SubagentToolName || (run.SubagentCompletion != nil && e.SubagentRouteError(run) == nil)
 		})
 		if provider == e.policyProvider() || ctx.Err() != nil {
@@ -138,6 +146,9 @@ func (e *Engine) childTools(ctx context.Context, r *toolruntime.Registry, names 
 	names = slices.Clone(names)
 	ctx = context.WithValue(ctx, subagentCatalogKey{}, true)
 	ctx, snapshot := r.Snapshot(ctx, func(ctx context.Context, name string) bool {
+		if r.HasExtension(name) {
+			return false
+		}
 		return slices.Contains(names, name) && (!sandboxToolNames[name] || sandboxReady) && !tempChatToolBlocked(name, run.TempChat) && e.validToolRun(ctx, run)
 	})
 	// Keep the profile's order and deduplicate repeated grants.
@@ -183,10 +194,32 @@ func (e *Engine) RestoreTools(backup ToolInstallBackup) {
 	e.mcpDirectory = backup.mcpDirectory
 }
 
+func (e *Engine) configureToolRegistry(r *toolruntime.Registry) error {
+	if e.InstanceID != "" {
+		if err := r.BindInstance(e.InstanceID); err != nil {
+			return err
+		}
+	}
+	r.SetExtensionHostPolicy(reservedExtensionHostTool)
+	r.SetExtensionAccessPolicy(toolruntime.ExtensionAccessPolicy{
+		Foreground: func(ctx context.Context) bool {
+			_, ok := e.resolveForegroundExtension(ctx)
+			return ok
+		},
+		Execute: func(ctx context.Context, name string) bool {
+			return e.extensionExecutionAllowed(ctx, name)
+		},
+	})
+	return nil
+}
+
 // InstallTools runs once during construction, before publication. Build both
 // management projections only after every registration has succeeded.
 func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
 	r := new(toolruntime.Registry)
+	if err := e.configureToolRegistry(r); err != nil {
+		return err
+	}
 	mainTools, childTools := make(map[string]ToolExecutor), make(map[string]ToolExecutor)
 	var native []toolruntime.Handle
 	var originals []ToolExecutor
@@ -225,6 +258,9 @@ func (e *Engine) builtinRegistry(child bool) *toolruntime.Registry {
 	r := e.toolRegistry
 	if r == nil {
 		r = new(toolruntime.Registry)
+		if err := e.configureToolRegistry(r); err != nil {
+			e.Log().Warn(logs.TOOL, err.Error())
+		}
 		for name, tool := range e.ToolRegistry {
 			// Legacy child maps could override a shared tool for this profile.
 			if child && e.SubagentTools[name] != nil {

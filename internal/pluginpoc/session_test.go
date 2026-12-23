@@ -171,3 +171,82 @@ func TestSessionEnforcesDeclaredOperations(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionManagedHostRejectionPreservesSafeCause(t *testing.T) {
+	source := strings.Replace(multiToolDispatch, "const res = JSON.parse(raw);", "throw Error();", 1)
+	s, _, err := openDeclaredSession(t.Context(), source, []string{"fixture.cancel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	payload := `{"name":"initials","args":"{\"words\":[\"fixture\"],\"operation\":\"fixture.cancel\"}"}`
+	for _, tc := range []struct {
+		name     string
+		rejected error
+		want     error
+	}{
+		{"canceled", context.Canceled, context.Canceled},
+		{"deadline", context.DeadlineExceeded, context.DeadlineExceeded},
+		{"denied", ErrDenied, ErrDenied},
+		{"quota", ErrQuota, ErrQuota},
+		{"internal", errors.New("SYNTHETIC_SQL_DETAIL"), ErrRuntime},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			faults := 0
+			checks := dispatchChecks{fault: func(error) { faults++ }}
+			_, err := s.invoke(t.Context(), payload, sessionLimits, checks, func(context.Context, string, string) (string, error) {
+				return "", tc.rejected
+			}, false)
+			if !errors.Is(err, tc.want) || faults != 0 || strings.Contains(err.Error(), "SYNTHETIC_SQL_DETAIL") {
+				t.Fatalf("host rejection mapped to %v, want %v, faults=%d", err, tc.want, faults)
+			}
+		})
+	}
+}
+
+func TestSessionManagedHostInternalRejectionIsRedactedWhenSwallowed(t *testing.T) {
+	s, _, err := openDeclaredSession(t.Context(), multiToolDispatch, []string{"fixture.fail"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	payload := `{"name":"initials","args":"{\"words\":[\"fixture\"],\"operation\":\"fixture.fail\"}"}`
+	faults := 0
+	checks := dispatchChecks{fault: func(error) { faults++ }}
+	_, err = s.invoke(t.Context(), payload, sessionLimits, checks, func(context.Context, string, string) (string, error) {
+		return "", errors.New("SYNTHETIC_SQL_DETAIL")
+	}, false)
+	if !errors.Is(err, ErrRuntime) || faults != 0 || strings.Contains(err.Error(), "SYNTHETIC_SQL_DETAIL") {
+		t.Fatalf("swallowed host detail result=%v faults=%d", err, faults)
+	}
+}
+
+func TestSessionStickerHostRejectionOutranksVMFailure(t *testing.T) {
+	source := strings.Replace(multiToolDispatch, "const res = JSON.parse(raw);", "throw Error();", 1)
+	s, _, err := openDeclaredSession(t.Context(), source, []string{"fixture.sticker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	payload := `{"name":"initials","args":"{\"words\":[\"fixture\"],\"operation\":\"fixture.sticker\"}"}`
+	for _, tc := range []struct {
+		name     string
+		rejected error
+	}{
+		{"denied", ErrDenied},
+		{"canceled", context.Canceled},
+		{"host detail", errors.New("SYNTHETIC_STICKER_HOST_REJECTION")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, faults := 0, 0
+			checks := dispatchChecks{fault: func(error) { faults++ }}
+			out, err := s.invoke(t.Context(), payload, sessionLimits, checks, func(context.Context, string, string) (string, error) {
+				calls++
+				return "", tc.rejected
+			}, true)
+			if !errors.Is(err, tc.rejected) || errors.Is(err, ErrRuntime) || out != "" || calls != 1 || faults != 0 {
+				t.Fatalf("sticker rejection priority: out=%q err=%v calls=%d faults=%d", out, err, calls, faults)
+			}
+		})
+	}
+}
