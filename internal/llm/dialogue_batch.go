@@ -17,7 +17,13 @@ type dialogueBatchInput struct {
 	durable         string
 	notice          string
 	attachments     []core.ContentPart
+	replyContext    string
 	transcriptIndex int
+}
+
+type dialogueCheckpointInput struct {
+	transcriptIndex int
+	durable         string
 }
 
 func cloneContentParts(parts []core.ContentPart) []core.ContentPart {
@@ -34,7 +40,7 @@ func cloneContentParts(parts []core.ContentPart) []core.ContentPart {
 	return result
 }
 
-func (s *SessionContext) recordDialogueBatchInput(turn *SessionTurn, prompt any, durable, notice string, attachments []core.ContentPart) {
+func (s *SessionContext) recordDialogueBatchInput(turn *SessionTurn, prompt any, durable, notice string, attachments []core.ContentPart, replyContext string) {
 	if s == nil || turn == nil || turn.completion {
 		return
 	}
@@ -51,6 +57,7 @@ func (s *SessionContext) recordDialogueBatchInput(turn *SessionTurn, prompt any,
 	turn.batchDurable = durable
 	turn.batchNotice = notice
 	turn.batchImages = cloneContentParts(attachments)
+	turn.batchReplyContext = strings.TrimSpace(replyContext)
 	turn.batchRecorded = true
 	lane.batchInputs = append(lane.batchInputs, dialogueBatchInput{
 		turn:            turn,
@@ -58,16 +65,19 @@ func (s *SessionContext) recordDialogueBatchInput(turn *SessionTurn, prompt any,
 		durable:         turn.batchDurable,
 		notice:          turn.batchNotice,
 		attachments:     cloneContentParts(turn.batchImages),
+		replyContext:    turn.batchReplyContext,
 		transcriptIndex: turn.batchTranscriptIndex,
+	})
+	lane.checkpointInputs = append(lane.checkpointInputs, dialogueCheckpointInput{
+		transcriptIndex: turn.batchTranscriptIndex,
+		durable:         turn.batchDurable,
 	})
 	sort.Slice(lane.batchInputs, func(i, j int) bool {
 		return lane.batchInputs[i].transcriptIndex < lane.batchInputs[j].transcriptIndex
 	})
-	if turn.probePromoted {
-		// A promoted probe stays at the head of probeQueue until its metadata
-		// is registered, so the next probe cannot overtake it or register first.
-		lane.removeProbeLocked(turn)
-	}
+	sort.Slice(lane.checkpointInputs, func(i, j int) bool {
+		return lane.checkpointInputs[i].transcriptIndex < lane.checkpointInputs[j].transcriptIndex
+	})
 }
 
 func (s *SessionContext) updateDialogueBatchNotice(turn *SessionTurn, notice string) {
@@ -127,6 +137,10 @@ func (r *dialogueRun) applyBatchContext() {
 	r.batchApplied = true
 	turn := r.runCtx.Turn
 	if turn == nil || turn.lane == nil {
+		if len(r.runCtx.DialogueAttachments) > 0 {
+			r.batchCurrentAttachments = cloneContentParts(r.runCtx.DialogueAttachments)
+			attachToLastUserMessage(r.messages, r.batchCurrentAttachments)
+		}
 		return
 	}
 	inputs := turn.lane.batchInputsSnapshot()
@@ -170,7 +184,7 @@ func (r *dialogueRun) applyBatchContext() {
 		if input.turn == inputs[len(inputs)-1].turn {
 			content = input.prompt
 		} else {
-			content = withPreviousReplyContext(content, input.prompt)
+			content = withPreviousReplyContext(content, input.prompt, input.replyContext)
 		}
 		if len(input.attachments) > 0 {
 			content = withContentAttachments(content, input.attachments)
@@ -221,25 +235,31 @@ func (r *dialogueRun) restoreCurrentBatchAttachments() {
 // Earlier coalesced inputs keep their durable prompt and only carry the
 // vetted reply context that is specific to that message. Shared group
 // summaries/recent context come from the latest turn once.
-func withPreviousReplyContext(content, requestPrompt any) any {
+func withPreviousReplyContext(content, requestPrompt any, vettedReply string) any {
 	base, ok := content.(string)
 	if !ok {
 		return content
+	}
+	if reply := strings.TrimSpace(vettedReply); reply != "" {
+		if strings.Contains(base, reply) {
+			return content
+		}
+		return base + "\n\n<reply_context>\n" + reply + "\n</reply_context>"
 	}
 	prompt, ok := requestPrompt.(string)
 	if !ok {
 		return content
 	}
 	const open, closeTag = "<reply_context>", "</reply_context>"
-	start := strings.Index(prompt, open)
+	endTag := strings.LastIndex(prompt, closeTag)
+	if endTag < 0 {
+		return content
+	}
+	start := strings.LastIndex(prompt[:endTag], open)
 	if start < 0 {
 		return content
 	}
-	end := strings.Index(prompt[start+len(open):], closeTag)
-	if end < 0 {
-		return content
-	}
-	block := prompt[start : start+len(open)+end+len(closeTag)]
+	block := prompt[start : endTag+len(closeTag)]
 	if strings.Contains(base, block) {
 		return content
 	}

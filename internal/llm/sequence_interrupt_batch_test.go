@@ -35,6 +35,8 @@ func armInterruptHold(turn *SessionTurn) {
 	lane := turn.lane
 	lane.mu.Lock()
 	lane.holdUntil = time.Now().Add(interruptHoldWindow)
+	lane.holdGate = make(chan struct{})
+	turn.gate = lane.holdGate
 	lane.mu.Unlock()
 }
 

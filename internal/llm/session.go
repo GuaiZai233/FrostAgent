@@ -202,21 +202,30 @@ type SessionTurn struct {
 	// A probe is a message accepted during the hold window. It validates
 	// without waiting behind the current fallback owner and only joins the
 	// ordinary tail after PrepareTurnMessages accepts it.
-	batchProbe    bool
-	probeReady    chan struct{}
-	probePromoted bool
+	batchProbe bool
+	probeGate  chan struct{}
+	gate       chan struct{}
+	gateClosed bool
 	// A prepared input keeps its request-local batch metadata until the first
 	// successful provider response consumes it. All fields are lane-protected.
 	batchPrompt          any
 	batchDurable         string
 	batchNotice          string
 	batchImages          []core.ContentPart
+	batchReplyContext    string
 	batchRecorded        bool
 	batchTranscriptIndex int
 }
 
 func (t *SessionTurn) Wait() {
 	if t == nil {
+		return
+	}
+	if t.batchProbe && t.probeGate != nil {
+		select {
+		case <-t.probeGate:
+		case <-t.ctx.Done():
+		}
 		return
 	}
 	if t.lane != nil {

@@ -61,6 +61,18 @@ func (lane *executionSequence) applyFinalProgress(index int) {
 				lane.transcriptTurns[i].finalIndex++
 			}
 		}
+		// Batch metadata uses the same lane-transcript coordinates. A late
+		// final confirmation inserted before queued user inputs shifts them.
+		for i := range lane.batchInputs {
+			if lane.batchInputs[i].transcriptIndex >= position {
+				lane.batchInputs[i].transcriptIndex++
+			}
+		}
+		for i := range lane.checkpointInputs {
+			if lane.checkpointInputs[i].transcriptIndex >= position {
+				lane.checkpointInputs[i].transcriptIndex++
+			}
+		}
 	}
 	checkpoint.pendingFinal = nil
 }

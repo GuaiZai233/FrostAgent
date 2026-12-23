@@ -57,6 +57,9 @@ type RunContext struct {
 	// RefreshPrompt rebuilds the current adapter-owned input after time_sleep.
 	// DialogueAttachments are transient native parts for the current user prompt.
 	DialogueAttachments []core.ContentPart
+	// DialogueReplyContext is the adapter-vetted quoted message context. It is
+	// request-local and may be retained for coalesced inputs in the same batch.
+	DialogueReplyContext string
 	// The callback retains original user text, quotes, metadata and image parts.
 	RefreshPrompt func(context.Context) (PromptRefresh, error)
 	// PlatformActionHook is an optional extension, not a send fallback. Only

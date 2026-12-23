@@ -39,7 +39,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		billingActive: e.billingEnabledFor(runCtx, hasRunCtx), startedTools: make(map[string]bool)}
 	if hasRunCtx && runCtx.Turn != nil && !runCtx.Proactive && !runCtx.Turn.completion && len(messages) > 0 {
 		if last := messages[len(messages)-1]; last.Role == "user" {
-			runCtx.Turn.session.recordDialogueBatchInput(runCtx.Turn, last.Content, runCtx.Turn.durable, runCtx.SecurityNotice, runCtx.DialogueAttachments)
+			runCtx.Turn.session.recordDialogueBatchInput(runCtx.Turn, last.Content, runCtx.Turn.durable, runCtx.SecurityNotice, runCtx.DialogueAttachments, runCtx.DialogueReplyContext)
 			r.runCtx = runCtx
 		}
 	}
