@@ -61,10 +61,10 @@ func TestExecutor_Reset(t *testing.T) {
 	defer cancelRun()
 
 	engine := &llm.Engine{
-		SessionManager:     sessionMgr,
-		GroupSummaryStore:  summaryStore,
-		ModelName:          "mock-model",
-		Provider:           &mockLLM{},
+		SessionManager:    sessionMgr,
+		GroupSummaryStore: summaryStore,
+		ModelName:         "mock-model",
+		Provider:          &mockLLM{},
 	}
 
 	exec := NewExecutor(engine)
@@ -122,6 +122,186 @@ func TestExecutor_Reset(t *testing.T) {
 	// 5. Reply received
 	if len(replies) == 0 || replies[0] != "当前会话已重置。" {
 		t.Errorf("unexpected replies: %v", replies)
+	}
+}
+
+func TestExecutor_ResetReserveCompact_Group(t *testing.T) {
+	summaryStore, err := groupsummary.NewStore(filepath.Join(t.TempDir(), "summaries.json"))
+	if err != nil {
+		t.Fatalf("failed to open summary store: %v", err)
+	}
+	sessionMgr := llm.NewSessionManager()
+	const sessionID = "test:group:reserve"
+	session := sessionMgr.GetOrCreate(sessionID)
+	originals := []llm.GroupCompactMessage{
+		{Role: "user", Sender: "Alice", SenderID: "synthetic-user-a", Content: "群聊原文一", MessageID: "synthetic-msg-1", Time: "10:00:00"},
+		{Role: "assistant", Sender: "Bot", SenderID: "synthetic-bot", Content: "群聊原文二", MessageID: "synthetic-msg-2", Time: "10:00:01"},
+	}
+	for _, msg := range originals {
+		session.AppendGroupCompactMessage(msg, 10)
+	}
+	snapshot, ready := session.SnapshotGroupCompact(2)
+	if !ready || !session.CommitGroupCompact(snapshot, "批次的滚动摘要") {
+		t.Fatal("failed to prepare committed group compact batch")
+	}
+	session.AppendGroupCompactMessage(llm.GroupCompactMessage{
+		Role: "user", Sender: "Bob", SenderID: "synthetic-user-b", Content: "尚未压缩的消息", MessageID: "synthetic-msg-3",
+	}, 10)
+	if _, err := summaryStore.Upsert(sessionID, "disk running summary", 0); err != nil {
+		t.Fatalf("failed to seed summary store: %v", err)
+	}
+	runCtx, _, cancelRun := session.BeginRun(context.Background())
+	defer cancelRun()
+
+	engine := &llm.Engine{SessionManager: sessionMgr, GroupSummaryStore: summaryStore, ModelName: "synthetic-model"}
+	exec := NewExecutor(engine)
+	var replies []string
+	cmdCtx := CommandContext{
+		SessionID: sessionID, Owner: "group:reserve", IsGroup: true, CallerUserID: "synthetic-admin",
+		Reply: func(ctx context.Context, text string, intermediate bool) error {
+			replies = append(replies, text)
+			return nil
+		},
+	}
+	cmd, candidate, err := ParseCandidate("/reset --reserve-compact", "/")
+	if err != nil || !candidate || !cmd.ReserveCompact {
+		t.Fatalf("parse reserve reset = (%+v, %v, %v)", cmd, candidate, err)
+	}
+	initialEpoch := session.Epoch()
+	if err := exec.Execute(context.Background(), cmdCtx, cmd); err != nil {
+		t.Fatalf("Execute reserve reset failed: %v", err)
+	}
+	select {
+	case <-runCtx.Done():
+	default:
+		t.Fatal("reserve reset did not cancel the active run")
+	}
+	if session.Epoch() <= initialEpoch {
+		t.Fatal("reserve reset did not advance the epoch")
+	}
+	after := session.SnapshotGroupContextForInspection(20, 10000, "")
+	if after.RunningSummary != "" || len(after.RecentMessages) != 0 || len(after.RecentStructuredMessages) != 0 {
+		t.Fatalf("active group context was not cleared: %+v", after)
+	}
+	if len(after.SummaryGroups) != 1 || len(after.SummaryGroups[0].StructuredMsgs) != len(originals) {
+		t.Fatalf("compact source batch was not preserved: %+v", after.SummaryGroups)
+	}
+	if after.SummaryGroups[0].Summary != "" {
+		t.Fatalf("compressed group summary was retained as active context: %q", after.SummaryGroups[0].Summary)
+	}
+	for i, original := range originals {
+		got := after.SummaryGroups[0].StructuredMsgs[i]
+		if got.Content != original.Content || got.Role != original.Role || got.MessageID != original.MessageID {
+			t.Fatalf("preserved source[%d] changed: got %+v want %+v", i, got, original)
+		}
+	}
+	if _, ok, err := summaryStore.Get(sessionID); err != nil || ok {
+		t.Fatalf("persisted running summary still exists: ok=%v err=%v", ok, err)
+	}
+	if len(replies) != 1 || replies[0] != "当前会话上下文已重置，最近一次 compact 原文已保留。" {
+		t.Fatalf("unexpected replies: %v", replies)
+	}
+	if modelView := session.SnapshotGroupContext(20, 10000, ""); modelView.RunningSummary != "" || len(modelView.SummaryGroups) != 0 {
+		t.Fatalf("retained compact leaked into model context: %+v", modelView)
+	}
+
+	session.AppendGroupCompactMessage(llm.GroupCompactMessage{Role: "user", Content: "新话题"}, 10)
+	next := session.SnapshotGroupContextForInspection(20, 10000, "")
+	if next.RunningSummary != "" || len(next.RecentStructuredMessages) != 1 || next.RecentStructuredMessages[0].Content != "新话题" {
+		t.Fatalf("preserved compact leaked into active group context: %+v", next)
+	}
+	if len(next.SummaryGroups) != 1 || len(next.SummaryGroups[0].StructuredMsgs) != len(originals) {
+		t.Fatalf("preserved compact should remain inspectable until replaced: %+v", next.SummaryGroups)
+	}
+}
+
+func TestExecutor_ResetReserveCompact_Private(t *testing.T) {
+	sessionMgr := llm.NewSessionManager()
+	const sessionID = "test:private:reserve"
+	session := sessionMgr.GetOrCreate(sessionID)
+	session.AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "私聊原文一"})
+	session.AddMessage(core.ChatMessage{Role: core.RoleAssistant, Content: "私聊原文二"})
+	snapshot, err := session.SnapshotPrivateCompact()
+	if err != nil || !session.CommitPrivateCompact(snapshot, "私聊批次摘要") {
+		t.Fatalf("failed to prepare private compact: %v", err)
+	}
+	session.AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "尚未压缩的新消息"})
+	session.SetLastPromptTrace("stale system prompt", "stale-model")
+	session.SetLastUserPromptAtEpoch(session.Epoch(), "stale user prompt")
+	runCtx, _, cancelRun := session.BeginRun(context.Background())
+	defer cancelRun()
+
+	engine := &llm.Engine{SessionManager: sessionMgr}
+	exec := NewExecutor(engine)
+	var replies []string
+	cmdCtx := CommandContext{
+		SessionID: sessionID, Owner: "private:reserve", CallerUserID: "synthetic-admin",
+		Reply: func(ctx context.Context, text string, intermediate bool) error {
+			replies = append(replies, text)
+			return nil
+		},
+	}
+	initialEpoch := session.Epoch()
+	// Executor also accepts the option when a caller constructs ParsedCommand directly.
+	if err := exec.Execute(context.Background(), cmdCtx, ParsedCommand{Type: CmdReset, Args: []string{ResetReserveCompactArg}}); err != nil {
+		t.Fatalf("Execute reserve reset failed: %v", err)
+	}
+	select {
+	case <-runCtx.Done():
+	default:
+		t.Fatal("reserve reset did not cancel the active run")
+	}
+	if session.Epoch() <= initialEpoch || len(session.Snapshot()) != 0 || session.PrivateRunningSummary() != "" {
+		t.Fatal("reserve reset did not clear active private context")
+	}
+	if system, model := session.LastPromptTrace(); system != "" || model != "" || session.LastUserPrompt() != "" {
+		t.Fatal("reserve reset left prompt trace in the active context")
+	}
+	view, history := session.SnapshotPrivateContext(50)
+	if view.RunningSummary != "" || len(view.RecentStructuredMessages) != 0 || len(history) != 0 {
+		t.Fatalf("active private context was not cleared: %+v, history=%+v", view, history)
+	}
+	if len(view.SummaryGroups) != 1 || len(view.SummaryGroups[0].StructuredMsgs) != 2 {
+		t.Fatalf("private compact source batch was not preserved: %+v", view.SummaryGroups)
+	}
+	if view.SummaryGroups[0].Summary != "" {
+		t.Fatalf("compressed private summary was retained as active context: %q", view.SummaryGroups[0].Summary)
+	}
+	if got := view.SummaryGroups[0].StructuredMsgs; got[0].Content != "私聊原文一" || got[1].Content != "私聊原文二" {
+		t.Fatalf("private compact source content changed: %+v", got)
+	}
+	if len(replies) != 1 || replies[0] != "当前会话上下文已重置，最近一次 compact 原文已保留。" {
+		t.Fatalf("unexpected replies: %v", replies)
+	}
+
+	session.AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "新话题"})
+	next, nextHistory := session.SnapshotPrivateContext(50)
+	if next.RunningSummary != "" || len(nextHistory) != 1 || nextHistory[0].Content != "新话题" ||
+		len(next.RecentStructuredMessages) != 1 || next.RecentStructuredMessages[0].Content != "新话题" {
+		t.Fatalf("preserved private summary leaked into active context: %+v, history=%+v", next, nextHistory)
+	}
+	if len(next.SummaryGroups) != 1 || len(next.SummaryGroups[0].StructuredMsgs) != 2 {
+		t.Fatalf("preserved private compact should remain inspectable until replaced: %+v", next.SummaryGroups)
+	}
+	nextSnapshot, err := session.SnapshotPrivateCompact()
+	if err != nil || len(nextSnapshot.Messages) != 1 || nextSnapshot.Messages[0].Content != "新话题" {
+		t.Fatalf("next compact must only snapshot the new context: snapshot=%+v err=%v", nextSnapshot.Messages, err)
+	}
+	if !session.CommitPrivateCompact(nextSnapshot, "新摘要") {
+		t.Fatal("new private compact commit failed")
+	}
+	replaced, _ := session.SnapshotPrivateContext(50)
+	if replaced.RunningSummary != "新摘要" || len(replaced.SummaryGroups) != 1 ||
+		len(replaced.SummaryGroups[0].StructuredMsgs) != 1 || replaced.SummaryGroups[0].StructuredMsgs[0].Content != "新话题" {
+		t.Fatalf("next compact did not replace the retained batch: %+v", replaced)
+	}
+
+	if err := exec.Execute(context.Background(), cmdCtx, ParsedCommand{Type: CmdReset}); err != nil {
+		t.Fatalf("ordinary reset failed: %v", err)
+	}
+	cleared, _ := session.SnapshotPrivateContext(50)
+	if cleared.RunningSummary != "" || len(cleared.SummaryGroups) != 0 || len(cleared.RecentStructuredMessages) != 0 {
+		t.Fatalf("ordinary reset did not clear compact metadata: %+v", cleared)
 	}
 }
 

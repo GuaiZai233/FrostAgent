@@ -149,6 +149,93 @@ func TestCheckpointRestartPreservesPrivateInspectionAndMedia(t *testing.T) {
 	}
 }
 
+func TestCheckpointReserveCompactRetainsOnlyInspectionAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	sm := persistentManager(t, dir)
+
+	const privateID = "private:synthetic-reserve"
+	privateSession := sm.GetOrCreate(privateID)
+	privateSession.AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "private source one"})
+	privateSession.AddMessage(core.ChatMessage{Role: core.RoleAssistant, Content: "private source two"})
+	privateSnapshot, err := privateSession.SnapshotPrivateCompact()
+	if err != nil || !privateSession.CommitPrivateCompact(privateSnapshot, "private running summary") {
+		t.Fatalf("prepare private compact: %v", err)
+	}
+	privateSession.SetLastPromptTrace("private stale prompt", "private-stale-model")
+	privateSession.SetLastUserPromptAtEpoch(privateSession.Epoch(), "private stale user prompt")
+	if err := sm.ResetSessionWithOptions(privateID, ResetOptions{ReserveCompact: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	const groupID = "group:synthetic-reserve"
+	groupSession := sm.GetOrCreate(groupID)
+	for _, msg := range []GroupCompactMessage{
+		{Role: "user", Sender: "Alice", SenderID: "synthetic-a", Content: "group source one", MessageID: "synthetic-g1"},
+		{Role: "assistant", Sender: "Bot", SenderID: "synthetic-bot", Content: "group source two", MessageID: "synthetic-g2"},
+	} {
+		groupSession.AppendGroupCompactMessage(msg, 10)
+	}
+	groupSnapshot, ready := groupSession.SnapshotGroupCompact(2)
+	if !ready || !groupSession.CommitGroupCompact(groupSnapshot, "group running summary") {
+		t.Fatal("prepare group compact")
+	}
+	groupSession.SetLastPromptTrace("group stale prompt", "group-stale-model")
+	if err := sm.ResetSessionWithOptions(groupID, ResetOptions{ReserveCompact: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := persistentManager(t, dir)
+	restoredPrivate := restarted.GetOrCreate(privateID)
+	privateView, privateHistory := restoredPrivate.SnapshotPrivateContext(50)
+	if restoredPrivate.PrivateRunningSummary() != "" || privateView.RunningSummary != "" || len(privateHistory) != 0 ||
+		len(privateView.RecentStructuredMessages) != 0 {
+		t.Fatalf("private active context resurrected: %+v history=%+v", privateView, privateHistory)
+	}
+	if len(privateView.SummaryGroups) != 1 || len(privateView.SummaryGroups[0].StructuredMsgs) != 2 ||
+		privateView.SummaryGroups[0].StructuredMsgs[0].Content != "private source one" ||
+		privateView.SummaryGroups[0].StructuredMsgs[1].Content != "private source two" {
+		t.Fatalf("private retained source batch changed across restart: %+v", privateView.SummaryGroups)
+	}
+	if privateView.SummaryGroups[0].Summary != "" {
+		t.Fatalf("private compressed summary was restored as retained content: %q", privateView.SummaryGroups[0].Summary)
+	}
+	if _, model := restoredPrivate.LastPromptTrace(); model != "" || restoredPrivate.LastUserPrompt() != "" {
+		t.Fatal("private stale prompt trace resurrected")
+	}
+
+	restoredGroup := restarted.GetOrCreate(groupID)
+	groupView := restoredGroup.SnapshotGroupContextForInspection(20, 10000, "")
+	if restoredGroup.GroupRunningSummary() != "" || groupView.RunningSummary != "" || len(groupView.RecentMessages) != 0 ||
+		len(groupView.RecentStructuredMessages) != 0 {
+		t.Fatalf("group active context resurrected: %+v", groupView)
+	}
+	if len(groupView.SummaryGroups) != 1 || len(groupView.SummaryGroups[0].StructuredMsgs) != 2 ||
+		groupView.SummaryGroups[0].StructuredMsgs[0].Content != "group source one" ||
+		groupView.SummaryGroups[0].StructuredMsgs[1].Content != "group source two" {
+		t.Fatalf("group retained source batch changed across restart: %+v", groupView.SummaryGroups)
+	}
+	if groupView.SummaryGroups[0].Summary != "" {
+		t.Fatalf("group compressed summary was restored as retained content: %q", groupView.SummaryGroups[0].Summary)
+	}
+	if len(groupView.SummaryGroups[0].Messages) != 2 || groupView.SummaryGroups[0].Messages[0] == "" {
+		t.Fatal("group retained display text was not restored")
+	}
+	if modelView := restoredGroup.SnapshotGroupContext(20, 10000, ""); modelView.RunningSummary != "" || len(modelView.SummaryGroups) != 0 {
+		t.Fatalf("model view resurrected retained group compact: %+v", modelView)
+	}
+	if _, model := restoredGroup.LastPromptTrace(); model != "" {
+		t.Fatal("group stale prompt trace resurrected")
+	}
+
+	if err := restarted.ResetSession(privateID); err != nil {
+		t.Fatal(err)
+	}
+	afterFullReset := persistentManager(t, dir).GetOrCreate(privateID)
+	if view, _ := afterFullReset.SnapshotPrivateContext(50); len(view.SummaryGroups) != 0 {
+		t.Fatalf("ordinary reset kept the retained private batch: %+v", view.SummaryGroups)
+	}
+}
+
 func TestCheckpointAdmittedGroupOnlyAndDeletion(t *testing.T) {
 	dir := t.TempDir()
 	sm := persistentManager(t, dir)

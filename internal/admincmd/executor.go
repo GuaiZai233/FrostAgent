@@ -70,7 +70,7 @@ func (e *Executor) Execute(ctx context.Context, cmdCtx CommandContext, cmd Parse
 	case CmdLog:
 		return e.executeLog(ctx, cmdCtx, cmd)
 	case CmdReset:
-		return e.executeReset(ctx, cmdCtx)
+		return e.executeReset(ctx, cmdCtx, cmd)
 	case CmdBan:
 		return e.executeBan(ctx, cmdCtx, cmd)
 	case CmdUnban:
@@ -115,12 +115,16 @@ func (e *Executor) executeLog(ctx context.Context, cmdCtx CommandContext, cmd Pa
 	return cmdCtx.Reply(ctx, "错误日志已私聊发送。", false)
 }
 
-func (e *Executor) executeReset(ctx context.Context, cmdCtx CommandContext) error {
+func (e *Executor) executeReset(ctx context.Context, cmdCtx CommandContext, cmd ParsedCommand) error {
 	if e == nil || e.Engine == nil || e.Engine.SessionManager == nil {
 		return errors.New("会话管理器不可用")
 	}
+	reserveCompact := cmd.ReserveCompact ||
+		(len(cmd.Args) == 1 && strings.EqualFold(cmd.Args[0], ResetReserveCompactArg))
 	var errs []error
-	if err := e.Engine.SessionManager.ResetSession(cmdCtx.SessionID); err != nil {
+	if err := e.Engine.SessionManager.ResetSessionWithOptions(cmdCtx.SessionID, llm.ResetOptions{
+		ReserveCompact: reserveCompact,
+	}); err != nil {
 		errs = append(errs, err)
 	}
 	if e.Engine.GroupSummaryStore != nil {
@@ -140,7 +144,14 @@ func (e *Executor) executeReset(ctx context.Context, cmdCtx CommandContext) erro
 		}
 	}
 	if len(errs) > 0 {
-		return cmdCtx.Reply(ctx, e.Engine.Log().ReportError(logs.SYSTEM, "持久化总结清理失败：当前会话已重置", errors.Join(errs...), cmdCtx.SessionID), false)
+		message := "持久化总结清理失败：当前会话已重置"
+		if reserveCompact {
+			message = "持久化总结清理失败：当前会话上下文已重置，最近一次 compact 原文已保留"
+		}
+		return cmdCtx.Reply(ctx, e.Engine.Log().ReportError(logs.SYSTEM, message, errors.Join(errs...), cmdCtx.SessionID), false)
+	}
+	if reserveCompact {
+		return cmdCtx.Reply(ctx, "当前会话上下文已重置，最近一次 compact 原文已保留。", false)
 	}
 	return cmdCtx.Reply(ctx, "当前会话已重置。", false)
 }

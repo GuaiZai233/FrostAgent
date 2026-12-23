@@ -304,21 +304,22 @@ type SessionContext struct {
 	turnTail           chan struct{}
 	resetMu            sync.Mutex // 串行化会话重置与在途屏障等待
 
-	activeCancel         context.CancelFunc
-	activeRunID          uint64
-	sequences            map[string]*executionSequence
-	epoch                uint64
-	subagentEpochCtx     context.Context
-	subagentEpochCancel  context.CancelFunc
-	subagentEpochRetired bool // This object was removed, even if its key is recreated.
-	nextExtractionID     uint64
-	extractionCancels    map[uint64]context.CancelFunc
-	extractionBarriers   map[uint64]*sessionExtractionBarrier
-	historySeq           []uint64
-	nextMsgSeq           uint64
-	privateCompacting    bool
-	privateCompactID     uint64
-	privateCompact       *privateCompactInspection
+	activeCancel           context.CancelFunc
+	activeRunID            uint64
+	sequences              map[string]*executionSequence
+	epoch                  uint64
+	subagentEpochCtx       context.Context
+	subagentEpochCancel    context.CancelFunc
+	subagentEpochRetired   bool // This object was removed, even if its key is recreated.
+	nextExtractionID       uint64
+	extractionCancels      map[uint64]context.CancelFunc
+	extractionBarriers     map[uint64]*sessionExtractionBarrier
+	historySeq             []uint64
+	nextMsgSeq             uint64
+	privateCompacting      bool
+	privateCompactID       uint64
+	privateCompact         *privateCompactInspection
+	privateCompactReserved bool
 
 	groupCompactSummary     string
 	groupCompactBuffer      []groupCompactItem
@@ -1063,6 +1064,13 @@ func (s *SessionContext) CancelExtractions() {
 	s.unlockCheckpoint()
 }
 
+// ResetOptions controls how much session state a reset removes.
+type ResetOptions struct {
+	// ReserveCompact keeps the latest compact source batch for inspection while
+	// clearing all active summary, history and prompt-window state.
+	ReserveCompact bool
+}
+
 // ResetSession completely resets this session's state:
 // 1. Cancels active in-flight execution context immediately.
 // 2. Cancels in-flight automatic memory extraction contexts immediately.
@@ -1070,6 +1078,13 @@ func (s *SessionContext) CancelExtractions() {
 // 4. Clears history, rolling summary, uncompacted buffer/mappings, and pending memory turns.
 // 5. Deletes persisted summary from groupsummary.Store on disk (if store is provided).
 func (s *SessionContext) ResetSession(groupSummaryStore *groupsummary.Store) error {
+	return s.ResetSessionWithOptions(groupSummaryStore, ResetOptions{})
+}
+
+// ResetSessionWithOptions resets the session and optionally retains the latest
+// compact source batch as inspection-only state. Retained sources never remain
+// part of the active running summary or model-visible history.
+func (s *SessionContext) ResetSessionWithOptions(groupSummaryStore *groupsummary.Store, options ResetOptions) error {
 	if s == nil {
 		return nil
 	}
@@ -1111,10 +1126,30 @@ func (s *SessionContext) ResetSession(groupSummaryStore *groupsummary.Store) err
 	s.History = nil
 	s.activeSkills = nil
 	s.historySeq = nil
-	s.privateCompact = nil
+	if options.ReserveCompact {
+		s.privateCompactReserved = s.privateCompact != nil
+		if s.privateCompact != nil {
+			// Keep only the source batch; the compressed summary is active
+			// context-window state and must not remain as retained content.
+			s.privateCompact.batch.Summary = ""
+		}
+	} else {
+		s.privateCompact = nil
+		s.privateCompactReserved = false
+	}
 	s.groupCompactSummary = ""
 	s.groupCompactBuffer = nil
-	s.groupSummaryGroups = nil
+	if options.ReserveCompact {
+		if len(s.groupSummaryGroups) > 0 {
+			retained := cloneSummaryGroups(s.groupSummaryGroups)
+			for i := range retained {
+				retained[i].Summary = ""
+			}
+			s.groupSummaryGroups = retained
+		}
+	} else {
+		s.groupSummaryGroups = nil
+	}
 	s.prevGroupCompactSummary = ""
 	s.prevGroupSummaryGroups = nil
 	s.lastCommittedMessageIDs = nil
@@ -1296,6 +1331,7 @@ func (s *SessionContext) CommitPrivateCompact(snapshot PrivateCompactSnapshot, s
 		ackSeq:     newSeq[1],
 		batch:      batch,
 	}
+	s.privateCompactReserved = false
 	s.UpdatedAt = time.Now()
 	return true
 }
@@ -1331,11 +1367,13 @@ func (s *SessionContext) SnapshotPrivateContext(limit int) (GroupContextSnapshot
 
 	var result GroupContextSnapshot
 	compacted := s.hasPrivateCompactLocked()
-	if compacted {
+	if s.privateCompact != nil && (compacted || s.privateCompactReserved) {
 		batch := s.privateCompact.batch
 		batch.Messages = slices.Clone(batch.Messages)
 		batch.StructuredMsgs = slices.Clone(batch.StructuredMsgs)
-		result.RunningSummary = batch.Summary
+		if compacted {
+			result.RunningSummary = batch.Summary
+		}
 		result.SummaryGroups = []SummaryGroup{batch}
 	}
 	for i, msg := range s.History {
@@ -1457,6 +1495,7 @@ func (s *SessionContext) ReplaceMessages(messages []ChatMessage) {
 	s.History = newMessages
 	s.privateCompacting = false
 	s.privateCompactID++
+	s.privateCompactReserved = false
 	s.historySeq = make([]uint64, len(newMessages))
 	for i := range s.historySeq {
 		s.nextMsgSeq++
@@ -1994,13 +2033,46 @@ func (s *SessionContext) SnapshotGroupContext(limit int, maxChars int, excludeMe
 	s.mu.Lock()
 	defer s.unlockCheckpoint()
 	recentMessages := s.recentPendingGroupMessagesLocked(limit, maxChars, excludeMessageID)
+	var summaryGroups []SummaryGroup
+	// A retained source batch has no active running summary. It is inspector-only
+	// state and must never be exposed to model paths such as proactive awareness.
+	if s.groupCompactSummary != "" {
+		summaryGroups = cloneSummaryGroups(s.groupSummaryGroups)
+	}
 
 	return GroupContextSnapshot{
 		RunningSummary:           s.groupCompactSummary,
 		RecentMessages:           recentMessages,
 		RecentStructuredMessages: s.recentPendingStructuredGroupMessagesLocked(limit, maxChars, excludeMessageID),
-		SummaryGroups:            s.groupSummaryGroups,
+		SummaryGroups:            summaryGroups,
 	}
+}
+
+// SnapshotGroupContextForInspection returns the same bounded active window as
+// SnapshotGroupContext, plus a retained source batch for admin inspection only.
+func (s *SessionContext) SnapshotGroupContextForInspection(limit int, maxChars int, excludeMessageID string) GroupContextSnapshot {
+	s.mu.Lock()
+	defer s.unlockCheckpoint()
+	return GroupContextSnapshot{
+		RunningSummary:           s.groupCompactSummary,
+		RecentMessages:           s.recentPendingGroupMessagesLocked(limit, maxChars, excludeMessageID),
+		RecentStructuredMessages: s.recentPendingStructuredGroupMessagesLocked(limit, maxChars, excludeMessageID),
+		SummaryGroups:            cloneSummaryGroups(s.groupSummaryGroups),
+	}
+}
+
+func cloneSummaryGroups(groups []SummaryGroup) []SummaryGroup {
+	if len(groups) == 0 {
+		return nil
+	}
+	cloned := make([]SummaryGroup, len(groups))
+	for i, group := range groups {
+		group.MessageIDs = slices.Clone(group.MessageIDs)
+		group.Messages = slices.Clone(group.Messages)
+		group.StructuredMsgs = slices.Clone(group.StructuredMsgs)
+		cloned[i] = group
+	}
+	return cloned
 }
 
 // recentPendingStructuredGroupMessagesLocked returns the same bounded recent
@@ -2198,9 +2270,14 @@ func (s *SessionContext) CommitGroupCompactWithPersistence(
 		}
 	}
 
-	// Stash previous clean state for potential rollback upon subsequent ban
+	// Stash previous active state for potential rollback upon subsequent ban.
+	// A retained source batch has no active summary to roll back to.
 	s.prevGroupCompactSummary = s.groupCompactSummary
-	s.prevGroupSummaryGroups = s.groupSummaryGroups
+	if s.groupCompactSummary == "" {
+		s.prevGroupSummaryGroups = nil
+	} else {
+		s.prevGroupSummaryGroups = s.groupSummaryGroups
+	}
 
 	senderIDs := make([]string, 0, len(snapshot.Messages))
 	for _, m := range snapshot.Messages {
@@ -2279,12 +2356,7 @@ func (s *SessionContext) GroupRunningSummary() string {
 func (s *SessionContext) SummaryGroups() []SummaryGroup {
 	s.mu.Lock()
 	defer s.unlockCheckpoint()
-	if len(s.groupSummaryGroups) == 0 {
-		return nil
-	}
-	groups := make([]SummaryGroup, len(s.groupSummaryGroups))
-	copy(groups, s.groupSummaryGroups)
-	return groups
+	return cloneSummaryGroups(s.groupSummaryGroups)
 }
 
 // SetGroupRunningSummary sets the running summary for this session under the lock.
@@ -2854,6 +2926,7 @@ func (s *SessionContext) Clear() {
 	s.activeSkills = nil
 	s.historySeq = nil
 	s.privateCompact = nil
+	s.privateCompactReserved = false
 	s.privateCompacting = false
 	s.privateCompactID++
 	s.groupCompactSummary = ""
@@ -2914,6 +2987,12 @@ func (sm *SessionManager) ResetGroupCompact(sessionID string) bool {
 // cancelling active generation, clearing history/buffers/summaries, and removing
 // persisted group summary from disk.
 func (sm *SessionManager) ResetSession(sessionID string) error {
+	return sm.ResetSessionWithOptions(sessionID, ResetOptions{})
+}
+
+// ResetSessionWithOptions resets the specified session across canonical keys
+// and aliases using the supplied reset options.
+func (sm *SessionManager) ResetSessionWithOptions(sessionID string, options ResetOptions) error {
 	if sm == nil {
 		return nil
 	}
@@ -2952,7 +3031,7 @@ func (sm *SessionManager) ResetSession(sessionID string) error {
 	sm.mu.RUnlock()
 
 	if ok && session != nil {
-		return session.ResetSession(store)
+		return session.ResetSessionWithOptions(store, options)
 	} else if store != nil {
 		return store.Delete(canonicalID)
 	}

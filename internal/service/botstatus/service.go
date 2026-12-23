@@ -437,11 +437,12 @@ func (s *Service) GetSessionContext(
 				if err := sess.RecoveryError(); err != nil {
 					return nil, connect.NewError(connect.CodeUnavailable, err)
 				}
-				snap := sess.SnapshotGroupContext(limit, 100000, "")
+				var snap llm.GroupContextSnapshot
 				var history []llm.ChatMessage
 				if isPrivateSession(sessionID) {
 					snap, history = sess.SnapshotPrivateContext(limit)
 				} else {
+					snap = sess.SnapshotGroupContextForInspection(limit, 100000, "")
 					history = sess.Snapshot()
 					if groupCompactDisabled {
 						snap = llm.WithoutCompactSummary(snap)
