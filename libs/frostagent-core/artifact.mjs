@@ -66,11 +66,10 @@ export async function assemble() {
       await readFile(join(directory, 'metadata.yml'), 'utf8'),
       await readFile(join(directory, 'permissions.yml'), 'utf8'),
     );
-    const sticker = info.metadata.name === 'sticker';
     const result = await build({
       absWorkingDir: import.meta.dirname,
       stdin: {
-        contents: `import { createDispatch } from './src/${sticker ? 'sticker-runtime' : 'runtime'}';
+        contents: `import { createDispatch } from './src/runtime';
           import activate from './examples/${id}/main';
           export const dispatch = createDispatch(activate);`,
         resolveDir: import.meta.dirname,
@@ -78,7 +77,7 @@ export async function assemble() {
       bundle: true,
       write: false,
       format: 'iife',
-      globalName: sticker ? 'P8' : 'P7',
+      globalName: 'P7',
       platform: 'neutral',
       target: 'es2022',
       // Omit generated source-path comments, not identifiers or JS semantics.

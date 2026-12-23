@@ -14,8 +14,10 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 func enableStickerPlugin(t *testing.T, m *Manager, id string) pluginAdmin {
@@ -32,6 +34,42 @@ func activateStickerPlugin(a pluginAdmin, s plugins.Status) {
 	s = a.do(map[string]any{"action": "enable", "confirm": true}, 200)
 	if !s.Active || !s.Enabled || s.StickerMode != plugins.PluginMode || s.Error != "" {
 		a.t.Fatal(s)
+	}
+}
+
+func TestPluginStickerDeclarationContract(t *testing.T) {
+	tool := func(name string) core.Tool {
+		return core.Tool{Name: name, Description: "fixture", Parameters: map[string]any{"type": "object"}}
+	}
+	const validMetadata = `{"guidance":"fixture","resumeSummaries":false}`
+	for _, tc := range []struct {
+		name          string
+		alias         string
+		subscriptions []string
+		metadata      string
+	}{
+		{"valid", "steal_sticker", []string{"collected", "observe", "policy"}, validMetadata},
+		{"other alias", "send_message", []string{"policy", "observe", "collected"}, validMetadata},
+		{"duplicate alias", "send_sticker", []string{"policy", "observe", "collected"}, validMetadata},
+		{"missing subscription", "steal_sticker", []string{"policy", "observe"}, validMetadata},
+		{"extra subscription", "steal_sticker", []string{"policy", "observe", "collected", "other"}, validMetadata},
+		{"duplicate subscription", "steal_sticker", []string{"policy", "observe", "observe"}, validMetadata},
+		{"missing summary setting", "steal_sticker", []string{"policy", "observe", "collected"}, `{"guidance":"fixture"}`},
+		{"unknown metadata", "steal_sticker", []string{"policy", "observe", "collected"}, `{"guidance":"fixture","resumeSummaries":false,"extra":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := stickerCandidate{stickerHost: &stickerHost{}}
+			err := candidate.prepare(new(toolruntime.Registry), pluginpoc.Declaration{
+				Tools: []core.Tool{tool("send_sticker"), tool(tc.alias)}, Subscriptions: tc.subscriptions, Metadata: json.RawMessage(tc.metadata),
+			}, 1)
+			if tc.name == "valid" {
+				if err != nil || candidate.guidance != "fixture" || candidate.collection.ResumeSummaries || candidate.send.ID() == 0 || candidate.steal.ID() == 0 {
+					t.Fatalf("valid declaration was not prepared: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("invalid declaration was accepted")
+			}
+		})
 	}
 }
 
@@ -536,6 +574,49 @@ func TestPluginStickerRevokedWhileLoading(t *testing.T) {
 			t.Fatal(loaded, out, assets.store.Stats())
 		}
 	}
+}
+
+func TestPluginStickerOptInPersistsBeforeActivation(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "opt-in").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	a := pluginAdmin{t, m, id, plugins.Sticker}
+	installed := a.do(map[string]any{"action": "install", "version": "1.0.0"}, 200)
+	a.do(map[string]any{"action": "grant", "grants": installed.Permissions, "sessions": []string{}, "allSessions": true, "confirm": true}, 200)
+	if _, err := m.db.SQL.Exec(`CREATE TRIGGER reject_sticker_opt_in BEFORE UPDATE ON module_payloads BEGIN SELECT RAISE(ABORT, 'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	enable := map[string]any{"action": "enable", "confirm": true}
+	a.do(enable, 500)
+	if s := a.do(nil, 200); s.Enabled || s.Active || s.StickerMode != plugins.GoMode {
+		t.Fatal(s)
+	}
+	stickerDialogue(t, m.instances[id].runtime, stickerRun(id), "", "", true)
+	if _, err := m.db.SQL.Exec(`DROP TRIGGER reject_sticker_opt_in`); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(m.dir(id), "plugins", plugins.Sticker)
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache, []byte("unavailable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s := a.do(enable, 200); !s.Enabled || s.Active || s.StickerMode != plugins.PluginMode || s.Error == "" {
+		t.Fatal(s)
+	}
+	stickerDialogue(t, m.instances[id].runtime, stickerRun(id), "", "", false)
+	if err := m.Restart(id); err != nil {
+		t.Fatal(err)
+	}
+	if s := a.do(nil, 200); !s.Enabled || s.Active || s.StickerMode != plugins.PluginMode || s.Error == "" {
+		t.Fatal(s)
+	}
+	stickerDialogue(t, m.instances[id].runtime, stickerRun(id), "", "", false)
+	a.do(map[string]any{"action": "rollback", "confirm": true}, 200)
+	stickerDialogue(t, m.instances[id].runtime, stickerRun(id), "", "", true)
 }
 
 func TestPluginStickerRestartAndActivationFailure(t *testing.T) {

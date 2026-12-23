@@ -24,7 +24,7 @@ func TestPluginStickerCommittedCollectionSurvivesFormatterLoss(t *testing.T) {
 			item := m.instances[id]
 			r := item.runtime
 			assets := r.assembly.services.stickers
-			call := stickerCall{stickerHost: r.plugins.sticker, run: stickerRun(id)}
+			call := stickerCall{stickerHost: activeStickerHost(t, r), run: stickerRun(id)}
 			call.run.TempChat = &llm.TempChat{NoMemory: true}
 			if err := item.config.Update(admincmd.AdminQQIDsEnv, call.run.ActorUserID, false); err != nil {
 				t.Fatal(err)
@@ -45,7 +45,7 @@ func TestPluginStickerCommittedCollectionSurvivesFormatterLoss(t *testing.T) {
 				loads++
 				// Invocation already produced a valid decision. Lose the formatter
 				// deterministically without revoking the host's commit permission.
-				return data, call.vm.Close()
+				return data, call.session.Close()
 			}
 			verify := func(out string) {
 				t.Helper()

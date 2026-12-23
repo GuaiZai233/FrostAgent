@@ -5,19 +5,10 @@ package instance
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 )
-
-// A reload pins an actual live object, not merely a plugin ID. No second
-// candidate for the same slot is admitted until cleanup has finished.
-type pluginReload struct {
-	approval plugins.Entry
-	live     *managedPlugin
-	sticker  *stickerHost
-}
 
 // Management must take the instance operation lock before the set lock and
 // never wait for an operation that might itself be draining the runtime scope.
@@ -39,43 +30,40 @@ func (p *pluginSet) lockReload(guard reloadGuard) (func(), error) {
 	}, nil
 }
 
-func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel context.CancelFunc, guard reloadGuard) (*pluginReload, error) {
+// A reload pins the exact live generation and reserves its slot until cleanup.
+func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel context.CancelFunc, guard reloadGuard) (*managedPlugin, *reloadReservation, error) {
 	p := &r.plugins
 	unlock, err := p.lockReload(guard)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.stopped || p.db == nil || p.instance != r.Engine.InstanceID || r.Scope.Context().Err() != nil {
-		return nil, plugins.ErrCommand
+		return nil, nil, plugins.ErrCommand
 	}
 	if p.preparing[id] != nil {
-		return nil, plugins.ErrConflict
+		return nil, nil, plugins.ErrConflict
 	}
-	var reload pluginReload
-	switch {
-	case id == plugins.Sticker && p.sticker != nil && p.sticker.valid():
-		reload.approval, reload.sticker = p.sticker.entry, p.sticker
-	case p.live[id] != nil:
-		reload.approval, reload.live = p.live[id].approval, p.live[id]
-	default:
+	old := p.live[id]
+	if old == nil || !old.valid() {
 		// No reservation. An outdated card still needs a conflict response
 		// after disable, revocation or uninstall.
-		return nil, nil
+		return nil, nil, nil
 	}
-	if revision != "" && reload.approval.Status().Revision != revision {
-		return nil, plugins.ErrConflict
+	if revision != "" && old.approval.Status().Revision != revision {
+		return nil, nil, plugins.ErrConflict
 	}
 	// Serialize cache creation with uninstall. Compilation below never
 	// creates files or reopens a potentially removed directory.
 	if err := pluginCache(p.dir, id, false); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	p.preparing[id] = cancel
-	return &reload, nil
+	reservation := &reloadReservation{cancel: cancel}
+	p.preparing[id] = reservation
+	return old, reservation, nil
 }
 
 func (r *Runtime) reloadPlugin(ctx context.Context, id string) error {
@@ -93,15 +81,20 @@ func (r *Runtime) reloadApproved(ctx context.Context, id, revision string, guard
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(r.Scope.Context(), cancel)()
-	old, err := r.beginReload(ctx, id, revision, cancel, guard)
+	old, reservation, err := r.beginReload(ctx, id, revision, cancel, guard)
 	if err != nil {
 		return err
 	}
 	p := &r.plugins
 	if old != nil {
 		defer func() {
+			if p.reloadCleanupHook != nil {
+				p.reloadCleanupHook()
+			}
 			p.mu.Lock()
-			delete(p.preparing, id)
+			if p.preparing[id] == reservation {
+				delete(p.preparing, id)
+			}
 			p.mu.Unlock()
 			// VM initialization may wrap or discard its cancellation error.
 			if err != nil && ctx.Err() != nil {
@@ -125,55 +118,36 @@ func (r *Runtime) reloadApproved(ctx context.Context, id, revision string, guard
 			continue
 		}
 		if old.approval.SameApproval(entry) {
-			return r.replacePlugin(ctx, id, entry, old, guard)
+			return r.replacePlugin(ctx, id, old, guard)
 		}
 	}
 	return plugins.ErrConflict
 }
 
-func (r *Runtime) replacePlugin(ctx context.Context, id string, entry plugins.Entry, old *pluginReload, guard reloadGuard) error {
+func (r *Runtime) replacePlugin(ctx context.Context, id string, old *managedPlugin, guard reloadGuard) error {
 	p := &r.plugins
-	publish := func(swap func() error) error {
-		unlock, err := p.lockReload(guard)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil ||
-			(old.sticker != nil && p.sticker != old.sticker) || (old.live != nil && p.live[id] != old.live) {
-			return plugins.ErrConflict
-		}
-		return swap()
-	}
-	if old.sticker != nil {
-		candidate, err := p.prepareSticker(ctx, r, entry)
-		if err != nil {
-			return err
-		}
-		if err := publish(func() error { return candidate.publish(ctx, old.sticker) }); err != nil {
-			return errors.Join(err, candidate.close())
-		}
-		r.finishReplacement(old.sticker.close())
-		return nil
-	}
-	var ready atomic.Bool
-	ready.Store(true) // still unpublished; the approval is already durable
-	candidate, err := p.prepareManaged(ctx, r, entry, old.live.counter, &ready)
+	candidate, err := p.lifecycle.Prepare(ctx, id, old.run.Generation)
 	if err != nil {
+		if !old.valid() {
+			return errors.Join(plugins.ErrConflict, err)
+		}
 		return err
 	}
-	err = publish(func() error {
-		next, err := candidate.Publish(ctx, old.live.Runtime)
-		if err == nil {
-			p.live[id] = &managedPlugin{next, entry, old.live.counter}
-		}
-		return err
-	})
+	unlock, err := p.lockReload(guard)
 	if err != nil {
-		return errors.Join(err, candidate.Close())
+		return errors.Join(err, candidate.Abort())
 	}
-	r.finishReplacement(old.live.Close())
-	return nil
+	if p.stopped || r.Scope.Context().Err() != nil || ctx.Err() != nil || p.live[id] != old || !old.valid() {
+		unlock()
+		return errors.Join(plugins.ErrConflict, candidate.Abort())
+	}
+	err = candidate.CommitLocked(ctx, unlock)
+	if err != nil && !old.valid() {
+		// The old generation faulted after preparation. Never replay or report
+		// this as an internal failure when the published target is already gone.
+		return errors.Join(plugins.ErrConflict, err)
+	}
+	return err
 }
 
 // Publication is irreversible. A disposer failure is diagnostic only and

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -25,18 +26,24 @@ func TestStickerVMReviewedPackages(t *testing.T) {
 				t.Fatal(err)
 			}
 			grants := pkg.Permissions()
-			if _, _, err := OpenSticker(t.Context(), pkg, grants[:len(grants)-1]); !errors.Is(err, ErrDenied) {
+			if _, _, err := OpenVerified(t.Context(), pkg, grants[:len(grants)-1]); !errors.Is(err, ErrDenied) {
 				t.Fatal("activation without messages.send", err)
 			}
-			s, start, err := OpenSticker(t.Context(), pkg, grants)
+			s, start, err := OpenVerified(t.Context(), pkg, grants)
 			if err != nil {
 				t.Fatal("start", err)
 			}
 			defer s.Close()
-			if !strings.Contains(start, `"send_sticker"`) || !strings.Contains(start, `"steal_sticker"`) || !strings.Contains(start, `"resumeSummaries":true`) {
-				t.Fatal(start)
+			var metadata struct {
+				Guidance        string `json:"guidance"`
+				ResumeSummaries bool   `json:"resumeSummaries"`
 			}
-			call := func(method, payload string, bridge StickerBridge) string {
+			if len(start.Tools) != 2 || start.Tools[0].Name != "send_sticker" || start.Tools[1].Name != "steal_sticker" ||
+				!slices.Equal(start.Subscriptions, []string{"policy", "observe", "collected"}) ||
+				json.Unmarshal(start.Metadata, &metadata) != nil || metadata.Guidance == "" || !metadata.ResumeSummaries {
+				t.Fatal(start, metadata)
+			}
+			call := func(method, payload string, bridge Bridge) string {
 				t.Helper()
 				out, err := s.Call(t.Context(), method, payload, bridge)
 				if err != nil {
@@ -105,7 +112,7 @@ func TestStickerVMConfirmationBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, _, err := OpenSticker(t.Context(), pkg, pkg.Permissions())
+		s, _, err := OpenVerified(t.Context(), pkg, pkg.Permissions())
 		if err != nil {
 			t.Fatal(err)
 		}

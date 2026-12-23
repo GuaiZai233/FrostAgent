@@ -1,5 +1,4 @@
 import { definePlugin } from 'frostagent_core';
+import { echoTool } from '../demo';
 
-export default definePlugin((core) =>
-  core.tool('echo', async ({ text }, call) => call.echo(text)),
-);
+export default definePlugin((core) => core.tool(echoTool()));

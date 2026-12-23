@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -127,7 +128,13 @@ func authorizeScheduledTasks(w http.ResponseWriter, r *http.Request, getenv func
 	return true
 }
 
-func scheduledTasksHandler(service *scheduledtasks.Service, scope *runtimescope.Scope, getenv func(string) string) http.Handler {
+func scheduledExecutionUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = w.Write([]byte(`{"error":"实例未运行"}`))
+}
+
+func scheduledTasksHandler(service *scheduledtasks.Service, scope *runtimescope.Scope, getenv func(string) string, stopping *atomic.Bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeScheduledTasks(w, r, getenv) {
 			return
@@ -136,11 +143,17 @@ func scheduledTasksHandler(service *scheduledtasks.Service, scope *runtimescope.
 			service.ServeHTTP(w, r)
 			return
 		}
+		if stopping != nil && stopping.Load() {
+			scheduledExecutionUnavailable(w)
+			return
+		}
 		done, admitted := scope.Enter()
+		if admitted && stopping != nil && stopping.Load() {
+			done()
+			admitted = false
+		}
 		if !admitted {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":"实例未运行"}`))
+			scheduledExecutionUnavailable(w)
 			return
 		}
 		defer done()

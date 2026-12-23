@@ -7,6 +7,51 @@ import (
 	"testing"
 )
 
+func TestPreparePluginRejectsInvalidGroup(t *testing.T) {
+	var registry Registry
+	const read, write = "plugin__host__read", "plugin__host__write"
+	a, b := fixture(read), fixture(write)
+	a.Owner.Source, b.Owner.Source = Plugin, Plugin
+	generation := b
+	generation.Owner.Generation++
+	foreign := b
+	foreign.Owner.ID = "other"
+	foreign.Tool.Definition.Name = "plugin__other__write"
+	builtin := fixture("write")
+	alias := aliasRegistration("send_sticker")
+	for _, tc := range []struct {
+		name string
+		regs []Registration
+		err  error
+	}{
+		{"empty", nil, ErrInvalid},
+		{"duplicate", []Registration{a, a}, ErrConflict},
+		{"mixed generation", []Registration{a, generation}, ErrInvalid},
+		{"mixed owner", []Registration{a, foreign}, ErrInvalid},
+		{"non-plugin", []Registration{builtin}, ErrInvalid},
+		{"trusted alias", []Registration{alias}, ErrInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if g, err := registry.PreparePlugin(tc.regs...); g != nil || !errors.Is(err, tc.err) || registry.nextID != 0 {
+				t.Fatalf("prepared invalid group: %v %v", g, err)
+			}
+		})
+	}
+	candidate, err := registry.PreparePlugin(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Register(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := candidate.Publish(t.Context(), nil, nil); !errors.Is(err, ErrConflict) {
+		t.Fatal("accepted partially conflicting group", err)
+	}
+	if _, snapshot := registry.Snapshot(t.Context(), nil); snapshot.Has(read) || !snapshot.Has(write) {
+		t.Fatal("failed group changed registrations")
+	}
+}
+
 func TestPluginGroupReplacement(t *testing.T) {
 	var registry, foreign Registry
 	const send, steal = "send_sticker", "steal_sticker"

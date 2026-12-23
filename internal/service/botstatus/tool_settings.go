@@ -62,8 +62,13 @@ func (s *Service) managedTool(name string) (llm.ToolExecutor, bool) {
 	if tool, ok := s.engine.ToolRegistry[name]; ok {
 		return tool, true
 	}
-	tool, ok := s.engine.SubagentTools[name]
-	return tool, ok
+	if tool, ok := s.engine.SubagentTools[name]; ok {
+		return tool, true
+	}
+	if s.engine != nil && s.engine.HasManagedTool(name) {
+		return nil, true
+	}
+	return nil, false
 }
 
 // legacyToolSettings only accepts retired names advertised by registered tools.

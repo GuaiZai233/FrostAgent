@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
@@ -42,10 +43,7 @@ func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
 	// Pause an actual Cordis request during P1's Bridge recheck, after VM
 	// admission but before the one allowed count operation is committed.
 	pause := func(context.Context, string) bool {
-		r.mu.Lock()
-		running := r.cancel != nil
-		r.mu.Unlock()
-		if running {
+		if r.Resources().Busy {
 			close(entered)
 			<-resume
 		}
@@ -75,7 +73,7 @@ func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
 	queued := invoke(nil)
 	go r.Close()
 	select {
-	case <-r.stopped:
+	case <-r.session.stopped:
 	case <-time.After(time.Second):
 		t.Fatal("retirement blocked behind VM")
 	}
@@ -127,7 +125,7 @@ func TestManagedCanceledCandidateDisposesOnlyItsVM(t *testing.T) {
 	unpublished := candidate.live
 	ctx, view := registry.Snapshot(scopeContext(t.Context(), s), nil)
 	name := "plugin__" + pkg.ID() + "__echo"
-	if unpublished.active || unpublished.vm == nil || !view.Owns(old.handle, name) || view.Owns(unpublished.handle, name) {
+	if unpublished.active || unpublished.session.vm == nil || !view.Owns(old.handles[name], name) || view.Owns(unpublished.handles[name], name) {
 		t.Fatal("candidate acquired authority before publication")
 	}
 	canceled, cancel := context.WithCancel(t.Context())
@@ -135,7 +133,7 @@ func TestManagedCanceledCandidateDisposesOnlyItsVM(t *testing.T) {
 	if _, err := candidate.Publish(canceled, old); !errors.Is(err, context.Canceled) {
 		t.Fatal("published canceled VM", err)
 	}
-	if unpublished.vm != nil || unpublished.active || !view.Available(ctx, name) {
+	if unpublished.session.vm != nil || unpublished.active || !view.Available(ctx, name) {
 		t.Fatal("candidate cleanup leaked its VM or disturbed the live one")
 	}
 }
@@ -169,9 +167,10 @@ func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
 			return out.Content, err
 		}
 		if file == "local" {
-			text := strings.Repeat("a", 4096)
-			if out, err := invoke(text); err != nil || out != text || counter != 8 {
-				t.Fatal(len(out), err, counter)
+			for _, text := range []string{strings.Repeat("a", 4096), strings.Repeat("\x00", 4096)} {
+				if out, err := invoke(text); err != nil || out != text || counter != 8 {
+					t.Fatal(len(out), err, counter)
+				}
 			}
 			continue
 		}
@@ -180,7 +179,7 @@ func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
 				t.Fatal("counter changed on rejected input", len(input), counter)
 			}
 		}
-		for i, input := range []string{strings.Repeat("a", 4078), strings.Repeat("界", 1359) + "a", strings.Repeat("z", 4078)} {
+		for i, input := range []string{strings.Repeat("a", 4078), strings.Repeat("界", 1359) + "a", strings.Repeat("\x00", 4078)} {
 			if i == 2 {
 				counter = 1<<53 - 2
 			}
@@ -189,6 +188,47 @@ func TestManagedCountReservesResultBytesBeforeCommit(t *testing.T) {
 				t.Fatal(len(out), len(want), err, counter)
 			}
 		}
+	}
+}
+
+func TestVerifiedCountRejectsDuplicateText(t *testing.T) {
+	raw, err := os.ReadFile("../plugins/artifacts/local-upgrade.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := plugins.Verify(plugins.Local, string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := OpenVerified(t.Context(), pkg, pkg.Permissions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	for _, tc := range []struct {
+		name, args, want string
+		wantCalls        int
+	}{
+		{"duplicate", `{"text":"first","text":"second"}`, "", 0},
+		{"escaped duplicate", `{"text":"first","te\u0078t":"second"}`, "", 0},
+		{"valid escaped text", `{"te\u0078t":"say \"hello\" \u754c"}`, `say "hello" 界 #1`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			payload := encode(map[string]string{"name": "echo", "args": tc.args})
+			out, err := s.Call(t.Context(), "invoke", payload, func(_ context.Context, method, payload string) (string, error) {
+				if method != plugins.Count || payload != "" {
+					t.Errorf("unexpected bridge request %q %q", method, payload)
+					return "", ErrDenied
+				}
+				calls++
+				return "1", nil
+			})
+			if out != tc.want || calls != tc.wantCalls || (err == nil) != (tc.wantCalls > 0) {
+				t.Fatalf("result %q, err %v, count calls %d; want %q and %d count calls", out, err, calls, tc.want, tc.wantCalls)
+			}
+		})
 	}
 }
 
@@ -240,5 +280,105 @@ func TestManagedCordis(t *testing.T) {
 				t.Fatal("stale tool")
 			}
 		})
+	}
+}
+
+func TestManagedFailedSwapDrainsOutsidePublicationLocks(t *testing.T) {
+	raw, err := os.ReadFile("../plugins/artifacts/bundled.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := plugins.Verify(plugins.Bundled, string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := pluginlife.New(t.Context(), nil)
+	defer graph.Close()
+	var registry toolruntime.Registry
+	scope := Scope{"instance", "actor", "session", 1}
+	cfg := Managed{Config: config(scope), GrantsForPackage: pkg.Permissions(), Allowed: func(s Scope) bool { return s == scope }}
+	var live, unpublished *Runtime
+	started := make(chan struct{})
+	d := pluginlife.Definition{ID: pkg.ID(), Version: pkg.Version(), Source: pluginlife.Bundled, Activate: func(ctx context.Context, run *pluginlife.Run) error {
+		cfg.Generation = run.Generation
+		candidate, err := PrepareVerified(ctx, &registry, pkg, cfg)
+		if err != nil {
+			return err
+		}
+		owned := candidate.live
+		if live != nil {
+			unpublished = owned
+		}
+		run.Own(func() error {
+			if candidate.live != nil {
+				return candidate.Close()
+			}
+			return owned.Close()
+		})
+		return run.Stage(func(ctx context.Context, prior *pluginlife.Run) error {
+			if prior != nil {
+				close(started)
+			}
+			next, err := candidate.TryPublish(ctx, live)
+			if err == nil {
+				live = next
+			}
+			return err
+		}, nil)
+	}}
+	if err := graph.Register(t.Context(), d, true); err != nil {
+		t.Fatal(err)
+	}
+	generation, _ := graph.Status(d.ID)
+	pending, err := graph.Prepare(t.Context(), d.ID, generation.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pin the old commit and the candidate VM gate independently. Cancellation
+	// after the graph check but before the registry swap forces a publish error.
+	old := live
+	old.mu.Lock()
+	unpublished.session.gate <- struct{}{}
+	release := sync.OnceFunc(func() { <-unpublished.session.gate })
+	defer release()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var host sync.Mutex
+	host.Lock()
+	done := make(chan error, 1)
+	go func() { done <- pending.CommitLocked(ctx, host.Unlock) }()
+	<-started
+	cancel()
+	old.mu.Unlock()
+	select {
+	case <-unpublished.session.stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("candidate was not retired")
+	}
+	unlocked := host.TryLock()
+	if unlocked {
+		host.Unlock()
+	}
+	neighbor := make(chan error, 1)
+	go func() {
+		neighbor <- graph.Register(t.Context(), pluginlife.Definition{ID: "neighbor", Source: pluginlife.Native, Version: "1", Activate: func(context.Context, *pluginlife.Run) error { return nil }}, true)
+	}()
+	select {
+	case err := <-neighbor:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(time.Second):
+		t.Error("unrelated slot blocked by candidate disposal")
+	}
+	if !unlocked {
+		t.Error("candidate disposal retained host lock")
+	}
+	release()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if old != live || !old.active || unpublished.session.vm != nil {
+		t.Fatal("failed swap leaked or damaged the active VM")
 	}
 }

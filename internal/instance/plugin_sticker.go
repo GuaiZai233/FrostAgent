@@ -5,13 +5,16 @@ package instance
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
@@ -21,6 +24,8 @@ import (
 // initialize runs before publication. Reverse connections can arrive before
 // StartBackground and must never see Go tools in an opted-in instance.
 func (p *pluginSet) initialize(r *Runtime) {
+	p.runtime = r
+	p.lifecycle = r.assembly.lifecycle
 	entries, err := plugins.Read(context.Background(), p.db, p.instance)
 	if err == nil {
 		for _, e := range entries {
@@ -39,33 +44,13 @@ func disableStickers(r *Runtime) {
 	r.assembly.services.stickers.stealer.SetPolicy(&sticker.CollectionPolicy{})
 }
 
-// changeSticker is serialized by the same operation/instance locks as P7.
-// A durable opt-in precedes activation: a failed VM must not wake the Go path
-// on restart. Only a confirmed rollback returns to that path.
-func (p *pluginSet) changeSticker(ctx context.Context, r *Runtime, next plugins.Entry, cmd plugins.Command) error {
-	if cmd.Action == "install" || cmd.Action == "upgrade" {
-		if err := pluginCache(p.dir, cmd.ID, false); err != nil {
-			return err
-		}
-	}
-	p.retireSticker()
-	if err := next.Save(ctx, p.db, p.instance); err != nil {
-		p.failures[cmd.ID] = "sticker update failed; reload and retry"
-		return err
-	}
-	if cmd.Action == "uninstall" && pluginCache(p.dir, cmd.ID, true) != nil {
-		p.failures[cmd.ID] = "cache cleanup failed"
-	}
-	if r == nil || p.stopped || r.Scope.Context().Err() != nil {
-		return nil
-	}
-	switch cmd.Action {
-	case "enable":
-		disableStickers(r)
-		p.activateSticker(ctx, r, next)
+// The opt-in is already durable when the Go provider is disabled. A failed
+// activation stays opted in. Only an explicit, saved rollback restores Go.
+func (p *pluginSet) applyStickerMode(ctx context.Context, r *Runtime, next *plugins.Entry, action string) error {
+	switch action {
 	case "rollback":
 		if err := r.Engine.RestoreGoStickerProvider(); err != nil {
-			p.failures[cmd.ID] = "Go sticker registration failed"
+			p.failures[plugins.Sticker] = "Go sticker registration failed"
 			return err
 		}
 		r.assembly.services.stickers.stealer.SetPolicy(nil)
@@ -73,14 +58,14 @@ func (p *pluginSet) changeSticker(ctx context.Context, r *Runtime, next plugins.
 	return nil
 }
 
-// One immutable full-instance grant owns two handles, one JS VM and the
-// collection callbacks. Never wait for the VM or an adapter under commitMu.
+// One immutable full-instance grant owns two handles and the collection
+// callbacks. Never wait for the session or an adapter under commitMu.
 type stickerHost struct {
 	set         *pluginSet
 	runtime     *Runtime
 	entry       plugins.Entry
 	resolve     func(context.Context) (llm.RunContext, bool)
-	vm          *pluginpoc.StickerVM
+	session     *pluginpoc.Session
 	send, steal toolruntime.Handle
 	collection  *sticker.CollectionPolicy
 	active      atomic.Bool
@@ -89,29 +74,26 @@ type stickerHost struct {
 	cancel      context.CancelFunc
 }
 
-func (p *pluginSet) retireSticker() {
-	h := p.sticker
-	if h == nil {
-		return
-	}
-	p.sticker = nil
-	if cancel := p.preparing[plugins.Sticker]; cancel != nil {
-		cancel()
-	}
+func (h *stickerHost) deactivate() {
 	h.revoke()
 	disableStickers(h.runtime)
-	if h.close() != nil {
-		p.failures[plugins.Sticker] = "sticker disposal failed"
-	}
 }
 
-// Never disable a provider by name from generation cleanup. Its slot may
+func (h *stickerHost) Resources() *pluginpoc.Resources {
+	return h.session.Resources()
+}
+
+// Generation cleanup only disposes its own handles. The provider slot may
 // already belong to the successor, including after an unsuccessful candidate.
-func (h *stickerHost) close() error {
-	h.cancel()
+func (h *stickerHost) UnregisterTools() {
 	h.send.Dispose()
 	h.steal.Dispose()
-	return h.vm.Close()
+}
+
+func (h *stickerHost) Close() error {
+	h.cancel()
+	h.UnregisterTools()
+	return h.session.Close()
 }
 
 func (h *stickerHost) revoke() {
@@ -121,8 +103,12 @@ func (h *stickerHost) revoke() {
 	h.cancel()
 }
 
+func (h *stickerHost) admitted() bool {
+	return h.active.Load()
+}
+
 func (h *stickerHost) valid() bool {
-	return h.active.Load() && h.life.Err() == nil
+	return h.admitted() && h.life.Err() == nil
 }
 
 func (h *stickerHost) commit(fn func() error) error {
@@ -140,40 +126,21 @@ type stickerCandidate struct {
 	guidance string
 }
 
-func (p *pluginSet) activateSticker(ctx context.Context, r *Runtime, entry plugins.Entry) {
-	if pluginCache(p.dir, plugins.Sticker, false) != nil {
-		p.failures[plugins.Sticker] = "sticker activation unavailable"
-		return
-	}
-	candidate, err := p.prepareSticker(ctx, r, entry)
-	if err != nil {
-		p.failures[plugins.Sticker] = err.Error()
-		return
-	}
-	if err := candidate.publish(ctx, nil); err != nil {
-		p.failures[plugins.Sticker] = "sticker registration failed"
-		if candidate.close() != nil {
-			p.failures[plugins.Sticker] = "sticker disposal failed"
-		}
-	}
-}
-
-func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugins.Entry) (*stickerCandidate, error) {
-	pkg, err := entry.Activation()
+func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugins.Entry, pkg plugins.Verified, run *pluginlife.Run) (*stickerCandidate, error) {
 	s := entry.Status()
-	if err != nil || !s.AllSessions || s.StickerMode != plugins.PluginMode {
+	if pkg.ID() != plugins.Sticker || !s.AllSessions || s.StickerMode != plugins.PluginMode || !slices.Equal(s.Grants, pkg.Permissions()) {
 		return nil, errors.New("sticker activation unavailable")
 	}
-	vm, raw, err := pluginpoc.OpenSticker(ctx, pkg, s.Grants)
+	session, declaration, err := pluginpoc.OpenVerified(ctx, pkg, s.Grants)
 	if err != nil {
 		return nil, errors.New("sticker runtime unavailable")
 	}
 	registry, resolve := r.Engine.StickerPluginHost()
-	life, cancel := context.WithCancel(r.Scope.Context())
-	h := &stickerHost{set: p, runtime: r, resolve: resolve, vm: vm, entry: entry, life: life, cancel: cancel}
+	life, cancel := context.WithCancel(run.Context())
+	h := &stickerHost{set: p, runtime: r, resolve: resolve, session: session, entry: entry, life: life, cancel: cancel}
 	candidate := &stickerCandidate{stickerHost: h}
-	if err := candidate.prepare(registry, raw); err != nil {
-		if h.close() != nil {
+	if err := candidate.prepare(registry, declaration, run.Generation); err != nil {
+		if h.Close() != nil {
 			return nil, errors.New("sticker disposal failed")
 		}
 		return nil, errors.New("sticker registration failed")
@@ -181,18 +148,21 @@ func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugin
 	return candidate, nil
 }
 
-func (c *stickerCandidate) prepare(registry *toolruntime.Registry, raw string) error {
+func (c *stickerCandidate) prepare(registry *toolruntime.Registry, declaration pluginpoc.Declaration, generation uint64) error {
 	h := c.stickerHost
-	var start struct {
-		Tools           []core.Tool `json:"tools"`
-		Guidance        string      `json:"guidance"`
-		ResumeSummaries bool        `json:"resumeSummaries"`
+	var metadata struct {
+		Guidance        string `json:"guidance"`
+		ResumeSummaries *bool  `json:"resumeSummaries"`
 	}
-	if registry == nil || json.Unmarshal([]byte(raw), &start) != nil || len(start.Tools) != 2 || start.Tools[0].Name == start.Tools[1].Name || start.Guidance == "" {
+	tools, subscriptions := declaration.Tools, declaration.Subscriptions
+	if registry == nil || len(tools) != 2 || len(subscriptions) != 3 ||
+		!slices.Contains(subscriptions, "policy") || !slices.Contains(subscriptions, "observe") || !slices.Contains(subscriptions, "collected") ||
+		jsonv2.Unmarshal(declaration.Metadata, &metadata, jsonv2.RejectUnknownMembers(true)) != nil ||
+		metadata.Guidance == "" || len(metadata.Guidance) > 64<<10 || metadata.ResumeSummaries == nil {
 		return pluginpoc.ErrInvalid
 	}
-	owner := toolruntime.Owner{Source: toolruntime.Plugin, ID: plugins.Sticker, Generation: pluginGeneration.Add(1)}
-	h.collection = &sticker.CollectionPolicy{Auto: h.observe, Commit: h.commit, ResumeSummaries: start.ResumeSummaries}
+	owner := toolruntime.Owner{Source: toolruntime.Plugin, ID: plugins.Sticker, Generation: generation}
+	h.collection = &sticker.CollectionPolicy{Auto: h.observe, Commit: h.commit, ResumeSummaries: *metadata.ResumeSummaries}
 	reg := func(tool core.Tool) toolruntime.Registration {
 		return toolruntime.Registration{
 			Owner: owner,
@@ -200,44 +170,65 @@ func (c *stickerCandidate) prepare(registry *toolruntime.Registry, raw string) e
 			Check: func(ctx context.Context) error { return h.check(ctx, tool.Name) },
 		}
 	}
-	group, err := registry.PrepareSticker(reg(start.Tools[0]), reg(start.Tools[1]))
+	group, err := registry.PrepareSticker(reg(tools[0]), reg(tools[1]))
 	if err != nil {
 		return err
 	}
-	c.group, c.guidance = group, start.Guidance
+	c.group, c.guidance = group, metadata.Guidance
 	h.send, h.steal = group.Handle("send_sticker"), group.Handle("steal_sticker")
 	return nil
 }
 
 // Called with the set lock. Match collection commits' lock order: host
-// admission -> collection -> policy -> registry. Neither JS nor disposal runs
-// inside publication. Failed publication cannot disturb the previous gate.
-func (c *stickerCandidate) publish(ctx context.Context, old *stickerHost) error {
+// admission -> collection -> policy -> registry. The old admission gate is
+// acquired before the lifecycle graph lock; the final swap stays nonblocking.
+// Neither JS nor disposal runs inside publication.
+func (c *stickerCandidate) preparePublish(ctx context.Context, prior pluginRuntime) (func(), func(context.Context) (pluginRuntime, error), error) {
 	h := c.stickerHost
+	var old *stickerHost
 	var previous []toolruntime.Handle
 	var collection *sticker.CollectionPolicy
-	if old != nil {
+	if prior != nil {
+		var ok bool
+		old, ok = prior.(*stickerHost)
+		if !ok {
+			return nil, nil, pluginpoc.ErrDenied
+		}
 		old.commitMu.Lock()
-		defer old.commitMu.Unlock()
-		if !old.valid() {
-			return pluginpoc.ErrDenied
+		if !old.valid() || ctx.Err() != nil {
+			old.commitMu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, pluginpoc.ErrDenied
 		}
 		previous = []toolruntime.Handle{old.send, old.steal}
 		collection = old.collection
+	} else if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
-	stealer := h.runtime.assembly.services.stickers.stealer
-	err := stealer.PublishPolicy(collection, h.collection, func() error {
-		return h.runtime.Engine.PublishStickerPlugin(ctx, c.group, previous, c.guidance, h.policy, func() {
-			if old != nil {
-				old.active.Store(false)
-			}
-			h.active.Store(true)
+	var once sync.Once
+	release := func() {
+		if old != nil {
+			once.Do(old.commitMu.Unlock)
+		}
+	}
+	commit := func(ctx context.Context) (pluginRuntime, error) {
+		stealer := h.runtime.assembly.services.stickers.stealer
+		err := stealer.PublishPolicy(collection, h.collection, func() error {
+			return h.runtime.Engine.PublishStickerPlugin(ctx, c.group, previous, c.guidance, h.policy, func() {
+				if old != nil {
+					old.active.Store(false)
+				}
+				h.active.Store(true)
+			})
 		})
-	})
-	if err == nil {
-		h.set.sticker = h
+		if err != nil {
+			return nil, err
+		}
+		return h, nil
 	}
-	return err
+	return release, commit, nil
 }
 
 func (h *stickerHost) check(ctx context.Context, name string) error {
@@ -251,7 +242,7 @@ func (h *stickerHost) check(ctx context.Context, name string) error {
 	return nil
 }
 
-func (h *stickerHost) call(ctx context.Context, method string, input any, bridge pluginpoc.StickerBridge) (string, error) {
+func (h *stickerHost) call(ctx context.Context, method string, input any, bridge pluginpoc.Bridge) (string, error) {
 	if !h.valid() {
 		return "", pluginpoc.ErrDenied
 	}
@@ -259,7 +250,7 @@ func (h *stickerHost) call(ctx context.Context, method string, input any, bridge
 	if err != nil {
 		return "", err
 	}
-	out, err := h.vm.Call(ctx, method, string(data), bridge)
+	out, err := h.session.Call(ctx, method, string(data), bridge)
 	if errors.Is(err, pluginpoc.ErrRuntime) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil) {
 		// Do not re-enter Engine policy disposal on its own callback stack.
 		h.revoke()
@@ -267,8 +258,9 @@ func (h *stickerHost) call(ctx context.Context, method string, input any, bridge
 			p := h.set
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			if p.sticker == h {
-				p.retireSticker()
+			if live := p.live[plugins.Sticker]; live != nil && live.pluginRuntime == h {
+				h.deactivate()
+				live.run.Fail(err)
 				p.failures[plugins.Sticker] = "sticker runtime failed"
 			}
 		})
