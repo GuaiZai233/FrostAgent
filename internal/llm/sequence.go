@@ -8,6 +8,14 @@ import (
 	"time"
 )
 
+const (
+	interruptHoldThreshold = 3
+	interruptHoldWindow    = 10 * time.Second
+)
+
+// NOTE: 后续插件系统完善后，这个连续打断退避与消息合并功能必须从 agent loop
+// 的硬编码逻辑迁移为 core 插件；届时这里只保留通用的执行序列和取消语义。
+
 // executionSequence owns private, in-memory task state. Conversation history,
 // memory ownership and the sandbox namespace remain on the parent session.
 type executionSequence struct {
@@ -23,6 +31,10 @@ type executionSequence struct {
 	messageIDs      map[uint64]bool
 	memoryWritten   bool
 	skillInputs     []string
+	// interruptStreak and holdUntil implement the temporary hard-coded burst
+	// protection for in-flight dialogue endpoint calls.
+	interruptStreak int
+	holdUntil       time.Time
 }
 
 // ReserveSequenceTurn reserves arrival order without serializing other senders.
@@ -65,6 +77,27 @@ func (s *SessionContext) reserveSequenceTurnLocked(parent context.Context, key s
 	defer lane.mu.Unlock()
 	ctx, cancel := context.WithCancel(parent)
 	t := &SessionTurn{done: make(chan struct{}), epoch: s.epoch, lane: lane, ctx: ctx, session: s}
+	now := time.Now()
+	ordinary := !proactive && !completion
+	holdActive := !lane.holdUntil.IsZero() && now.Before(lane.holdUntil)
+	if !holdActive {
+		lane.holdUntil = time.Time{}
+	}
+	interruptedCall := interrupt && !completion && lane.active != nil &&
+		!lane.active.completion && lane.active.modelInFlight.Load() && !lane.active.Interrupted()
+	if ordinary {
+		if holdActive {
+			// A new message restarts the quiet window; older queued inputs are
+			// cancelled below so they enter history without calling the model.
+			lane.holdUntil = now.Add(interruptHoldWindow)
+		} else if interruptedCall {
+			lane.interruptStreak++
+			if lane.interruptStreak >= interruptHoldThreshold {
+				lane.interruptStreak = 0
+				lane.holdUntil = now.Add(interruptHoldWindow)
+			}
+		}
+	}
 	if completion {
 		t.completion, t.completionKey = true, key
 		t.skillState = &SessionContext{epoch: s.epoch}
@@ -90,10 +123,95 @@ func (s *SessionContext) reserveSequenceTurnLocked(parent context.Context, key s
 				old.cancel()
 			}
 		}
+	} else if ordinary && holdActive {
+		// Messages arriving during the hold are accepted at the tail, but only
+		// the final queued turn may call the model when the quiet window ends.
+		if lane.active != nil && !lane.active.completion {
+			lane.active.cancel()
+		}
+		for old := lane.tail; old != nil; old = old.previous {
+			if !old.completion {
+				old.cancel()
+			}
+		}
 	}
 	t.previous = lane.tail
 	lane.tail = t
 	return t
+}
+
+// waitForEndpointHold delays only the turn that would issue the next model
+// request. Cancellation wakes queued predecessors immediately so their user
+// inputs can be committed to history before the eventual batch call.
+func (t *SessionTurn) waitForEndpointHold(ctx context.Context) bool {
+	if t == nil || t.lane == nil || t.completion {
+		return true
+	}
+	lane := t.lane
+	for {
+		lane.mu.Lock()
+		deadline := lane.holdUntil
+		lane.mu.Unlock()
+		if deadline.IsZero() {
+			return true
+		}
+		now := time.Now()
+		if !now.Before(deadline) {
+			lane.mu.Lock()
+			if lane.holdUntil.Equal(deadline) && !time.Now().Before(deadline) {
+				lane.holdUntil = time.Time{}
+			}
+			lane.mu.Unlock()
+			return true
+		}
+		timer := time.NewTimer(deadline.Sub(now))
+		select {
+		case <-ctx.Done():
+			stopTimer(timer)
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
+func stopTimer(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+}
+
+// beginModelCall and endModelCall synchronize in-flight accounting with
+// reserveSequenceTurnLocked under the lane mutex. They are called around the
+// actual provider.Chat invocation, not around billing or settlement. A
+// successful, non-interrupted provider response breaks the interrupt streak.
+func (t *SessionTurn) beginModelCall() bool {
+	if t == nil || t.lane == nil || t.completion {
+		return true
+	}
+	lane := t.lane
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	if t.Interrupted() {
+		return false
+	}
+	t.modelInFlight.Store(true)
+	return true
+}
+
+func (t *SessionTurn) endModelCall(completed bool) {
+	if t == nil || t.lane == nil || t.completion {
+		return
+	}
+	lane := t.lane
+	lane.mu.Lock()
+	t.modelInFlight.Store(false)
+	if completed && !t.Interrupted() {
+		lane.interruptStreak = 0
+	}
+	lane.mu.Unlock()
 }
 
 // WaitForCompletion waits for a reserved completion's FIFO slot or revocation.
@@ -378,6 +496,8 @@ func (t *SessionTurn) finishSubagentCompletion() {
 func (s *SessionContext) cancelSequencesLocked() {
 	for _, lane := range s.sequences {
 		lane.mu.Lock()
+		lane.interruptStreak = 0
+		lane.holdUntil = time.Time{}
 		if lane.active != nil {
 			lane.active.cancel()
 		}

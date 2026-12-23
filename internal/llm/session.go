@@ -198,6 +198,7 @@ type SessionTurn struct {
 	session         *SessionContext
 	completion      bool // Protected, transcript-free delivery turn.
 	completionKey   string
+	modelInFlight   atomic.Bool // The dialogue run is inside a provider request.
 }
 
 func (t *SessionTurn) Wait() {

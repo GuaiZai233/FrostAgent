@@ -19,6 +19,15 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 		return agent.ModelResult{Control: agent.Control{Decision: agent.Failure, Content: content, Error: err}}
 	}
 
+	if runCtx.Turn != nil {
+		if !runCtx.Turn.waitForEndpointHold(ctx) {
+			return agent.ModelResult{Control: agent.Canceled()}
+		}
+		if runCanceled(ctx) {
+			return agent.ModelResult{Control: agent.Canceled()}
+		}
+	}
+
 	var reservationID string
 	if r.billingActive {
 		reservation, err := e.reserveLLMCall(e.Context(), runCtx, modelName, coreMsgs, modelTools, fmt.Sprintf("iter %d", i+1))
@@ -45,9 +54,32 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 	if r.billingActive {
 		callBilling = runCtx.Billing
 	}
-	resp, err, commitErr := e.chatAndSettle(ctx, e.Provider, chatReq, reservationID, callBilling)
+	var provider core.LLMProvider = e.Provider
+	if runCtx.Turn != nil {
+		provider = trackedDialogueProvider{LLMProvider: provider, turn: runCtx.Turn}
+	}
+	resp, err, commitErr := e.chatAndSettle(ctx, provider, chatReq, reservationID, callBilling)
 	if err != nil {
 		return agent.ModelResult{Control: agent.Control{Decision: agent.ModelFailure, Error: err}}
 	}
 	return agent.ModelResult{Response: resp, SettlementError: commitErr}
+}
+
+// trackedDialogueProvider binds the lane's in-flight counter to the real
+// provider call executed by chatAndSettle's worker. Billing reservations and
+// settlement cannot make a request look like an interrupted endpoint call.
+type trackedDialogueProvider struct {
+	core.LLMProvider
+	turn *SessionTurn
+}
+
+func (p trackedDialogueProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+	if !p.turn.beginModelCall() {
+		return nil, context.Canceled
+	}
+	completed := false
+	defer func() { p.turn.endModelCall(completed) }()
+	resp, err := p.LLMProvider.Chat(ctx, req)
+	completed = err == nil && resp != nil && ctx.Err() == nil && !p.turn.Interrupted()
+	return resp, err
 }
