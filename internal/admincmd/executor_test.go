@@ -2,12 +2,17 @@ package admincmd
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
+	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -302,6 +307,83 @@ func TestExecutor_ResetReserveCompact_Private(t *testing.T) {
 	cleared, _ := session.SnapshotPrivateContext(50)
 	if cleared.RunningSummary != "" || len(cleared.SummaryGroups) != 0 || len(cleared.RecentStructuredMessages) != 0 {
 		t.Fatalf("ordinary reset did not clear compact metadata: %+v", cleared)
+	}
+}
+
+func TestExecutor_ResetDoesNotClaimSuccessWhenSessionRecoveryFails(t *testing.T) {
+	db, err := storage.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.SQL.Exec(`INSERT INTO instances(id,name,created_at) VALUES ('synthetic','Test','now')`); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	checkpoints := sessionstate.New(db, "synthetic", dir, nil)
+	originalMgr := llm.NewSessionManager()
+	if err := originalMgr.EnablePersistence(checkpoints); err != nil {
+		t.Fatalf("EnablePersistence failed: %v", err)
+	}
+	const sessionID = "private:fixture-recovery-failure"
+	session := originalMgr.GetOrCreate(sessionID)
+	session.AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "preserved until recovery succeeds"})
+	if err := originalMgr.Checkpoints.Flush(context.Background()); err != nil {
+		t.Fatalf("flush checkpoint: %v", err)
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%x.json", sha256.Sum256([]byte(sessionID))))
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read local checkpoint: %v", err)
+	}
+	sessionMgr := llm.NewSessionManager()
+	if err := sessionMgr.EnablePersistence(sessionstate.New(db, "synthetic", dir, nil)); err != nil {
+		t.Fatalf("EnablePersistence after restart failed: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	summaryStore, err := groupsummary.NewStore(filepath.Join(t.TempDir(), "summaries.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := summaryStore.Upsert(sessionID, "must survive failed reset", 0); err != nil {
+		t.Fatal(err)
+	}
+	engine := &llm.Engine{SessionManager: sessionMgr, GroupSummaryStore: summaryStore, ModelName: "synthetic-model"}
+	exec := NewExecutor(engine)
+	var replies []string
+	cmdCtx := CommandContext{
+		SessionID: sessionID, Owner: "private:fixture", CallerUserID: "synthetic-admin",
+		Reply: func(ctx context.Context, text string, intermediate bool) error {
+			replies = append(replies, text)
+			return nil
+		},
+	}
+	if err := exec.Execute(context.Background(), cmdCtx, ParsedCommand{Type: CmdReset, ReserveCompact: true}); err != nil {
+		t.Fatalf("Execute reset returned error: %v", err)
+	}
+	if len(replies) != 1 || !strings.Contains(replies[0], "会话恢复失败，重置未完成") ||
+		strings.Contains(replies[0], "已重置") || strings.Contains(replies[0], "原文已保留") {
+		t.Fatalf("failed recovery reset produced misleading reply: %v", replies)
+	}
+	if _, ok, err := summaryStore.Get(sessionID); err != nil || !ok {
+		t.Fatalf("failed reset deleted persisted summary: ok=%v err=%v", ok, err)
+	}
+
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restored := sessionMgr.GetOrCreate(sessionID)
+	if err := restored.RecoveryError(); err != nil {
+		t.Fatalf("recovery did not retry after repair: %v", err)
+	}
+	history := restored.Snapshot()
+	if len(history) != 1 || history[0].Content != "preserved until recovery succeeds" {
+		t.Fatalf("failed reset changed recoverable history: %+v", history)
 	}
 }
 

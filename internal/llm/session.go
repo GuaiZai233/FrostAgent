@@ -1071,6 +1071,11 @@ type ResetOptions struct {
 	ReserveCompact bool
 }
 
+// ErrSessionRecovery marks a reset that could not start because an existing
+// durable session could not be recovered. Callers must not treat its state as
+// cleared or delete summary data on its behalf.
+var ErrSessionRecovery = errors.New("session recovery failed before reset")
+
 // ResetSession completely resets this session's state:
 // 1. Cancels active in-flight execution context immediately.
 // 2. Cancels in-flight automatic memory extraction contexts immediately.
@@ -1089,7 +1094,7 @@ func (s *SessionContext) ResetSessionWithOptions(groupSummaryStore *groupsummary
 		return nil
 	}
 	if err := s.RecoveryError(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSessionRecovery, err)
 	}
 	s.resetMu.Lock()
 	defer s.resetMu.Unlock()
@@ -1154,6 +1159,9 @@ func (s *SessionContext) ResetSessionWithOptions(groupSummaryStore *groupsummary
 	s.prevGroupSummaryGroups = nil
 	s.lastCommittedMessageIDs = nil
 	s.lastCommittedSenderIDs = nil
+	// Committed snapshots from before this reset must not start distillation
+	// after reset returns. Any already-registered barrier is aborted below.
+	s.validCommittedSources = nil
 	s.groupCompactGeneration++
 	s.pendingTurns = nil
 	s.extractionThreshold = 0
@@ -3004,7 +3012,7 @@ func (sm *SessionManager) ResetSessionWithOptions(sessionID string, options Rese
 	aliases := memory.SessionKeyAliases(sessionID)
 	if session, ok := sm.Get(canonicalID); ok {
 		if err := session.(*SessionContext).RecoveryError(); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrSessionRecovery, err)
 		}
 	}
 

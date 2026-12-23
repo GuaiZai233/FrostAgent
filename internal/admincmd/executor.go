@@ -121,11 +121,15 @@ func (e *Executor) executeReset(ctx context.Context, cmdCtx CommandContext, cmd 
 	}
 	reserveCompact := cmd.ReserveCompact ||
 		(len(cmd.Args) == 1 && strings.EqualFold(cmd.Args[0], ResetReserveCompactArg))
-	var errs []error
-	if err := e.Engine.SessionManager.ResetSessionWithOptions(cmdCtx.SessionID, llm.ResetOptions{
+	resetErr := e.Engine.SessionManager.ResetSessionWithOptions(cmdCtx.SessionID, llm.ResetOptions{
 		ReserveCompact: reserveCompact,
-	}); err != nil {
-		errs = append(errs, err)
+	})
+	if errors.Is(resetErr, llm.ErrSessionRecovery) {
+		return cmdCtx.Reply(ctx, e.Engine.Log().ReportError(logs.SYSTEM, "会话恢复失败，重置未完成", resetErr, cmdCtx.SessionID), false)
+	}
+	var errs []error
+	if resetErr != nil {
+		errs = append(errs, resetErr)
 	}
 	if e.Engine.GroupSummaryStore != nil {
 		canonicalID := memory.CanonicalSessionKey(cmdCtx.SessionID)
