@@ -13,6 +13,9 @@ import (
 const (
 	DefaultPrefix         = "/"
 	AdminCommandPrefixEnv = "ADMIN_COMMAND_PREFIX"
+	// ResetReserveCompactArg keeps the latest compact source batch inspectable
+	// while still clearing the active conversation context.
+	ResetReserveCompactArg = "--reserve-compact"
 )
 
 type CommandType string
@@ -31,9 +34,10 @@ const (
 
 // ParsedCommand represents a parsed administrator message command.
 type ParsedCommand struct {
-	Type    CommandType
-	Args    []string
-	RawArgs string
+	Type           CommandType
+	Args           []string
+	RawArgs        string
+	ReserveCompact bool
 }
 
 // NormalizePrefix returns the configured prefix or the default prefix if empty.
@@ -70,7 +74,7 @@ func FormatUsage(prefix string) string {
 	sep := PrefixSeparator(p)
 	return fmt.Sprintf("管理员指令使用指南：\n"+
 		"私聊直接输入指令，无需 @；群聊除 log 外需 @ Bot。\n"+
-		"%s%sreset - 重置当前会话与上下文\n"+
+		"%s%sreset [--reserve-compact] - 重置当前会话；指定参数时仅清理上下文并保留最近一次 compact 原文\n"+
 		"%s%sban <userID> - 全局安全封禁用户\n"+
 		"%s%sunban <userID> - 解除用户全局安全封禁\n"+
 		"%s%scompact - 立即压缩总结当前会话上下文\n"+
@@ -156,10 +160,14 @@ func ParseCandidate(text, prefix string) (cmd ParsedCommand, isCandidate bool, e
 		cmd.Args[0] = id
 		return cmd, true, nil
 	case CmdReset:
-		if len(args) != 0 {
-			return cmd, true, fmt.Errorf("reset 指令不需要任何参数")
+		if len(args) == 0 {
+			return cmd, true, nil
 		}
-		return cmd, true, nil
+		if len(args) == 1 && strings.EqualFold(args[0], ResetReserveCompactArg) {
+			cmd.ReserveCompact = true
+			return cmd, true, nil
+		}
+		return cmd, true, fmt.Errorf("reset 指令仅支持可选参数 %s", ResetReserveCompactArg)
 	case CmdBan:
 		if len(args) != 1 {
 			return cmd, true, fmt.Errorf("ban 指令格式错误，需要指定一个用户ID：ban <userID>")

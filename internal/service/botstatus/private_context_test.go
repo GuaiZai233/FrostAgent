@@ -155,6 +155,76 @@ func TestPrivateSessionInspection(t *testing.T) {
 	}
 }
 
+func TestSessionInspectionReserveCompactIsInspectionOnly(t *testing.T) {
+	manager := llm.NewSessionManager()
+	svc := New(&llm.Engine{SessionManager: manager}, "test", "")
+
+	const privateID = "private:fixture-reserve-inspection"
+	privateSession := manager.GetOrCreate(privateID)
+	privateSession.AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "fixture private source one"})
+	privateSession.AddMessage(core.ChatMessage{Role: core.RoleAssistant, Content: "fixture private source two"})
+	snapshot, err := privateSession.SnapshotPrivateCompact()
+	if err != nil || !privateSession.CommitPrivateCompact(snapshot, "fixture private summary") {
+		t.Fatalf("prepare private compact: %v", err)
+	}
+	if err := manager.ResetSessionWithOptions(privateID, llm.ResetOptions{ReserveCompact: true}); err != nil {
+		t.Fatal(err)
+	}
+	privateResp, err := svc.GetSessionContext(context.Background(), connect.NewRequest(&v1.GetSessionContextRequest{
+		SessionId: privateID, RecentLimit: 50,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if privateResp.Msg.RunningSummary != "" || len(privateResp.Msg.RecentStructuredMessages) != 0 || len(privateResp.Msg.History) != 0 {
+		t.Fatalf("private active window survived reserve reset: %+v", privateResp.Msg)
+	}
+	if len(privateResp.Msg.SummaryGroups) != 1 || len(privateResp.Msg.SummaryGroups[0].StructuredMessages) != 2 ||
+		privateResp.Msg.SummaryGroups[0].StructuredMessages[0].Content != "fixture private source one" {
+		t.Fatalf("private retained batch missing from inspection: %+v", privateResp.Msg.SummaryGroups)
+	}
+	if privateResp.Msg.SummaryGroups[0].Summary != "" {
+		t.Fatalf("private retained batch still exposes the cleared summary: %q", privateResp.Msg.SummaryGroups[0].Summary)
+	}
+	if strings.Contains(privateResp.Msg.PromptText, "fixture private summary") ||
+		strings.Contains(privateResp.Msg.PromptText, "fixture private source") {
+		t.Fatalf("retained private compact leaked into context preview: %s", privateResp.Msg.PromptText)
+	}
+
+	const groupID = "group:fixture-reserve-inspection"
+	groupSession := manager.GetOrCreate(groupID)
+	groupSession.AppendGroupCompactMessage(llm.GroupCompactMessage{
+		Role: "user", Sender: "Fixture", Content: "fixture group source", MessageID: "fixture-group-source",
+	}, 10)
+	groupSnapshot, ready := groupSession.SnapshotGroupCompact(1)
+	if !ready || !groupSession.CommitGroupCompact(groupSnapshot, "fixture group summary") {
+		t.Fatal("prepare group compact")
+	}
+	if err := manager.ResetSessionWithOptions(groupID, llm.ResetOptions{ReserveCompact: true}); err != nil {
+		t.Fatal(err)
+	}
+	groupResp, err := svc.GetSessionContext(context.Background(), connect.NewRequest(&v1.GetSessionContextRequest{
+		SessionId: groupID, RecentLimit: 50,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if groupResp.Msg.RunningSummary != "" || len(groupResp.Msg.RecentMessages) != 0 || len(groupResp.Msg.RecentStructuredMessages) != 0 {
+		t.Fatalf("group active window survived reserve reset: %+v", groupResp.Msg)
+	}
+	if len(groupResp.Msg.SummaryGroups) != 1 || len(groupResp.Msg.SummaryGroups[0].StructuredMessages) != 1 ||
+		groupResp.Msg.SummaryGroups[0].StructuredMessages[0].Content != "fixture group source" {
+		t.Fatalf("group retained batch missing from inspection: %+v", groupResp.Msg.SummaryGroups)
+	}
+	if groupResp.Msg.SummaryGroups[0].Summary != "" {
+		t.Fatalf("group retained batch still exposes the cleared summary: %q", groupResp.Msg.SummaryGroups[0].Summary)
+	}
+	if strings.Contains(groupResp.Msg.PromptText, "fixture group summary") ||
+		strings.Contains(groupResp.Msg.PromptText, "fixture group source") {
+		t.Fatalf("retained group compact leaked into group context preview: %s", groupResp.Msg.PromptText)
+	}
+}
+
 func TestSessionInspectionKindWithOpaqueID(t *testing.T) {
 	for _, tt := range []struct {
 		id      string

@@ -90,6 +90,8 @@ try {
   assert.equal(failedLoad.el('cmd-runtime-status').checked, false);
   assert.equal(failedLoad.el('cmd-prefix-input').value, 'execute');
   assert.match(failedLoad.el('cmd-examples-list').innerHTML, /@Bot execute reset/);
+  assert.match(failedLoad.el('cmd-examples-list').innerHTML, /execute reset \[--reserve-compact\]/);
+  assert.match(failedLoad.el('cmd-examples-list').innerHTML, /保留最近一次群聊或私聊 compact 的原文供检查/);
   failedLoad.el('cmd-reset-default-btn').click();
   assert.equal(failedLoad.el('cmd-prefix-input').value, '/');
   assert.equal(failedLoad.el('cmd-runtime-status').checked, false, 'prefix reset must not enable status reporting');

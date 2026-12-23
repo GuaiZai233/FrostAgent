@@ -29,7 +29,7 @@ UUID 仅能查询所选来源中仍保留的日志。日志清理、缓冲区覆
 /log
 ```
 
-私聊中，所有管理员指令（`/reset`、`/ban <userID>`、`/unban <userID>`、`/compact`、`/reflect`、`/log [uuidv4]`）均可直接输入，无需 @ Bot。默认前缀为 `/`，也支持 `ADMIN_COMMAND_PREFIX` 配置的前缀。群聊中，`log` 无需 @ Bot，其他管理员指令仍需真实 @ Bot。所有管理员指令仍仅限当前实例配置的管理员使用。
+私聊中，所有管理员指令（`/reset [--reserve-compact]`、`/ban <userID>`、`/unban <userID>`、`/compact`、`/reflect`、`/log [uuidv4]`）均可直接输入，无需 @ Bot。默认前缀为 `/`，也支持 `ADMIN_COMMAND_PREFIX` 配置的前缀。群聊中，`log` 无需 @ Bot，其他管理员指令仍需真实 @ Bot。所有管理员指令仍仅限当前实例配置的管理员使用。`/reset --reserve-compact` 只清除当前上下文窗口，保留最近一批群聊或私聊 compact 原文供检查。
 
 省略 UUID 时，仅当同一群聊或私聊中紧邻的上一条消息是 Bot 的报错输出，才自动使用其中的 `Ref_ID` 查询。中间有其他消息、上一条不是 Bot 报错或没有可用记录时，直接输出管理员指令目录。此判断独立于聊天历史采集配置，仅保留当前连接中的临时 UUID，重新连接后需显式提供 UUID。
 

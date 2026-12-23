@@ -261,6 +261,49 @@ func TestAwarenessGroupUsesCompactWithoutPrivateHistoryOrBystanderActor(t *testi
 	}
 }
 
+func TestAwarenessGroupDoesNotReceiveReservedCompactAfterReserveReset(t *testing.T) {
+	e, service, _, sends := awarenessFixture(t)
+	target := AwarenessTargetFor("fixture-platform", "group", "fixture-reserved-group")
+	session := e.SessionManager.GetOrCreate(target.SessionID)
+	session.AppendGroupCompactMessage(GroupCompactMessage{
+		Role: "user", Sender: "Fixture", SenderID: "fixture-member",
+		Content: "fixture withheld group source", MessageID: "fixture-withheld-message",
+	}, 10)
+	snapshot, ready := session.SnapshotGroupCompact(1)
+	if !ready || !session.CommitGroupCompact(snapshot, "fixture withheld group summary") {
+		t.Fatal("failed to prepare group compact")
+	}
+	if err := session.ResetSessionWithOptions(nil, ResetOptions{ReserveCompact: true}); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	e.Provider = injectionProvider(func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+		called = true
+		text := injectionText(req)
+		if !strings.Contains(text, proactive.AwarenessGroupPrompt) {
+			t.Fatalf("missing group awareness prompt: %s", text)
+		}
+		for _, withheld := range []string{
+			"fixture withheld group source", "fixture withheld group summary",
+			"fixture-withheld-message", "structured_messages", "summary_groups",
+		} {
+			if strings.Contains(text, withheld) {
+				t.Fatalf("reserved compact data %q leaked into model request: %s", withheld, text)
+			}
+		}
+		return finalInjection("Fixture proactive message"), nil
+	})
+	service.Trigger(e.Context(), target)
+	if !called || len(*sends) != 1 {
+		t.Fatalf("awareness did not complete: called=%v sends=%+v", called, *sends)
+	}
+	if inspection := session.SnapshotGroupContextForInspection(10, 12000, ""); len(inspection.SummaryGroups) != 1 ||
+		len(inspection.SummaryGroups[0].StructuredMsgs) != 1 ||
+		inspection.SummaryGroups[0].StructuredMsgs[0].Content != "fixture withheld group source" {
+		t.Fatalf("reserved source batch was lost from admin inspection: %+v", inspection.SummaryGroups)
+	}
+}
+
 func TestAwarenessToolMentionsAreCurrentGroupOnlyAndNotDuplicated(t *testing.T) {
 	for _, member := range []string{"fixture-member", "unknown-member"} {
 		t.Run(member, func(t *testing.T) {

@@ -2727,6 +2727,101 @@ func TestGroupDistillation_RevocationBetweenSummaryCommitAndBarrierRegistration(
 	}
 }
 
+func TestGroupDistillation_ReserveResetBetweenSummaryCommitAndBarrierRegistration(t *testing.T) {
+	tmpDir := t.TempDir()
+	gm := memory.NewGroupManager(tmpDir, nil)
+	owner := "group:syn_test_grp_reserve_window"
+	groupID := "syn_test_grp_reserve_window"
+	compactor := NewGroupCompactor(&mockCompactorLLM{}, nil, "mock-model", 1, 10*time.Millisecond)
+	compactor.SetGroupManager(gm)
+	gStore, err := gm.GetGroupStore(groupID)
+	if err != nil {
+		t.Fatalf("GetGroupStore failed: %v", err)
+	}
+
+	session := &SessionContext{ConversationID: owner}
+	session.SetGroupStore(gStore)
+	const source = "保留检查但不得提炼的群消息"
+	const sourceID = "syn_reserve_msg_001"
+	session.AppendGroupCompactMessage(GroupCompactMessage{
+		Role: "user", Sender: "爱丽丝", SenderID: "syn_reserve_user",
+		Content: source, MessageID: sourceID, Time: "10:00:00",
+	}, 10)
+
+	idx0 := 0
+	distillOutput, err := json.Marshal([]struct {
+		Summary        string `json:"summary"`
+		Evidence       string `json:"evidence"`
+		SourceMsgIndex *int   `json:"source_msg_index"`
+		IsSelf         bool   `json:"is_self"`
+	}{{
+		Summary: "禁止写入的保留消息记忆", Evidence: source, SourceMsgIndex: &idx0, IsSelf: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var distillRequests atomic.Int32
+	mockLLM := &mockCompactorLLM{}
+	mockLLM.customReply = func(req core.ChatRequest) (string, error) {
+		prompt := req.Messages[0].Content.(string)
+		if strings.Contains(prompt, "待压缩的群消息记录") {
+			return "用于测试保留重置的群总结", nil
+		}
+		if strings.Contains(prompt, "待提取的群消息列表") {
+			distillRequests.Add(1)
+			return string(distillOutput), nil
+		}
+		return "", errors.New("unexpected prompt")
+	}
+	compactor.provider = mockLLM
+
+	hookExecuted := false
+	compactor.SetAfterSummaryCommitHook(func() {
+		hookExecuted = true
+		if err := session.ResetSessionWithOptions(nil, ResetOptions{ReserveCompact: true}); err != nil {
+			t.Errorf("reserve reset failed: %v", err)
+		}
+	})
+	doneCh := make(chan struct{})
+	snapshot, ready := session.SnapshotGroupCompact(1)
+	if !ready {
+		t.Fatal("expected SnapshotGroupCompact to be ready")
+	}
+	compactor.compact(session, owner, modelrouter.Scope{GroupID: groupID}, snapshot, 0, func(error) {
+		close(doneCh)
+	})
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("compactor timed out")
+	}
+	if !hookExecuted {
+		t.Fatal("expected afterSummaryCommitHook to run")
+	}
+	if got := distillRequests.Load(); got != 0 {
+		t.Fatalf("retained batch reached distillation provider %d times", got)
+	}
+	if got := mockLLM.CallCount(); got != 1 {
+		t.Fatalf("provider calls = %d, want only the pre-reset compact request", got)
+	}
+	entries, err := gStore.ListAll()
+	if err != nil {
+		t.Fatalf("ListAll failed: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("retained batch wrote group memory after reserve reset: %+v", entries)
+	}
+	inspection := session.SnapshotGroupContextForInspection(10, 10000, "")
+	if inspection.RunningSummary != "" || len(inspection.SummaryGroups) != 1 ||
+		len(inspection.SummaryGroups[0].StructuredMsgs) != 1 ||
+		inspection.SummaryGroups[0].StructuredMsgs[0].Content != source {
+		t.Fatalf("admin inspection lost the reserved source: %+v", inspection)
+	}
+	if modelView := session.SnapshotGroupContext(10, 10000, ""); modelView.RunningSummary != "" || len(modelView.SummaryGroups) != 0 {
+		t.Fatalf("model snapshot exposed reserved source after reset: %+v", modelView)
+	}
+}
+
 func TestGroupDistillation_WindowA_UnrelatedSnapshotRemainsValidAndCommits(t *testing.T) {
 	tmpDir := t.TempDir()
 	gm := memory.NewGroupManager(tmpDir, nil)

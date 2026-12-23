@@ -27,6 +27,7 @@ type checkpointPrivateCompact struct {
 	SummarySeq uint64
 	AckSeq     uint64
 	Batch      SummaryGroup
+	Reserved   bool `json:",omitempty"`
 }
 
 // SessionCheckpoint contains durable conversation data, never locks, execution
@@ -113,7 +114,12 @@ func (s *SessionContext) checkpointLocked() SessionCheckpoint {
 		}
 	}
 	if compact := s.privateCompact; compact != nil {
-		result.PrivateCompact = &checkpointPrivateCompact{compact.summarySeq, compact.ackSeq, compact.batch}
+		result.PrivateCompact = &checkpointPrivateCompact{
+			SummarySeq: compact.summarySeq,
+			AckSeq:     compact.ackSeq,
+			Batch:      compact.batch,
+			Reserved:   s.privateCompactReserved,
+		}
 		result.PrivateRaw = summaryRaw([]SummaryGroup{compact.batch})
 	}
 	result.SummaryRaw = summaryRaw(result.SummaryGroups)
@@ -326,7 +332,12 @@ func (sm *SessionManager) restoreCheckpoint(record sessionstate.Record) (*Sessio
 		session.groupCompactBuffer = append(session.groupCompactBuffer, groupCompactItem{sequence: item.Sequence, message: item.Message})
 	}
 	if compact := snapshot.PrivateCompact; compact != nil {
-		session.privateCompact = &privateCompactInspection{compact.SummarySeq, compact.AckSeq, compact.Batch}
+		session.privateCompact = &privateCompactInspection{
+			summarySeq: compact.SummarySeq,
+			ackSeq:     compact.AckSeq,
+			batch:      compact.Batch,
+		}
+		session.privateCompactReserved = compact.Reserved
 	}
 	if len(session.historySeq) != len(session.History) {
 		session.historySeq = make([]uint64, len(session.History))

@@ -134,9 +134,9 @@ export function mountCommandSettingsPage(container: HTMLElement, api = createIns
       },
       {
         name: 'reset',
-        usage: `${p}${sep}reset`,
-        desc: '重置当前会话与上下文',
-        detail: '中断会话正在进行的模型生成，清空历史对话、滚动总结、未压缩群聊/私聊缓冲区及待提取记忆，并物理删除磁盘持久化总结。',
+        usage: `${p}${sep}reset [--reserve-compact]`,
+        desc: '重置当前会话与上下文（可保留 compact 原文）',
+        detail: '中断会话正在进行的模型生成，清空历史对话、滚动总结、未压缩群聊/私聊缓冲区及待提取记忆，并物理删除磁盘持久化总结。指定 --reserve-compact 时仅清除当前上下文窗口，保留最近一次群聊或私聊 compact 的原文供检查，不会重新送入模型。',
       },
       {
         name: 'ban',

@@ -38,7 +38,7 @@ func TestIsWordPrefix(t *testing.T) {
 		{"execute", true},
 		{"cmd", true},
 		{"指令", true},
-		{"/cmd", true}, // ends with letter 'd'
+		{"/cmd", true},  // ends with letter 'd'
 		{"cmd/", false}, // ends with symbol '/'
 	}
 
@@ -61,12 +61,12 @@ func TestPrefixSeparator(t *testing.T) {
 
 func TestFormatUsage(t *testing.T) {
 	usageSymbol := FormatUsage("/")
-	if !strings.Contains(usageSymbol, "/reset") || !strings.Contains(usageSymbol, "/ban <userID>") {
+	if !strings.Contains(usageSymbol, "/reset [--reserve-compact]") || !strings.Contains(usageSymbol, "/ban <userID>") {
 		t.Errorf("FormatUsage(\"/\") missing expected lines: %s", usageSymbol)
 	}
 
 	usageWord := FormatUsage("execute")
-	if !strings.Contains(usageWord, "execute reset") || !strings.Contains(usageWord, "execute ban <userID>") {
+	if !strings.Contains(usageWord, "execute reset [--reserve-compact]") || !strings.Contains(usageWord, "execute ban <userID>") {
 		t.Errorf("FormatUsage(\"execute\") missing expected lines: %s", usageWord)
 	}
 }
@@ -78,6 +78,7 @@ func TestParseCandidate(t *testing.T) {
 		prefix      string
 		wantType    CommandType
 		wantArgs    []string
+		wantReserve bool
 		isCandidate bool
 		wantErr     bool
 	}{
@@ -108,6 +109,40 @@ func TestParseCandidate(t *testing.T) {
 			wantArgs:    nil,
 			isCandidate: true,
 			wantErr:     false,
+		},
+		{
+			name:        "symbol prefix reset reserve compact",
+			text:        "/reset --reserve-compact",
+			prefix:      "/",
+			wantType:    CmdReset,
+			wantArgs:    []string{"--reserve-compact"},
+			wantReserve: true,
+			isCandidate: true,
+			wantErr:     false,
+		},
+		{
+			name:        "symbol prefix reset reserve compact case insensitive",
+			text:        "/reset --RESERVE-COMPACT",
+			prefix:      "/",
+			wantType:    CmdReset,
+			wantArgs:    []string{"--RESERVE-COMPACT"},
+			wantReserve: true,
+			isCandidate: true,
+			wantErr:     false,
+		},
+		{
+			name:        "symbol prefix reset reserve compact extra args error",
+			text:        "/reset --reserve-compact now",
+			prefix:      "/",
+			isCandidate: true,
+			wantErr:     true,
+		},
+		{
+			name:        "symbol prefix reset unknown option error",
+			text:        "/reset --reserve",
+			prefix:      "/",
+			isCandidate: true,
+			wantErr:     true,
 		},
 		{
 			name:        "symbol prefix reset with extra args error",
@@ -265,6 +300,9 @@ func TestParseCandidate(t *testing.T) {
 			if isCand && !tt.wantErr {
 				if cmd.Type != tt.wantType {
 					t.Errorf("cmd.Type = %v; want %v", cmd.Type, tt.wantType)
+				}
+				if cmd.ReserveCompact != tt.wantReserve {
+					t.Errorf("cmd.ReserveCompact = %v; want %v", cmd.ReserveCompact, tt.wantReserve)
 				}
 				if len(cmd.Args) != len(tt.wantArgs) {
 					t.Fatalf("cmd.Args len = %d; want %d", len(cmd.Args), len(tt.wantArgs))
