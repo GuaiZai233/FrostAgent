@@ -199,6 +199,20 @@ type SessionTurn struct {
 	completion      bool // Protected, transcript-free delivery turn.
 	completionKey   string
 	modelInFlight   atomic.Bool // The dialogue run is inside a provider request.
+	// A probe is a message accepted during the hold window. It validates
+	// without waiting behind the current fallback owner and only joins the
+	// ordinary tail after PrepareTurnMessages accepts it.
+	batchProbe    bool
+	probeReady    chan struct{}
+	probePromoted bool
+	// A prepared input keeps its request-local batch metadata until the first
+	// successful provider response consumes it. All fields are lane-protected.
+	batchPrompt          any
+	batchDurable         string
+	batchNotice          string
+	batchImages          []core.ContentPart
+	batchRecorded        bool
+	batchTranscriptIndex int
 }
 
 func (t *SessionTurn) Wait() {

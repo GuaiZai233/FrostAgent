@@ -28,6 +28,8 @@ type dialogueRun struct {
 	policy                            policyTurn
 	requestedPair                     *policyProvider
 	policyReplies                     [2]*byte // ordered annotations for a single or paired dispatch
+	batchCurrentAttachments           []core.ContentPart
+	batchApplied                      bool
 }
 
 func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) (result AgentRunResult) {
@@ -35,6 +37,12 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 	r := &dialogueRun{dialogueServices: dialogueServices{engine: e, events: e.observations.StartRun()},
 		runCtx: runCtx, hasRunCtx: hasRunCtx, messages: messages,
 		billingActive: e.billingEnabledFor(runCtx, hasRunCtx), startedTools: make(map[string]bool)}
+	if hasRunCtx && runCtx.Turn != nil && !runCtx.Proactive && !runCtx.Turn.completion && len(messages) > 0 {
+		if last := messages[len(messages)-1]; last.Role == "user" {
+			runCtx.Turn.session.recordDialogueBatchInput(runCtx.Turn, last.Content, runCtx.Turn.durable, runCtx.SecurityNotice, runCtx.DialogueAttachments)
+			r.runCtx = runCtx
+		}
+	}
 	memoryWritten := runCtx.Turn.memoryState(false)
 	defer r.finalize(ctx, &result, memoryWritten)
 	modelName := e.ModelName
@@ -138,6 +146,9 @@ func (r *dialogueRun) result(out agent.Result) AgentRunResult {
 // delivery already belong to the adapter; only the private checkpoint is saved.
 func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memoryWritten bool) {
 	e, runCtx := r.engine, r.runCtx
+	if r.hasRunCtx && runCtx.Turn != nil {
+		runCtx.Turn.session.updateDialogueBatchNotice(runCtx.Turn, runCtx.SecurityNotice)
+	}
 	result.MemoryWritten = runCtx.Turn.memoryState(result.MemoryWritten || memoryWritten)
 	if runCtx.Turn != nil {
 		result.Transcript = completeInterruptedTranscript(r.messages, r.startedTools)

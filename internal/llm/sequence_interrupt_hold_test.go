@@ -23,6 +23,7 @@ func TestSequenceInterruptHoldQueuesResetsAndBatches(t *testing.T) {
 			batchReq core.ChatRequest
 		)
 		started := make(chan string, 16)
+		batchStartedAt := make(chan time.Time, 1)
 		e.Provider = injectionProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 			input := injectionText(req)
 			started <- input
@@ -30,6 +31,7 @@ func TestSequenceInterruptHoldQueuesResetsAndBatches(t *testing.T) {
 				return finalInjection("other-answer"), nil
 			}
 			if strings.HasPrefix(input, "burst-5") {
+				batchStartedAt <- time.Now()
 				mu.Lock()
 				batchReq = req
 				mu.Unlock()
@@ -116,6 +118,9 @@ func TestSequenceInterruptHoldQueuesResetsAndBatches(t *testing.T) {
 
 		if got := <-started; !strings.HasPrefix(got, "burst-5") {
 			t.Fatalf("held batch started with %q, want only burst-5", got)
+		}
+		if got := <-batchStartedAt; !got.Equal(extendedDeadline) {
+			t.Fatalf("held batch started at %v, want reset deadline %v", got, extendedDeadline)
 		}
 
 		for i, result := range results {

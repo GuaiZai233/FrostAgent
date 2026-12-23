@@ -808,13 +808,22 @@ func mergeSecurityNotice(runCtx *RunContext, notice string) {
 	if runCtx == nil || strings.TrimSpace(notice) == "" {
 		return
 	}
-	notice = strings.TrimSpace(notice)
-	if runCtx.SecurityNotice == "" {
-		runCtx.SecurityNotice = notice
-		return
+	existing := make(map[string]bool)
+	for _, part := range strings.Split(runCtx.SecurityNotice, "\n\n") {
+		if part = strings.TrimSpace(part); part != "" {
+			existing[part] = true
+		}
 	}
-	if !strings.Contains(runCtx.SecurityNotice, notice) {
-		runCtx.SecurityNotice = runCtx.SecurityNotice + "\n\n" + notice
+	for _, part := range strings.Split(notice, "\n\n") {
+		part = strings.TrimSpace(part)
+		if part == "" || existing[part] {
+			continue
+		}
+		if runCtx.SecurityNotice != "" {
+			runCtx.SecurityNotice += "\n\n"
+		}
+		runCtx.SecurityNotice += part
+		existing[part] = true
 	}
 }
 

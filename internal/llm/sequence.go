@@ -35,6 +35,12 @@ type executionSequence struct {
 	// protection for in-flight dialogue endpoint calls.
 	interruptStreak int
 	holdUntil       time.Time
+	// Probes are messages accepted during a hold. They validate concurrently,
+	// commit in arrival order, and only then replace the current held owner.
+	probeQueue   []*SessionTurn
+	probeChanged chan struct{}
+	// Per-input transient metadata waiting for the next successful model call.
+	batchInputs []dialogueBatchInput
 }
 
 // ReserveSequenceTurn reserves arrival order without serializing other senders.
@@ -79,7 +85,7 @@ func (s *SessionContext) reserveSequenceTurnLocked(parent context.Context, key s
 	t := &SessionTurn{done: make(chan struct{}), epoch: s.epoch, lane: lane, ctx: ctx, session: s}
 	now := time.Now()
 	ordinary := !proactive && !completion
-	holdActive := !lane.holdUntil.IsZero() && now.Before(lane.holdUntil)
+	holdActive := !lane.holdUntil.IsZero() && (now.Before(lane.holdUntil) || len(lane.probeQueue) > 0)
 	if !holdActive {
 		lane.holdUntil = time.Time{}
 	}
@@ -87,8 +93,9 @@ func (s *SessionContext) reserveSequenceTurnLocked(parent context.Context, key s
 		!lane.active.completion && lane.active.modelInFlight.Load() && !lane.active.Interrupted()
 	if ordinary {
 		if holdActive {
-			// A new message restarts the quiet window; older queued inputs are
-			// cancelled below so they enter history without calling the model.
+			// A new message restarts the quiet window. It validates as a probe
+			// without waiting behind the held owner, so an early rejection
+			// leaves the previously valid owner to run when the window ends.
 			lane.holdUntil = now.Add(interruptHoldWindow)
 		} else if interruptedCall {
 			lane.interruptStreak++
@@ -108,6 +115,16 @@ func (s *SessionContext) reserveSequenceTurnLocked(parent context.Context, key s
 	if s.RecoveryError() != nil {
 		t.cancel()
 	}
+	if ordinary && holdActive {
+		t.batchProbe = true
+		t.probeReady = make(chan struct{})
+		if len(lane.probeQueue) == 0 {
+			close(t.probeReady)
+		}
+		lane.probeQueue = append(lane.probeQueue, t)
+		lane.signalProbeChangeLocked()
+		return t
+	}
 	if lane.tail != nil {
 		t.wait = lane.tail.done
 		lane.tail.next = t
@@ -123,21 +140,58 @@ func (s *SessionContext) reserveSequenceTurnLocked(parent context.Context, key s
 				old.cancel()
 			}
 		}
-	} else if ordinary && holdActive {
-		// Messages arriving during the hold are accepted at the tail, but only
-		// the final queued turn may call the model when the quiet window ends.
-		if lane.active != nil && !lane.active.completion {
-			lane.active.cancel()
-		}
-		for old := lane.tail; old != nil; old = old.previous {
-			if !old.completion {
-				old.cancel()
-			}
-		}
 	}
 	t.previous = lane.tail
 	lane.tail = t
 	return t
+}
+
+func (lane *executionSequence) signalProbeChangeLocked() {
+	if lane.probeChanged != nil {
+		close(lane.probeChanged)
+	}
+	lane.probeChanged = make(chan struct{})
+}
+
+func (lane *executionSequence) removeProbeLocked(t *SessionTurn) {
+	for i, probe := range lane.probeQueue {
+		if probe != t {
+			continue
+		}
+		wasHead := i == 0
+		lane.probeQueue = append(lane.probeQueue[:i], lane.probeQueue[i+1:]...)
+		if wasHead && len(lane.probeQueue) > 0 {
+			close(lane.probeQueue[0].probeReady)
+		}
+		lane.signalProbeChangeLocked()
+		return
+	}
+}
+
+// promoteProbeLocked commits a probe in arrival order. Older prepared turns
+// stay alive as the fallback owner until this probe is actually accepted.
+func (s *SessionContext) promoteProbeLocked(t *SessionTurn, lane *executionSequence) bool {
+	if !t.batchProbe || t.Interrupted() || len(lane.probeQueue) == 0 || lane.probeQueue[0] != t {
+		return false
+	}
+	if lane.active != nil && !lane.active.completion {
+		lane.active.cancel()
+	}
+	for old := lane.tail; old != nil; old = old.previous {
+		if !old.completion {
+			old.cancel()
+		}
+	}
+	if lane.tail != nil {
+		t.wait = lane.tail.done
+		lane.tail.next = t
+	}
+	t.previous = lane.tail
+	lane.tail = t
+	lane.completionOnly = false
+	t.batchProbe = false
+	t.probePromoted = true
+	return true
 }
 
 // waitForEndpointHold delays only the turn that would issue the next model
@@ -151,16 +205,39 @@ func (t *SessionTurn) waitForEndpointHold(ctx context.Context) bool {
 	for {
 		lane.mu.Lock()
 		deadline := lane.holdUntil
+		pendingProbes := len(lane.probeQueue) > 0
+		probeChanged := lane.probeChanged
+		if probeChanged == nil {
+			probeChanged = make(chan struct{})
+			lane.probeChanged = probeChanged
+		}
 		lane.mu.Unlock()
+		if ctx.Err() != nil {
+			return false
+		}
+		if pendingProbes {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-probeChanged:
+				continue
+			}
+		}
 		if deadline.IsZero() {
 			return true
 		}
 		now := time.Now()
 		if !now.Before(deadline) {
 			lane.mu.Lock()
-			if lane.holdUntil.Equal(deadline) && !time.Now().Before(deadline) {
-				lane.holdUntil = time.Time{}
+			if !lane.holdUntil.Equal(deadline) || len(lane.probeQueue) > 0 {
+				lane.mu.Unlock()
+				continue
 			}
+			if time.Now().Before(deadline) {
+				lane.mu.Unlock()
+				continue
+			}
+			lane.holdUntil = time.Time{}
 			lane.mu.Unlock()
 			return true
 		}
@@ -210,6 +287,9 @@ func (t *SessionTurn) endModelCall(completed bool) {
 	t.modelInFlight.Store(false)
 	if completed && !t.Interrupted() {
 		lane.interruptStreak = 0
+		if t.batchRecorded {
+			lane.consumeBatchInputsLocked(t.batchTranscriptIndex)
+		}
 	}
 	lane.mu.Unlock()
 }
@@ -336,10 +416,29 @@ func (t *SessionTurn) SkillSession() *SessionContext {
 // PrepareTurnMessages is called after Wait, once the adapter has vetted the input.
 // The request's transient background is never copied to the next attempt.
 func (s *SessionContext) PrepareTurnMessages(t *SessionTurn, durable, prompt string, billing *BillingRunState) ([]ChatMessage, *BillingRunState, uint64) {
+	if t != nil && t.batchProbe {
+		select {
+		case <-t.probeReady:
+		case <-t.ctx.Done():
+			return nil, billing, 0
+		}
+		if t.Interrupted() {
+			return nil, billing, 0
+		}
+	}
 	s.mu.Lock()
 	defer s.unlockCheckpoint()
 	if t != nil && (t.epoch != s.epoch || t.completion) {
 		return nil, billing, 0
+	}
+	var lane *executionSequence
+	if t != nil && t.lane != nil {
+		lane = t.lane
+		lane.mu.Lock()
+		defer lane.mu.Unlock()
+		if t.batchProbe && !s.promoteProbeLocked(t, lane) {
+			return nil, billing, 0
+		}
 	}
 	s.UpdatedAt = time.Now()
 	if len(s.historySeq) != len(s.History) {
@@ -361,12 +460,9 @@ func (s *SessionContext) PrepareTurnMessages(t *SessionTurn, durable, prompt str
 	}
 	s.History = append(s.History, ChatMessage{Role: "user", Content: durable, RecordedAt: recordedAt})
 	s.historySeq = append(s.historySeq, id)
-	if t == nil || t.lane == nil {
+	if lane == nil {
 		return append(history, ChatMessage{Role: "user", Content: prompt}), billing, id
 	}
-	lane := t.lane
-	lane.mu.Lock()
-	defer lane.mu.Unlock()
 	// The predecessor has finished and no new model request exists yet. Apply
 	// late delivery facts before filtering shared history or computing indices.
 	lane.applyPendingFinalProgress()
@@ -393,6 +489,7 @@ func (s *SessionContext) PrepareTurnMessages(t *SessionTurn, durable, prompt str
 	if !lane.proactive {
 		messages = append(messages, cloneMessages(lane.transcript)...)
 	}
+	t.batchTranscriptIndex = len(lane.transcript)
 	messages = append(messages, ChatMessage{Role: "user", Content: durable})
 	t.inputIndex = t.transcriptStart + len(lane.transcript)
 	if lane.proactive {
@@ -442,7 +539,15 @@ func (t *SessionTurn) saveTranscript(messages []ChatMessage) {
 		return // Keep the prepared checkpoint if context construction failed.
 	}
 	t.lane.mu.Lock()
-	t.lane.transcript = cloneMessages(transcript[t.transcriptStart:])
+	if t.lane.active == t {
+		for _, input := range t.lane.batchInputs {
+			index := t.transcriptStart + input.transcriptIndex
+			if index >= 0 && index < len(transcript) {
+				transcript[index].Content = input.durable
+			}
+		}
+		t.lane.transcript = cloneMessages(transcript[t.transcriptStart:])
+	}
 	t.lane.mu.Unlock()
 }
 
@@ -456,6 +561,12 @@ func (t *SessionTurn) finishSequence() {
 	}
 	lane := t.lane
 	lane.mu.Lock()
+	if t.batchProbe || (t.probePromoted && !t.batchRecorded) {
+		lane.removeProbeLocked(t)
+		lane.mu.Unlock()
+		t.cancel()
+		return
+	}
 	defer lane.mu.Unlock()
 	if lane.active == t {
 		lane.active = nil
@@ -470,6 +581,7 @@ func (t *SessionTurn) finishSequence() {
 		lane.messageIDs = make(map[uint64]bool)
 		lane.memoryWritten = false
 		lane.skillInputs = nil
+		lane.batchInputs = nil
 	}
 	lane.unlinkTurnLocked(t)
 	t.cancel()
@@ -498,6 +610,12 @@ func (s *SessionContext) cancelSequencesLocked() {
 		lane.mu.Lock()
 		lane.interruptStreak = 0
 		lane.holdUntil = time.Time{}
+		for _, probe := range lane.probeQueue {
+			probe.cancel()
+		}
+		lane.probeQueue = nil
+		lane.signalProbeChangeLocked()
+		lane.batchInputs = nil
 		if lane.active != nil {
 			lane.active.cancel()
 		}

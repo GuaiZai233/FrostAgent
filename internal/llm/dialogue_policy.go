@@ -18,6 +18,7 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 	if abort := r.validateIteration(ctx); abort.Decision != agent.Continue {
 		return agent.Request{}, abort
 	}
+	r.applyBatchContext()
 	// Backend-owned wait for "reply to bot + only @bot". It runs on the first pass only,
 	// after every validity guard above, so an interrupted or stale turn never waits or records it.
 	if i == 0 && r.hasRunCtx && r.runCtx.ReplyToBotMentionOnly {
@@ -39,6 +40,7 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 			return agent.Request{}, agent.Control{Decision: agent.Failure, Content: e.Log().ReportError(logs.SYSTEM, "挂起后上下文刷新失败", err, r.runCtx.SessionID), Error: err}
 		}
 		r.messages = replaceCurrentPrompt(r.messages, refreshed.Content)
+		r.restoreCurrentBatchAttachments()
 		mergeSecurityNotice(&r.runCtx, refreshed.SecurityNotice)
 	}
 	r.refreshPromptPending = false
@@ -75,16 +77,6 @@ func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.
 
 	requestMessages = r.withoutRetiredNotes(requestMessages)
 	coreMsgs := convertToCoreMessages(requestMessages)
-	if len(r.runCtx.DialogueAttachments) > 0 {
-		for j, message := range requestMessages {
-			if message.dialogueAttachmentOrigin {
-				if prompt, ok := message.Content.(string); ok {
-					coreMsgs[j].Content = append([]core.ContentPart{{Type: string(core.ContentPartTypeText), Text: prompt}}, r.runCtx.DialogueAttachments...)
-				}
-				break
-			}
-		}
-	}
 	coreMsgs = withPolicyGuidance(coreMsgs, decision)
 	if r.hasRunCtx && r.runCtx.SecurityNotice != "" {
 		noticeMsg := core.ChatMessage{

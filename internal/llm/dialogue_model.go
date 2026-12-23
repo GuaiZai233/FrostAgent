@@ -23,8 +23,10 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 		if !runCtx.Turn.waitForEndpointHold(ctx) {
 			return agent.ModelResult{Control: agent.Canceled()}
 		}
-		if runCanceled(ctx) {
-			return agent.ModelResult{Control: agent.Canceled()}
+		// Access or the session epoch may have changed during the quiet window.
+		// Re-check before reserving credit or entering the provider worker.
+		if abort := r.validateIteration(ctx); abort.Decision != agent.Continue {
+			return agent.ModelResult{Control: abort}
 		}
 	}
 
