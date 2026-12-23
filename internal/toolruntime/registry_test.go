@@ -23,6 +23,72 @@ func fixture(name string) Registration {
 	}
 }
 
+func TestPluginNamespaceDispatchAndNativeReplacement(t *testing.T) {
+	var registry Registry
+	var handles []Handle
+	for _, id := range []string{"first", "second"} {
+		name, err := PluginName(id, "read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg := fixture(name)
+		reg.Owner = Owner{Plugin, id, 1}
+		group, err := registry.PreparePlugin(reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := group.Publish(t.Context(), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		handles = append(handles, group.Handle(name))
+	}
+	ctx, snapshot := registry.Snapshot(t.Context(), nil)
+	for _, name := range []string{"plugin__first__read", "plugin__second__read"} {
+		call, ok := snapshot.Bind(core.ToolCall{Function: core.ToolCallFunction{Name: name}})
+		if !ok {
+			t.Fatal(name)
+		}
+		if result, err := call.Execute(ctx); err != nil || result.Content != name {
+			t.Fatal(result, err)
+		}
+	}
+	handles[0].Dispose()
+	if snapshot.Available(ctx, "plugin__first__read") || !snapshot.Available(ctx, "plugin__second__read") {
+		t.Fatal("namespace collision")
+	}
+	for _, bad := range [][2]string{{"a__b", "read"}, {"a_", "read"}, {"first", ""}, {"first", "../read"}, {"first", strings.Repeat("a", 64)}} {
+		if _, err := PluginName(bad[0], bad[1]); !errors.Is(err, ErrInvalid) {
+			t.Fatal(bad, err)
+		}
+	}
+	reg := fixture("read")
+	reg.Owner = Owner{Builtin, "fixture", 1}
+	old, err := registry.PrepareBuiltin(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Publish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	before, view := registry.Snapshot(t.Context(), nil)
+	reg.Owner.Generation++
+	next, err := registry.PrepareBuiltin(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Publish(t.Context(), handles[1:], nil); !errors.Is(err, ErrConflict) {
+		t.Fatal("foreign replacement", err)
+	}
+	if err := next.Publish(t.Context(), []Handle{old.Handle("read")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	old.Handle("read").Dispose()
+	after, fresh := registry.Snapshot(t.Context(), nil)
+	if view.Available(before, "read") || !fresh.Available(after, "read") {
+		t.Fatal("stale native registration")
+	}
+}
+
 func TestRegisterValidatesOriginAndDefinition(t *testing.T) {
 	for _, tc := range []struct {
 		source      Source

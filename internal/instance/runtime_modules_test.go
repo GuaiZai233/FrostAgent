@@ -1,15 +1,21 @@
 package instance
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -157,6 +163,226 @@ func TestRuntimeModuleRollbackIncludesFailingOwner(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRuntimeModuleDeferredNativeWorkers(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "deferred-native").ID
+	item := m.instances[id]
+	key := pluginlife.Key{Plugin: "probe", Name: "ready"}
+	build := func(enabled, fail bool) (*Runtime, *atomic.Int32, *atomic.Int32, *pluginlife.Service, chan string) {
+		t.Helper()
+		var started, ticks atomic.Int32
+		var consumer pluginlife.Service
+		changes := make(chan string, 4)
+		modules := builtinRuntimeModules()
+		last := &modules[len(modules)-1]
+		base := last.Init
+		last.Init = func(d RuntimeDependencies) (RuntimeContribution, error) {
+			c, err := base(d)
+			if err != nil {
+				return c, err
+			}
+			c.plugins = append(c.plugins,
+				pluginlife.Definition{ID: "probe", Version: "1", Source: pluginlife.Native, Activate: func(ctx context.Context, r *pluginlife.Run) error {
+					if err := r.Provide(key.Name, func(context.Context, any) (any, error) { return "ok", nil }); err != nil {
+						return err
+					}
+					if err := r.Go(func(ctx context.Context) error {
+						started.Add(1)
+						<-ctx.Done()
+						return nil
+					}); err != nil {
+						return err
+					}
+					if err := r.Every(time.Millisecond, func(context.Context) error { ticks.Add(1); return nil }); err != nil {
+						return err
+					}
+					if fail {
+						return errors.New("fixture activation failure")
+					}
+					return nil
+				}},
+				pluginlife.Definition{ID: "probe-consumer", Version: "1", Source: pluginlife.Native, Requires: []pluginlife.Key{key}, Activate: func(_ context.Context, r *pluginlife.Run) error {
+					consumer = r.Service(key)
+					return nil
+				}},
+				pluginlife.Definition{ID: "probe-observer", Version: "1", Source: pluginlife.Native, Optional: []pluginlife.Key{key},
+					Changed:  func(_ *pluginlife.Run, _ pluginlife.Key, _ pluginlife.Service) { changes <- "changed" },
+					Activate: func(context.Context, *pluginlife.Run) error { return nil }},
+			)
+			return c, nil
+		}
+		rt, err := buildRuntimeWithModules(candidateHost(m, item, item.config, enabled), modules)
+		if fail {
+			if err == nil || rt != nil {
+				t.Fatalf("failing native activation was accepted: %p %v", rt, err)
+			}
+			return nil, &started, &ticks, &consumer, changes
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rt, &started, &ticks, &consumer, changes
+	}
+	noEarly := func(t *testing.T, started, ticks *atomic.Int32, changes <-chan string) {
+		t.Helper()
+		for range 32 {
+			runtime.Gosched()
+		}
+		if started.Load() != 0 || ticks.Load() != 0 {
+			t.Fatalf("native workers ran before publication: started=%d ticks=%d", started.Load(), ticks.Load())
+		}
+		select {
+		case event := <-changes:
+			t.Fatalf("optional observer ran before publication: %s", event)
+		default:
+		}
+	}
+	t.Run("disabled-passive", func(t *testing.T) {
+		rt, started, ticks, consumer, changes := build(false, false)
+		defer rt.Stop()
+		noEarly(t, started, ticks, changes)
+		if rt.Scope.Context().Err() == nil {
+			t.Fatal("disabled management runtime active")
+		}
+		if status, ok := rt.assembly.lifecycle.Status("probe"); !ok || status.State != pluginlife.Active || !status.Enabled {
+			t.Fatalf("disabled passive provider status: %+v %t", status, ok)
+		}
+		if value, err := consumer.Call(t.Context(), nil); err != nil || value != "ok" {
+			t.Fatalf("disabled passive service: %v %v", value, err)
+		}
+		if rt.Engine.ToolRegistry[balancequery.ToolName] == nil {
+			t.Fatal("disabled management runtime lost the direct balance query tool")
+		}
+		rt.StartBackground()
+		noEarly(t, started, ticks, changes)
+	})
+	t.Run("enabled-unpublished", func(t *testing.T) {
+		rt, started, ticks, consumer, changes := build(true, false)
+		defer rt.Stop()
+		noEarly(t, started, ticks, changes)
+		if value, err := consumer.Call(t.Context(), nil); err != nil || value != "ok" {
+			t.Fatalf("unpublished passive service: %v %v", value, err)
+		}
+		rt.StartBackground()
+		deadline := time.Now().Add(3 * time.Second)
+		for started.Load() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("worker was not admitted after publication")
+			}
+			runtime.Gosched()
+		}
+		select {
+		case event := <-changes:
+			if event != "changed" {
+				t.Fatalf("optional event %q", event)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("optional observer did not start after publication")
+		}
+		rt.StartBackground()
+		rt.assembly.lifecycle.Start()
+		for range 32 {
+			runtime.Gosched()
+		}
+		if started.Load() != 1 {
+			t.Fatalf("worker admitted %d times", started.Load())
+		}
+	})
+	t.Run("failed-candidate", func(t *testing.T) {
+		_, started, ticks, _, changes := build(true, true)
+		noEarly(t, started, ticks, changes)
+	})
+}
+
+type rollbackTestTool struct {
+	name string
+}
+
+func (t rollbackTestTool) Name() string                   { return t.name }
+func (t rollbackTestTool) Description() string            { return "fixture" }
+func (t rollbackTestTool) Parameters() map[string]any     { return map[string]any{"type": "object"} }
+func (t rollbackTestTool) Execute(string) (string, error) { return t.name, nil }
+func (t rollbackTestTool) ExecuteContext(context.Context, string) (string, error) {
+	return t.name, nil
+}
+
+func TestRuntimeModuleToolRollbackRestoresEngine(t *testing.T) {
+	for _, failure := range []string{"duplicate catalog", "native activation"} {
+		t.Run(failure, func(t *testing.T) {
+			d := moduleFixture()
+			engine := &llm.Engine{Scope: d.scope}
+			oldTool := rollbackTestTool{"prior"}
+			if err := engine.InstallTools([]llm.ToolExecutor{oldTool}, nil); err != nil {
+				t.Fatal(err)
+			}
+			oldMain, oldChild := engine.ToolRegistry, engine.SubagentTools
+			var a runtimeAssembly
+			module := RuntimeModule{Name: "app", Init: func(RuntimeDependencies) (RuntimeContribution, error) {
+				var c RuntimeContribution
+				c.services.engine = engine
+				c.tools = []llm.ToolExecutor{rollbackTestTool{"candidate"}, rollbackTestTool{"child"}}
+				if failure == "duplicate catalog" {
+					c.tools = []llm.ToolExecutor{rollbackTestTool{"duplicate"}}
+					c.catalog = []llm.ToolExecutor{rollbackTestTool{"duplicate"}}
+				} else {
+					c.plugins = []pluginlife.Definition{{ID: "failing", Version: "1", Source: pluginlife.Native, Activate: func(context.Context, *pluginlife.Run) error {
+						return errors.New("fixture activation failure")
+					}}}
+				}
+				return c, nil
+			}}
+			err := a.init(d, []RuntimeModule{module})
+			if err == nil || failure == "duplicate catalog" && !strings.Contains(err.Error(), "duplicate native tool") || failure == "native activation" && !strings.Contains(err.Error(), "native plugin failing") {
+				t.Fatalf("unexpected construction result: %v", err)
+			}
+			if engine.ToolRegistry == nil || engine.ToolRegistry["prior"] == nil || len(engine.ToolRegistry) != 1 {
+				t.Fatalf("prior main tools not preserved: %+v", engine.ToolRegistry)
+			}
+			if engine.SubagentTools == nil || len(engine.SubagentTools) != 0 || engine.ToolRegistry["candidate"] != nil || engine.ToolRegistry["duplicate"] != nil {
+				t.Fatalf("failed install leaked engine maps: %+v / %+v", engine.ToolRegistry, engine.SubagentTools)
+			}
+			if len(oldMain) != 1 || oldMain["prior"] == nil || oldChild == nil && engine.SubagentTools != nil {
+				t.Fatal("original registrations were replaced")
+			}
+			toolsList := engine.ModelTools()
+			if len(toolsList) != 1 || toolsList[0].Name != "prior" {
+				t.Fatalf("actual invocation catalog leaked candidate tools: %+v", toolsList)
+			}
+			if value, err := engine.ToolRegistry["prior"].Execute("{}"); err != nil || value != "prior" {
+				t.Fatalf("prior tool invocation damaged: %v %v", value, err)
+			}
+			if err := d.scope.Context().Err(); err == nil {
+				t.Fatal("failed assembly left its scope open")
+			}
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Run("fresh-engine-child-rollback", func(t *testing.T) {
+		d := moduleFixture()
+		engine := &llm.Engine{Scope: d.scope}
+		var a runtimeAssembly
+		module := RuntimeModule{Name: "app", Init: func(RuntimeDependencies) (RuntimeContribution, error) {
+			var c RuntimeContribution
+			c.services.engine = engine
+			c.tools = []llm.ToolExecutor{rollbackTestTool{"main"}}
+			c.childTools = []llm.ToolExecutor{rollbackTestTool{"child"}}
+			c.catalog = []llm.ToolExecutor{rollbackTestTool{"main"}}
+			return c, nil
+		}}
+		if err := a.init(d, []RuntimeModule{module}); err == nil {
+			t.Fatal("duplicate catalog accepted")
+		}
+		if engine.ToolRegistry != nil || engine.SubagentTools != nil || len(engine.ModelTools()) != 0 {
+			t.Fatalf("fresh engine retained failed registrations: %+v %+v", engine.ToolRegistry, engine.SubagentTools)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestRuntimeModuleFailureWithCleanRollback(t *testing.T) {

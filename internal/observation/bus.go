@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/google/uuid"
 )
@@ -62,6 +63,7 @@ type delivery struct {
 }
 
 type subscription struct {
+	run     *pluginlife.Run
 	feed    Feed
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -74,7 +76,39 @@ type Handle struct{ sub *subscription }
 
 func (h Handle) Dropped() uint64 { return h.sub.dropped.Load() }
 
-func (f Feed) Subscribe(fn Handler) (Handle, error) {
+func (f Feed) Subscribe(fn Handler) (Handle, error) { return f.subscribe(nil, fn) }
+
+// SubscribePlugin binds both queued deliveries and the current callback to
+// the exact generation. Observer contexts still contain no host credentials.
+func (b *Bus) SubscribePlugin(run *pluginlife.Run, fn Handler) error {
+	if run == nil || fn == nil {
+		return errors.New("invalid plugin observer")
+	}
+	h, err := b.ForOwner(run.ID()).subscribe(run, func(ctx context.Context, event Event) error {
+		done, ok := run.Enter()
+		if !ok {
+			return nil
+		}
+		defer done()
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(run.Context(), cancel)()
+		if !run.Active() {
+			return nil
+		}
+		return fn(ctx, event)
+	})
+	if err != nil {
+		return err
+	}
+	if err := run.Own(func() error { h.Dispose(); return nil }); err != nil {
+		h.Dispose()
+		return err
+	}
+	return nil
+}
+
+func (f Feed) subscribe(run *pluginlife.Run, fn Handler) (Handle, error) {
 	b := f.bus
 	if b == nil || strings.TrimSpace(f.owner) == "" || fn == nil {
 		return Handle{}, errors.New("invalid observer")
@@ -90,7 +124,7 @@ func (f Feed) Subscribe(fn Handler) (Handle, error) {
 	// Scope.Context carries instance settings and credentials. Give observers
 	// only independent cancellation, never the scope or a request ancestor.
 	ctx, cancel := context.WithCancel(b.ctx)
-	s := &subscription{feed: f, ctx: ctx, cancel: cancel, queue: make(chan delivery, queueSize), handle: fn}
+	s := &subscription{feed: f, run: run, ctx: ctx, cancel: cancel, queue: make(chan delivery, queueSize), handle: fn}
 	if b.started && !b.launch(s) {
 		cancel()
 		return Handle{}, context.Canceled

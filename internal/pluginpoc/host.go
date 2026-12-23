@@ -49,6 +49,7 @@ type Runtime struct {
 	config  Config
 	owner   toolruntime.Owner
 	handles map[string]toolruntime.Handle
+	fault   func(error)
 	allowed func(Scope) bool // non-nil for managed demo packages
 	count   func(context.Context, Scope) (string, error)
 
@@ -60,8 +61,16 @@ type Runtime struct {
 
 func (r *Runtime) Resources() *Resources { return r.session.Resources() }
 
-// Candidate is owned by one host operation until Publish consumes it. A
-// failed publication closes only the unpublished VM, never the previous one.
+// WaitCommit waits for a count already inside the commit gate to finish. It
+// does not dispose the generation, so hosts can take a fresh SQL snapshot
+// before scheduling cleanup outside management locks.
+func (r *Runtime) WaitCommit() {
+	r.mu.Lock()
+	r.mu.Unlock()
+}
+
+// Candidate is owned by one host operation until publication succeeds.
+// Publish closes a rejected candidate. TryPublish leaves it with the caller.
 type Candidate struct {
 	live  *Runtime
 	group *toolruntime.PluginGroup
@@ -77,42 +86,95 @@ func (c *Candidate) Close() error {
 }
 
 func (c *Candidate) Publish(ctx context.Context, old *Runtime) (*Runtime, error) {
+	live, err := c.TryPublish(ctx, old)
+	if err != nil && c.live != nil {
+		return nil, errors.Join(err, c.Close())
+	}
+	return live, err
+}
+
+// A Publication pins the old generation's commit gate before the lifecycle
+// graph lock is taken. Release must be called when the host abandons commit.
+type Publication struct {
+	candidate *Candidate
+	old       *Runtime
+	previous  []toolruntime.Handle
+	once      sync.Once
+}
+
+func (p *Publication) Release() {
+	p.once.Do(func() {
+		if p.old != nil {
+			p.old.mu.Unlock()
+		}
+	})
+}
+
+// PreparePublish waits for a count already inside the old commit gate to
+// finish, without holding the plugin lifecycle graph lock. The old bridge can
+// never commit after the registration pointer changes.
+func (c *Candidate) PreparePublish(ctx context.Context, old *Runtime) (*Publication, error) {
 	if c.live == nil {
 		return nil, ErrDenied
 	}
-	if err := c.publish(ctx, old); err != nil {
-		return nil, errors.Join(err, c.Close())
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p := &Publication{candidate: c, old: old}
+	if old != nil {
+		old.mu.Lock()
+		if !old.active || old.config.Instance != c.live.config.Instance || ctx.Err() != nil {
+			old.mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, ErrDenied
+		}
+		p.previous = slices.Collect(maps.Values(old.handles))
+	}
+	return p, nil
+}
+
+// Commit performs only the final registry swap. It is safe to call once; the
+// old commit gate is released on success and failure.
+func (p *Publication) Commit(ctx context.Context) (*Runtime, error) {
+	defer p.Release()
+	c := p.candidate
+	if c == nil || c.live == nil {
+		return nil, ErrDenied
+	}
+	if err := c.group.Publish(ctx, p.previous, func() {
+		if p.old != nil {
+			p.old.active = false
+		}
+		c.live.active = true
+	}); err != nil {
+		return nil, err
 	}
 	live := c.live
 	c.live = nil
 	return live, nil
 }
 
-func (c *Candidate) publish(ctx context.Context, old *Runtime) error {
-	var previous []toolruntime.Handle
-	if old != nil {
-		// Let a count already inside the commit gate finish; no old bridge
-		// can commit after the registration pointer changes.
-		old.mu.Lock()
-		defer old.mu.Unlock()
-		if !old.active || old.config.Instance != c.live.config.Instance {
-			return ErrDenied
-		}
-		previous = slices.Collect(maps.Values(old.handles))
+// TryPublish transfers ownership only on success. The lifecycle host owns
+// rollback and must close the candidate after releasing publication locks.
+func (c *Candidate) TryPublish(ctx context.Context, old *Runtime) (*Runtime, error) {
+	p, err := c.PreparePublish(ctx, old)
+	if err != nil {
+		return nil, err
 	}
-	return c.group.Publish(ctx, previous, func() {
-		if old != nil {
-			old.active = false
-		}
-		c.live.active = true
-	})
+	return p.Commit(ctx)
 }
 
 func (r *Runtime) prepare(registry *toolruntime.Registry, tools []core.Tool) (*Candidate, error) {
 	regs := make([]toolruntime.Registration, 0, len(tools))
 	for _, tool := range tools {
 		local := tool.Name
-		tool.Name = "plugin__" + r.owner.ID + "__" + local
+		name, err := toolruntime.PluginName(r.owner.ID, local)
+		if err != nil {
+			return nil, errors.Join(err, r.Close())
+		}
+		tool.Name = name
 		regs = append(regs, toolruntime.Registration{
 			Owner: r.owner,
 			Tool: core.ToolBinding{Definition: tool, Execute: func(ctx context.Context, input core.ToolCall) (core.ToolExecutionResult, error) {
@@ -207,7 +269,7 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall, local string
 		Args string `json:"args"`
 	}{local, args})
 	used := false
-	checks := dispatchChecks{admit: admit, complete: func(ctx context.Context) error {
+	checks := dispatchChecks{admit: admit, fault: r.fault, complete: func(ctx context.Context) error {
 		if handle.CheckPluginCall(ctx) != nil {
 			return ErrDenied
 		}
@@ -243,15 +305,19 @@ func (r *Runtime) execute(ctx context.Context, input core.ToolCall, local string
 	return core.ToolExecutionResult{Content: data}, nil
 }
 
+// UnregisterTools releases this generation's immutable handles only. The
+// instance host may reclaim the names before pending VM disposal finishes.
+func (r *Runtime) UnregisterTools() {
+	for _, handle := range r.handles {
+		handle.Dispose()
+	}
+}
+
 // Close rejects new calls before interrupting the current one. A failed JS
 // disposer cannot retain registration authority or keep the VM reachable.
 func (r *Runtime) Close() error {
 	r.mu.Lock()
 	r.active = false
 	r.mu.Unlock()
-	return r.session.close(func() {
-		for _, handle := range r.handles {
-			handle.Dispose()
-		}
-	})
+	return r.session.close(r.UnregisterTools)
 }

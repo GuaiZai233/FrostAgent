@@ -21,13 +21,25 @@ func (e *Engine) RegisterBuiltin(r *toolruntime.Registry, tool ToolExecutor, sub
 }
 
 func (e *Engine) registerGoTool(r *toolruntime.Registry, tool ToolExecutor, subagentOnly, legacy bool) (toolruntime.Handle, error) {
+	return r.Register(e.goRegistration(tool, subagentOnly, legacy))
+}
+
+// PrepareNativeTool retains the same turn, subagent and settings checks as
+// static host tools. The instance host supplies the owner and generation.
+func (e *Engine) PrepareNativeTool(tool ToolExecutor, id string, generation uint64) (*toolruntime.PluginGroup, error) {
+	reg := e.goRegistration(tool, false, false)
+	reg.Owner = toolruntime.Owner{Source: toolruntime.Builtin, ID: id, Generation: generation}
+	return e.toolRegistry.PrepareBuiltin(reg)
+}
+
+func (e *Engine) goRegistration(tool ToolExecutor, subagentOnly, legacy bool) toolruntime.Registration {
 	name := tool.Name()
 	params := tool.Parameters()
 	// Historical llm.ToolExecutor fixtures can omit a parameterless schema.
 	if legacy && len(params) == 0 {
 		params = map[string]any{"type": "object"}
 	}
-	return r.Register(toolruntime.Registration{
+	return toolruntime.Registration{
 		Owner: toolruntime.Owner{Source: toolruntime.Builtin, ID: "host", Generation: 1},
 		Tool: core.ToolBinding{
 			Definition: core.Tool{Name: name, Description: tool.Description(), Parameters: params},
@@ -65,7 +77,7 @@ func (e *Engine) registerGoTool(r *toolruntime.Registry, tool ToolExecutor, suba
 			}
 			return nil
 		},
-	})
+	}
 }
 
 // Each catalog carries a private request context through the archive worker
@@ -94,6 +106,14 @@ func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (to
 				return false
 			}
 			if run.Proactive && (strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "plugin__")) {
+				return false
+			}
+			// Ordinary extensions have unprefixed shared names. Host foreground
+			// and instance policy is enforced by the registry admission policy
+			// for both entry points; this guards the actual model catalog path as
+			// well while leaving explicitly visible tools independent of the
+			// execution switch.
+			if r.HasExtension(name) && (run.Proactive || run.Mock || run.TempChat != nil || run.InstanceID != e.InstanceID) {
 				return false
 			}
 			return name != SubagentToolName || (run.SubagentCompletion != nil && e.SubagentRouteError(run) == nil)
@@ -126,6 +146,9 @@ func (e *Engine) childTools(ctx context.Context, r *toolruntime.Registry, names 
 	names = slices.Clone(names)
 	ctx = context.WithValue(ctx, subagentCatalogKey{}, true)
 	ctx, snapshot := r.Snapshot(ctx, func(ctx context.Context, name string) bool {
+		if r.HasExtension(name) {
+			return false
+		}
 		return slices.Contains(names, name) && (!sandboxToolNames[name] || sandboxReady) && !tempChatToolBlocked(name, run.TempChat) && e.validToolRun(ctx, run)
 	})
 	// Keep the profile's order and deduplicate repeated grants.
@@ -139,10 +162,64 @@ func (q toolRequest) bind(call ToolCall) (*toolruntime.Invocation, bool) {
 	return q.snapshot.Bind(core.ToolCall{ID: call.ID, Type: call.Type, Function: core.ToolCallFunction(call.Function)})
 }
 
+// ToolInstallBackup captures the tool-facing state of an engine so a failed
+// construction can drop every staged registration and restore prior owners.
+type ToolInstallBackup struct {
+	toolRegistry      *toolruntime.Registry
+	toolRegistryMap   map[string]ToolExecutor
+	subagentRegistry  map[string]ToolExecutor
+	native            []toolruntime.Handle
+	originals         []ToolExecutor
+	describeCompanion func(string) string
+	mcpDirectory      *mcp.Directory
+}
+
+func (e *Engine) BackupTools() ToolInstallBackup {
+	e.policy.mu.Lock()
+	defer e.policy.mu.Unlock()
+	return ToolInstallBackup{
+		toolRegistry: e.toolRegistry, toolRegistryMap: e.ToolRegistry, subagentRegistry: e.SubagentTools,
+		native: e.policy.native, originals: e.policy.originals, describeCompanion: e.policy.describeCompanion,
+		mcpDirectory: e.mcpDirectory,
+	}
+}
+
+func (e *Engine) RestoreTools(backup ToolInstallBackup) {
+	e.policy.mu.Lock()
+	e.policy.native, e.policy.originals = backup.native, backup.originals
+	e.policy.describeCompanion = backup.describeCompanion
+	e.policy.mu.Unlock()
+	e.ToolRegistry, e.SubagentTools = backup.toolRegistryMap, backup.subagentRegistry
+	e.toolRegistry = backup.toolRegistry
+	e.mcpDirectory = backup.mcpDirectory
+}
+
+func (e *Engine) configureToolRegistry(r *toolruntime.Registry) error {
+	if e.InstanceID != "" {
+		if err := r.BindInstance(e.InstanceID); err != nil {
+			return err
+		}
+	}
+	r.SetExtensionHostPolicy(reservedExtensionHostTool)
+	r.SetExtensionAccessPolicy(toolruntime.ExtensionAccessPolicy{
+		Foreground: func(ctx context.Context) bool {
+			_, ok := e.resolveForegroundExtension(ctx)
+			return ok
+		},
+		Execute: func(ctx context.Context, name string) bool {
+			return e.extensionExecutionAllowed(ctx, name)
+		},
+	})
+	return nil
+}
+
 // InstallTools runs once during construction, before publication. Build both
 // management projections only after every registration has succeeded.
 func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
 	r := new(toolruntime.Registry)
+	if err := e.configureToolRegistry(r); err != nil {
+		return err
+	}
 	mainTools, childTools := make(map[string]ToolExecutor), make(map[string]ToolExecutor)
 	var native []toolruntime.Handle
 	var originals []ToolExecutor
@@ -181,6 +258,9 @@ func (e *Engine) builtinRegistry(child bool) *toolruntime.Registry {
 	r := e.toolRegistry
 	if r == nil {
 		r = new(toolruntime.Registry)
+		if err := e.configureToolRegistry(r); err != nil {
+			e.Log().Warn(logs.TOOL, err.Error())
+		}
 		for name, tool := range e.ToolRegistry {
 			// Legacy child maps could override a shared tool for this profile.
 			if child && e.SubagentTools[name] != nil {

@@ -22,6 +22,7 @@ type dispatchLimits struct{ wire, result int }
 // context. Completion runs after the VM timeout context has been released.
 type dispatchChecks struct {
 	admit, complete func(context.Context) error
+	fault           func(error)
 }
 
 var (
@@ -170,6 +171,15 @@ func (s *Session) invoke(ctx context.Context, payload string, limits dispatchLim
 		return "", ErrDenied
 	}
 	var rejected error
+	if fault := checks.fault; fault != nil {
+		checks.fault = func(err error) {
+			// A bridge rejection belongs to this request. A VM failure after
+			// commit must retire the generation and never repeat the operation.
+			if rejected == nil {
+				fault(err)
+			}
+		}
+	}
 	out, err := s.dispatch(ctx, "invoke", payload, limits, checks, func(ctx context.Context, req request) (string, error) {
 		if ctx.Err() != nil || rejected != nil {
 			return "", ErrDenied
@@ -182,12 +192,46 @@ func (s *Session) invoke(ctx context.Context, payload string, limits dispatchLim
 		rejected = err
 		return data, err
 	})
-	if rejected != nil && (reportBridgeError || err == nil) {
+	if reportBridgeError {
 		// Sticker calls preserve host rejections rather than treating them as
 		// VM failures. A guest cannot turn a rejected capability into success.
-		return "", rejected
+		if rejected != nil {
+			return "", rejected
+		}
+		return out, err
+	}
+	if rejected != nil {
+		// Managed calls preserve safe host outcomes such as cancellation and
+		// denial even when guest code catches the rejection and converts it to
+		// its generic runtime_failed response. Other host details (for example
+		// database failures) are redacted as a generic runtime failure. A real
+		// VM failure without a bridge rejection stays untouched and retires.
+		safe, ok := safeBridgeRejection(rejected)
+		if ok && (err == nil || errors.Is(err, ErrRuntime)) {
+			return "", safe
+		}
+		if err == nil {
+			return "", ErrRuntime
+		}
 	}
 	return out, err
+}
+
+func safeBridgeRejection(err error) (error, bool) {
+	switch {
+	case errors.Is(err, ErrDenied):
+		return ErrDenied, true
+	case errors.Is(err, ErrQuota):
+		return ErrQuota, true
+	case errors.Is(err, ErrInvalid):
+		return ErrInvalid, true
+	case errors.Is(err, context.Canceled):
+		return context.Canceled, true
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded, true
+	default:
+		return nil, false
+	}
 }
 
 // Managed tools recheck authority after waiting for the VM gate and again
@@ -228,6 +272,10 @@ func (s *Session) dispatch(ctx context.Context, method, payload string, limits d
 		id = strconv.FormatUint(s.next, 10)
 	}
 	out, err := s.vm.callBounded(ctx, request{1, id, method, payload}, serve, limits.wire, limits.result)
+	// Revoke before the serialized VM gate admits another invocation.
+	if checks.fault != nil && ctx.Err() == nil && (errors.Is(err, ErrRuntime) || errors.Is(err, context.DeadlineExceeded)) {
+		checks.fault(err)
+	}
 	if err == nil && checks.complete != nil {
 		if err := checks.complete(ctx); err != nil {
 			return "", err

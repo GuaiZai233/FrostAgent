@@ -126,6 +126,7 @@ func (m *Manager) importSettingsWithComputerUse(id string, data backup.Settings,
 	}
 	i.mu.Lock()
 	oldRuntime, oldMCP := i.runtime, i.mcp
+	oldRuntime.beginStop()
 	i.runtime, i.mcp = nil, nil
 	i.mu.Unlock()
 	if oldRuntime != nil {
@@ -208,6 +209,7 @@ func (m *Manager) ImportMemories(id string, data backup.Memories) (memory.Import
 			return memory.ImportResult{}, err
 		}
 	}
+	runtime.beginStop()
 	runtime.Stop()
 	result, importErr := backup.ImportMemories(m.db, i.id, data, true)
 	rebuildErr := m.reloadSQLRuntimeLocked(i, enabled, config.Snapshot())
@@ -354,6 +356,7 @@ func (m *Manager) RestoreInstanceZIP(name string, archive []byte) (result Info, 
 	}
 	i.mu.Lock()
 	oldRuntime, oldMCP := i.runtime, i.mcp
+	oldRuntime.beginStop()
 	i.runtime, i.mcp = nil, nil
 	i.mu.Unlock()
 	if oldRuntime != nil {

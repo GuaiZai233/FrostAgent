@@ -1,19 +1,23 @@
 package instance
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/events"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
@@ -35,7 +39,9 @@ type RuntimeDependencies struct {
 	runtimeHost
 	scope      *runtimescope.Scope
 	connection wsclient.Config
+	stopping   *atomic.Bool
 	events     observation.Feed
+	eventHub   *events.Hub
 	runtimeServices
 }
 
@@ -54,6 +60,8 @@ type runtimeServices struct {
 }
 
 type RuntimeContribution struct {
+	plugins    []pluginlife.Definition
+	catalog    []llm.ToolExecutor
 	services   runtimeServices
 	tools      []llm.ToolExecutor
 	childTools []llm.ToolExecutor
@@ -95,11 +103,15 @@ type moduleInstance struct {
 	closers []func() error
 }
 
+var pluginGeneration atomic.Uint64
+
 // A generation owns its private registrations and its cleanup stack. There is
 // one writer during construction; after handoff only Close changes module state.
 type runtimeAssembly struct {
+	lifecycle *pluginlife.Manager
 	scope     *runtimescope.Scope
 	events    *observation.Bus
+	eventHub  *events.Hub
 	modules   []moduleInstance
 	services  runtimeServices
 	mux       *http.ServeMux
@@ -245,7 +257,7 @@ func (c RuntimeContribution) stage(name string, deps *RuntimeDependencies, mux *
 			return errors.New("nil runtime closer")
 		}
 	}
-	for _, set := range [][]llm.ToolExecutor{c.tools, c.childTools} {
+	for _, set := range [][]llm.ToolExecutor{c.tools, c.childTools, c.catalog} {
 		for _, tool := range set {
 			if nilRegistration(tool) {
 				return errors.New("nil runtime tool")
@@ -266,6 +278,8 @@ func (c RuntimeContribution) stage(name string, deps *RuntimeDependencies, mux *
 func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule) error {
 	a.scope = deps.scope
 	a.events = observation.New(deps.scope)
+	a.eventHub = events.New(deps.scope)
+	deps.eventHub = a.eventHub
 	complete := false
 	defer func() {
 		if !complete {
@@ -277,7 +291,8 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 		return err
 	}
 	mux := http.NewServeMux()
-	var tools, childTools []llm.ToolExecutor
+	var tools, childTools, catalog []llm.ToolExecutor
+	var definitions []pluginlife.Definition
 	a.modules = make([]moduleInstance, len(ordered))
 	for i, m := range ordered {
 		owner := &a.modules[i]
@@ -292,6 +307,8 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 			owner.state = moduleFailed
 			return fmt.Errorf("runtime module %s: %w", m.Name, err)
 		}
+		definitions = append(definitions, c.plugins...)
+		catalog = append(catalog, c.catalog...)
 		tools = append(tools, c.tools...)
 		childTools = append(childTools, c.childTools...)
 		owner.state = moduleActive
@@ -299,10 +316,40 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 	if deps.engine == nil {
 		return errors.New("missing runtime engine")
 	}
+	toolBackup := deps.engine.BackupTools()
+	rollbackTools := func() { deps.engine.RestoreTools(toolBackup) }
 	// P1 validates schemas and duplicates across both scopes atomically. Never
 	// flatten to maps first, or install a partial registry on a later failure.
 	if err := deps.engine.InstallTools(tools, childTools); err != nil {
+		rollbackTools()
 		return fmt.Errorf("register instance tools: %w", err)
+	}
+	// The management projection is immutable once the instance is published.
+	// Execution authority lives only in the generation-owned registry handles.
+	for _, tool := range catalog {
+		name := tool.Name()
+		if deps.engine.ToolRegistry[name] != nil || deps.engine.SubagentTools[name] != nil {
+			rollbackTools()
+			return fmt.Errorf("duplicate native tool %s", name)
+		}
+		deps.engine.ToolRegistry[name] = tool
+	}
+	// Passive native services must also back management-only runtimes,
+	// whose worker scope is born canceled. No worker or guest starts here.
+	life := deps.scope.Lifetime()
+	if !deps.enabled {
+		life = context.Background()
+	}
+	a.lifecycle = pluginlife.NewDeferred(life, &pluginGeneration)
+	if err := a.eventHub.BindLifecycle(a.lifecycle); err != nil {
+		rollbackTools()
+		return fmt.Errorf("bind runtime event hub: %w", err)
+	}
+	for _, def := range definitions {
+		if err := a.lifecycle.Register(life, def, true); err != nil {
+			rollbackTools()
+			return fmt.Errorf("native plugin %s: %w", def.ID, err)
+		}
 	}
 	deps.engine.InstallObservations(a.events.Publisher())
 	a.services, a.mux = deps.runtimeServices, mux
@@ -324,6 +371,11 @@ func closeResource(close func() error) (err error) {
 func (a *runtimeAssembly) Close() error {
 	a.closeOnce.Do(func() {
 		a.scope.Cancel()
+		if a.lifecycle != nil {
+			a.closeErr = errors.Join(a.closeErr, a.lifecycle.Close())
+		}
+		a.eventHub.Close()
+		a.eventHub.Wait()
 		a.events.Close()
 		for i := len(a.modules) - 1; i >= 0; i-- {
 			owner := &a.modules[i]

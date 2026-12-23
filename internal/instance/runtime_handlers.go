@@ -114,7 +114,7 @@ func initPlatform(d RuntimeDependencies) (RuntimeContribution, error) {
 	ob.SetIncomingDispatcher(d.actions)
 	ob.SetStealer(d.stickers.stealer)
 	scheduled := newScheduledTasks(d.db, d.instanceID, engine, d.mcpManager, d.dispatcher, scope)
-	scheduledHandler := scheduledTasksHandler(scheduled, scope, d.mcpGetenv)
+	scheduledHandler := scheduledTasksHandler(scheduled, scope, d.mcpGetenv, d.stopping)
 	c.handle(scheduledtasks.Path, scheduledHandler)
 	c.handle(scheduledtasks.Path+"/", scheduledHandler)
 	// Keep reverse connections and browser mock sessions available. The adapter

@@ -212,15 +212,16 @@ func (m *Manager) reloadGlobalRuntimes() error {
 // reloadSQLRuntimeLocked applies persisted instance settings before the next
 // request. The caller owns i.op, which drains writes while the runtime swaps.
 func (m *Manager) reloadSQLRuntimeLocked(i *managed, enabled bool, previous map[string]string) error {
+	i.mu.RLock()
+	old := i.runtime
+	currentConfig := i.config
+	old.beginStop()
+	i.mu.RUnlock()
 	if i.mcp != nil {
 		if err := i.mcp.SetRuntimeActive(false); err != nil && !errors.Is(err, mcp.ErrManagerClosed) {
 			i.logger.Warn(logs.SYSTEM, fmt.Sprintf("暂停 MCP 连接失败: %v", err))
 		}
 	}
-	i.mu.RLock()
-	old := i.runtime
-	currentConfig := i.config
-	i.mu.RUnlock()
 	if old != nil {
 		old.Stop()
 	}
