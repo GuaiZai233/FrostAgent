@@ -167,7 +167,12 @@ func (lane *executionSequence) removeProbeLocked(t *SessionTurn) {
 		if probe != t {
 			continue
 		}
-		lane.probeQueue = append(lane.probeQueue[:i], lane.probeQueue[i+1:]...)
+		copy(lane.probeQueue[i:], lane.probeQueue[i+1:])
+		lane.probeQueue[len(lane.probeQueue)-1] = nil
+		lane.probeQueue = lane.probeQueue[:len(lane.probeQueue)-1]
+		if len(lane.probeQueue) == 0 {
+			lane.probeQueue = nil
+		}
 		lane.signalProbeChangeLocked()
 		return
 	}
@@ -187,14 +192,7 @@ func (s *SessionContext) promoteProbeLocked(t *SessionTurn, lane *executionSeque
 	if !t.batchProbe || t.Interrupted() || len(lane.probeQueue) == 0 || lane.probeQueue[0] != t {
 		return false
 	}
-	if lane.active != nil && !lane.active.completion {
-		lane.active.cancel()
-	}
-	for old := lane.tail; old != nil; old = old.previous {
-		if !old.completion {
-			old.cancel()
-		}
-	}
+	t.batchPredecessor = lane.active
 	if lane.tail != nil {
 		t.wait = lane.tail.done
 		lane.tail.next = t
@@ -203,6 +201,7 @@ func (s *SessionContext) promoteProbeLocked(t *SessionTurn, lane *executionSeque
 	lane.tail = t
 	lane.completionOnly = false
 	t.batchProbe = false
+	t.batchStaged = true
 	return true
 }
 
@@ -214,14 +213,21 @@ func (t *SessionTurn) waitForEndpointHold(ctx context.Context) bool {
 		return true
 	}
 	lane := t.lane
-	if !t.waitSequence(ctx.Done()) {
+	if !t.waitPriorCompletions(ctx) {
 		return false
 	}
 	lane.mu.Lock()
-	if t.gate != nil && !t.gateClosed {
-		lane.openGateLocked(t)
-		lane.removeProbeLocked(t)
+	if t.batchStaged && !t.batchAccepted {
+		for old := t.previous; old != nil; old = old.previous {
+			if !old.completion {
+				old.cancel()
+			}
+		}
+		t.batchAccepted = true
+		t.batchStaged = false
 	}
+	lane.openGateLocked(t)
+	lane.removeProbeLocked(t)
 	lane.mu.Unlock()
 	for {
 		lane.mu.Lock()
@@ -270,6 +276,44 @@ func (t *SessionTurn) waitForEndpointHold(ctx context.Context) bool {
 		case <-timer.C:
 		}
 	}
+}
+
+// waitPriorCompletions waits only for protected completion turns reserved
+// ahead of this candidate, not for the fallback owner it may replace.
+func (t *SessionTurn) waitPriorCompletions(ctx context.Context) bool {
+	for {
+		lane := t.lane
+		lane.mu.Lock()
+		var wait <-chan struct{}
+		for prior := t.previous; prior != nil; prior = prior.previous {
+			if prior.completion {
+				wait = prior.done
+				break
+			}
+		}
+		lane.mu.Unlock()
+		if wait == nil {
+			return ctx.Err() == nil
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// openBatchGate allows the next queued input to begin validation once this
+// turn has finished its serialized skill-input processing. Execution authority
+// still transfers only when waitForEndpointHold accepts the newer candidate.
+func (t *SessionTurn) openBatchGate() {
+	if t == nil || t.lane == nil {
+		return
+	}
+	lane := t.lane
+	lane.mu.Lock()
+	lane.openGateLocked(t)
+	lane.mu.Unlock()
 }
 
 func stopTimer(timer *time.Timer) {
@@ -583,6 +627,22 @@ func (t *SessionTurn) finishSequence() {
 		t.cancel()
 		return
 	}
+	if t.batchStaged && !t.batchAccepted {
+		if lane.active == t {
+			lane.active = nil
+			for prior := t.previous; prior != nil; prior = prior.previous {
+				if !prior.completion {
+					lane.active = prior
+					break
+				}
+			}
+		}
+		lane.removeProbeLocked(t)
+		lane.unlinkTurnLocked(t)
+		lane.mu.Unlock()
+		t.cancel()
+		return
+	}
 	lane.removeProbeLocked(t)
 	defer lane.mu.Unlock()
 	if lane.active == t {
@@ -601,6 +661,7 @@ func (t *SessionTurn) finishSequence() {
 		lane.batchInputs = nil
 		lane.checkpointInputs = nil
 		lane.holdGate = nil
+		lane.holdUntil = time.Time{}
 	}
 	lane.unlinkTurnLocked(t)
 	t.cancel()

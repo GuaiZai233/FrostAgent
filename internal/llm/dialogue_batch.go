@@ -18,6 +18,7 @@ type dialogueBatchInput struct {
 	notice          string
 	attachments     []core.ContentPart
 	replyContext    string
+	replyKnown      bool
 	transcriptIndex int
 }
 
@@ -40,7 +41,7 @@ func cloneContentParts(parts []core.ContentPart) []core.ContentPart {
 	return result
 }
 
-func (s *SessionContext) recordDialogueBatchInput(turn *SessionTurn, prompt any, durable, notice string, attachments []core.ContentPart, replyContext string) {
+func (s *SessionContext) recordDialogueBatchInput(turn *SessionTurn, prompt any, durable, notice string, attachments []core.ContentPart, replyContext string, replyKnown bool) {
 	if s == nil || turn == nil || turn.completion {
 		return
 	}
@@ -58,6 +59,7 @@ func (s *SessionContext) recordDialogueBatchInput(turn *SessionTurn, prompt any,
 	turn.batchNotice = notice
 	turn.batchImages = cloneContentParts(attachments)
 	turn.batchReplyContext = strings.TrimSpace(replyContext)
+	turn.batchReplyContextKnown = replyKnown
 	turn.batchRecorded = true
 	lane.batchInputs = append(lane.batchInputs, dialogueBatchInput{
 		turn:            turn,
@@ -66,6 +68,7 @@ func (s *SessionContext) recordDialogueBatchInput(turn *SessionTurn, prompt any,
 		notice:          turn.batchNotice,
 		attachments:     cloneContentParts(turn.batchImages),
 		replyContext:    turn.batchReplyContext,
+		replyKnown:      turn.batchReplyContextKnown,
 		transcriptIndex: turn.batchTranscriptIndex,
 	})
 	lane.checkpointInputs = append(lane.checkpointInputs, dialogueCheckpointInput{
@@ -184,7 +187,7 @@ func (r *dialogueRun) applyBatchContext() {
 		if input.turn == inputs[len(inputs)-1].turn {
 			content = input.prompt
 		} else {
-			content = withPreviousReplyContext(content, input.prompt, input.replyContext)
+			content = withPreviousReplyContext(content, input.prompt, input.replyContext, input.replyKnown)
 		}
 		if len(input.attachments) > 0 {
 			content = withContentAttachments(content, input.attachments)
@@ -229,15 +232,24 @@ func (r *dialogueRun) restoreCurrentBatchAttachments() {
 	if len(r.batchCurrentAttachments) == 0 {
 		return
 	}
+	for i := range r.messages {
+		if r.messages[i].dialogueAttachmentOrigin {
+			r.messages[i].Content = withContentAttachments(r.messages[i].Content, r.batchCurrentAttachments)
+			return
+		}
+	}
 	attachToLastUserMessage(r.messages, r.batchCurrentAttachments)
 }
 
 // Earlier coalesced inputs keep their durable prompt and only carry the
 // vetted reply context that is specific to that message. Shared group
 // summaries/recent context come from the latest turn once.
-func withPreviousReplyContext(content, requestPrompt any, vettedReply string) any {
+func withPreviousReplyContext(content, requestPrompt any, vettedReply string, replyKnown bool) any {
 	base, ok := content.(string)
 	if !ok {
+		return content
+	}
+	if replyKnown && strings.TrimSpace(vettedReply) == "" {
 		return content
 	}
 	if reply := strings.TrimSpace(vettedReply); reply != "" {

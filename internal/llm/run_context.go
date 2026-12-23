@@ -60,6 +60,9 @@ type RunContext struct {
 	// DialogueReplyContext is the adapter-vetted quoted message context. It is
 	// request-local and may be retained for coalesced inputs in the same batch.
 	DialogueReplyContext string
+	// DialogueReplyContextKnown distinguishes "no vetted quote" from legacy
+	// callers that did not supply the separate field.
+	DialogueReplyContextKnown bool
 	// The callback retains original user text, quotes, metadata and image parts.
 	RefreshPrompt func(context.Context) (PromptRefresh, error)
 	// PlatformActionHook is an optional extension, not a send fallback. Only

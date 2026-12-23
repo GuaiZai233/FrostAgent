@@ -39,7 +39,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		billingActive: e.billingEnabledFor(runCtx, hasRunCtx), startedTools: make(map[string]bool)}
 	if hasRunCtx && runCtx.Turn != nil && !runCtx.Proactive && !runCtx.Turn.completion && len(messages) > 0 {
 		if last := messages[len(messages)-1]; last.Role == "user" {
-			runCtx.Turn.session.recordDialogueBatchInput(runCtx.Turn, last.Content, runCtx.Turn.durable, runCtx.SecurityNotice, runCtx.DialogueAttachments, runCtx.DialogueReplyContext)
+			runCtx.Turn.session.recordDialogueBatchInput(runCtx.Turn, last.Content, runCtx.Turn.durable, runCtx.SecurityNotice, runCtx.DialogueAttachments, runCtx.DialogueReplyContext, runCtx.DialogueReplyContextKnown)
 			r.runCtx = runCtx
 		}
 	}
@@ -70,6 +70,9 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 	if err := e.activateRequestedSkill(ctx, messages); err != nil {
 		return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "技能激活失败", err, runCtx.SessionID), Error: err}
+	}
+	if runCtx.Turn != nil && !runCtx.Proactive && !runCtx.Turn.completion {
+		runCtx.Turn.openBatchGate()
 	}
 
 	if len(runCtx.DialogueAttachments) > 0 {

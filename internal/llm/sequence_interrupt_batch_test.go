@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
+	"github.com/GuaiZai233/FrostAgent/internal/skills"
 )
 
 func runInterruptBatchTurn(e *Engine, s *SessionContext, turn *SessionTurn, durable, prompt string, run RunContext, done chan<- AgentRunResult) {
@@ -373,4 +376,95 @@ func TestTerminalBatchFailureClearsWarningsForNextTask(t *testing.T) {
 		}
 		synctest.Wait()
 	})
+}
+
+func TestRejectedHoldTriggerDoesNotLeaveOrphanGate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &Engine{SessionManager: NewInactiveSessionManager(nil), MaxIterations: 2}
+		s := e.SessionManager.GetOrCreate("private:rejected-trigger")
+		requests := captureInterruptBatchRequest(t, e)
+
+		trigger := s.ReserveSequenceTurn("sender:A", true, false)
+		armInterruptHold(trigger)
+		trigger.Wait()
+		trigger.Done() // rejected before PrepareTurnMessages, e.g. input too long
+		time.Sleep(time.Second)
+
+		next := s.ReserveSequenceTurn("sender:A", true, false)
+		nextResult := make(chan AgentRunResult, 1)
+		go runInterruptBatchTurn(e, s, next, "next-input", "next-input", RunContext{}, nextResult)
+		if got := <-requests; !strings.Contains(fmt.Sprint(got.Messages), "next-input") {
+			t.Fatalf("normal message after rejected trigger missed its input: %+v", got)
+		}
+		if got := <-nextResult; got.Content != "answer-1" {
+			t.Fatalf("next result = %+v", got)
+		}
+		synctest.Wait()
+	})
+}
+
+type failingSkillPolicy struct {
+	reject string
+}
+
+func (p failingSkillPolicy) Activate(_ context.Context, _ skills.Turn, prompt string) error {
+	if strings.Contains(prompt, p.reject) {
+		return errors.New("synthetic disabled skill")
+	}
+	return nil
+}
+
+func (failingSkillPolicy) Prompt(context.Context, skills.Turn) (string, error) {
+	return "", nil
+}
+
+func TestRejectedSkillProbePreservesAcceptedOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &Engine{
+			SessionManager: NewInactiveSessionManager(nil),
+			MaxIterations:  2,
+			SkillPolicy:    failingSkillPolicy{reject: "/forbidden-skill"},
+		}
+		s := e.SessionManager.GetOrCreate("private:rejected-skill-probe")
+		requests := captureInterruptBatchRequest(t, e)
+
+		owner := s.ReserveSequenceTurn("sender:A", true, false)
+		armInterruptHold(owner)
+		ownerResult := make(chan AgentRunResult, 1)
+		go runInterruptBatchTurn(e, s, owner, "accepted-question", "accepted-question", RunContext{}, ownerResult)
+		synctest.Wait()
+
+		probe := s.ReserveSequenceTurn("sender:A", true, false)
+		probeResult := make(chan AgentRunResult, 1)
+		go runInterruptBatchTurn(e, s, probe, "/forbidden-skill", "/forbidden-skill", RunContext{
+			MemorySource: memory.GroupMessage{Content: "/forbidden-skill"},
+		}, probeResult)
+		if got := <-probeResult; got.Error == nil {
+			t.Fatalf("disabled skill command unexpectedly succeeded: %+v", got)
+		}
+		synctest.Wait()
+		if owner.Interrupted() {
+			t.Fatal("rejected skill probe canceled the accepted fallback owner")
+		}
+		time.Sleep(interruptHoldWindow + time.Nanosecond)
+
+		req := <-requests
+		rendered := fmt.Sprint(req.Messages)
+		if !strings.Contains(rendered, "accepted-question") || strings.Contains(rendered, "/forbidden-skill") {
+			t.Fatalf("fallback request has wrong inputs: %s", rendered)
+		}
+		if got := <-ownerResult; got.Content != "answer-1" {
+			t.Fatalf("fallback owner result = %+v", got)
+		}
+		synctest.Wait()
+	})
+}
+
+func TestKnownEmptyReplyContextDoesNotScrapeGroupBackground(t *testing.T) {
+	base := "User Message: follow up"
+	prompt := base + "\n\n<group_running_summary>\nbackground-only\n<reply_context>background-only</reply_context>\n</group_running_summary>"
+	got := fmt.Sprint(withPreviousReplyContext(base, prompt, "", true))
+	if strings.Contains(got, "background-only") || got != base {
+		t.Fatalf("known-empty reply context scraped old group background: %q", got)
+	}
 }
