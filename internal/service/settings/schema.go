@@ -102,7 +102,7 @@ func configType(key string) string {
 	case "BILLING_SAFETY_MULTIPLIER":
 		return "number"
 	}
-	if strings.HasPrefix(key, "ENABLE_") || strings.HasSuffix(key, "_ENABLED") || key == "MCP_ENFORCE_LOCAL_TOKEN" {
+	if strings.HasPrefix(key, "ENABLE_") || strings.HasSuffix(key, "_ENABLED") || key == "MCP_ENFORCE_LOCAL_TOKEN" || key == "BILLING_HIDE_RECEIPT" {
 		return "boolean"
 	}
 	if strings.HasSuffix(key, "_TIMEOUT") || key == "GROUP_COMPACT_MIN_INTERVAL" {

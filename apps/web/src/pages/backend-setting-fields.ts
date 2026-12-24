@@ -43,6 +43,7 @@ export const settingFields: Record<string, SettingField> = {
   MEMORY_REFLECTION_TIMEOUT: { label: '记忆反思超时时间', group: '记忆与压缩', hint: '例如 30s 或 2m' },
   ONEBOT_ACTION_TIMEOUT: { label: 'OneBot 动作确认超时', group: '适配器', hint: '例如 10s', hot: true },
   BILLING_ENABLED: { label: '启用计费', group: '计费', type: 'switch' },
+  BILLING_HIDE_RECEIPT: { label: '隐藏消费明细', group: '计费', type: 'switch', hint: '隐藏每轮消费明细、余额和输入输出 Token，但仍照常计费' },
   ALCYONE_BASE_URL: { label: '计费服务地址', group: '计费', controlPlaneHint: '保存后会更新管理面的计费客户端。' },
   ALCYONE_SERVICE_TOKEN: { label: '计费服务 Token', group: '计费', type: 'secret', controlPlaneHint: '保存后会更新管理面的计费客户端。' },
   ALCYONE_TIMEOUT: { label: '计费请求超时', group: '计费', hint: '例如 10s', controlPlaneHint: '保存后会更新管理面的计费客户端。' },

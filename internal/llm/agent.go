@@ -1353,6 +1353,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 				}
 			}
 			messages[len(messages)-1].Content = contentStr
+			emptyContent := contentStr == ""
 			if runCanceled(ctx) {
 				messages = messages[:len(messages)-1]
 				return AgentRunResult{Silent: true, Error: context.Canceled}
@@ -1373,7 +1374,9 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 				}
 			}
 			finalSticker := hasRunCtx && runCtx.AdapterID == "onebot" && hasStickerImage(contentStr)
-			willSendFinalMessage := contentStr != "" || (hasRunCtx && runCtx.Billing != nil && runCtx.Billing.BillingActive)
+			billed := hasRunCtx && runCtx.Billing != nil && runCtx.Billing.BillingActive
+			hiddenReceiptOnly := emptyContent && billed && e.BillingConfig.HideReceipt && !runCtx.Billing.Receipt().WelcomeGranted
+			willSendFinalMessage := contentStr != "" || (billed && !hiddenReceiptOnly)
 			if enforceStickerActivity() && !outputBlocked {
 				if strings.TrimSpace(contentStr) == ignoreEnforceStickerMarker && (stickerEnforcing || e.stickerNeededBeforeReply()) {
 					messages = messages[:len(messages)-1]
@@ -1384,7 +1387,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					addStickerIteration()
 					continue
 				}
-				if !finalSticker && (stickerEnforcing || (willSendFinalMessage && e.stickerNeededBeforeReply())) {
+				if !finalSticker && !hiddenReceiptOnly && (stickerEnforcing || (willSendFinalMessage && e.stickerNeededBeforeReply())) {
 					stickerEnforcing = true
 					stickerAttempts++
 					if stickerAttempts >= 3 {

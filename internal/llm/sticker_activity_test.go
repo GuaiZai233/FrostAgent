@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
@@ -546,6 +547,91 @@ func TestBillingReceiptOnlyFinalUsesStickerQuota(t *testing.T) {
 	})
 	if len(p.requests) != 3 || result.Content != "" {
 		t.Fatalf("receipt-only final skipped enforcement: calls=%d content=%q", len(p.requests), result.Content)
+	}
+}
+
+func TestHiddenBillingReceiptStickerRetryRequiresVisibleNotice(t *testing.T) {
+	t.Setenv(sticker.ActivityEnvKey, "10")
+	emptyFinal := []core.ChatMessage{
+		{Role: core.RoleAssistant},
+		{Role: core.RoleAssistant, Content: ignoreEnforceStickerMarker},
+		{Role: core.RoleAssistant},
+	}
+	for _, tc := range []struct {
+		name        string
+		hideReceipt bool
+		welcome     bool
+		unbilled    bool
+		responses   []core.ChatMessage
+		wantCalls   int
+		wantContent string
+	}{
+		{
+			name:        "hidden receipt without welcome sends nothing",
+			hideReceipt: true,
+			responses:   emptyFinal,
+			wantCalls:   1,
+		},
+		{
+			name:        "hidden receipt with welcome notice stays visible",
+			hideReceipt: true,
+			welcome:     true,
+			responses:   emptyFinal,
+			wantCalls:   3,
+		},
+		{
+			name:      "visible receipt keeps original behavior",
+			responses: emptyFinal,
+			wantCalls: 3,
+		},
+		{
+			name:      "unbilled empty turn still retries while enforcing",
+			unbilled:  true,
+			responses: emptyFinal,
+			wantCalls: 3,
+		},
+		{
+			name:        "unbilled empty turn still retries with hidden receipt",
+			hideReceipt: true,
+			unbilled:    true,
+			responses:   emptyFinal,
+			wantCalls:   3,
+		},
+		{
+			name:        "hidden receipt keeps non-empty final behavior",
+			hideReceipt: true,
+			responses: []core.ChatMessage{
+				{Role: core.RoleAssistant, Content: "first"},
+				{Role: core.RoleAssistant, Content: ignoreEnforceStickerMarker},
+				{Role: core.RoleAssistant, Content: "done"},
+			},
+			wantCalls:   3,
+			wantContent: "done",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &stickerActivityProvider{responses: tc.responses}
+			e := &Engine{
+				Provider:      p,
+				MaxIterations: 1,
+				BillingConfig: billing.Config{HideReceipt: tc.hideReceipt},
+				ToolRegistry:  map[string]ToolExecutor{"send_sticker": &staticTool{name: "send_sticker"}},
+			}
+			for range 4 {
+				e.RecordBotTurn()
+			}
+			billingState := &BillingRunState{BillingActive: true, WelcomeGranted: tc.welcome}
+			if tc.unbilled {
+				billingState = nil
+			}
+			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "hello"}}, RunContext{
+				AdapterID: "fixture",
+				Billing:   billingState,
+			})
+			if len(p.requests) != tc.wantCalls || result.Content != tc.wantContent {
+				t.Fatalf("calls=%d content=%q, want calls=%d content=%q", len(p.requests), result.Content, tc.wantCalls, tc.wantContent)
+			}
+		})
 	}
 }
 

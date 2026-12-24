@@ -6,9 +6,30 @@ import (
 	"time"
 )
 
+func TestLoadConfigHideReceiptDefaultOff(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"", false}, {"false", false}, {"0", false}, {"off", false},
+		{"true", true}, {"1", true}, {"yes", true}, {"on", true},
+	} {
+		cfg := LoadConfig(func(key string) string {
+			if key == "BILLING_HIDE_RECEIPT" {
+				return tc.value
+			}
+			return ""
+		})
+		if cfg.HideReceipt != tc.want {
+			t.Errorf("BILLING_HIDE_RECEIPT=%q: HideReceipt=%v, want %v", tc.value, cfg.HideReceipt, tc.want)
+		}
+	}
+}
+
 func TestLoadConfigFromEnv(t *testing.T) {
 	// Set test environment
 	os.Setenv("BILLING_ENABLED", "true")
+	os.Setenv("BILLING_HIDE_RECEIPT", "true")
 	os.Setenv("ALCYONE_BASE_URL", "http://127.0.0.1:9090")
 	os.Setenv("ALCYONE_SERVICE_TOKEN", "secret-token-123")
 	os.Setenv("ALCYONE_TIMEOUT", "10s")
@@ -18,6 +39,7 @@ func TestLoadConfigFromEnv(t *testing.T) {
 	os.Setenv("BILLING_COMPLETION_PRICE_PER_MILLION", "3000")
 	defer func() {
 		os.Unsetenv("BILLING_ENABLED")
+		os.Unsetenv("BILLING_HIDE_RECEIPT")
 		os.Unsetenv("ALCYONE_BASE_URL")
 		os.Unsetenv("ALCYONE_SERVICE_TOKEN")
 		os.Unsetenv("ALCYONE_TIMEOUT")
@@ -31,6 +53,9 @@ func TestLoadConfigFromEnv(t *testing.T) {
 
 	if !cfg.Enabled {
 		t.Errorf("expected Enabled to be true")
+	}
+	if !cfg.HideReceipt {
+		t.Errorf("expected HideReceipt to be true")
 	}
 	if cfg.BaseURL != "http://127.0.0.1:9090" {
 		t.Errorf("unexpected BaseURL: %s", cfg.BaseURL)

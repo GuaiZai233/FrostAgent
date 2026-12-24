@@ -205,7 +205,7 @@ func (e *Engine) UnreportedBillingReceipt(ctx context.Context, state *BillingRun
 	if receipt.IterationsBilled == 0 && !receipt.WelcomeGranted && usage.TotalTokens == 0 {
 		return ""
 	}
-	return billing.FormatReceipt(receipt.TotalBilledMinor, usage.PromptTokens, usage.CompletionTokens, receipt.LastBalanceMinor, receipt.WelcomeGranted)
+	return billing.FormatReceipt(receipt.TotalBilledMinor, usage.PromptTokens, usage.CompletionTokens, receipt.LastBalanceMinor, receipt.WelcomeGranted, e.BillingConfig.HideReceipt)
 }
 
 func (t *SessionTurn) SkillSession() *SessionContext {

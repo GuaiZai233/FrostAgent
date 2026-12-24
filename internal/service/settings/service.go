@@ -124,6 +124,7 @@ var knownEnvVars = map[string]envEntry{
 	"MEMORY_EXTRACT_BATCH_MAX":             {"自动记忆提取的最大累计轮数", false, false, false},
 	"ONEBOT_ACTION_TIMEOUT":                {"OneBot API 动作确认超时时间（默认 10s）", false, false, false},
 	"BILLING_ENABLED":                      {"是否启用 Alcyone 计费", false, true, false},
+	"BILLING_HIDE_RECEIPT":                 {"隐藏每轮消费明细、余额和输入输出 Token，但仍照常计费", false, true, false},
 	"ALCYONE_BASE_URL":                     {"Alcyone 计费服务地址，保存时会更新管理面的计费客户端", false, true, false},
 	"ALCYONE_SERVICE_TOKEN":                {"Alcyone 计费服务通信 Token，保存时会更新管理面的计费客户端", true, true, false},
 	"ALCYONE_TIMEOUT":                      {"计费请求超时时间，保存时会更新管理面的计费客户端", false, true, false},
