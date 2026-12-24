@@ -4,8 +4,8 @@ Issue: #339. Baseline: main `68597a6` (includes #341 hot behavior fixes and #344
 
 ## Inventory and checks
 
-The inventory contains 93 keys, including 91 catalog entries, two internal global
-keys, and all 44 new-instance template entries. Each entry records its scope,
+The inventory contains 95 keys, including 93 catalog entries, two internal global
+keys, and all 45 new-instance template entries. Each entry records its scope,
 catalog `RequiresRestart`, instance and Control Plane restart metadata, SQL hot
 classification, frontend field classification, and seed. A `null` seed means no
 seeded SQL row. `""` means a stored empty string.
@@ -42,7 +42,7 @@ service tests remain complementary consumer-level checks.
 | Multi-segment reply (two keys) | `internal/llm/msg_guidance.go`, awareness reply formatting and adapters use `replyformat` with a live getter; SQL settings saves currently reconstruct the runtime. |
 | Tool switches / balance query / sleep timeout / rich image theme | Tool visibility, balance queries, `time_sleep` and image rendering consult live settings. The manager rebuilds the instance after a changed Settings RPC write or a changed dedicated tool toggle or balance query write. The overview timeout dialog uses the Settings RPC. |
 | Compact batch/max/interval, reflection timeout, agent iterations | `internal/instance/runtime.go` reads these while building the compactor, reflector/provider and engine. A settings change rebuilds the runtime. |
-| Billing configuration (including both prices), embedding, connections | Runtime construction captures billing config and embedding wiring. `wsclient.Load` captures connection settings. A settings change rebuilds the runtime. |
+| Billing configuration (including both prices and receipt visibility), embedding, connections | Runtime construction captures billing config and embedding wiring. `wsclient.Load` captures connection settings. A settings change rebuilds the runtime. |
 | Sandbox / security mode / control authentication / origins | SQL `ApplyGlobalSettings` refreshes the sandbox and security managers. Auth and origin checks use getters. Global security timeout writes also rebuild instance runtimes because those have constructor-time providers. |
 | Listeners / Alcyone / internal dialogue template | `cmd/app/main.go` rebinds listener addresses on global apply. `internal/instance/sql_settings.go` refreshes the billing client before rebuilding instances for Alcyone changes. `DEFAULT_DIALOGUE_TEMPLATE` has no active consumer and still follows the SQL global rebuild fallback. |
 
@@ -87,7 +87,7 @@ continue to distinguish an absent key from a stored empty value.
 
 ## Coverage limits
 
-- The inventory checks the 44 seeded defaults, and manager regressions exercise
+- The inventory checks the 45 seeded defaults, and manager regressions exercise
   cleared iteration defaults and shared inheritance. It does not prove every code
   fallback or every reset-hint string matches its consumer. For example,
   `MAX_CONTEXT_MESSAGES` seeds 20 while its reset hint/code fallback is 50; these

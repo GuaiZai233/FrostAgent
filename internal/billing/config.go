@@ -13,6 +13,7 @@ import (
 // Config holds runtime configuration for the Alcyone billing integration.
 type Config struct {
 	Enabled                         bool          `json:"enabled"`
+	HideReceipt                     bool          `json:"hide_receipt"`
 	BaseURL                         string        `json:"base_url"`
 	ServiceToken                    string        `json:"service_token"`
 	Timeout                         time.Duration `json:"timeout"`
@@ -37,6 +38,8 @@ func LoadConfigFromEnv() Config { return LoadConfig(os.Getenv) }
 func LoadConfig(getenv func(string) string) Config {
 	enabledStr := strings.ToLower(strings.TrimSpace(getenv("BILLING_ENABLED")))
 	enabled := enabledStr == "true" || enabledStr == "1" || enabledStr == "yes" || enabledStr == "on"
+	hideReceiptStr := strings.ToLower(strings.TrimSpace(getenv("BILLING_HIDE_RECEIPT")))
+	hideReceipt := hideReceiptStr == "true" || hideReceiptStr == "1" || hideReceiptStr == "yes" || hideReceiptStr == "on"
 
 	baseURL := strings.TrimSpace(getenv("ALCYONE_BASE_URL"))
 	if baseURL == "" && enabled {
@@ -86,6 +89,7 @@ func LoadConfig(getenv func(string) string) Config {
 
 	return Config{
 		Enabled:                         enabled,
+		HideReceipt:                     hideReceipt,
 		BaseURL:                         baseURL,
 		ServiceToken:                    serviceToken,
 		Timeout:                         timeout,

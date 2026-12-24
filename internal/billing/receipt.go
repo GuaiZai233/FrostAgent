@@ -2,8 +2,17 @@ package billing
 
 import "fmt"
 
-// FormatReceipt creates the standard consumption receipt string.
-func FormatReceipt(actualMinor int64, promptTokens, completionTokens int, balanceMinor int64, welcomeGranted bool) string {
+const welcomeGrantMessage = "🎉 首次对话赠送 100.00 片雪花！"
+
+// FormatReceipt creates the standard consumption receipt string. When
+// hideReceipt is set, only the standalone first-turn grant notice remains.
+func FormatReceipt(actualMinor int64, promptTokens, completionTokens int, balanceMinor int64, welcomeGranted, hideReceipt bool) string {
+	if hideReceipt {
+		if welcomeGranted {
+			return welcomeGrantMessage
+		}
+		return ""
+	}
 	receipt := fmt.Sprintf(
 		"❄️ 本次消耗: %s 片雪花 (输入: %d, 输出: %d) | 剩余余额: %s 片",
 		FormatSnowflakes(actualMinor),
@@ -12,7 +21,7 @@ func FormatReceipt(actualMinor int64, promptTokens, completionTokens int, balanc
 		FormatSnowflakes(balanceMinor),
 	)
 	if welcomeGranted {
-		return fmt.Sprintf("🎉 首次对话赠送 100.00 片雪花！\n%s", receipt)
+		return welcomeGrantMessage + "\n" + receipt
 	}
 	return receipt
 }

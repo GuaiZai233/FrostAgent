@@ -198,14 +198,21 @@ func (t *SessionTurn) UnreportedReceipt(engine *Engine) string {
 // charges finish, or "" when nothing was billed. Runs that own no SessionTurn,
 // such as temporary conversations, use it as their early-exit fallback.
 func (e *Engine) UnreportedBillingReceipt(ctx context.Context, state *BillingRunState) string {
-	if e == nil || state == nil || !state.BillingActive || !e.waitBilling(ctx, state) {
+	if e == nil || state == nil || !state.BillingActive {
+		return ""
+	}
+	if e.BillingConfig.HideReceipt {
+		if !state.Wait(ctx) {
+			return ""
+		}
+	} else if !e.waitBilling(ctx, state) {
 		return ""
 	}
 	receipt, usage := state.Receipt(), state.Usage()
 	if receipt.IterationsBilled == 0 && !receipt.WelcomeGranted && usage.TotalTokens == 0 {
 		return ""
 	}
-	return billing.FormatReceipt(receipt.TotalBilledMinor, usage.PromptTokens, usage.CompletionTokens, receipt.LastBalanceMinor, receipt.WelcomeGranted)
+	return billing.FormatReceipt(receipt.TotalBilledMinor, usage.PromptTokens, usage.CompletionTokens, receipt.LastBalanceMinor, receipt.WelcomeGranted, e.BillingConfig.HideReceipt)
 }
 
 func (t *SessionTurn) SkillSession() *SessionContext {

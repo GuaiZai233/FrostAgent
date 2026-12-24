@@ -300,7 +300,7 @@ func TestWSLLMErrorLimitPreservesSettledReceipt(t *testing.T) {
 				if reserves != 2 || commits != 1 || releases != 1 || cost <= 0 || len(reasons) != 1 || reasons[0] != billing.ReasonModelFailed {
 					t.Fatalf("unexpected billing: reserves=%d commits=%d releases=%d cost=%d reasons=%v", reserves, commits, releases, cost, reasons)
 				}
-				receipt := billing.FormatReceipt(cost, 500, 50, 10000, false)
+				receipt := billing.FormatReceipt(cost, 500, 50, 10000, false, false)
 				params := action.Params.(map[string]any)
 				raw, _ := json.Marshal(params["message"])
 				if !strings.Contains(string(raw), receipt) {

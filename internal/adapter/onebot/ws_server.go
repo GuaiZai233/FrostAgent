@@ -1517,6 +1517,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				runResult.Usage.CompletionTokens,
 				receipt.LastBalanceMinor,
 				receipt.WelcomeGranted,
+				engine.BillingConfig.HideReceipt,
 			)
 		}
 

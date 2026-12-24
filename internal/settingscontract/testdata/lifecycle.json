@@ -13,6 +13,7 @@
   {"key": "BALANCE_QUERY_CONFIG", "scope": "instance", "catalog": "restart", "instanceRestart": true, "controlRestart": false, "sqlHot": false, "frontend": "dedicated", "seed": null},
   {"key": "BILLING_COMPLETION_PRICE_PER_MILLION", "scope": "instance", "catalog": "restart", "instanceRestart": true, "controlRestart": false, "sqlHot": false, "frontend": "reload", "seed": null},
   {"key": "BILLING_ENABLED", "scope": "instance", "catalog": "restart", "instanceRestart": true, "controlRestart": false, "sqlHot": false, "frontend": "reload", "seed": "false"},
+  {"key": "BILLING_HIDE_RECEIPT", "scope": "instance", "catalog": "restart", "instanceRestart": true, "controlRestart": false, "sqlHot": false, "frontend": "reload", "seed": "false"},
   {"key": "BILLING_MAX_OUTPUT_TOKENS", "scope": "instance", "catalog": "restart", "instanceRestart": true, "controlRestart": false, "sqlHot": false, "frontend": "reload", "seed": "2048"},
   {"key": "BILLING_PROMPT_PRICE_PER_MILLION", "scope": "instance", "catalog": "restart", "instanceRestart": true, "controlRestart": false, "sqlHot": false, "frontend": "reload", "seed": null},
   {"key": "BILLING_SAFETY_MULTIPLIER", "scope": "instance", "catalog": "restart", "instanceRestart": true, "controlRestart": false, "sqlHot": false, "frontend": "reload", "seed": "1.2"},

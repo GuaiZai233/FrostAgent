@@ -47,6 +47,7 @@ var resetHints = map[string]string{
 	"MEMORY_REFLECTION_TIMEOUT":            "10m",
 	"ONEBOT_ACTION_TIMEOUT":                "10s",
 	"BILLING_ENABLED":                      "关闭",
+	"BILLING_HIDE_RECEIPT":                 "关闭",
 	"ALCYONE_BASE_URL":                     "http://127.0.0.1:8081",
 	"ALCYONE_SERVICE_TOKEN":                "未配置 Token",
 	"ALCYONE_TIMEOUT":                      "5s",

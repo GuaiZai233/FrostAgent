@@ -14,6 +14,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/poke"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
+	"github.com/GuaiZai233/FrostAgent/internal/replyformat"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
@@ -1353,6 +1354,11 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 				}
 			}
 			messages[len(messages)-1].Content = contentStr
+			billed := hasRunCtx && runCtx.Billing != nil && runCtx.Billing.BillingActive
+			emptyContent := contentStr == ""
+			if billed && e.BillingConfig.HideReceipt {
+				emptyContent = strings.TrimSpace(strings.ReplaceAll(contentStr, replyformat.SegmentMark, "")) == ""
+			}
 			if runCanceled(ctx) {
 				messages = messages[:len(messages)-1]
 				return AgentRunResult{Silent: true, Error: context.Canceled}
@@ -1373,7 +1379,8 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 				}
 			}
 			finalSticker := hasRunCtx && runCtx.AdapterID == "onebot" && hasStickerImage(contentStr)
-			willSendFinalMessage := contentStr != "" || (hasRunCtx && runCtx.Billing != nil && runCtx.Billing.BillingActive)
+			hiddenReceiptOnly := emptyContent && billed && e.BillingConfig.HideReceipt && !runCtx.Billing.Receipt().WelcomeGranted
+			willSendFinalMessage := !emptyContent || (billed && !hiddenReceiptOnly)
 			if enforceStickerActivity() && !outputBlocked {
 				if strings.TrimSpace(contentStr) == ignoreEnforceStickerMarker && (stickerEnforcing || e.stickerNeededBeforeReply()) {
 					messages = messages[:len(messages)-1]
@@ -1384,7 +1391,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 					addStickerIteration()
 					continue
 				}
-				if !finalSticker && (stickerEnforcing || (willSendFinalMessage && e.stickerNeededBeforeReply())) {
+				if !finalSticker && !hiddenReceiptOnly && (stickerEnforcing || (willSendFinalMessage && e.stickerNeededBeforeReply())) {
 					stickerEnforcing = true
 					stickerAttempts++
 					if stickerAttempts >= 3 {
