@@ -102,6 +102,15 @@ func TestOneBotHiddenReceiptStillBillsNormalReply(t *testing.T) {
 		Usage:   &core.Usage{PromptTokens: 1000, CompletionTokens: 200, TotalTokens: 1200},
 	}}}
 	engine := newHiddenReceiptTestEngine(t, alcyoneSrv.URL, provider, true)
+	var balanceCalls atomic.Int32
+	state.mu.Lock()
+	state.balanceHandler = func(w http.ResponseWriter, _ *http.Request) {
+		balanceCalls.Add(1)
+		json.NewEncoder(w).Encode(map[string]any{"data": billing.BalanceResult{
+			Exists: true, Platform: "qq", ExternalID: "987654", BalanceMinor: 10000,
+		}})
+	}
+	state.mu.Unlock()
 	srv, wsURL := startReplyWSTestServer(t, engine)
 	defer srv.Close()
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
@@ -131,6 +140,9 @@ func TestOneBotHiddenReceiptStillBillsNormalReply(t *testing.T) {
 		t.Fatalf("billing did not settle normally: reserve=%d commit=%d release=%d actuals=%v", reserve, commit, release, actuals)
 	}
 	assertNoOneBotOutput(t, conn, 400*time.Millisecond)
+	if got := balanceCalls.Load(); got != 1 {
+		t.Fatalf("hidden normal reply refreshed balance %d times, want 1", got)
+	}
 }
 
 func TestOneBotHiddenReceiptKeepsWelcomeGrantNotice(t *testing.T) {

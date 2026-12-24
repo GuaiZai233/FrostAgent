@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/replyformat"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"reflect"
@@ -571,6 +572,20 @@ func TestHiddenBillingReceiptStickerRetryRequiresVisibleNotice(t *testing.T) {
 			hideReceipt: true,
 			responses:   emptyFinal,
 			wantCalls:   1,
+		},
+		{
+			name:        "hidden receipt treats whitespace-only final as empty",
+			hideReceipt: true,
+			responses:   []core.ChatMessage{{Role: core.RoleAssistant, Content: " \n\t "}},
+			wantCalls:   1,
+			wantContent: " \n\t ",
+		},
+		{
+			name:        "hidden receipt treats segment-mark-only final as empty",
+			hideReceipt: true,
+			responses:   []core.ChatMessage{{Role: core.RoleAssistant, Content: replyformat.SegmentMark}},
+			wantCalls:   1,
+			wantContent: replyformat.SegmentMark,
 		},
 		{
 			name:        "hidden receipt with welcome notice stays visible",

@@ -673,6 +673,18 @@ try {
   assert.equal(writes.length, beforeBOMSave + 1, 'clearing the namespace must not be blocked when Go parses networking as disabled');
   cleanup();
 
+  for (const [storedValue, expected] of [[' On ', true], ['t', false], ['\u0085true', true], ['\ufefftrue', false]] as const) {
+    values = [{ key: 'BILLING_HIDE_RECEIPT', value: storedValue, isSecret: false }];
+    cleanup = mountBackendSettingsPage(root as unknown as HTMLElement, api, extraAPI);
+    await settle();
+    assert.equal(
+      el('setting-BILLING_HIDE_RECEIPT').checked,
+      expected,
+      `BILLING_HIDE_RECEIPT=${JSON.stringify(storedValue)} must match Go truthy parsing`,
+    );
+    cleanup();
+  }
+
   const draft = new SettingsDraft([{ key: 'BOT_NAME', value: 'old', isSecret: false }], [{ key: 'EMPTY', value: '' }]);
   values = [
     { key: 'CHAT_HISTORY_PRIVATE_ENABLED', value: '', isSecret: false },

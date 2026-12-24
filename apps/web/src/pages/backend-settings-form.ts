@@ -42,6 +42,8 @@ export function renderBackendSettingsForm(
               enabled = item.value.trim() !== 'false';
             } else if (item.key === 'SANDBOX_ALLOW_NETWORK') {
               enabled = sandboxNetworkEnabled(item.value);
+            } else if (item.key === 'BILLING_HIDE_RECEIPT') {
+              enabled = ['true', '1', 'yes', 'on'].includes(item.value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '').toLowerCase());
             }
             const input = kind === 'switch'
               ? `<label class="toggle-switch" title="${label}"><input id="setting-${key}" type="checkbox" role="switch" aria-label="${label}" data-setting-switch="${key}" ${enabled ? 'checked' : ''} /><span aria-hidden="true"></span></label>`
