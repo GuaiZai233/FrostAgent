@@ -172,6 +172,57 @@ func TestPublicServiceHeldConsumerCannotExecute(t *testing.T) {
 	}
 }
 
+func TestPublicServiceHeldConsumerDeniedDuringActivation(t *testing.T) {
+	m := New(t.Context(), nil)
+	defer m.Close()
+	var calls atomic.Int32
+	provider := publicDefinition("provider", []string{"held-activation-service"}, func(_ context.Context, r *Run) error {
+		return r.ProvideService("held-activation-service", map[string]Handler{
+			"run": func(context.Context, any) (any, error) {
+				calls.Add(1)
+				return "executed", nil
+			},
+		})
+	})
+	register(t, m, provider)
+	var held *Run
+	var handle Service
+	var duringErr error
+	consumer := Definition{
+		ID: "held-activation-consumer", Version: "1", Source: Native, RequiresServices: []string{"held-activation-service"},
+		Activate: func(ctx context.Context, r *Run) error {
+			held = r
+			handle = r.ServiceByName("held-activation-service")
+			if err := r.Hold(); err != nil {
+				return err
+			}
+			_, duringErr = handle.CallOperation(ctx, "run", nil)
+			return nil
+		},
+	}
+	register(t, m, consumer)
+	state(t, m, "held-activation-consumer", Starting)
+	if !errors.Is(duringErr, ErrRetired) {
+		t.Fatalf("held consumer call between Hold and activation return: %v", duringErr)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("held activation reached provider %d times", calls.Load())
+	}
+	if _, err := handle.CallOperation(t.Context(), "run", nil); !errors.Is(err, ErrRetired) {
+		t.Fatalf("held consumer executed public service after activation: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("held consumer reached provider %d times", calls.Load())
+	}
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "held-activation-consumer", Active)
+	if value, err := handle.CallOperation(t.Context(), "run", nil); err != nil || value != "executed" || calls.Load() != 1 {
+		t.Fatalf("released consumer could not execute: %v %v calls=%d", value, err, calls.Load())
+	}
+}
+
 func TestStagePreparedCancelsOnProviderDisable(t *testing.T) {
 	m := New(t.Context(), nil)
 	defer m.Close()

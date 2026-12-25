@@ -1,4 +1,9 @@
 import { Context, FiberState } from 'cordis';
+import {
+  createStorage,
+  type StorageApi,
+  type StorageDeclaration,
+} from './storage';
 
 /**
  * Experimental extension boundary used only by controlled fixtures. It is not
@@ -74,6 +79,11 @@ export interface ExtensionCore {
   capability(name: string): ExtensionServiceHandle;
   /** Register one ordinary tool definition for a host adapter to publish. */
   tool(tool: ExtensionTool): () => void;
+  /**
+   * Declarative storage bound to this extension's own plugin owner via the
+   * public `storage` service. Accessing it declares the required service.
+   */
+  readonly storage: StorageApi;
 }
 
 export type ExtensionPlugin = (core: Readonly<ExtensionCore>) => () => void;
@@ -202,6 +212,31 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
     const plugin = root.inject(['frostagent_extension'], (ctx) => {
       ctx.effect(() => activate(ctx.frostagent_extension));
     });
+    function requireService(
+      name: string,
+      options?: ExtensionRequireOptions,
+    ): ExtensionServiceHandle {
+      check();
+      if (typeof name !== 'string' || !serviceName.test(name)) throw Error();
+      if (options !== undefined && !isObject(options)) throw Error();
+      if (options && Object.keys(options).some((key) => key !== 'optional'))
+        throw Error();
+      const optional = options?.optional === true;
+      const existing = requires.get(name);
+      if (existing) {
+        if (existing.optional !== optional) throw Error();
+      } else {
+        requires.set(name, { optional });
+      }
+      return Object.freeze({
+        call(operation: string, input?: unknown) {
+          return callService(name, operation, input);
+        },
+      });
+    }
+
+    let storage: StorageApi | undefined;
+    let storageDeclaration: StorageDeclaration | undefined;
     const core: ExtensionCore = {
       service(name, operations) {
         check();
@@ -229,25 +264,7 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
           if (services.get(name) === registered) services.delete(name);
         };
       },
-      require(name, options) {
-        check();
-        if (typeof name !== 'string' || !serviceName.test(name)) throw Error();
-        if (options !== undefined && !isObject(options)) throw Error();
-        if (options && Object.keys(options).some((key) => key !== 'optional'))
-          throw Error();
-        const optional = options?.optional === true;
-        const existing = requires.get(name);
-        if (existing) {
-          if (existing.optional !== optional) throw Error();
-        } else {
-          requires.set(name, { optional });
-        }
-        return Object.freeze({
-          call(operation: string, input?: unknown) {
-            return callService(name, operation, input);
-          },
-        });
-      },
+      require: requireService,
       on(name, handler, options) {
         check();
         if (
@@ -307,6 +324,17 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
           if (tools.get(name) === registered) tools.delete(name);
         };
       },
+      get storage() {
+        check();
+        if (!storage) {
+          storage = createStorage(requireService('storage'), (declaration) => {
+            check();
+            if (storageDeclaration !== undefined) throw Error();
+            storageDeclaration = declaration;
+          });
+        }
+        return storage;
+      },
     };
     const release = root.reflect.provide(
       'frostagent_extension',
@@ -359,6 +387,9 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
           parameters,
         })),
         capabilities: [...capabilities.keys()],
+        ...(storageDeclaration === undefined
+          ? {}
+          : { storage: storageDeclaration }),
       });
       active = true;
       return declaration;

@@ -405,7 +405,7 @@ func (m *Manager) PrepareDeletion(id string) error {
 	if m.db == nil {
 		return fmt.Errorf("pending deletion requires SQL storage")
 	}
-	if err := m.db.RequireNativeSchema(context.Background(), "prepare instance deletion"); err != nil {
+	if err := m.db.RequireNativeSchemaForDeletion(context.Background(), "prepare instance deletion"); err != nil {
 		return err
 	}
 	i, err := m.lookup(id)
@@ -484,7 +484,7 @@ func (m *Manager) ConfirmDeletion(id string) (resultErr error) {
 	if m.db == nil {
 		return fmt.Errorf("pending deletion requires SQL storage")
 	}
-	if err := m.db.RequireNativeSchema(context.Background(), "confirm instance deletion"); err != nil {
+	if err := m.db.RequireNativeSchemaForDeletion(context.Background(), "confirm instance deletion"); err != nil {
 		return err
 	}
 	i, err := m.lookup(id)

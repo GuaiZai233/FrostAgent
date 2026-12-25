@@ -100,6 +100,12 @@ func (s Service) invoke(parent context.Context, call Handler, input any) (value 
 	// cancellation and deadline, linked to both lifecycle contexts.
 	ctx, cancel := detachedCallContext(parent, s.provider.ctx, consumerCtx)
 	defer cancel()
+	if s.consumer != nil {
+		ctx = context.WithValue(ctx, serviceCallerKey{}, ServiceCaller{
+			ConsumerID: s.consumer.ID(), ConsumerGeneration: s.consumer.Generation,
+			ProviderID: s.provider.ID(), ProviderGeneration: s.provider.Generation,
+		})
+	}
 	if !s.callable() {
 		return nil, ErrRetired
 	}
@@ -135,6 +141,29 @@ func firstContextError(contexts ...context.Context) error {
 		}
 	}
 	return nil
+}
+
+// ServiceCaller is the host-derived identity of the consumer and provider
+// generations participating in one public service call. It is filled by the
+// lifecycle manager, never from caller-supplied context values or operation
+// input, and is the only caller identity a provider may trust.
+type ServiceCaller struct {
+	ConsumerID         string
+	ConsumerGeneration uint64
+	ProviderID         string
+	ProviderGeneration uint64
+}
+
+type serviceCallerKey struct{}
+
+// ServiceCallerFromContext returns the host-derived caller identity attached
+// by Service.invoke. It is absent outside a public service call.
+func ServiceCallerFromContext(ctx context.Context) (ServiceCaller, bool) {
+	if ctx == nil {
+		return ServiceCaller{}, false
+	}
+	caller, ok := ctx.Value(serviceCallerKey{}).(ServiceCaller)
+	return caller, ok && caller.ConsumerID != ""
 }
 
 // CallPathMarker is an opaque, non-authorizing marker used only to reject a

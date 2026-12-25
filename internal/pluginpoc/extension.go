@@ -11,6 +11,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/events"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 )
 
 // Experimental, controlled cross-language extension adapter for the Phase 2
@@ -78,8 +80,10 @@ func (s ControlledScript) valid() bool {
 // trust list and grants no production authority; callers cannot supply an
 // arbitrary source paired with a self-computed digest.
 var controlledFixtureDigests = map[string]string{
-	"extension-provider": "6cabd338bccc59e0b2761e3b10960e090f057d807af662ec121cadce9b083659",
-	"extension-consumer": "948a2470ef2cdc7af8a7d2c072b75a6f4aff3fd35b9510e46ae92b9379a94556",
+	"extension-provider":     "559c5878e65e96a7e5269d5015f68e452603d0ffd9f6af5b34b6fcb4153994fc",
+	"extension-consumer":     "8124f76914334fd2625a241c64f74982e0b7c77277f4b4552cfd9846ff45aad0",
+	"extension-storage":      "8815965393bbdc0e3b23720f9aa428acd1fa45ba7adaf7118d2af44c90d1b2f2",
+	"extension-storage-fail": "0c83b0db266ae51c0c608a51c3f7903670497876ddebf73523f444d2845a8c20",
 }
 
 // LoadControlledExtension returns a ControlledScript only for bytes matching
@@ -131,6 +135,10 @@ type ExtensionSpec struct {
 	Events           []ExtensionEventSpec
 	Tools            []string
 	Capabilities     []string
+	// Storage is the host-owned activation-time storage declaration expected
+	// from the script. It is validated and applied by the host before tools or
+	// services are published; guest tool inputs cannot invoke migrations.
+	Storage *pluginstorage.DeclareRequest
 }
 
 // ExtensionConfig supplies the Host-owned identity, spec, controlled script and
@@ -168,6 +176,13 @@ func cloneExtensionSpec(spec ExtensionSpec) (ExtensionSpec, error) {
 		OptionalServices: slices.Clone(spec.OptionalServices),
 		Tools:            slices.Clone(spec.Tools),
 		Capabilities:     slices.Clone(spec.Capabilities),
+	}
+	if spec.Storage != nil {
+		cloned, err := normalizeStorageDeclaration(spec.Storage)
+		if err != nil {
+			return ExtensionSpec{}, ErrInvalid
+		}
+		out.Storage = cloned
 	}
 	provided := make(map[string]struct{}, len(spec.ProvidesServices))
 	for _, service := range spec.ProvidesServices {
@@ -294,6 +309,14 @@ func NewExtensionDefinition(cfg ExtensionConfig) (pluginlife.Definition, error) 
 	}
 	if len(spec.Events) != 0 && cfg.Hub == nil {
 		return pluginlife.Definition{}, ErrInvalid
+	}
+	if spec.Storage != nil {
+		if !slices.Contains(spec.RequiresServices, pluginstorage.ServiceName) {
+			return pluginlife.Definition{}, ErrInvalid
+		}
+		if err := pluginstorage.ValidateDeclaration(*spec.Storage); err != nil {
+			return pluginlife.Definition{}, ErrInvalid
+		}
 	}
 	source := cfg.Source
 	if source == "" {
@@ -494,6 +517,20 @@ func activateExtension(ctx context.Context, run *pluginlife.Run, cfg ExtensionCo
 	}
 	ext.tools = parsed.tools
 	ext.toolList = parsed.toolList
+	if parsed.storage != nil {
+		// Trusted host bridge: the script only reported a declaration during
+		// start (no guest bridge exists there). The host has validated it
+		// against its own spec and applies it before any publication.
+		service := run.ServiceByName(pluginstorage.ServiceName)
+		if !service.Available() {
+			_ = ext.Close()
+			return ErrDenied
+		}
+		if _, err := service.CallOperation(ctx, "declare", parsed.storage); err != nil {
+			_ = ext.Close()
+			return err
+		}
+	}
 	if cfg.Gate != nil && len(cfg.Spec.Capabilities) != 0 {
 		// Stage only validates and reserves the grant. The healthy active
 		// generation keeps its access until this candidate actually commits.
@@ -568,6 +605,35 @@ func activateExtension(ctx context.Context, run *pluginlife.Run, cfg ExtensionCo
 type parsedExtension struct {
 	tools    map[string]core.Tool
 	toolList []core.Tool
+	storage  *pluginstorage.DeclareRequest
+}
+
+func decodeStorageDeclaration(raw []byte) (*pluginstorage.DeclareRequest, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
+	var declaration pluginstorage.DeclareRequest
+	if err := decoder.Decode(&declaration); err != nil {
+		return nil, err
+	}
+	if decoder.More() {
+		return nil, ErrInvalid
+	}
+	if err := pluginstorage.ValidateDeclaration(declaration); err != nil {
+		return nil, err
+	}
+	return &declaration, nil
+}
+
+func normalizeStorageDeclaration(declaration *pluginstorage.DeclareRequest) (*pluginstorage.DeclareRequest, error) {
+	if declaration == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(declaration)
+	if err != nil {
+		return nil, err
+	}
+	return decodeStorageDeclaration(raw)
 }
 
 func parseExtensionDeclaration(raw string, spec ExtensionSpec) (parsedExtension, error) {
@@ -593,7 +659,8 @@ func parseExtensionDeclaration(raw string, spec ExtensionSpec) (parsedExtension,
 			Description string          `json:"description"`
 			Parameters  json.RawMessage `json:"parameters"`
 		} `json:"tools"`
-		Capabilities []string `json:"capabilities"`
+		Capabilities []string        `json:"capabilities"`
+		Storage      json.RawMessage `json:"storage"`
 	}
 	if jsonv2.Unmarshal([]byte(raw), &wire, jsonv2.RejectUnknownMembers(true)) != nil ||
 		wire.Services == nil || wire.Requires == nil || wire.Events == nil ||
@@ -722,6 +789,25 @@ func parseExtensionDeclaration(raw string, spec ExtensionSpec) (parsedExtension,
 		if _, ok := parsed.tools[name]; !ok {
 			return parsedExtension{}, ErrDenied
 		}
+	}
+	hasStorage := len(wire.Storage) > 0 && string(bytes.TrimSpace(wire.Storage)) != "null"
+	if spec.Storage == nil {
+		if hasStorage {
+			return parsedExtension{}, ErrDenied
+		}
+	} else {
+		if !hasStorage {
+			return parsedExtension{}, ErrDenied
+		}
+		actual, err := decodeStorageDeclaration(wire.Storage)
+		if err != nil {
+			return parsedExtension{}, ErrDenied
+		}
+		expected, err := normalizeStorageDeclaration(spec.Storage)
+		if err != nil || !reflect.DeepEqual(actual, expected) {
+			return parsedExtension{}, ErrDenied
+		}
+		parsed.storage = actual
 	}
 	return parsed, nil
 }
@@ -975,6 +1061,11 @@ func (b *extensionBridge) serveService(ctx context.Context, payload string) (str
 		!extensionOperationName.MatchString(request.Operation) ||
 		len(request.Input) > maxText || !json.Valid([]byte(request.Input)) {
 		return b.fail(ErrInvalid)
+	}
+	if request.Service == pluginstorage.ServiceName && request.Operation == "declare" {
+		// Migrations are only applied by the trusted host activation path,
+		// never through a guest service call or tool input.
+		return b.fail(ErrDenied)
 	}
 	declared := slices.Contains(b.ext.spec.RequiresServices, request.Service) ||
 		slices.Contains(b.ext.spec.OptionalServices, request.Service)

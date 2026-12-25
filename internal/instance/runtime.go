@@ -77,6 +77,7 @@ func builtinRuntimeModules() []RuntimeModule {
 		{"awareness", nil, initAwareness},
 		{"agent", []string{"models", "memory", "tools", "skills"}, initAgent},
 		{"balance-query", []string{"agent"}, initBalanceQuery},
+		{"plugin-storage", []string{"agent"}, initPluginStorage},
 		{"history-tools", []string{"agent"}, initHistoryTools},
 		{"agent-tools", []string{"agent"}, initAgentTools},
 		{"management", []string{"agent", "stickers", "actionscat"}, initManagement},

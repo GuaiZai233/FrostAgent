@@ -54,7 +54,7 @@ func (m *Manager) recoverDeletionStages() error {
 			continue
 		}
 		if m.db != nil {
-			if err := m.db.RequireNativeSchema(context.Background(), "recover instance deletion"); err != nil {
+			if err := m.db.RequireNativeSchemaForDeletion(context.Background(), "recover instance deletion"); err != nil {
 				return err
 			}
 		}
