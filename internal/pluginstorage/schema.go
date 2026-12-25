@@ -486,18 +486,8 @@ func (s *Service) tableColumns(ctx context.Context, q *gorm.DB, physical string)
 	return columns, rows.Err()
 }
 
-func dbKindCategory(kind string) string {
-	lower := strings.ToLower(kind)
-	switch {
-	case strings.Contains(lower, "bool"):
-		return "boolean"
-	case strings.Contains(lower, "int"):
-		return "integer"
-	case strings.Contains(lower, "real"), strings.Contains(lower, "double"), strings.Contains(lower, "float"), strings.Contains(lower, "numeric"):
-		return "float"
-	default:
-		return "text"
-	}
+func physicalColumnMatches(field *fieldDef, kind string, backend storage.Backend) bool {
+	return strings.EqualFold(strings.TrimSpace(kind), sqlType(field, backend))
 }
 
 func (s *Service) tableExists(ctx context.Context, q *gorm.DB, physical string) (bool, error) {
@@ -887,7 +877,7 @@ func (s *Service) reconcileTable(ctx context.Context, tx *gorm.DB, o owner, logi
 		if !ok {
 			return fmt.Errorf("%w: catalog field %q is missing from the physical table", ErrMigration, name)
 		}
-		if dbKindCategory(column.kind) != typeCategory(field.Type) {
+		if !physicalColumnMatches(field, column.kind, s.db.Backend) {
 			return fmt.Errorf("%w: physical column %q does not match the stored catalog", ErrMigration, name)
 		}
 	}
@@ -961,7 +951,7 @@ func (s *Service) reconcileTable(ctx context.Context, tx *gorm.DB, o owner, logi
 	}
 	for name, field := range schema.Fields {
 		column, ok := columns[name]
-		if !ok || dbKindCategory(column.kind) != typeCategory(field.Type) {
+		if !ok || !physicalColumnMatches(field, column.kind, s.db.Backend) {
 			return fmt.Errorf("%w: physical table %q does not implement field %q", ErrMigration, logical, name)
 		}
 	}
@@ -1669,6 +1659,43 @@ func (s *Service) migrateSplitTable(ctx context.Context, tx *gorm.DB, o owner, s
 	return nil
 }
 
+type mergeFieldPair struct {
+	target, source string
+}
+
+type mergeSourcePlan struct {
+	logical, physical string
+	pairs             []mergeFieldPair
+}
+
+func resolveMergeMapping(targetSchema, sourceSchema *tableSchema, mapping map[string]string) ([]mergeFieldPair, error) {
+	for targetName, sourceName := range mapping {
+		if _, ok := targetSchema.Fields[targetName]; !ok {
+			return nil, fmt.Errorf("%w: mergeTable mapping target field %q does not exist", ErrInvalid, targetName)
+		}
+		if _, ok := sourceSchema.Fields[sourceName]; !ok {
+			return nil, fmt.Errorf("%w: mergeTable mapping source field %q does not exist", ErrInvalid, sourceName)
+		}
+	}
+	pairs := make([]mergeFieldPair, 0, len(targetSchema.Fields))
+	for _, targetName := range sortedFieldNames(*targetSchema) {
+		sourceName := targetName
+		if mapping != nil {
+			if mapped, ok := mapping[targetName]; ok {
+				sourceName = mapped
+			}
+		}
+		if _, ok := sourceSchema.Fields[sourceName]; !ok {
+			continue
+		}
+		pairs = append(pairs, mergeFieldPair{target: targetName, source: sourceName})
+	}
+	if len(pairs) == 0 {
+		return nil, fmt.Errorf("%w: mergeTable has no effective field mapping", ErrInvalid)
+	}
+	return pairs, nil
+}
+
 func (s *Service) migrateMergeTable(ctx context.Context, tx *gorm.DB, o owner, step MigrationStep) error {
 	target := step.Target
 	if target == "" {
@@ -1684,10 +1711,16 @@ func (s *Service) migrateMergeTable(ctx context.Context, tx *gorm.DB, o owner, s
 	if !exists {
 		return ErrNotFound
 	}
+	seenSources := make(map[string]bool, len(step.Sources))
+	plans := make([]mergeSourcePlan, 0, len(step.Sources))
 	for _, source := range step.Sources {
-		if source == target {
-			return fmt.Errorf("%w: cannot merge table into itself", ErrInvalid)
+		if source == "" || source == target {
+			return fmt.Errorf("%w: cannot merge invalid table into target", ErrInvalid)
 		}
+		if seenSources[source] {
+			return fmt.Errorf("%w: duplicate mergeTable source %q", ErrInvalid, source)
+		}
+		seenSources[source] = true
 		physicalSource, sourceSchema, ok, err := loadTableTx(ctx, tx, o, source)
 		if err != nil {
 			return err
@@ -1695,27 +1728,26 @@ func (s *Service) migrateMergeTable(ctx context.Context, tx *gorm.DB, o owner, s
 		if !ok {
 			return ErrNotFound
 		}
+		pairs, err := resolveMergeMapping(targetSchema, sourceSchema, step.Mapping)
+		if err != nil {
+			return err
+		}
+		plans = append(plans, mergeSourcePlan{logical: source, physical: physicalSource, pairs: pairs})
+	}
+	for _, plan := range plans {
 		var rows []map[string]any
-		if err := tx.WithContext(ctx).Table(physicalSource).Find(&rows).Error; err != nil {
+		if err := tx.WithContext(ctx).Table(plan.physical).Find(&rows).Error; err != nil {
 			return err
 		}
 		for _, row := range rows {
-			values := make(map[string]any)
-			for name, field := range targetSchema.Fields {
-				sourceName := name
-				if step.Mapping != nil {
-					if mapped, ok := step.Mapping[name]; ok {
-						sourceName = mapped
-					}
-				}
-				if _, ok := sourceSchema.Fields[sourceName]; !ok {
-					continue
-				}
-				restored, err := decodeDBValue(field, row[sourceName])
+			values := make(map[string]any, len(plan.pairs))
+			for _, pair := range plan.pairs {
+				field := targetSchema.Fields[pair.target]
+				restored, err := decodeDBValue(field, row[pair.source])
 				if err != nil {
 					return err
 				}
-				values[name] = toDBValue(field, restored)
+				values[pair.target] = toDBValue(field, restored)
 			}
 			if len(values) == 0 {
 				continue
@@ -1724,10 +1756,10 @@ func (s *Service) migrateMergeTable(ctx context.Context, tx *gorm.DB, o owner, s
 				return err
 			}
 		}
-		if err := tx.WithContext(ctx).Exec(`DROP TABLE ` + quoteIdent(physicalSource)).Error; err != nil {
+		if err := tx.WithContext(ctx).Exec(`DROP TABLE ` + quoteIdent(plan.physical)).Error; err != nil {
 			return err
 		}
-		if err := tx.WithContext(ctx).Table(metaTables).Where("instance_id = ? AND plugin_id = ? AND logical_name = ?", o.instance, o.plugin, source).Delete(&map[string]any{}).Error; err != nil {
+		if err := tx.WithContext(ctx).Table(metaTables).Where("instance_id = ? AND plugin_id = ? AND logical_name = ?", o.instance, o.plugin, plan.logical).Delete(&map[string]any{}).Error; err != nil {
 			return err
 		}
 	}

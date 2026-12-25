@@ -644,6 +644,189 @@ func TestSplitMergeAndDropTableMigration(t *testing.T) {
 	}
 }
 
+func assertMergeRejectedPreserved(t *testing.T, ctx context.Context, db *storage.DB, client Client, instance, plugin, source, sourceField, sourceValue, target string) {
+	t.Helper()
+	if version := ownerVersion(t, db, instance, plugin); version != 1 {
+		t.Fatalf("failed merge changed version to %d", version)
+	}
+	sourceRows, err := client.Select(ctx, source, SelectRequest{})
+	if err != nil || len(sourceRows) != 1 || sourceRows[0][sourceField] != sourceValue {
+		t.Fatalf("failed merge damaged source data: %#v %v", sourceRows, err)
+	}
+	targetRows, err := client.Select(ctx, target, SelectRequest{})
+	if err != nil || len(targetRows) != 0 {
+		t.Fatalf("failed merge changed target data: %#v %v", targetRows, err)
+	}
+	for _, logical := range []string{source, target} {
+		var count int
+		if err := db.SQL.QueryRow(db.Bind(`SELECT COUNT(*) FROM plugin_storage_tables WHERE instance_id=? AND plugin_id=? AND logical_name=?`), instance, plugin, logical).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("failed merge changed %q metadata: %d %v", logical, count, err)
+		}
+	}
+}
+
+func TestMergeTableMappingValidation(t *testing.T) {
+	ctx := t.Context()
+	reject := func(t *testing.T, mapping map[string]string) {
+		t.Helper()
+		db := openSQLiteStorage(t)
+		h := newStorageHarness(t, db, "inst-merge")
+		client := h.addConsumer(t, "consumer-merge")
+		oldFields := map[string]any{"name": "string"}
+		newFields := map[string]any{"label": "string"}
+		if _, err := client.Define(ctx, "old", oldFields, DefineOptions{Primary: "name"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Define(ctx, "new", newFields, DefineOptions{Primary: "label"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Create(ctx, "old", map[string]any{"name": "a"}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := client.Declare(ctx, declareReq(2,
+			[]TableDeclaration{tableDecl("new", newFields, DefineOptions{Primary: "label"})},
+			Migration{Version: 2, Steps: []MigrationStep{{
+				Op: "mergeTable", Target: "new", Sources: []string{"old"}, Mapping: mapping,
+			}}},
+		))
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("merge mapping %#v error = %v", mapping, err)
+		}
+		assertMergeRejectedPreserved(t, ctx, db, client, "inst-merge", "consumer-merge", "old", "name", "a", "new")
+	}
+	t.Run("no effective mapping", func(t *testing.T) { reject(t, nil) })
+	t.Run("misspelled source field", func(t *testing.T) { reject(t, map[string]string{"label": "naem"}) })
+	t.Run("bad target field", func(t *testing.T) { reject(t, map[string]string{"lable": "name"}) })
+
+	t.Run("valid renamed mapping", func(t *testing.T) {
+		db := openSQLiteStorage(t)
+		h := newStorageHarness(t, db, "inst-merge-ok")
+		client := h.addConsumer(t, "consumer-merge-ok")
+		oldFields := map[string]any{"name": "string"}
+		newFields := map[string]any{"label": "string"}
+		if _, err := client.Define(ctx, "old", oldFields, DefineOptions{Primary: "name"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Define(ctx, "new", newFields, DefineOptions{Primary: "label"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Create(ctx, "old", map[string]any{"name": "a"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Declare(ctx, declareReq(2,
+			[]TableDeclaration{tableDecl("new", newFields, DefineOptions{Primary: "label"})},
+			Migration{Version: 2, Steps: []MigrationStep{{
+				Op: "mergeTable", Target: "new", Sources: []string{"old"}, Mapping: map[string]string{"label": "name"},
+			}}},
+		)); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := client.Select(ctx, "new", SelectRequest{})
+		if err != nil || len(rows) != 1 || rows[0]["label"] != "a" {
+			t.Fatalf("renamed merge rows: %#v %v", rows, err)
+		}
+		if _, err := client.Select(ctx, "old", SelectRequest{}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("merged source still present: %v", err)
+		}
+		if version := ownerVersion(t, db, "inst-merge-ok", "consumer-merge-ok"); version != 2 {
+			t.Fatalf("valid merge version = %d", version)
+		}
+	})
+
+	t.Run("valid explicit same-name mapping", func(t *testing.T) {
+		db := openSQLiteStorage(t)
+		h := newStorageHarness(t, db, "inst-merge-same")
+		client := h.addConsumer(t, "consumer-merge-same")
+		fields := map[string]any{"label": "string"}
+		if _, err := client.Define(ctx, "old", fields, DefineOptions{Primary: "label"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Define(ctx, "new", fields, DefineOptions{Primary: "label"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Create(ctx, "old", map[string]any{"label": "same"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Declare(ctx, declareReq(2,
+			[]TableDeclaration{tableDecl("new", fields, DefineOptions{Primary: "label"})},
+			Migration{Version: 2, Steps: []MigrationStep{{
+				Op: "mergeTable", Target: "new", Sources: []string{"old"}, Mapping: map[string]string{"label": "label"},
+			}}},
+		)); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := client.Select(ctx, "new", SelectRequest{})
+		if err != nil || len(rows) != 1 || rows[0]["label"] != "same" {
+			t.Fatalf("same-name merge rows: %#v %v", rows, err)
+		}
+	})
+}
+
+func TestBooleanDeclareReactivation(t *testing.T) {
+	run := func(t *testing.T, db *storage.DB, instance string) {
+		t.Helper()
+		ctx := t.Context()
+		h := newStorageHarness(t, db, instance)
+		client := h.addConsumer(t, "consumer-bool")
+		fields := map[string]any{
+			"id":     "unsigned",
+			"name":   "string",
+			"active": map[string]any{"type": "boolean", "default": false},
+		}
+		options := DefineOptions{Primary: "id", AutoInc: true}
+		if _, err := client.Define(ctx, "flags", fields, options); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Create(ctx, "flags", map[string]any{"name": "on", "active": true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Create(ctx, "flags", map[string]any{"name": "off"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Declare(ctx, declareReq(1,
+			[]TableDeclaration{tableDecl("flags", fields, options)},
+		)); err != nil {
+			t.Fatalf("re-declaring boolean table: %v", err)
+		}
+		rows, err := client.Select(ctx, "flags", SelectRequest{Order: "id asc"})
+		if err != nil || len(rows) != 2 || rows[0]["active"] != true || rows[1]["active"] != false {
+			t.Fatalf("boolean values after re-declare: %#v %v", rows, err)
+		}
+		badFields := map[string]any{
+			"id":     "unsigned",
+			"name":   "string",
+			"active": map[string]any{"type": "integer", "default": 0},
+		}
+		if _, err := client.Declare(ctx, declareReq(1,
+			[]TableDeclaration{tableDecl("flags", badFields, options)},
+		)); !errors.Is(err, ErrMigration) {
+			t.Fatalf("implicit boolean to integer change: %v", err)
+		}
+		rows, err = client.Select(ctx, "flags", SelectRequest{Order: "id asc"})
+		if err != nil || len(rows) != 2 || rows[0]["active"] != true || rows[1]["active"] != false {
+			t.Fatalf("boolean values after rejected type change: %#v %v", rows, err)
+		}
+	}
+	t.Run("sqlite", func(t *testing.T) {
+		run(t, openSQLiteStorage(t), "inst-bool-sqlite")
+	})
+	t.Run("postgres", func(t *testing.T) {
+		base := os.Getenv("FROSTAGENT_TEST_POSTGRES_DSN")
+		if base == "" {
+			t.Skip("FROSTAGENT_TEST_POSTGRES_DSN is unset")
+		}
+		config, cleanup := postgresTestConfig(t, base)
+		defer cleanup()
+		ctx := t.Context()
+		db, err := storage.OpenWithConfig(ctx, t.TempDir(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		run(t, db, "inst-bool-pg")
+	})
+}
+
 func TestPersistenceReenableAndProviderReplacement(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
