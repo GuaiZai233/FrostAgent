@@ -18,6 +18,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -147,6 +148,15 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 	}
 	rt.plugins.initialize(rt)
 	return rt, nil
+}
+
+// PluginQuota returns the trusted host quota configuration/usage seam for this
+// runtime generation. It is never exposed as a guest service operation.
+func (r *Runtime) PluginQuota() *pluginquota.Manager {
+	if r == nil || r.assembly == nil {
+		return nil
+	}
+	return r.assembly.services.quotas
 }
 
 // publish installs the instance classifier under the Manager's publication

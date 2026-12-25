@@ -18,6 +18,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
@@ -57,6 +58,7 @@ type runtimeServices struct {
 	dispatcher *core.DefaultDispatcher
 	platform   *runtimePlatform
 	usage      *storageusage.Collector
+	quotas     *pluginquota.Manager
 }
 
 type RuntimeContribution struct {
@@ -200,6 +202,7 @@ func (s *runtimeServices) merge(next runtimeServices) error {
 		registerService(&s.dispatcher, next.dispatcher, "dispatcher"),
 		registerService(&s.platform, next.platform, "platform"),
 		registerService(&s.usage, next.usage, "usage"),
+		registerService(&s.quotas, next.quotas, "plugin-quota"),
 	)
 }
 
@@ -241,6 +244,8 @@ func (s runtimeServices) validateOutput(name string) error {
 		missing = s.platform == nil || s.platform.adapter == nil || s.platform.scheduled == nil
 	case "storage-usage":
 		missing = s.usage == nil
+	case "plugin-storage":
+		missing = s.quotas == nil
 	}
 	if missing {
 		return errors.New("incomplete runtime service contribution")

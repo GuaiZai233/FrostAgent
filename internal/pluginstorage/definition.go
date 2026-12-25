@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
@@ -11,7 +12,13 @@ import (
 // shared database handle and the instance identity; the plugin is native, so it
 // can be disabled but pluginlife refuses to uninstall it.
 func Definition(db *storage.DB, instanceID, version string) (pluginlife.Definition, error) {
-	service, err := NewService(db, instanceID)
+	return DefinitionWithQuota(db, instanceID, version, nil)
+}
+
+// DefinitionWithQuota builds the builtin storage plugin with shared instance
+// quota accounting.
+func DefinitionWithQuota(db *storage.DB, instanceID, version string, quota *pluginquota.Manager) (pluginlife.Definition, error) {
+	service, err := NewServiceWithQuota(db, instanceID, quota)
 	if err != nil {
 		return pluginlife.Definition{}, err
 	}

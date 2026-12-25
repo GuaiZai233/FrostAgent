@@ -80,10 +80,11 @@ func (s ControlledScript) valid() bool {
 // trust list and grants no production authority; callers cannot supply an
 // arbitrary source paired with a self-computed digest.
 var controlledFixtureDigests = map[string]string{
-	"extension-provider":     "559c5878e65e96a7e5269d5015f68e452603d0ffd9f6af5b34b6fcb4153994fc",
-	"extension-consumer":     "8124f76914334fd2625a241c64f74982e0b7c77277f4b4552cfd9846ff45aad0",
-	"extension-storage":      "8815965393bbdc0e3b23720f9aa428acd1fa45ba7adaf7118d2af44c90d1b2f2",
-	"extension-storage-fail": "0c83b0db266ae51c0c608a51c3f7903670497876ddebf73523f444d2845a8c20",
+	"extension-provider":     "abf743b78adcb3f38608b97b01248bcde142512c69cee1acb0423bf50283c975",
+	"extension-consumer":     "bc464bcb5e6e18ae21f87fbaea265b753ab6af8de3daecfd330c89347a04b9ed",
+	"extension-storage":      "474fd349131685c313ce6614c2e58bc6f5e827e27732087591e976e64062aa62",
+	"extension-storage-fail": "db1114221fa8cb2209675ab1776f3d47f91c50b1da39b4c5461a9307f1bf0a48",
+	"extension-resources":    "717985cd1522e8ee918b6453f48b636cdf890df1d5a6df1b97e1bb6f7ec29090",
 }
 
 // LoadControlledExtension returns a ControlledScript only for bytes matching

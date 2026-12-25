@@ -11,6 +11,7 @@ const fixtures = {
   'extension-consumer': { name: 'consumer', source: 'plugin' },
   'extension-storage': { name: 'storage', source: 'storage' },
   'extension-storage-fail': { name: 'storageFail', source: 'storage-fail' },
+  'extension-resources': { name: 'resources', source: 'resources' },
 };
 
 export async function assembleExtensionFixtures() {

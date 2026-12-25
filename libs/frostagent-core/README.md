@@ -4,7 +4,7 @@
 
 ## 受控扩展实验入口（非稳定第三方 SDK）
 
-仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage` 和验证迁移失败的 `extension-storage-fail`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
+仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，以及访问 Phase 3B 资源服务的 `extension-resources`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
 
 宿主能力由 `CapabilityGate` 的 `Stage` 与 `Commit` 管理。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只收到宿主签发的 `CapabilityScope`，包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。
 
@@ -28,7 +28,7 @@ go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNati
 go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 ```
 
-`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle) 和 [fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`、`src/extension.ts` 或 `src/storage.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
+`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle)、[fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle) 和 [fixtures/extension-resources.bundle](fixtures/extension-resources.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`、`src/extension.ts`、`src/storage.ts` 或 `src/resources.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
 
 受控 TypeScript 通道不提供任意目录或第三方脚本加载、在线安装或通用制品加载器。内部线路属于本阶段私有实验协议，可能调整，不能当作长期跨语言契约。普通第三方安装、稳定 SDK/API 兼容承诺和正式第三方信任边界尚未开放。在后续阶段确定稳定 SDK、跨语言契约和第三方信任边界之前，不要基于这个实验入口编写可分发插件。
 
@@ -87,6 +87,36 @@ export const plugin = defineExtension((ctx) => {
 - 自动演进只允许新表、可空或有默认值的安全新列和普通索引；兼容新增不要求提升 `storageVersion`。降低版本会在迁移前被拒绝。类型变更、删字段/表、唯一索引、重命名、主键/自增/可空性/默认值等合同变化需要匹配的显式迁移；`legacy` 用于在提升版本后按旧列名校验并重命名。迁移步骤支持 `dropTable`、`dropField`、`addField`、`renameField`、`changeType`、`alterField`、`setPrimary`、`transform`（set/copy/upper/lower/trim/prefix/suffix/add/multiply）、`createTable`、`splitTable`、`mergeTable`。`declare` 的每个中间版本及其步骤各自原子提交，后续版本失败会保留上一个成功版本并可重试；最终版本迁移、所有表核对（含多表 `legacy`）与版本号更新在同一事务内提交。
 - 每个实例与调用方插件 ID 拥有独立版本、KV 命名空间和按所有者哈希命名的物理表；替换存储提供方不会让其他插件继承数据。JSON KV 持久化在数据库中。
 
+## 私有文件、资产与内存缓存（Phase 3B）
+
+三个独立的内置原生插件 `files`、`assets`、`cache` 随宿主提供，可显式停用/重新启用但不可卸载；Go 侧通过 `pluginresources.FilesForRun(run)`、`AssetsForRun(run)`、`CacheForRun(run)` 调用与受控 TypeScript 相同的公共操作。所有者身份始终由宿主注入的调用方插件 ID 决定，请求不能指定或覆盖所有者。
+
+```ts
+export const plugin = defineExtension((ctx) => {
+  ctx.files.mkdir('data/docs');
+  ctx.files.write('data/docs/a.bin', new Uint8Array([1, 2, 3]));
+  const bytes = ctx.files.read('data/docs/a.bin');
+  const entries = ctx.files.list('data/docs');
+  ctx.files.move('data/docs/a.bin', 'cache/a.bin');
+  ctx.files.remove('cache/a.bin');
+
+  const ref = ctx.assets.put(new Uint8Array([4, 5, 6]));
+  const stored = ctx.assets.get(ref);
+  ctx.assets.remove(ref);
+
+  ctx.cache.set('session', { id: 1 }, 60_000);
+  const cached = ctx.cache.get('session');
+  ctx.cache.delete('session');
+  ctx.cache.clear();
+  return () => {};
+});
+```
+
+- `files` 为每个实例与调用方插件 ID 提供私有虚拟根 `data/`（默认，持久）、`cache/`（可重建）与 `temp/`（临时，插件激活时清理）；路径必须是相对虚拟路径，拒绝绝对路径和 `..`，并通过 `os.Root` 将包括符号链接在内的访问限制在私有根内。支持 `mkdir`、字节 `write`/`read`、`list`、`move`、`remove`，仅使用本地文件系统。受控桥接的字节使用 Base64 表示，SDK 暴露 `Uint8Array`。
+- `assets` 的 `put(bytes)` 返回每个引用独立的随机不透明引用 ID；同一实例内相同内容只保留一份物理二进制（按内容哈希去重），但不同实例之间不共享。引用、权限和归属按调用方长期持久化，内容哈希本身不授予访问权。`get`/`remove` 只能使用自己的引用；最后一个引用释放时删除物理文件，激活时清理无引用残留并核对引用计数。
+- `cache` 是独立于持久 GORM KV 的进程内 JSON 缓存，`set(key, value, ttlMilliseconds)`、`get`、`delete`、`clear` 均按调用方隔离；TTL 到期自动失效，不进入备份，重启后为空。
+- 配额由可信宿主配置且默认无限：实例总配额与每插件配额统一计入数据库表、KV、私有文件与资产（插件资产按逻辑引用计，实例只计唯一物理内容）。读、删除、同大小与缩小操作在达到或超过配额时仍允许，增长会被拒绝；并发写跨服务串行化并原子回滚。访客服务没有修改配额的入口，配额配置与用量通过宿主 `Runtime.PluginQuota()` 暴露给后续管理 UI。
+
 ## 表情包服务（API 1.1）
 
 [随附实现](examples/sticker/plugin.ts) 通过 [表情包适配器](examples/sticker/adapter.ts) 把两个工具、`policy` / `observe` / `collected` 订阅和 `{ guidance, resumeSummaries: true }` 元数据注册在同一个 Cordis Effect 中。Host 核验包并负责授权，不信任插件自报身份。表情包工具接收顶层 `{ name, args, activity, confirm }`；[工具类型](examples/sticker/types.ts) 仅暴露下列窄接口：
@@ -140,6 +170,8 @@ pnpm --filter frostagent_core test
 pnpm exec eslint libs/frostagent-core
 pnpm exec prettier --check libs/frostagent-core
 go test -tags plugins,purego ./internal/plugins
+go test ./internal/pluginquota
+go test -tags plugins,purego ./internal/pluginresources
 ```
 
 `build` 用固定版本 Cordis `4.0.0-rc.15` 和 esbuild `0.25.12` 把 SDK、适配器、示例一起打包。输出到 [internal/plugins/artifacts](../../internal/plugins/artifacts)，不提交五个生成包。先核对该目录已提交的 `trust.json` 中的整包 SHA-256，再写入制品；普通构建不更新信任列表。实验 Host 构建前先执行此步。随附包由 Host 嵌入，本地包通过同一实验管理流程安装，不要复制散装 JS 或自行改写 JSON（包括换行）。

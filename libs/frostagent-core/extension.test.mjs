@@ -38,6 +38,7 @@ test('controlled fixture bundles rebuild deterministically from TypeScript', () 
     'extension-consumer',
     'extension-storage',
     'extension-storage-fail',
+    'extension-resources',
   ]);
   for (const pkg of Object.values(packages)) {
     assert.equal(typeof pkg.script, 'string');
@@ -454,15 +455,13 @@ test('storage fixture declares storage and routes declarative db/kv calls', asyn
   );
   assert.equal(kvSet.result.data, 'true');
 
-  const kvGet = await call(
-    { op: 'kv_get', key: 'session' },
-    () => success(JSON.stringify({ count: 1 })),
+  const kvGet = await call({ op: 'kv_get', key: 'session' }, () =>
+    success(JSON.stringify({ count: 1 })),
   );
   assert.deepEqual(JSON.parse(kvGet.result.data), { count: 1 });
 
-  const kvDelete = await call(
-    { op: 'kv_delete', key: 'session' },
-    () => success('1'),
+  const kvDelete = await call({ op: 'kv_delete', key: 'session' }, () =>
+    success('1'),
   );
   assert.equal(kvDelete.result.data, '1');
 
@@ -474,9 +473,10 @@ test('storage failure fixture carries one plugin-level migration declaration', a
   const started = await run('start');
   assert.equal(started.result.ok, true);
   const declaration = JSON.parse(started.result.data);
-  assert.deepEqual(declaration.tools.map(({ name }) => name), [
-    'fixture_storage_fail',
-  ]);
+  assert.deepEqual(
+    declaration.tools.map(({ name }) => name),
+    ['fixture_storage_fail'],
+  );
   assert.deepEqual(declaration.storage, {
     storageVersion: 2,
     tables: [

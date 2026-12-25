@@ -15,6 +15,12 @@ const (
 	PluginStorageTablesTable = "plugin_storage_tables"
 	PluginStorageKVTable     = "plugin_storage_kv"
 
+	// Phase 3B resource metadata. Assets are deduplicated physically per
+	// instance while references remain private to their owning plugin.
+	PluginAssetBlobsTable     = "plugin_asset_blobs"
+	PluginAssetRefsTable      = "plugin_asset_refs"
+	PluginResourceQuotasTable = "plugin_resource_quotas"
+
 	pluginStoragePhysicalPrefix = "plugin_storage_t_"
 	pluginStorageIndexPrefix    = "plugin_storage_i_"
 )
@@ -26,6 +32,11 @@ var (
 		PluginStorageOwnersTable: "instance_id=text plugin_id=text storage_version=bigint",
 		PluginStorageTablesTable: "instance_id=text plugin_id=text logical_name=text physical_name=text schema_json=text",
 		PluginStorageKVTable:     "instance_id=text plugin_id=text key=text value_json=text",
+	}
+	pluginStorageResourceLayouts = map[string]string{
+		PluginAssetBlobsTable:     "instance_id=text content_hash=text size=bigint ref_count=bigint",
+		PluginAssetRefsTable:      "instance_id=text plugin_id=text ref_id=text content_hash=text size=bigint",
+		PluginResourceQuotasTable: "instance_id=text plugin_id=text limit_bytes=bigint",
 	}
 )
 
@@ -84,48 +95,58 @@ func (d *DB) verifiedPluginStorageTables(ctx context.Context, q schemaReader, sc
 		return "", false
 	}
 	allowed := make(map[string]bool)
-	if _, ok := lookup(PluginStorageTablesTable); !ok {
-		return allowed, nil
-	}
-	for name, layout := range pluginStorageMetadataLayouts {
-		actual, ok := lookup(name)
-		if !ok {
-			return nil, fmt.Errorf("plugin storage metadata table %q is missing", name)
-		}
-		columns, err := d.matchColumns(ctx, q, actual, layout)
-		if err != nil {
-			return nil, fmt.Errorf("plugin storage metadata table %q has an unrecognized layout: %w", name, err)
-		}
-		_ = columns
-		allowed[actual] = true
-	}
-	qualified := PluginStorageTablesTable
-	if schema != "" {
-		qualified = quoteSchemaIdentifier(schema) + "." + quoteSchemaIdentifier(PluginStorageTablesTable)
-	}
-	rows, err := q.QueryContext(ctx, `SELECT instance_id, plugin_id, logical_name, physical_name FROM `+qualified)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var instanceID, pluginID, logical, stored string
-		if err := rows.Scan(&instanceID, &pluginID, &logical, &stored); err != nil {
-			return nil, err
-		}
-		if instanceID == "" || pluginID == "" || !validPluginStorageLogicalName(logical) {
-			return nil, errors.New("plugin storage catalog contains an invalid owner or logical table name")
-		}
-		expected := PluginStoragePhysicalTable(instanceID, pluginID, logical)
-		if stored != expected {
-			return nil, fmt.Errorf("plugin storage catalog physical name %q does not match verified name %q", stored, expected)
-		}
-		if actual, ok := lookup(expected); ok {
+	_, hasCatalog := lookup(PluginStorageTablesTable)
+	if hasCatalog {
+		for name, layout := range pluginStorageMetadataLayouts {
+			actual, ok := lookup(name)
+			if !ok {
+				return nil, fmt.Errorf("plugin storage metadata table %q is missing", name)
+			}
+			if _, err := d.matchColumns(ctx, q, actual, layout); err != nil {
+				return nil, fmt.Errorf("plugin storage metadata table %q has an unrecognized layout: %w", name, err)
+			}
 			allowed[actual] = true
 		}
+		qualified := PluginStorageTablesTable
+		if schema != "" {
+			qualified = quoteSchemaIdentifier(schema) + "." + quoteSchemaIdentifier(PluginStorageTablesTable)
+		}
+		rows, err := q.QueryContext(ctx, `SELECT instance_id, plugin_id, logical_name, physical_name FROM `+qualified)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var instanceID, pluginID, logical, stored string
+			if err := rows.Scan(&instanceID, &pluginID, &logical, &stored); err != nil {
+				return nil, err
+			}
+			if instanceID == "" || pluginID == "" || !validPluginStorageLogicalName(logical) {
+				return nil, errors.New("plugin storage catalog contains an invalid owner or logical table name")
+			}
+			expected := PluginStoragePhysicalTable(instanceID, pluginID, logical)
+			if stored != expected {
+				return nil, fmt.Errorf("plugin storage catalog physical name %q does not match verified name %q", stored, expected)
+			}
+			if actual, ok := lookup(expected); ok {
+				allowed[actual] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	// Resource metadata tables are created lazily by the builtins and may be
+	// absent on databases that only used the Phase 3A storage service.
+	for name, layout := range pluginStorageResourceLayouts {
+		actual, ok := lookup(name)
+		if !ok {
+			continue
+		}
+		if _, err := d.matchColumns(ctx, q, actual, layout); err != nil {
+			return nil, fmt.Errorf("plugin resource metadata table %q has an unrecognized layout: %w", name, err)
+		}
+		allowed[actual] = true
 	}
 	return allowed, nil
 }

@@ -114,73 +114,91 @@ func (d *DB) dropPluginStorageForInstance(ctx context.Context, tx *sql.Tx, insta
 	for _, table := range tables {
 		existing[table] = true
 	}
-	hasCatalog := existing[PluginStorageTablesTable]
-	if !hasCatalog && d.Backend == SQLite {
-		for table := range existing {
-			if strings.EqualFold(table, PluginStorageTablesTable) {
-				hasCatalog = true
-				break
-			}
+	lookup := func(name string) (string, bool) {
+		if existing[name] {
+			return name, true
 		}
-	}
-	if !hasCatalog {
-		return nil
-	}
-	// Refuse to operate on a similarly named foreign table with a wrong layout.
-	for name, layout := range pluginStorageMetadataLayouts {
-		actual := name
-		if !existing[name] && d.Backend == SQLite {
+		if d.Backend == SQLite {
 			for table := range existing {
 				if strings.EqualFold(table, name) {
-					actual = table
-					break
+					return table, true
 				}
 			}
 		}
-		if !existing[actual] && actual == name {
-			return fmt.Errorf("plugin storage metadata table %q is missing", name)
-		}
-		if _, err := d.matchColumns(ctx, tx, actual, layout); err != nil {
-			return fmt.Errorf("plugin storage metadata table %q has an unrecognized layout: %w", actual, err)
-		}
+		return "", false
 	}
-	rows, err := tx.QueryContext(ctx, d.Bind(`SELECT instance_id, plugin_id, logical_name, physical_name FROM `+PluginStorageTablesTable+` WHERE instance_id = ? ORDER BY plugin_id, logical_name`), instanceID)
-	if err != nil {
-		return err
-	}
+	catalog, hasCatalog := lookup(PluginStorageTablesTable)
 	var dropTables []string
-	for rows.Next() {
-		var instance, plugin, logical, stored string
-		if err := rows.Scan(&instance, &plugin, &logical, &stored); err != nil {
+	if hasCatalog {
+		// Refuse to operate on a similarly named foreign table with a wrong layout.
+		for name, layout := range pluginStorageMetadataLayouts {
+			actual, ok := lookup(name)
+			if !ok {
+				return fmt.Errorf("plugin storage metadata table %q is missing", name)
+			}
+			if _, err := d.matchColumns(ctx, tx, actual, layout); err != nil {
+				return fmt.Errorf("plugin storage metadata table %q has an unrecognized layout: %w", actual, err)
+			}
+		}
+		rows, err := tx.QueryContext(ctx, d.Bind(`SELECT instance_id, plugin_id, logical_name, physical_name FROM `+quoteSchemaIdentifier(catalog)+` WHERE instance_id = ? ORDER BY plugin_id, logical_name`), instanceID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var instance, plugin, logical, stored string
+			if err := rows.Scan(&instance, &plugin, &logical, &stored); err != nil {
+				rows.Close()
+				return err
+			}
+			if instance != instanceID || plugin == "" || !validPluginStorageLogicalName(logical) {
+				rows.Close()
+				return errors.New("plugin storage catalog contains an invalid owner or logical table name")
+			}
+			expected := PluginStoragePhysicalTable(instance, plugin, logical)
+			if stored != expected {
+				rows.Close()
+				return fmt.Errorf("plugin storage catalog physical name %q does not match verified name %q", stored, expected)
+			}
+			dropTables = append(dropTables, expected)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return err
 		}
-		if instance != instanceID || plugin == "" || !validPluginStorageLogicalName(logical) {
-			rows.Close()
-			return errors.New("plugin storage catalog contains an invalid owner or logical table name")
+		if err := rows.Close(); err != nil {
+			return err
 		}
-		expected := PluginStoragePhysicalTable(instance, plugin, logical)
-		if stored != expected {
-			rows.Close()
-			return fmt.Errorf("plugin storage catalog physical name %q does not match verified name %q", stored, expected)
+	}
+	resourceTables := make(map[string]string, len(pluginStorageResourceLayouts))
+	for name, layout := range pluginStorageResourceLayouts {
+		actual, ok := lookup(name)
+		if !ok {
+			continue
 		}
-		dropTables = append(dropTables, expected)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
+		if _, err := d.matchColumns(ctx, tx, actual, layout); err != nil {
+			return fmt.Errorf("plugin resource metadata table %q has an unrecognized layout: %w", actual, err)
+		}
+		resourceTables[name] = actual
 	}
 	for _, table := range dropTables {
 		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS `+quoteSchemaIdentifier(table)); err != nil {
 			return err
 		}
 	}
-	for _, table := range []string{PluginStorageTablesTable, PluginStorageOwnersTable, PluginStorageKVTable} {
-		if _, err := tx.ExecContext(ctx, d.Bind(`DELETE FROM `+table+` WHERE instance_id = ?`), instanceID); err != nil {
+	for _, actual := range resourceTables {
+		if _, err := tx.ExecContext(ctx, d.Bind(`DELETE FROM `+quoteSchemaIdentifier(actual)+` WHERE instance_id = ?`), instanceID); err != nil {
 			return err
+		}
+	}
+	if hasCatalog {
+		for name := range pluginStorageMetadataLayouts {
+			actual, _ := lookup(name)
+			if actual == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, d.Bind(`DELETE FROM `+quoteSchemaIdentifier(actual)+` WHERE instance_id = ?`), instanceID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
