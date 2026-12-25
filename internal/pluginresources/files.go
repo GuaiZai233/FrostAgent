@@ -377,18 +377,19 @@ func (s *FilesService) handleMove(ctx context.Context, input any) (any, error) {
 	defer root.Close()
 	source := fromRoot + "/" + fromRel
 	target := toRoot + "/" + toRel
-	if _, err := root.Lstat(source); err != nil {
+	sourceInfo, err := root.Lstat(source)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
-	if info, statErr := root.Lstat(target); statErr == nil {
-		if info.IsDir() {
+	if source == target {
+		return true, nil
+	}
+	if targetInfo, statErr := root.Lstat(target); statErr == nil {
+		if targetInfo.IsDir() || sourceInfo.IsDir() {
 			return nil, ErrInvalidPath
-		}
-		if err := root.Remove(target); err != nil {
-			return nil, err
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return nil, statErr
@@ -398,6 +399,8 @@ func (s *FilesService) handleMove(ctx context.Context, input any) (any, error) {
 			return nil, err
 		}
 	}
+	// Let the OS rename replace a file target where supported; never delete the
+	// destination first, so a failed rename cannot lose existing data.
 	if err := root.Rename(source, target); err != nil {
 		return nil, err
 	}

@@ -254,6 +254,70 @@ func TestFilesNamespacePersistenceAndConfinement(t *testing.T) {
 	}
 }
 
+func TestFilesMoveAliasAndFailedRenamePreserveData(t *testing.T) {
+	ctx := t.Context()
+	t.Run("alias move preserves original", func(t *testing.T) {
+		h := newHarness(t, t.TempDir(), "inst-move-alias")
+		a := h.addConsumer("move-owner")
+		original := []byte("original contents")
+		if _, err := a.files.Write(ctx, "data/a.txt", original); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.files.Move(ctx, "a.txt", "data/a.txt"); err != nil {
+			t.Fatalf("alias move: %v", err)
+		}
+		got, err := a.files.Read(ctx, "data/a.txt")
+		if err != nil || !bytes.Equal(got, original) {
+			t.Fatalf("alias move lost contents: got %q err=%v", got, err)
+		}
+		if _, err := a.files.Write(ctx, "data/b.txt", original); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.files.Move(ctx, "data/b.txt", "b.txt"); err != nil {
+			t.Fatalf("reverse alias move: %v", err)
+		}
+		got, err = a.files.Read(ctx, "data/b.txt")
+		if err != nil || !bytes.Equal(got, original) {
+			t.Fatalf("reverse alias move lost contents: got %q err=%v", got, err)
+		}
+	})
+
+	t.Run("replacement and failed rename preserve data", func(t *testing.T) {
+		h := newHarness(t, t.TempDir(), "inst-move-data")
+		a := h.addConsumer("move-owner")
+		if _, err := a.files.Write(ctx, "data/source.txt", []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.files.Write(ctx, "data/target.txt", []byte("old")); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.files.Move(ctx, "data/source.txt", "data/target.txt"); err != nil {
+			t.Fatalf("file replacement move: %v", err)
+		}
+		if got, err := a.files.Read(ctx, "data/target.txt"); err != nil || string(got) != "new" {
+			t.Fatalf("file replacement target = %q err=%v", got, err)
+		}
+		if _, err := a.files.Read(ctx, "data/source.txt"); !errors.Is(err, pluginresources.ErrNotFound) {
+			t.Fatalf("file replacement source still readable: %v", err)
+		}
+		if _, err := a.files.Write(ctx, "data/dir/child.txt", []byte("child")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.files.Write(ctx, "data/keep.txt", []byte("keep")); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.files.Move(ctx, "data/dir", "data/keep.txt"); err == nil {
+			t.Fatal("directory over existing file unexpectedly succeeded")
+		}
+		if got, err := a.files.Read(ctx, "data/keep.txt"); err != nil || string(got) != "keep" {
+			t.Fatalf("failed rename lost target: %q err=%v", got, err)
+		}
+		if got, err := a.files.Read(ctx, "data/dir/child.txt"); err != nil || string(got) != "child" {
+			t.Fatalf("failed rename lost source: %q err=%v", got, err)
+		}
+	})
+}
+
 func TestAssetsDedupReferencesAndIsolation(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

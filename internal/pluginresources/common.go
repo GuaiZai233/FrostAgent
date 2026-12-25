@@ -110,13 +110,7 @@ func Definitions(db *storage.DB, instanceDir, instanceID, version string, quota 
 				return run.ProvideService(AssetsServiceName, assetsOperations(assets))
 			},
 		},
-		{
-			ID: CachePluginID, Version: version, Source: pluginlife.Native,
-			ProvidesServices: []string{CacheServiceName},
-			Activate: func(_ context.Context, run *pluginlife.Run) error {
-				return run.ProvideService(CacheServiceName, cacheOperations(cache))
-			},
-		},
+		cacheDefinition(cache, version),
 	}, nil
 }
 

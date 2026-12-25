@@ -12,6 +12,8 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 )
 
+const cacheSweepInterval = time.Second
+
 // CacheService is an in-memory, caller-scoped JSON cache with optional TTL.
 // It is independent from persistent GORM KV storage and is never backed up.
 type CacheService struct {
@@ -151,9 +153,33 @@ func (c *CacheService) handleClear(ctx context.Context, input any) (any, error) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	bucket := c.entries[owner]
-	count := int64(len(bucket))
+	now := c.now()
+	count := int64(0)
+	for _, entry := range bucket {
+		if entry.expiresAt.IsZero() || now.Before(entry.expiresAt) {
+			count++
+		}
+	}
 	delete(c.entries, owner)
 	return count, nil
+}
+
+// reclaimExpired removes all expired entries across owners and drops empty
+// owner buckets so short-lived keys do not accumulate without reads.
+func (c *CacheService) reclaimExpired() {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for owner, bucket := range c.entries {
+		for key, entry := range bucket {
+			if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+				delete(bucket, key)
+			}
+		}
+		if len(bucket) == 0 {
+			delete(c.entries, owner)
+		}
+	}
 }
 
 func cacheOperations(c *CacheService) map[string]pluginlife.Handler {
@@ -162,5 +188,21 @@ func cacheOperations(c *CacheService) map[string]pluginlife.Handler {
 		"get":    c.handleGet,
 		"delete": c.handleDelete,
 		"clear":  c.handleClear,
+	}
+}
+
+func cacheDefinition(cache *CacheService, version string) pluginlife.Definition {
+	return pluginlife.Definition{
+		ID: CachePluginID, Version: version, Source: pluginlife.Native,
+		ProvidesServices: []string{CacheServiceName},
+		Activate: func(_ context.Context, run *pluginlife.Run) error {
+			if err := run.Every(cacheSweepInterval, func(context.Context) error {
+				cache.reclaimExpired()
+				return nil
+			}); err != nil {
+				return err
+			}
+			return run.ProvideService(CacheServiceName, cacheOperations(cache))
+		},
 	}
 }
