@@ -319,26 +319,10 @@ func TestPluginReloadOldFaultReturnsConflict(t *testing.T) {
 		defer func() { p.preparePublishHook = nil }()
 		response := make(chan *httptest.ResponseRecorder, 1)
 		go func() { response <- a.post(managementauth.WithLocalAdmin(t.Context()), reloadCommand(before), "") }()
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			p.mu.Lock()
-			preparing := p.preparing[a.id] != nil
-			p.mu.Unlock()
-			if preparing {
-				break
-			}
-			select {
-			case w := <-response:
-				t.Fatalf("reload returned before preparing: %d %s", w.Code, w.Body.String())
-			default:
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("timed out waiting for preparing")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
 		select {
 		case <-prepareEntered:
+		case w := <-response:
+			t.Fatalf("reload returned before preparing: %d %s", w.Code, w.Body.String())
 		case <-time.After(3 * time.Second):
 			t.Fatal("reload did not reach candidate publication preparation")
 		}
@@ -500,15 +484,12 @@ func TestPluginReloadWaitsForOldSQLCommitWithoutHoldingGraph(t *testing.T) {
 	defer func() { p.preparePublishHook = nil }()
 	reloadDone := make(chan error, 1)
 	go func() { reloadDone <- rt.reloadPlugin(t.Context(), a.id) }()
-	waitForGeneration(t, func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.preparing[a.id] != nil
-	})
 	// The hook fires after the graph lock is released and immediately before
 	// the candidate waits on the old commit gate.
 	select {
 	case <-prepareEntered:
+	case err := <-reloadDone:
+		t.Fatalf("reload finished before publication preparation: %v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("reload did not reach candidate publication preparation")
 	}
@@ -634,15 +615,12 @@ func TestPluginStickerCollectionGateKeepsGraphResponsive(t *testing.T) {
 	defer func() { rt.plugins.preparePublishHook = nil }()
 	reloadDone := make(chan error, 1)
 	go func() { reloadDone <- rt.reloadPlugin(t.Context(), plugins.Sticker) }()
-	waitForGeneration(t, func() bool {
-		rt.plugins.mu.Lock()
-		defer rt.plugins.mu.Unlock()
-		return rt.plugins.preparing[plugins.Sticker] != nil
-	})
 	// The hook fires after the graph lock is released and immediately before
 	// the replacement waits on the old collection commit gate.
 	select {
 	case <-prepareEntered:
+	case err := <-reloadDone:
+		t.Fatalf("reload finished before publication preparation: %v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("reload did not reach candidate publication preparation")
 	}
