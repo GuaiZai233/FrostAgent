@@ -1116,9 +1116,9 @@ func TestResourceMetadataDeletionWithoutStorageCatalog(t *testing.T) {
 	if err := h.quota.SetInstanceLimit(ctx, 1024); err != nil {
 		t.Fatal(err)
 	}
-	// Complete backup still refuses non-empty plugin resource metadata.
-	if err := h.db.RequireNativeSchema(ctx, "create complete instance backup"); err == nil {
-		t.Fatal("complete backup accepted plugin resource metadata")
+	// Complete backup recognizes verified plugin resource metadata.
+	if err := h.db.RequireNativeSchema(ctx, "create complete instance backup"); err != nil {
+		t.Fatalf("complete backup rejected plugin resource metadata: %v", err)
 	}
 	if _, err := h.db.SQL.ExecContext(ctx, h.db.Bind(`INSERT INTO instances(id, name, created_at) VALUES (?, ?, ?)`), h.instance, "res-delete", "2026-01-01T00:00:00Z"); err != nil {
 		t.Fatal(err)
@@ -1186,9 +1186,9 @@ func TestPostgresResourceQuotaAndDeletion(t *testing.T) {
 		pluginUsage(snapshot, "owner-a").FileBytes != int64(len("postgres files")) {
 		t.Fatalf("pg usage = %+v", snapshot)
 	}
-	// Complete backup still refuses plugin resource data until Phase 3C.
-	if err := db.RequireNativeSchema(ctx, "create complete instance backup"); err == nil {
-		t.Fatal("complete backup accepted plugin resource data")
+	// Complete backup recognizes verified plugin resource data.
+	if err := db.RequireNativeSchema(ctx, "create complete instance backup"); err != nil {
+		t.Fatalf("complete backup rejected plugin resource data: %v", err)
 	}
 	if err := h.quota.SetPluginLimit(ctx, "owner-a", pluginUsage(snapshot, "owner-a").TotalBytes); err != nil {
 		t.Fatal(err)

@@ -3,8 +3,9 @@ import {
   PluginRequestError,
   type Plugin,
   type PluginChange,
+  type PluginDataOverview,
 } from '../api/plugins';
-import { confirmDialog } from '../components/confirm';
+import { confirmCheckboxDialog, confirmDialog } from '../components/confirm';
 import { instanceState } from '../instance-state';
 import { router } from '../router';
 import { escapeHtml } from '../utils/formatters';
@@ -122,15 +123,17 @@ function pluginCard(plugin: Plugin, index: number) {
   const reload = activeJS
     ? '<button class="btn btn-outline btn-sm" data-action="reload">热重载</button>'
     : '';
-  const state = plugin.requiresRebind
-    ? '待重新验包'
-    : !bound
-      ? '未安装'
-      : plugin.active
-        ? '运行中'
-        : plugin.enabled
-          ? '已启用，尚未运行'
-          : '已停用';
+  const state = plugin.requiresReauthorization
+    ? '需重新授权'
+    : plugin.requiresRebind
+      ? '待重新验包'
+      : !bound
+        ? '未安装'
+        : plugin.active
+          ? '运行中'
+          : plugin.enabled
+            ? '已启用，尚未运行'
+            : '已停用';
   const compatibility = plugin.error
     ? '请检查下方错误'
     : bound
@@ -150,6 +153,7 @@ function pluginCard(plugin: Plugin, index: number) {
         ${sticker ? '' : `<p>业务计数：${escapeHtml(String(plugin.count))}</p>`}
         ${plugin.error ? `<p role="alert" class="text-destructive">${escapeHtml(plugin.error)}</p>` : ''}
         ${plugin.requiresRebind ? '<p>恢复后需重新验包、授权并启用，原授权不再有效。</p>' : ''}
+        ${plugin.requiresReauthorization ? '<p role="status" class="text-destructive">备份恢复后原授权已撤销：请重新授予全部权限并手动启用，在此之前插件不会运行。</p>' : ''}
       </div>
       ${activeJS ? resourceDetails(plugin.resources) : ''}
       ${sticker ? stickerControls(plugin, bound, reload) : pluginControls(plugin, bound, reload)}
@@ -278,17 +282,21 @@ async function prepareChange(
       }).decode(await file.arrayBuffer());
       return { action, artifact };
     }
-    case 'uninstall':
-      if (
-        await confirmDialog({
-          title: plugin.source === 'bundled' ? '确认解除绑定' : '确认卸载',
-          message: `卸载 ${target} 将撤销授权并停止任务。业务数据和审计记录将保留。`,
-          destructive: true,
-          signal,
-        })
-      )
-        return { action };
+    case 'uninstall': {
+      const outcome = await confirmCheckboxDialog({
+        title: plugin.source === 'bundled' ? '确认解除绑定' : '确认卸载',
+        confirmLabel: plugin.source === 'bundled' ? '解除绑定' : '卸载',
+        message: `卸载 ${target} 将撤销授权并停止任务。业务数据和审计记录将保留，重新安装同一插件 ID 会继续使用原数据；也可勾选下方选项永久删除业务数据。`,
+        checkboxLabel: '同时删除该插件的全部数据（不可恢复）',
+        destructive: true,
+        signal,
+      });
+      if (outcome.confirmed)
+        return outcome.checked
+          ? { action: 'uninstall' as const, deleteData: true }
+          : { action: 'uninstall' as const };
       break;
+    }
     case 'purge':
       if (
         await confirmDialog({
@@ -314,21 +322,133 @@ export function mountPluginsPage(container: HTMLElement): () => void {
         <h1 class="page-title">插件管理</h1>
         <button class="btn btn-outline btn-sm" id="plugins-refresh">刷新</button>
       </header>
-      <p class="text-sm text-muted">实验功能 · 仅接受宿主预置信任摘要的仓库制品。安装或升级后默认停用，需重新授权。卸载保留业务数据和审计记录。</p>
+      <p class="text-sm text-muted">实验功能 · 仅接受宿主预置信任摘要的仓库制品。安装或升级后默认停用，需重新授权。停用和卸载保留业务数据与审计记录；重新安装同一插件 ID 会复用原有数据，永久删除需显式确认。</p>
       <p role="status" class="text-sm break-words"></p>
       <p role="alert" class="text-sm text-destructive break-words" tabindex="-1" hidden></p>
       <fieldset class="flex flex-col gap-4 min-w-0" aria-live="polite">加载中…</fieldset>
+      <section id="plugin-data-section" class="card p-4 mt-4 flex flex-col gap-3 text-sm" aria-live="polite"></section>
     </div>`;
   const list = container.querySelector('fieldset')!;
+  const dataSection = container.querySelector<HTMLElement>(
+    '#plugin-data-section',
+  )!;
   const notice = container.querySelector<HTMLElement>('[role="status"]')!;
   const error = container.querySelector<HTMLElement>('[role="alert"]')!;
   const refresh =
     container.querySelector<HTMLButtonElement>('#plugins-refresh')!;
 
+  function bytes(n: number) {
+    if (!Number.isFinite(n) || n <= 0) return '0 B';
+    if (n < 1048576) return `${n} B`;
+    return `${Number((n / 1048576).toFixed(2))} MiB`;
+  }
+
+  function renderOverview(data: PluginDataOverview) {
+    if (signal.aborted || !data || !Array.isArray(data.owners)) return;
+    const rows = data.owners
+      .map(
+        (owner) => `
+        <tr data-owner="${escapeHtml(owner.pluginId)}">
+          <td class="break-all">${escapeHtml(owner.pluginId)}${owner.native ? ' <span class="badge badge-outline">内置</span>' : ''}${owner.installed ? ' <span class="badge badge-outline">已安装</span>' : ''}</td>
+          <td>${owner.storageVersion}</td>
+          <td>${bytes(owner.usage.totalBytes)}<br><span class="text-muted">库 ${bytes(owner.usage.databaseBytes)} · KV ${bytes(owner.usage.kvBytes)} · 文件 ${bytes(owner.usage.fileBytes)} · 资产 ${bytes(owner.usage.assetBytes)}</span></td>
+          <td>
+            <div class="flex gap-2 items-center">
+              <input class="input w-28" type="number" min="0" step="1" name="plugin-limit" value="${owner.limitBytes}" aria-label="${escapeHtml(owner.pluginId)} 配额字节">
+              <button class="btn btn-outline btn-sm" data-overview-action="save-plugin-quota">保存</button>
+              <button class="btn btn-destructive btn-sm" data-overview-action="purge-owner" ${
+                owner.native
+                  ? 'disabled title="内置插件不可卸载或清理"'
+                  : owner.installed
+                    ? 'disabled title="已安装插件请先卸载，再清理残留数据"'
+                    : ''
+              }>清理残留</button>
+            </div>
+          </td>
+        </tr>`,
+      )
+      .join('');
+    dataSection.innerHTML = `
+      <header class="flex items-center justify-between gap-2 flex-wrap">
+        <h2 class="font-semibold">插件数据、残留与配额</h2>
+        <button class="btn btn-outline btn-sm" data-overview-action="reload">刷新</button>
+      </header>
+      <p class="text-muted">当前实例用量：${bytes(data.usage.instanceBytes)}（其中唯一物理资产 ${bytes(data.usage.assetPhysicalBytes)}）。0 表示无限；达到上限后仅允许读取、删除、等大或缩小。</p>
+      <div class="flex gap-2 items-center flex-wrap">
+        <label>实例总配额（字节）
+          <input class="input w-36" id="plugin-instance-quota" type="number" min="0" step="1" value="${data.limits.instanceBytes}">
+        </label>
+        <button class="btn btn-outline btn-sm" data-overview-action="save-instance-quota">保存实例配额</button>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left">
+          <thead><tr><th>所有者</th><th>数据版本</th><th>用量</th><th>限额（字节）与清理</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="4">暂无插件数据。</td></tr>'}</tbody>
+        </table>
+      </div>
+      <p class="text-muted">清理只删除该所有者的逻辑/物理表、KV、持久私有文件、资产引用（最后一个引用释放时清理物理内容）、存储版本和用量记录；其他所有者与共享资产保持不变。</p>`;
+  }
+
   function render(items: Plugin[]) {
     if (signal.aborted) return;
     plugins = items;
     list.innerHTML = items.map(pluginCard).join('') || '<p>暂无受信插件。</p>';
+  }
+
+  async function performOverview(button: HTMLButtonElement) {
+    const action = button.dataset.overviewAction;
+    if (signal.aborted || !action) return;
+    error.hidden = true;
+    notice.textContent = '';
+    try {
+      let data: PluginDataOverview;
+      if (action === 'reload') {
+        data = await api.overview();
+      } else if (action === 'save-instance-quota') {
+        const value = Number(
+          container.querySelector<HTMLInputElement>('#plugin-instance-quota')!
+            .value,
+        );
+        if (!Number.isSafeInteger(value) || value < 0)
+          throw new Error('配额必须是非负整数（0 表示无限）。');
+        data = await api.saveQuota({ instanceBytes: value });
+        notice.textContent = '实例配额已保存。';
+      } else {
+        const ownerRow = button.closest<HTMLElement>('tr[data-owner]')!;
+        const pluginId = ownerRow.dataset.owner!;
+        if (action === 'save-plugin-quota') {
+          const value = Number(
+            ownerRow.querySelector<HTMLInputElement>('[name="plugin-limit"]')!
+              .value,
+          );
+          if (!Number.isSafeInteger(value) || value < 0)
+            throw new Error('配额必须是非负整数（0 表示无限）。');
+          data = await api.saveQuota({ pluginId, limitBytes: value });
+          notice.textContent = `${pluginId} 配额已保存。`;
+        } else if (action === 'purge-owner') {
+          if (
+            !(await confirmDialog({
+              title: '永久删除插件残留数据',
+              confirmLabel: '永久删除',
+              message: `永久删除 ${pluginId} 的全部业务数据？此操作不可恢复，其他插件的数据和共享资产不受影响。`,
+              destructive: true,
+              signal,
+            }))
+          )
+            return;
+          button.disabled = true;
+          data = await api.purge(pluginId);
+          notice.textContent = `${pluginId} 的业务数据已清理。`;
+          render(await api.list());
+        } else return;
+      }
+      renderOverview(data);
+    } catch (reason) {
+      if (signal.aborted) return;
+      error.hidden = false;
+      error.textContent =
+        reason instanceof Error ? reason.message : String(reason);
+    }
   }
 
   async function perform(button?: HTMLButtonElement) {
@@ -418,6 +538,24 @@ export function mountPluginsPage(container: HTMLElement): () => void {
     },
     { signal },
   );
+  dataSection.addEventListener(
+    'click',
+    (event) => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
+        'button[data-overview-action]',
+      );
+      if (button && !button.disabled) void performOverview(button);
+    },
+    { signal },
+  );
   void perform();
+  void api
+    .overview()
+    .then(renderOverview)
+    .catch(() => {
+      if (!signal.aborted)
+        dataSection.innerHTML =
+          '<p class="text-muted">当前宿主未提供插件数据或配额接口。</p>';
+    });
   return () => lifecycle.abort();
 }

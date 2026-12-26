@@ -9,6 +9,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
@@ -16,6 +17,9 @@ import (
 // its own mutation locks; a plan does not reserve names or catalog identities.
 func PreviewRestore(ctx context.Context, db *storage.DB, decoded DecodedInstance) (modelrouter.ImportImpact, error) {
 	if err := db.RequireNativeSchema(ctx, "restore a complete instance backup"); err != nil {
+		return modelrouter.ImportImpact{}, err
+	}
+	if err := pluginbackup.PreviewLegacyModules(decoded.Modules); err != nil {
 		return modelrouter.ImportImpact{}, err
 	}
 	manifest := decoded.Manifest

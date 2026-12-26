@@ -66,9 +66,9 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 
 受控 TypeScript 脚本在激活阶段的 `start` 中调用 `ctx.storage.declare(...)` 只记录声明，不发生访客桥接；宿主解析并核对脚本声明与宿主保存的 `ExtensionSpec.Storage` 完全一致后，在发布服务、事件、工具和宿主回调之前，以可信宿主桥接调用 `storage.declare`。文件工具输入和普通访客桥接不能调用 `declare` 或携带迁移。Go 插件在激活 `Activate` 中通过同一公共 `Client.Declare` 路径声明。`Service.callable` 对 `Hold()` 中的消费方无条件拒绝所有服务调用，包括激活返回前和封存后的 `storage.declare`，因此 held 激活不会创建表、写所有者记录或调用任何提供方；这类需要存储声明的受控运行代必须在宿主批准后的非 held 激活中声明，非存储 held 流程保持不变。声明校验失败、降级、held 拒绝或迁移失败都会中止消费方激活，不发布工具或回调，已提交的旧版本与数据保持不变。
 
-每个实例与消费方插件 ID 组合拥有独立的 `storageVersion`、表元数据和 KV 命名空间；同一逻辑表映射到按所有者哈希命名的物理表，实例之间、插件之间、以及替换后的存储提供方之间都不会共享数据。版本独立于插件发布版本。读取到更高版本时在任何迁移前直接拒绝降级。自动结构演进只允许新表、可空或带默认值的安全新列和普通索引；类型变更、删除字段/表、唯一索引及重命名等破坏性变化需要显式提升版本并提供顺序迁移。字段声明中的 `legacy` 数组允许在提升版本后把旧列重命名为新逻辑名；最终多表核对与版本号更新在同一事务提交。`declare` 的顺序迁移逐版本独立提交：每个成功版本及其步骤在进入下一版本前原子落库，后续版本失败会保留上一个成功版本并可重试；最终版本迁移、所有声明表的核对（含多表 `legacy`）与最终版本号仍为一个原子事务。存储元数据会与物理列、主键/自增、可空性、默认值和精确逻辑类型核对，未匹配显式迁移的合同变化会被拒绝，失败不会覆盖元数据。显式迁移支持删字段/表、改类型、显式改动字段属性或主键、声明式数据变换、建表、拆表和合表。JSON KV 持久化在数据库表中。
+每个实例与消费方插件 ID 组合拥有独立的 `storageVersion`、表元数据和 KV 命名空间；同一逻辑表映射到按所有者哈希命名的物理表，实例之间、插件之间、以及替换后的存储提供方之间都不会共享数据。版本独立于插件发布版本。读取到更高版本时在任何迁移前直接拒绝降级。自动结构演进只允许新表、可空或带默认值的安全新列和普通索引；类型变更、删除字段/表、唯一索引及重命名等破坏性变化需要显式提升版本并提供顺序迁移。字段声明中的 `legacy` 数组允许在提升版本后把旧列重命名为新逻辑名；最终多表核对与版本号更新在同一事务提交。`declare` 的顺序迁移逐版本独立提交：每个成功版本及其步骤在进入下一版本前原子落库，后续版本失败会保留上一个成功版本并可重试；最终版本迁移、所有声明表的核对（含多表 `legacy`）与最终版本号仍为一个原子事务。存储元数据会与物理列、主键/自增、可空性、默认值和精确逻辑类型核对，未匹配显式迁移的合同变化会被拒绝，失败不会覆盖元数据。显式迁移支持删字段/表、改类型、显式改动字段属性或主键、声明式数据变换、建表、拆表和合表。JSON KV 持久化在数据库表中；只使用 KV 的插件无需先 `declare`/`define`，可保留未迁移的版本 0 元数据并在备份/恢复后继续保持 KV（之后仍可正常声明并升级），但目录中存在表而无所有者版本仍拒绝导出。
 
-内置存储插件只在自身查询上通过内部 GORM 连接适配器传递 PostgreSQL `QueryExecModeDescribeExec`，不修改共享连接池上其他使用方的查询执行模式，也不依赖错误字符串重试写入。未经后续备份阶段接入前，含插件存储数据的实例仍会被完整备份/恢复的未知表校验拒绝，避免静默遗漏；实例删除校验只精确识别内置存储元数据表布局及由目录记录按所有者和逻辑名重新计算、且与目录一致的生成物理表，不信任前缀，任何同名/相似命名的外来表继续按未知表拒绝，删除在同一事务中完成并检查目录遍历错误。
+内置存储插件只在自身查询上通过内部 GORM 连接适配器传递 PostgreSQL `QueryExecModeDescribeExec`，不修改共享连接池上其他使用方的查询执行模式，也不依赖错误字符串重试写入。完整备份/恢复和实例删除的兼容校验只精确识别内置存储/资源元数据表布局及由目录记录按所有者和逻辑名重新计算、且与目录一致的生成物理表，不信任前缀；任何同名/相似命名的外来表或布局不符仍按未知表拒绝，删除与备份清理在事务中完成并检查目录遍历错误。Phase 3C 的插件备份由宿主集中采集存储表、KV、私有文件与去重资产，业务插件不需要额外导出代码。
 
 ### 文件、资产与内存缓存内置插件（Phase 3B）
 
@@ -82,9 +82,23 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 
 ### 插件资源配额与受信配置/用量接缝
 
-`pluginquota.Manager` 为每个实例串行化跨 `storage`、`files`、`assets` 的持久写，并按实例与调用方插件 ID 持久化可选上限（0 表示无限，默认无限）。用量快照在每次受配额约束的写入前后从持久状态重新计算：插件声明表的逻辑值字节、KV JSON 字节、私有文件字节与资产逻辑引用字节计入插件；实例总用量只把唯一物理资产内容计一次，因此两个插件各引用同一个 2MB 资产时两个插件各计 2MB、实例只计 2MB。达到或超过上限时读取、删除、同大小覆盖与缩小仍允许，只有增长会以 `ErrQuotaExceeded` 拒绝；数据库写入在单事务内校验并在失败时回滚，`define`/`declare` 的每个模式事务（包括逐版本独立提交的迁移）也执行同一前后校验并在失败时回滚该步的 DDL、数据、目录与版本，文件与资产在持锁状态下先校验后写入，因此并发跨服务写不会越过上限，重启后用量与上限从持久数据恢复。默认不限额时在既有实例锁下只查询适用上限并跳过高成本的全量扫描；`Limits` 只读取配额配置，按需 `Usage` 仍从持久状态准确计算。PostgreSQL 的配额扫描使用 `QueryExecModeDescribeExec`，避免模式变化后 `SELECT *` 复用失效的缓存计划。
+`pluginquota.Manager` 为每个实例串行化跨 `storage`、`files`、`assets` 的持久写，并按实例与调用方插件 ID 持久化可选上限（0 表示无限，默认无限）。用量快照在每次受配额约束的写入前后从持久状态重新计算：插件声明表的逻辑值字节、KV JSON 字节、私有文件字节与资产逻辑引用字节计入插件；实例总用量只把唯一物理资产内容计一次，因此两个插件各引用同一个 2MB 资产时两个插件各计 2MB、实例只计 2MB。达到或超过上限时读取、删除、同大小覆盖与缩小仍允许，只有增长会以 `ErrQuotaExceeded` 拒绝；数据库写入在单事务内校验并在失败时回滚，`define`/`declare` 的每个模式事务（包括逐版本独立提交的迁移）也执行同一前后校验并在失败时回滚该步的 DDL、数据、目录与版本，文件与资产在持锁状态下先校验后写入，因此并发跨服务写不会越过上限，重启后用量与上限从持久数据恢复。已有实例的插件恢复/合并也在同一事务内以最终文件可见、暂存备份不计入的方式执行前后用量校验，超限时回滚 SQL、文件与资产。默认不限额时在既有实例锁下只查询适用上限并跳过高成本的全量扫描；`Limits` 只读取配额配置，按需 `Usage` 仍从持久状态准确计算。PostgreSQL 的配额扫描使用 `QueryExecModeDescribeExec`，避免模式变化后 `SELECT *` 复用失效的缓存计划。
 
-配额配置与用量只通过可信 Go 接缝 `Runtime.PluginQuota()`（`SetInstanceLimit`、`SetPluginLimit`、`Limits`、`Usage`）暴露给后续 Phase 3C 管理 UI；公共服务没有修改配额或指定所有者的操作，访客无法抬高自己的配额。资源元数据表（`plugin_asset_blobs`、`plugin_asset_refs`、`plugin_resource_quotas`）沿用插件存储元数据的精确布局校验与实例删除清理；在 Phase 3C 备份接入前，非空资源元数据同样使完整备份/恢复的未知表校验拒绝，避免静默遗漏。
+配额配置与用量只通过可信 Go 接缝 `Runtime.PluginQuota()`（`SetInstanceLimit`、`SetPluginLimit`、`Limits`、`Usage`）以及宿主管理 API 暴露；公共服务没有修改配额或指定所有者的操作，访客无法抬高自己的配额。资源元数据表（`plugin_asset_blobs`、`plugin_asset_refs`、`plugin_resource_quotas`）沿用插件存储元数据的精确布局校验与实例删除/备份清理；完整备份/恢复会集中导出这些资源，不再因资源元数据而拒绝。
+
+### 插件清理、残留与配额管理（Phase 3C）
+
+停用插件、卸载插件默认只撤销授权/停止运行并保留所有所有者数据；重新安装同一插件 ID 会继续使用原存储表、KV、私有文件、资产引用与用量。原生内置插件（`storage`、`files`、`assets`、`cache`、`balance`、`balance-query`）仍不可卸载，管理接口也拒绝清理其数据。显式清理（已验证卸载时的“同时删除该插件的全部数据（不可恢复）”勾选项，默认不勾选，或残留数据页面的确认操作）只删除该所有者：按目录校验后的逻辑/物理表、KV、`plugin-files/<owner>` 持久私有文件、资产引用及最后一个引用释放后的物理 blob、存储版本和所有者配额/用量记录；其他所有者、共享物理资产和实例配额保持不变。管理清理仅面向残留数据：仍安装（包括已停用）的 P7 插件在卸载前会被 API 拒绝且界面禁用清理按钮，不会停止/重启运行时或修改数据；显式卸载并勾选删除后仍允许清理。默认非插件构建的残留清理同样按共享数据级净化逻辑清零 P7 计数、保留并追加审计、移除未授权授权载荷，不再以空操作返回成功。`GET /api/instances/{id}/plugins/data` 返回实例/所有者用量、已安装标志与限额，`POST .../plugins/quota` 更新实例或插件限额，`POST .../plugins/purge` 需要 `confirm=true` 清理指定残留所有者。
+
+管理页面展示插件运行代与资源、残留所有者列表、各所有者数据库/KV/文件/资产用量与配额输入、实例总配额、清理确认，以及卸载弹窗中默认未勾选的破坏性删除复选框。恢复后的可信社区插件显示重新授权提示；降级、迁移和制品校验错误经 API/页面明确返回。
+
+### 插件备份与恢复（Phase 3C）
+
+实例全量备份默认包含所有插件所有者（包括已停用和已卸载插件的残留数据），也支持通过 `InstanceZIPSelected` / `GET /api/instances/{id}/backup?plugins=...` 筛选导出的插件所有者；这仍是一个完整实例 ZIP，会包含实例的设置、私聊/群聊记录、记忆与档案、会话状态、贴图等私有实例数据，只对插件所有者部分及其对应文件/资产进行过滤。显式请求但选择为空或包含重复/未知所有者会被拒绝，绝不静默退化为全量导出。归档新增可选 `plugins.json`（不含插件数据时保持旧成员布局）及 `plugins/files/<hex owner>/data/...`、`plugins/assets/<hash>` 成员：保存插件 ID、发布版本、来源、配置/审计计数、启用意图、可信社区插件制品字节与 SHA-256 摘要、数据版本、声明式表结构与结构化行、KV、仅持久 `data/` 私有文件、资产引用及按内容哈希去重一次的物理字节。缓存/临时文件、原生二进制和有效社区授权永不进入备份。旧版无 `plugins.json` 的归档继续可读；其中的 P7 模块记录在恢复时会重新通过共享的数据级 `plugins.Verify` 信任机制核验并改写为已安装但未授权的记录。无 `plugins` 构建标签的默认构建也使用同一套数据级制品验证与净化逻辑（只嵌入信任摘要，不链接 JS/VM），备份前从模块载荷中提取并净化受管 P7 记录，失败即关闭（不剥离安装）；受管 P7 原始载荷从不写入 `modules.json`，无关的不透明模块原样保留，恢复时仍净化未授权记录并压缩恢复的 KV JSON 以保持字节与配额用量准确。导出物理表要求列与存储目录精确匹配（拒绝未知额外列）；PostgreSQL 动态 `SELECT *` 使用现有 `QueryExecModeDescribeExec` 适配新增列迁移。
+
+按插件还原到已有实例前先校验归档结构、哈希、制品身份/摘要/信任、合并能力与数据版本（目标存储版本更高时以 `ErrDowngrade` 拒绝，且不在失败前修改目标）。没有显式选择映射时默认覆盖全部插件；一旦提供非空 `choices` 映射，每个未列出的插件默认跳过（保留当前数据/引用/授权），避免只选择 A 时误覆盖未选中的 B。每个插件可选覆盖为快照（`overwrite`）、跳过保留当前（`skip`），或使用仅绑定到每实例生命周期的可信本地插件级纯数据合并能力（`merge`，通过 `pluginlife.Definition.MergeBackup` 声明，不存在跨实例全局注册）；宿主不猜测业务合并，没有该能力时仍明确返回 `ErrMergeUnsupported`。合并回调只接收当前/传入所有者的无权限数据快照（存储/KV、私有文件、资产引用与字节，不含授权、SQL 或宿主句柄，归档/社区 JS 不能注入回调），宿主校验结果身份、版本、声明支持的数据版本与资源结构后复用覆盖事务/回滚提交。显式选择全部跳过时在计划阶段直接返回，不停止或重启运行时、不清除缓存。部分还原只改动选中所有者，保留未选中所有者及其资产引用；SQL 变更在事务内提交，文件目录与资产 blob 先暂存并在失败时回滚，提交后清理孤儿 blob 并可由持久状态重建准确用量；清理/恢复后重新构建运行时，避免与活跃插件写入竞争。管理 UI 只在预览确认能力可用时显示自定义合并选项。
+
+离线恢复可信社区插件只接受现有信任列表/固定摘要核验通过的制品，恢复制品字节、版本、配置/计数与启用意图，但撤销全部授权、会话范围和审批摘要并保持停用；即使在同实例还原也撤销。插件在显式重新授权并启用前不会运行，依赖其服务的必选消费者保持等待。原生内置插件继续使用默认授权。恢复不安装任意脚本，不改变旧 P7 信任摘要；旧归档与旧管理流程保持兼容。
 
 ### 权限、资源归属与清理
 
@@ -103,7 +117,8 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 - `go test -tags plugins,purego ./internal/pluginstorage`
 - `go test ./internal/pluginquota`
 - `go test -tags plugins,purego ./internal/pluginresources`
-- `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltin.*PluginRuntimeLifecycle'`
+- `go test ./internal/pluginbackup`（设置 `FROSTAGENT_TEST_POSTGRES_DSN` 时同时覆盖 PostgreSQL，串行 `-p 1`）
+- `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltin.*PluginRuntimeLifecycle|TestPluginFullBackup|TestPluginManagementAPI|TestPluginBackupRoundTripPostgresInstance'`
 - `go test ./internal/toolruntime ./internal/llm -run '^TestExtension'`
 
 `pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle（包含 Phase 3B 的 `extension-resources`）。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
@@ -112,4 +127,4 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 
 旧的插件局部 `Key` 导出、`plugin__` 工具命名、P7 制品格式及原有信任、授权、审批和热重载流程保持兼容。五份原始固定摘要不变，不因新服务名或普通扩展入口而重写或迁移。旧插件与普通扩展可在同一实例共存。旧工具同名共存与配置保留见“普通扩展工具（方案 C）”。旧插件功能迁移按业务逐步进行。
 
-仍未完成、留待后续阶段决定的目标包括：正式跨语言契约与稳定 TypeScript SDK/API 兼容承诺；面向普通第三方的安装、制品信任、权限与沙箱边界；服务冲突选择、提供方替换确认及插件配置管理界面；插件存储的备份/恢复与卸载/数据保留界面；业务模块迁移到统一服务/事件/工具插槽的顺序；以及最终 Core 边界、消息与注册标准。依赖追踪与资源撤销参考 deepseek-harness 的 [Cordis 服务](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/docs/cordis-tutorial/03-services.zh.md)和[生命周期与 effect](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/docs/cordis-tutorial/02-lifecycle-and-effects.zh.md)。
+仍未完成、留待后续阶段决定的目标包括：正式跨语言契约与稳定 TypeScript SDK/API 兼容承诺；面向普通第三方的安装、制品信任、权限与沙箱边界；服务冲突选择、提供方替换确认及插件配置管理界面；具体业务插件的自定义合并实现（宿主能力已提供，未注册能力的插件仍明确拒绝合并）；业务模块迁移到统一服务/事件/工具插槽的顺序；以及最终 Core 边界、消息与注册标准。依赖追踪与资源撤销参考 deepseek-harness 的 [Cordis 服务](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/docs/cordis-tutorial/03-services.zh.md)和[生命周期与 effect](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/docs/cordis-tutorial/02-lifecycle-and-effects.zh.md)。

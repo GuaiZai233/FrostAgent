@@ -1153,8 +1153,8 @@ func TestPluginStorageInstanceDeletionDropsTables(t *testing.T) {
 	if err := client.KVSet(ctx, "k", "v"); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RequireNativeSchema(ctx, "create complete instance backup"); err == nil {
-		t.Fatal("complete backup accepted plugin storage data")
+	if err := db.RequireNativeSchema(ctx, "create complete instance backup"); err != nil {
+		t.Fatalf("complete backup rejected verified plugin storage data: %v", err)
 	}
 	if _, err := db.SQL.ExecContext(ctx, db.Bind(`INSERT INTO instances(id, name, created_at) VALUES (?, ?, ?)`), "inst-del", "delete-test", "2026-01-01T00:00:00Z"); err != nil {
 		t.Fatal(err)

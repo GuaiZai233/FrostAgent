@@ -1058,6 +1058,15 @@ func (s *Service) kvSetTx(ctx context.Context, tx *gorm.DB, o owner, key string,
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
+	_, exists, err := loadOwnerTx(ctx, tx, o)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		if err := saveOwnerTx(ctx, tx, o, 0, false); err != nil {
+			return err
+		}
+	}
 	var count int64
 	if err := tx.WithContext(ctx).Table(metaKV).Where("instance_id = ? AND plugin_id = ? AND key = ?", o.instance, o.plugin, key).Count(&count).Error; err != nil {
 		return err

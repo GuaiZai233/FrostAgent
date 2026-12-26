@@ -10,6 +10,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
@@ -22,6 +23,12 @@ import (
 )
 
 func (m *Manager) InstanceZIP(id string) ([]byte, error) {
+	return m.InstanceZIPSelected(id, nil)
+}
+
+// InstanceZIPSelected exports a full instance backup or, when selected is
+// non-empty, only the named plugin owners' centralized plugin data.
+func (m *Manager) InstanceZIPSelected(id string, selected []string) ([]byte, error) {
 	if m.db == nil {
 		return nil, fmt.Errorf("instance ZIP requires SQL storage")
 	}
@@ -42,14 +49,15 @@ func (m *Manager) InstanceZIP(id string) ([]byte, error) {
 	i.mu.RLock()
 	runtime := i.runtime
 	i.mu.RUnlock()
+	imageDir := filepath.Join(m.dir(i.id), "sticker")
 	if runtime != nil && runtime.Engine.SessionManager.Checkpoints != nil {
 		records, err := runtime.Engine.SessionManager.Checkpoints.Records()
 		if err != nil {
 			return nil, err
 		}
-		return backup.BuildInstanceZIP(m.db, i.id, filepath.Join(m.dir(i.id), "sticker"), records)
+		return backup.BuildInstanceZIPWithDir(m.db, i.id, m.dir(i.id), imageDir, selected, records)
 	}
-	return backup.BuildInstanceZIP(m.db, i.id, filepath.Join(m.dir(i.id), "sticker"))
+	return backup.BuildInstanceZIPWithDir(m.db, i.id, m.dir(i.id), imageDir, selected)
 }
 
 func (m *Manager) InstancePart(id, part string) (data []byte, mediaType, fileName string, err error) {
@@ -352,6 +360,15 @@ func (m *Manager) RestoreInstanceZIP(name string, archive []byte) (result Info, 
 	}
 	if err := backup.ImportStickers(m.db, info.ID, filepath.Join(m.dir(info.ID), "sticker"),
 		decoded.Stickers, decoded.Images); err != nil {
+		return Info{}, err
+	}
+	if err := pluginbackup.ApplyToEmpty(context.Background(), m.db, info.ID, m.dir(info.ID),
+		decoded.Plugins, decoded.PluginFiles, decoded.PluginAssets); err != nil {
+		return Info{}, err
+	}
+	// Legacy P7 archives retain their module payload in modules.json. Rewrite it
+	// into an installed-but-unauthorized record so imported grants never run.
+	if err := pluginbackup.SanitizeLegacyPluginModules(context.Background(), m.db, info.ID); err != nil {
 		return Info{}, err
 	}
 	i.mu.Lock()

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -33,6 +34,9 @@ type DecodedInstance struct {
 	ComputerUse    *ComputerUse
 	ScheduledTasks *scheduledtasks.Snapshot
 	TokenUsage     *tokenusage.Snapshot
+	Plugins        *pluginbackup.Section
+	PluginFiles    map[string][]byte
+	PluginAssets   map[string][]byte
 }
 
 // DecodeInstanceZIP accepts only the documented archive members and checks
@@ -54,9 +58,11 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 			return decoded, fmt.Errorf("duplicate or invalid ZIP member %q", name)
 		}
 		if name != "manifest.json" && name != "setting.json" && name != "memory.json" &&
-			name != "group_summaries.json" && name != "sticker/metadata.json" && name != "skills.json" && name != "token_usage.json" && name != "computer_use.json" && name != "chat_history.json" && name != "modules.json" && name != "session_states.json" && name != "tool_history.json" && name != "scheduled_tasks.json" {
+			name != "group_summaries.json" && name != "sticker/metadata.json" && name != "skills.json" && name != "token_usage.json" && name != "computer_use.json" && name != "chat_history.json" && name != "modules.json" && name != "session_states.json" && name != "tool_history.json" && name != "scheduled_tasks.json" && name != pluginbackup.PluginsMember {
 			if !strings.HasPrefix(name, "sticker/files/") || !validStickerFilename(strings.TrimPrefix(name, "sticker/files/")) {
-				return decoded, fmt.Errorf("unexpected ZIP member %q", name)
+				if !strings.HasPrefix(name, pluginbackup.FileMemberRoot) && !strings.HasPrefix(name, pluginbackup.AssetMemberRoot) {
+					return decoded, fmt.Errorf("unexpected ZIP member %q", name)
+				}
 			}
 		}
 		if member.UncompressedSize64 > MaxInstanceZIPBytes-total {
@@ -186,6 +192,24 @@ func DecodeInstanceZIP(archive []byte) (DecodedInstance, error) {
 		if err := tokenusage.Validate(*decoded.TokenUsage); err != nil {
 			return decoded, err
 		}
+	}
+	decoded.PluginFiles = make(map[string][]byte)
+	decoded.PluginAssets = make(map[string][]byte)
+	for name, data := range files {
+		if strings.HasPrefix(name, pluginbackup.FileMemberRoot) {
+			decoded.PluginFiles[name] = data
+		} else if strings.HasPrefix(name, pluginbackup.AssetMemberRoot) {
+			decoded.PluginAssets[name] = data
+		}
+	}
+	if data, ok := files[pluginbackup.PluginsMember]; ok {
+		decoded.Plugins = &pluginbackup.Section{}
+		if err := decodeMember(pluginbackup.PluginsMember, data, decoded.Plugins); err != nil {
+			return decoded, err
+		}
+	}
+	if err := pluginbackup.ValidateSection(decoded.Plugins, decoded.PluginFiles, decoded.PluginAssets); err != nil {
+		return decoded, err
 	}
 	if decoded.Manifest.Kind != "instance" {
 		return decoded, fmt.Errorf("ZIP is not an instance backup")

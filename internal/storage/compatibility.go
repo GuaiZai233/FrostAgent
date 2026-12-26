@@ -127,16 +127,16 @@ func (d *DB) prepareCompatibility(ctx context.Context, expectedVersion int) erro
 }
 
 // RequireNativeSchema protects operations that claim to encompass an entire
-// instance. Opaque module payloads are understood structurally, even when their
-// formats are unknown. Arbitrary SQL extension tables remain outside this contract.
+// instance, including verified native plugin storage/resource metadata and
+// catalog-backed generated physical tables. Opaque module payload records are
+// understood structurally even when their formats are unknown. Arbitrary or
+// modified SQL extension tables remain outside this contract.
 func (d *DB) RequireNativeSchema(ctx context.Context, operation string) error {
-	return d.requireNativeSchemaMode(ctx, d.SQL, operation, false)
+	return d.requireNativeSchemaMode(ctx, d.SQL, operation, true)
 }
 
 // RequireNativeSchemaForDeletion recognizes only verified native plugin storage
-// metadata and catalog-backed generated physical tables. Complete backup and
-// restore paths continue to use RequireNativeSchema and refuse plugin storage
-// data until Phase 3C.
+// metadata and catalog-backed generated physical tables.
 func (d *DB) RequireNativeSchemaForDeletion(ctx context.Context, operation string) error {
 	return d.requireNativeSchemaMode(ctx, d.SQL, operation, true)
 }
