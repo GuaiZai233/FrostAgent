@@ -4,7 +4,7 @@
 
 ## 受控扩展实验入口（非稳定第三方 SDK）
 
-仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内两份固定摘要 fixture，`extension-provider` 与 `extension-consumer`。宿主通过 `LoadControlledExtension` 只接受这两个 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
+仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage` 和验证迁移失败的 `extension-storage-fail`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
 
 宿主能力由 `CapabilityGate` 的 `Stage` 与 `Commit` 管理。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只收到宿主签发的 `CapabilityScope`，包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。
 
@@ -23,11 +23,12 @@ pnpm --filter frostagent_core typecheck
 pnpm --filter frostagent_core build
 pnpm --filter frostagent_core test
 go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'
-go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist'
+go test -tags plugins,purego ./internal/pluginstorage
+go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle'
 go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 ```
 
-`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle) 与 [fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle) 是否与已提交内容一致。两份 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/` 或 `src/extension.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
+`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle) 和 [fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`、`src/extension.ts` 或 `src/storage.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
 
 受控 TypeScript 通道不提供任意目录或第三方脚本加载、在线安装或通用制品加载器。内部线路属于本阶段私有实验协议，可能调整，不能当作长期跨语言契约。普通第三方安装、稳定 SDK/API 兼容承诺和正式第三方信任边界尚未开放。在后续阶段确定稳定 SDK、跨语言契约和第三方信任边界之前，不要基于这个实验入口编写可分发插件。
 
@@ -41,6 +42,50 @@ go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 - `run` 接收只读输入 `{ name, args, ... }` 和本次请求的 `call`，返回字符串或 `Promise<string>`。`args` 是原始 JSON 字符串；额外顶层字段由 Host 提供，与 `args` 内的模型参数分开。`call.invoke(capability, payload)` 发送字符串并返回 Host 字符串，应在当前请求结束前使用，不要缓存。回显示例各只进行一次 Bridge 操作；不要自动重试可能已经提交的操作。
 - 回显工具在调用 `demo.echo` 或 `demo.count` 之前验证参数。普通回显最多 4096 UTF-8 字节；计数版最多 4078 字节，为 ` #` 和最多 16 位十进制计数预留空间。无效参数不会增加持久计数。拒绝、协议不匹配或响应异常会让调用失败；JS 返回通用失败，不泄露底层异常。授权与提交结果以 Host 为准。
 - 所有新制品共用 `P7.dispatch`。`start` 的 `data` 是 `{ tools, subscriptions, metadata? }` 的 JSON 字符串。`invoke` 的 `payload` 是上述工具输入的 JSON 字符串。事件使用 `subscribe`，`payload` 是 `{ name, event }` 的 JSON 字符串；`invoke` 是保留方法名，不能用作订阅名。处理器返回值由运行时序列化一次，不提供能力调用。`stop` 仍返回 `disposed`。
+
+## 声明式插件存储（Phase 3A）
+
+内置原生 `storage` 服务由宿主提供，允许停用但不可卸载。业务插件只能通过公共 DB/KV 服务访问自己的数据，不能获得数据库连接或执行原始 SQL。`core.storage`（等价于显式 `core.require('storage')`）声明对 `storage` 服务的依赖，并提供同步 SDK；实例与调用方插件 ID 由宿主注入，请求无法指定或覆盖所有者。
+
+```ts
+export const plugin = defineExtension((ctx) => {
+  ctx.storage.declare({
+    storageVersion: 1,
+    tables: [
+      {
+        table: 'stickers',
+        fields: {
+          id: 'unsigned',
+          name: { type: 'string', unique: true },
+          usageCount: { type: 'unsigned', default: 0 },
+          note: { type: 'string', nullable: true },
+        },
+        options: { primary: 'id', autoInc: true },
+      },
+    ],
+  });
+  const row = ctx.storage.db.create('stickers', {
+    name: 'cat',
+    usageCount: 1,
+  });
+  const rows = ctx.storage.db.select('stickers', {
+    where: { name: 'cat' },
+    order: 'usageCount desc',
+    limit: 10,
+  });
+  ctx.storage.db.update('stickers', { id: row.id }, { usageCount: 2 });
+  ctx.storage.db.remove('stickers', { name: 'cat' });
+  ctx.storage.kv.set('session', { lastId: row.id });
+  const value = ctx.storage.kv.get('session');
+  ctx.storage.kv.delete('session');
+  return () => {};
+});
+```
+
+- 激活时用 `ctx.storage.declare({ storageVersion, tables, migrations? })` 声明该插件全部表和该插件级版本对应的顺序迁移；脚本启动只记录声明，宿主核对保存的规格后在发布任何工具/服务前通过可信宿主调用应用，失败、降级或迁移错误会中止激活且不发布会话工具。若运行代在激活前被 `Hold()`，所有服务调用（包括该声明）都会被拒绝且不产生任何存储结构或所有者效果；需要存储声明的插件应在宿主批准后以非 held 激活声明，普通非存储 held 流程不变。`db.define` 只用于常规安全声明，不接受 `storageVersion` 或 `migrations`，不再按表单表推进版本。字段支持 `string`、`text`、`integer`、`unsigned`、`float`、`boolean`、`json`、`datetime`，可声明 `nullable`、`default`、`legacy` 旧字段名数组、`unique`/`index`，以及表级 `indexes`、`primary`、`autoInc`。
+- `select` 支持 `fields`、声明式 `where`（字段等值 map 或 `{field, op, value}` 条件数组，op 包含 eq/ne/gt/gte/lt/lte/in/notIn/like/isNull/notNull/between）、排序、`limit`/`offset`。`update`、`remove` 使用相同 `where`。`aggregate` 支持 count/sum/avg/min/max 与 `groupBy`，`batch` 和 `transaction` 接受声明式操作数组并原子执行。
+- 自动演进只允许新表、可空或有默认值的安全新列和普通索引；兼容新增不要求提升 `storageVersion`。降低版本会在迁移前被拒绝。类型变更、删字段/表、唯一索引、重命名、主键/自增/可空性/默认值等合同变化需要匹配的显式迁移；`legacy` 用于在提升版本后按旧列名校验并重命名。迁移步骤支持 `dropTable`、`dropField`、`addField`、`renameField`、`changeType`、`alterField`、`setPrimary`、`transform`（set/copy/upper/lower/trim/prefix/suffix/add/multiply）、`createTable`、`splitTable`、`mergeTable`。`declare` 的每个中间版本及其步骤各自原子提交，后续版本失败会保留上一个成功版本并可重试；最终版本迁移、所有表核对（含多表 `legacy`）与版本号更新在同一事务内提交。
+- 每个实例与调用方插件 ID 拥有独立版本、KV 命名空间和按所有者哈希命名的物理表；替换存储提供方不会让其他插件继承数据。JSON KV 持久化在数据库中。
 
 ## 表情包服务（API 1.1）
 

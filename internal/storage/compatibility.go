@@ -130,10 +130,26 @@ func (d *DB) prepareCompatibility(ctx context.Context, expectedVersion int) erro
 // instance. Opaque module payloads are understood structurally, even when their
 // formats are unknown. Arbitrary SQL extension tables remain outside this contract.
 func (d *DB) RequireNativeSchema(ctx context.Context, operation string) error {
-	return d.requireNativeSchema(ctx, d.SQL, operation)
+	return d.requireNativeSchemaMode(ctx, d.SQL, operation, false)
+}
+
+// RequireNativeSchemaForDeletion recognizes only verified native plugin storage
+// metadata and catalog-backed generated physical tables. Complete backup and
+// restore paths continue to use RequireNativeSchema and refuse plugin storage
+// data until Phase 3C.
+func (d *DB) RequireNativeSchemaForDeletion(ctx context.Context, operation string) error {
+	return d.requireNativeSchemaMode(ctx, d.SQL, operation, true)
 }
 
 func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation string) error {
+	return d.requireNativeSchemaMode(ctx, q, operation, false)
+}
+
+func (d *DB) requireDeletionSchema(ctx context.Context, q schemaReader, operation string) error {
+	return d.requireNativeSchemaMode(ctx, q, operation, true)
+}
+
+func (d *DB) requireNativeSchemaMode(ctx context.Context, q schemaReader, operation string, allowPluginStorage bool) error {
 	var version, minimum int
 	if err := q.QueryRowContext(ctx, `SELECT version,min_compatible_version FROM schema_meta WHERE id = 1`).Scan(&version, &minimum); err != nil {
 		return err
@@ -190,10 +206,20 @@ func (d *DB) requireNativeSchema(ctx context.Context, q schemaReader, operation 
 	if err != nil {
 		return err
 	}
+	var pluginStorageAllowed map[string]bool
+	if allowPluginStorage {
+		pluginStorageAllowed, err = d.verifiedPluginStorageTables(ctx, q, schema, tables)
+		if err != nil {
+			return fmt.Errorf("%s cannot verify plugin storage tables: %w", operation, err)
+		}
+	}
 	for _, table := range tables {
 		_, core := compatibleCoreColumns[table]
 		_, scheduled := compatibleScheduledTaskColumns[table]
 		if core || (includeScheduled && scheduled) {
+			continue
+		}
+		if allowPluginStorage && pluginStorageAllowed[table] {
 			continue
 		}
 		switch table {

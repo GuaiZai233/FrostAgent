@@ -36,6 +36,8 @@ test('controlled fixture bundles rebuild deterministically from TypeScript', () 
   assert.deepEqual(Object.keys(packages), [
     'extension-provider',
     'extension-consumer',
+    'extension-storage',
+    'extension-storage-fail',
   ]);
   for (const pkg of Object.values(packages)) {
     assert.equal(typeof pkg.script, 'string');
@@ -297,4 +299,204 @@ test('consumer fixture routes tools, services, capabilities and event middleware
       .result,
     failure,
   );
+});
+
+test('storage fixture declares storage and routes declarative db/kv calls', async () => {
+  const run = load('extension-storage');
+  const started = await run('start');
+  assert.equal(started.result.ok, true);
+  const declaration = JSON.parse(started.result.data);
+  assert.deepEqual(declaration.requires, [
+    { name: 'storage', optional: false },
+  ]);
+  assert.deepEqual(declaration.services, []);
+  assert.deepEqual(
+    declaration.tools.map(({ name }) => name),
+    ['fixture_storage'],
+  );
+  assert.deepEqual(declaration.storage, {
+    storageVersion: 1,
+    tables: [
+      {
+        table: 'stickers',
+        fields: {
+          id: 'unsigned',
+          name: { type: 'string', unique: true },
+          usageCount: { type: 'unsigned', default: 0 },
+          tag: { type: 'string', nullable: true },
+        },
+        options: { primary: 'id', autoInc: true },
+      },
+    ],
+  });
+
+  const call = async (args, response = () => success('null')) => {
+    const result = await run(
+      'tool',
+      JSON.stringify({ name: 'fixture_storage', args: JSON.stringify(args) }),
+      (request) => {
+        assert.equal(request.method, 'service.call');
+        return response(JSON.parse(request.payload));
+      },
+    );
+    return result;
+  };
+
+  const defined = await call(
+    {
+      op: 'define',
+      table: 'stickers',
+      fields: { id: 'unsigned', name: 'string', usageCount: 'unsigned' },
+      options: { primary: 'id', autoInc: true },
+    },
+    (payload) => {
+      assert.equal(payload.service, 'storage');
+      assert.equal(payload.operation, 'define');
+      assert.deepEqual(JSON.parse(payload.input), {
+        table: 'stickers',
+        fields: { id: 'unsigned', name: 'string', usageCount: 'unsigned' },
+        options: { primary: 'id', autoInc: true },
+      });
+      return success(JSON.stringify({ table: 'stickers', storageVersion: 1 }));
+    },
+  );
+  assert.equal(defined.result.ok, true);
+
+  const created = await call(
+    {
+      op: 'create',
+      table: 'stickers',
+      values: { name: 'cat', usageCount: 3 },
+    },
+    (payload) => {
+      assert.equal(payload.operation, 'create');
+      assert.equal(
+        payload.input,
+        JSON.stringify({
+          table: 'stickers',
+          values: { name: 'cat', usageCount: 3 },
+        }),
+      );
+      return success(JSON.stringify({ id: 1, name: 'cat', usageCount: 3 }));
+    },
+  );
+  assert.deepEqual(JSON.parse(created.result.data), {
+    id: 1,
+    name: 'cat',
+    usageCount: 3,
+  });
+
+  const selected = await call(
+    {
+      op: 'select',
+      table: 'stickers',
+      query: { fields: ['name'], where: { id: 1 }, limit: 1 },
+    },
+    (payload) => {
+      assert.equal(payload.operation, 'select');
+      assert.deepEqual(JSON.parse(payload.input), {
+        table: 'stickers',
+        fields: ['name'],
+        where: { id: 1 },
+        limit: 1,
+      });
+      return success(JSON.stringify([{ name: 'cat' }]));
+    },
+  );
+  assert.deepEqual(JSON.parse(selected.result.data), [{ name: 'cat' }]);
+
+  const updated = await call(
+    {
+      op: 'update',
+      table: 'stickers',
+      where: { id: 1 },
+      values: { usageCount: 4 },
+    },
+    () => success('1'),
+  );
+  assert.equal(updated.result.data, '1');
+
+  const removed = await call(
+    { op: 'remove', table: 'stickers', where: { id: 1 } },
+    () => success('1'),
+  );
+  assert.equal(removed.result.data, '1');
+
+  const tx = await call(
+    {
+      op: 'transaction',
+      operations: [
+        { op: 'create', table: 'stickers', values: { name: 'a' } },
+        { op: 'remove', table: 'stickers', where: { name: 'a' } },
+      ],
+    },
+    (payload) => {
+      assert.equal(payload.operation, 'transaction');
+      assert.deepEqual(JSON.parse(payload.input).operations, [
+        { op: 'create', table: 'stickers', values: { name: 'a' } },
+        { op: 'remove', table: 'stickers', where: { name: 'a' } },
+      ]);
+      return success(JSON.stringify({ results: [{ id: 2 }, 1] }));
+    },
+  );
+  assert.deepEqual(JSON.parse(tx.result.data), [{ id: 2 }, 1]);
+
+  const kvSet = await call(
+    { op: 'kv_set', key: 'session', value: { count: 1 } },
+    (payload) => {
+      assert.equal(payload.operation, 'kv_set');
+      assert.deepEqual(JSON.parse(payload.input), {
+        key: 'session',
+        value: { count: 1 },
+      });
+      return success('true');
+    },
+  );
+  assert.equal(kvSet.result.data, 'true');
+
+  const kvGet = await call(
+    { op: 'kv_get', key: 'session' },
+    () => success(JSON.stringify({ count: 1 })),
+  );
+  assert.deepEqual(JSON.parse(kvGet.result.data), { count: 1 });
+
+  const kvDelete = await call(
+    { op: 'kv_delete', key: 'session' },
+    () => success('1'),
+  );
+  assert.equal(kvDelete.result.data, '1');
+
+  assert.deepEqual((await run('stop')).result, success('disposed'));
+});
+
+test('storage failure fixture carries one plugin-level migration declaration', async () => {
+  const run = load('extension-storage-fail');
+  const started = await run('start');
+  assert.equal(started.result.ok, true);
+  const declaration = JSON.parse(started.result.data);
+  assert.deepEqual(declaration.tools.map(({ name }) => name), [
+    'fixture_storage_fail',
+  ]);
+  assert.deepEqual(declaration.storage, {
+    storageVersion: 2,
+    tables: [
+      {
+        table: 'stickers',
+        fields: {
+          id: 'unsigned',
+          name: { type: 'string', unique: true },
+          usageCount: 'unsigned',
+          tag: { type: 'string', nullable: true },
+        },
+        options: { primary: 'id', autoInc: true },
+      },
+    ],
+    migrations: [
+      {
+        version: 2,
+        steps: [{ op: 'dropField', table: 'stickers', field: 'doesNotExist' }],
+      },
+    ],
+  });
+  assert.deepEqual((await run('stop')).result, success('disposed'));
 });

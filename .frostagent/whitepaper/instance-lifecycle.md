@@ -10,7 +10,7 @@
 
 每个实例的 `runtimeAssembly` 持有一个 `pluginlife.Manager` 和一个实例级 `events.Hub`，事件 Hub 在装配时绑定同一生命周期管理器。生命周期管理器负责实例内插件运行代、服务注册表、依赖图与清理顺序。事件 Hub 负责订阅、中间件和分发。宿主构造时仍预检静态模块、路由和工具。插件按 `Definition` 声明身份、来源、版本、依赖和激活函数，每次激活生成独立 `Run`。插件身份（ID、来源、版本）与服务身份分离。服务以稳定公共名称和操作名寻址，消费方不依赖提供方插件 ID。
 
-内置 Go 插件随二进制编译，可在实例内启停，不能卸载。旧受信 TypeScript P7 制品继续沿用原有管理、信任与授权流程，默认构建不链接 JS 引擎。普通扩展入口使用同一套运行代、服务、事件和工具机制。真实的受控 TypeScript 实验适配器已通过这条入口运行，只接受仓库内两份固定摘要 fixture，尚未开放为第三方安装渠道或稳定 SDK。新增入口不改变既有工具的默认行为。
+内置 Go 插件随二进制编译，可在实例内启停，不能卸载。旧受信 TypeScript P7 制品继续沿用原有管理、信任与授权流程，默认构建不链接 JS 引擎。普通扩展入口使用同一套运行代、服务、事件和工具机制。真实的受控 TypeScript 实验适配器已通过这条入口运行，只接受仓库内固定摘要的 fixture，尚未开放为第三方安装渠道或稳定 SDK。新增入口不改变既有工具的默认行为。
 
 ### 服务声明、依赖与操作
 
@@ -54,9 +54,21 @@
 
 Go 入口使用正式构建可用的生命周期与工具接缝。插件 `Definition`/`Activate` 获得 `Run`，用 `ProvideService`、`Own`、`Go`、`Every` 等登记服务与资源。宿主适配器通过 `toolruntime.Registry.PrepareExtension` 或 `llm.Engine` 的扩展宿主准备普通工具组，并交给 `Run.Stage` / `StagePrepared` 在提交期发布。Go 到 Go 的服务调用保持原生值传递，不要求经过 JavaScript 引擎或 JSON 序列化。
 
-TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider` 与 `extension-consumer` 两份仓库内固定摘要 fixture。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对引擎、事件 Hub 和运行代是否属于同一个运行时。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
+TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider`、`extension-consumer`、`extension-storage` 和 `extension-storage-fail` 这几份仓库内固定摘要的 fixture。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对引擎、事件 Hub 和运行代是否属于同一个运行时。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
 
 宿主能力使用 `CapabilityGate` 的 `Stage` 与 `Commit`。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只拿到宿主签发的 `CapabilityScope`，其中包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。服务调用、事件 `next`、能力调用和工具执行每次桥接都重新核验身份、运行代、授权与撤销。该入口的内部线路是本阶段私有实验协议，不是长期跨语言契约。它不改变旧 P7 制品信任，也不允许任意目录、任意脚本或未经固定摘要校验的源码安装。普通第三方安装、稳定 SDK/API 兼容承诺和正式跨语言协议均未开放。
+
+### 内置存储插件与服务（Phase 3A）
+
+编译进二进制的原生 `storage` 插件在实例生命周期中提供公共稳定服务 `storage`。它可被宿主显式停用并重新启用，但 `Source=Native` 使其不能卸载。插件复用实例共享的 `storage.DB` 连接，以 GORM 在 SQLite（modernc/purego）和 PostgreSQL 上生成同样的声明式操作；业务插件只能调用服务操作，拿不到数据库句柄或原始 SQL。服务操作的实例由宿主装配时提供，调用方插件 ID 由 `pluginlife` 在调用边界注入的 `ServiceCaller` 提供，不从请求参数读取，也不携带调用方其他上下文值。
+
+服务提供 `declare`、`define`、`create`、`select`、`update`、`remove`、`aggregate`、`batch`、`transaction`、`kv_set`、`kv_get` 与 `kv_delete`。`declare` 是插件级声明：一个 `storageVersion` 携带该插件全部逻辑表与顺序 `migrations`，用于激活阶段或显式版本演进；`define` 只保留常规安全声明（新表、可空或带默认值的新列、普通索引），不接受版本号或迁移。`define` 接受逻辑表名、逻辑字段名（包括 camelCase）、常见类型（string/text/integer/unsigned/float/boolean/json/datetime）、主键与自增、默认值、可空及普通/唯一索引；`select` 支持字段投影、声明式 `where`、排序、limit/offset，`update`/`remove` 同样使用声明式条件，`aggregate` 支持 count/sum/avg/min/max 与分组，`batch`/`transaction` 用声明式操作序列原子执行。`ctx.storage.db` 与 `ctx.storage.kv` 是受控 TypeScript SDK 的同步语法；Go 侧通过 `pluginstorage.ForRun(run)` 调用相同操作。
+
+受控 TypeScript 脚本在激活阶段的 `start` 中调用 `ctx.storage.declare(...)` 只记录声明，不发生访客桥接；宿主解析并核对脚本声明与宿主保存的 `ExtensionSpec.Storage` 完全一致后，在发布服务、事件、工具和宿主回调之前，以可信宿主桥接调用 `storage.declare`。文件工具输入和普通访客桥接不能调用 `declare` 或携带迁移。Go 插件在激活 `Activate` 中通过同一公共 `Client.Declare` 路径声明。`Service.callable` 对 `Hold()` 中的消费方无条件拒绝所有服务调用，包括激活返回前和封存后的 `storage.declare`，因此 held 激活不会创建表、写所有者记录或调用任何提供方；这类需要存储声明的受控运行代必须在宿主批准后的非 held 激活中声明，非存储 held 流程保持不变。声明校验失败、降级、held 拒绝或迁移失败都会中止消费方激活，不发布工具或回调，已提交的旧版本与数据保持不变。
+
+每个实例与消费方插件 ID 组合拥有独立的 `storageVersion`、表元数据和 KV 命名空间；同一逻辑表映射到按所有者哈希命名的物理表，实例之间、插件之间、以及替换后的存储提供方之间都不会共享数据。版本独立于插件发布版本。读取到更高版本时在任何迁移前直接拒绝降级。自动结构演进只允许新表、可空或带默认值的安全新列和普通索引；类型变更、删除字段/表、唯一索引及重命名等破坏性变化需要显式提升版本并提供顺序迁移。字段声明中的 `legacy` 数组允许在提升版本后把旧列重命名为新逻辑名；最终多表核对与版本号更新在同一事务提交。`declare` 的顺序迁移逐版本独立提交：每个成功版本及其步骤在进入下一版本前原子落库，后续版本失败会保留上一个成功版本并可重试；最终版本迁移、所有声明表的核对（含多表 `legacy`）与最终版本号仍为一个原子事务。存储元数据会与物理列、主键/自增、可空性、默认值和精确逻辑类型核对，未匹配显式迁移的合同变化会被拒绝，失败不会覆盖元数据。显式迁移支持删字段/表、改类型、显式改动字段属性或主键、声明式数据变换、建表、拆表和合表。JSON KV 持久化在数据库表中。
+
+内置存储插件只在自身查询上通过内部 GORM 连接适配器传递 PostgreSQL `QueryExecModeDescribeExec`，不修改共享连接池上其他使用方的查询执行模式，也不依赖错误字符串重试写入。未经后续备份阶段接入前，含插件存储数据的实例仍会被完整备份/恢复的未知表校验拒绝，避免静默遗漏；实例删除校验只精确识别内置存储元数据表布局及由目录记录按所有者和逻辑名重新计算、且与目录一致的生成物理表，不信任前缀，任何同名/相似命名的外来表继续按未知表拒绝，删除在同一事务中完成并检查目录遍历错误。
 
 ### 权限、资源归属与清理
 
@@ -72,13 +84,14 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 - `pnpm --filter frostagent_core build`
 - `pnpm --filter frostagent_core test`
 - `go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'`
-- `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist'`
+- `go test -tags plugins,purego ./internal/pluginstorage`
+- `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle'`
 - `go test ./internal/toolruntime ./internal/llm -run '^TestExtension'`
 
-`pnpm --filter frostagent_core test` 会从源码重新构建并核对两份已提交的受控 fixture bundle。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
+`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
 
 ### 兼容性与尚未完成的架构目标
 
 旧的插件局部 `Key` 导出、`plugin__` 工具命名、P7 制品格式及原有信任、授权、审批和热重载流程保持兼容。五份原始固定摘要不变，不因新服务名或普通扩展入口而重写或迁移。旧插件与普通扩展可在同一实例共存。旧工具同名共存与配置保留见“普通扩展工具（方案 C）”。旧插件功能迁移按业务逐步进行。
 
-仍未完成、留待后续阶段决定的目标包括：正式跨语言契约与稳定 TypeScript SDK/API 兼容承诺；面向普通第三方的安装、制品信任、权限与沙箱边界；服务冲突选择、提供方替换确认及插件配置管理界面；持久化状态、卸载数据与迁移策略；业务模块迁移到统一服务/事件/工具插槽的顺序；以及最终 Core 边界、消息与注册标准。依赖追踪与资源撤销参考 deepseek-harness 的 [Cordis 服务](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/docs/cordis-tutorial/03-services.zh.md)和[生命周期与 effect](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/docs/cordis-tutorial/02-lifecycle-and-effects.zh.md)。
+仍未完成、留待后续阶段决定的目标包括：正式跨语言契约与稳定 TypeScript SDK/API 兼容承诺；面向普通第三方的安装、制品信任、权限与沙箱边界；服务冲突选择、提供方替换确认及插件配置管理界面；插件存储的备份/恢复与卸载/数据保留界面；业务模块迁移到统一服务/事件/工具插槽的顺序；以及最终 Core 边界、消息与注册标准。依赖追踪与资源撤销参考 deepseek-harness 的 [Cordis 服务](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/docs/cordis-tutorial/03-services.zh.md)和[生命周期与 effect](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/docs/cordis-tutorial/02-lifecycle-and-effects.zh.md)。

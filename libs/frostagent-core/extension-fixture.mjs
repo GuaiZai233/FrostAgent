@@ -7,18 +7,20 @@ import { build } from 'esbuild';
 // Only reviewed fixture entries are built. These files are not Host artifacts
 // and never enter internal/plugins/artifacts or its trust list.
 const fixtures = {
-  'extension-provider': 'provider',
-  'extension-consumer': 'consumer',
+  'extension-provider': { name: 'provider', source: 'plugin' },
+  'extension-consumer': { name: 'consumer', source: 'plugin' },
+  'extension-storage': { name: 'storage', source: 'storage' },
+  'extension-storage-fail': { name: 'storageFail', source: 'storage-fail' },
 };
 
 export async function assembleExtensionFixtures() {
   const packages = {};
-  for (const [id, name] of Object.entries(fixtures)) {
+  for (const [id, { name, source }] of Object.entries(fixtures)) {
     const result = await build({
       absWorkingDir: import.meta.dirname,
       stdin: {
         contents: `import { createExtensionDispatch } from './src/extension';
-          import { ${name} } from './examples/extension-fixture/plugin';
+          import { ${name} } from './examples/extension-fixture/${source}';
           export const dispatch = createExtensionDispatch(${name});`,
         resolveDir: import.meta.dirname,
       },

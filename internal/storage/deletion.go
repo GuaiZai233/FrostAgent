@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -13,7 +15,7 @@ func (d *DB) PrepareDeletion(ctx context.Context, instanceID string, backupVersi
 		return err
 	}
 	defer tx.Rollback()
-	if err := d.requireNativeSchema(ctx, tx, "prepare instance deletion"); err != nil {
+	if err := d.requireDeletionSchema(ctx, tx, "prepare instance deletion"); err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(ctx, d.Bind(`UPDATE instances SET enabled = 0, deleting = 1 WHERE id = ? AND deleting = 0`), instanceID)
@@ -58,7 +60,7 @@ func (d *DB) CancelDeletion(ctx context.Context, instanceID string) error {
 // ConfirmDeletion removes SQL-owned instance data after the caller has staged
 // its filesystem directory for rollback. A missing pending marker is fatal.
 func (d *DB) ConfirmDeletion(ctx context.Context, instanceID string) error {
-	if err := d.RequireNativeSchema(ctx, "confirm instance deletion"); err != nil {
+	if err := d.RequireNativeSchemaForDeletion(ctx, "confirm instance deletion"); err != nil {
 		return err
 	}
 	state := d.SkillState(instanceID)
@@ -71,10 +73,13 @@ func (d *DB) ConfirmDeletion(ctx context.Context, instanceID string) error {
 	}
 	defer tx.Rollback()
 	var version int
-	if err := d.requireNativeSchema(ctx, tx, "confirm instance deletion"); err != nil {
+	if err := d.requireDeletionSchema(ctx, tx, "confirm instance deletion"); err != nil {
 		return err
 	}
 	if err := tx.QueryRowContext(ctx, d.Bind(`SELECT backup_version FROM pending_deletions WHERE instance_id = ?`), instanceID).Scan(&version); err != nil {
+		return err
+	}
+	if err := d.dropPluginStorageForInstance(ctx, tx, instanceID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, d.Bind(`DELETE FROM settings WHERE scope IN ('instance', 'token_usage') AND instance_id = ?`), instanceID); err != nil {
@@ -94,4 +99,89 @@ func (d *DB) ConfirmDeletion(ctx context.Context, instanceID string) error {
 		return sql.ErrNoRows
 	}
 	return tx.Commit()
+}
+
+// dropPluginStorageForInstance removes the built-in plugin storage metadata and
+// every physically isolated table owned by this instance. It runs inside the
+// instance deletion transaction so a staged filesystem rollback cannot leave
+// half-dropped storage behind.
+func (d *DB) dropPluginStorageForInstance(ctx context.Context, tx *sql.Tx, instanceID string) error {
+	tables, err := d.schemaTables(ctx, tx, "")
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool, len(tables))
+	for _, table := range tables {
+		existing[table] = true
+	}
+	hasCatalog := existing[PluginStorageTablesTable]
+	if !hasCatalog && d.Backend == SQLite {
+		for table := range existing {
+			if strings.EqualFold(table, PluginStorageTablesTable) {
+				hasCatalog = true
+				break
+			}
+		}
+	}
+	if !hasCatalog {
+		return nil
+	}
+	// Refuse to operate on a similarly named foreign table with a wrong layout.
+	for name, layout := range pluginStorageMetadataLayouts {
+		actual := name
+		if !existing[name] && d.Backend == SQLite {
+			for table := range existing {
+				if strings.EqualFold(table, name) {
+					actual = table
+					break
+				}
+			}
+		}
+		if !existing[actual] && actual == name {
+			return fmt.Errorf("plugin storage metadata table %q is missing", name)
+		}
+		if _, err := d.matchColumns(ctx, tx, actual, layout); err != nil {
+			return fmt.Errorf("plugin storage metadata table %q has an unrecognized layout: %w", actual, err)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, d.Bind(`SELECT instance_id, plugin_id, logical_name, physical_name FROM `+PluginStorageTablesTable+` WHERE instance_id = ? ORDER BY plugin_id, logical_name`), instanceID)
+	if err != nil {
+		return err
+	}
+	var dropTables []string
+	for rows.Next() {
+		var instance, plugin, logical, stored string
+		if err := rows.Scan(&instance, &plugin, &logical, &stored); err != nil {
+			rows.Close()
+			return err
+		}
+		if instance != instanceID || plugin == "" || !validPluginStorageLogicalName(logical) {
+			rows.Close()
+			return errors.New("plugin storage catalog contains an invalid owner or logical table name")
+		}
+		expected := PluginStoragePhysicalTable(instance, plugin, logical)
+		if stored != expected {
+			rows.Close()
+			return fmt.Errorf("plugin storage catalog physical name %q does not match verified name %q", stored, expected)
+		}
+		dropTables = append(dropTables, expected)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, table := range dropTables {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS `+quoteSchemaIdentifier(table)); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{PluginStorageTablesTable, PluginStorageOwnersTable, PluginStorageKVTable} {
+		if _, err := tx.ExecContext(ctx, d.Bind(`DELETE FROM `+table+` WHERE instance_id = ?`), instanceID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
