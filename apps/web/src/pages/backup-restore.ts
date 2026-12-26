@@ -51,16 +51,17 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
         <div class="backup-feature-copy">
           <div class="backup-icon">${icon('grid', 'w-5 h-5')}</div>
           <div class="min-w-0">
-            <h3 class="text-base font-semibold">按插件选择备份</h3>
-            <p class="text-sm text-muted mt-1">只携带选中的插件所有者数据与制品元数据，包含已停用和已卸载插件的残留数据；不选则使用上方全量备份。</p>
+            <h3 class="text-base font-semibold">筛选插件后备份实例 ZIP</h3>
+            <p class="text-sm text-muted mt-1">仍为完整实例 ZIP（含私有实例数据）；只筛选插件所有者部分（plugins.json 与对应插件文件/资产），不会移除其他实例数据。</p>
+            <p id="plugin-selective-backup-warning" role="note" class="text-sm text-destructive mt-1">注意：下载的仍是实例 ZIP，包含私聊/群聊记录、记忆、设置、会话状态、贴图等私有数据；仅插件部分按勾选过滤，不会移除其他实例数据。</p>
           </div>
         </div>
         <div class="flex flex-col gap-2">
           <div id="plugin-backup-options" class="flex flex-wrap gap-3 text-sm">加载中…</div>
-          <button id="plugin-selective-download" class="btn btn-outline" disabled>下载选中插件备份</button>
+          <button id="plugin-selective-download" class="btn btn-outline" disabled>下载筛选插件后的实例 ZIP</button>
         </div>
       </article>
-      <p class="backup-note">${icon('info', 'w-4 h-4')}<span>备份直接下载到浏览器，密钥与凭据来源置空；只包含当前实例引用的共享供应商与模型。插件备份不包含缓存/临时文件、原生二进制或有效社区授权。</span></p>
+      <p class="backup-note">${icon('info', 'w-4 h-4')}<span>全量与筛选插件后的备份均为实例 ZIP；下载到浏览器，密钥与凭据来源置空；只包含当前实例引用的共享供应商与模型。插件部分不包含缓存/临时文件、原生二进制或有效社区授权。</span></p>
 
       <article class="card backup-feature backup-quick-config">
         <div class="backup-feature-copy">
@@ -376,7 +377,7 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
             </label>`,
           )
           .join('')
-      : '<span class="text-muted">当前实例暂无插件数据，可直接使用全量备份。</span>';
+      : '<span class="text-muted">当前实例暂无插件数据；可使用上方全量备份。</span>';
     selectiveDownload.disabled =
       !owners.length ||
       !container.querySelectorAll('[name="plugin-backup-owner"]:checked')
@@ -402,10 +403,12 @@ export function mountBackupRestorePage(container: HTMLElement): () => void {
     const query = new URLSearchParams({ plugins: ids.join(',') });
     void downloadControlPlaneFile(
       `/api/instances/${id}/backup?${query.toString()}`,
-      `frostagent-${id}-plugins.zip`,
+      `frostagent-${id}-instance-plugins-filtered.zip`,
     )
-      .then(() => toast.success('已下载选中插件备份'))
-      .catch((reason) => toast.error('下载选中插件备份失败: ' + String(reason)))
+      .then(() => toast.success('已下载筛选插件后的实例 ZIP（仍含私有数据）'))
+      .catch((reason) =>
+        toast.error('下载筛选插件后的实例 ZIP 失败: ' + String(reason)),
+      )
       .finally(() => {
         if (!lifecycle.signal.aborted)
           selectiveDownload.disabled =

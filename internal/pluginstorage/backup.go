@@ -258,6 +258,14 @@ func exportRows(ctx context.Context, db *storage.DB, physical string, schema tab
 		}
 		row := make(map[string]json.RawMessage, len(schema.Fields))
 		for name, field := range schema.Fields {
+			if field.Type == "json" {
+				raw, err := rawJSONColumn(rawRow[name])
+				if err != nil {
+					return nil, err
+				}
+				row[name] = raw
+				continue
+			}
 			value, err := decodeDBValue(field, rawRow[name])
 			if err != nil {
 				return nil, err
@@ -271,6 +279,25 @@ func exportRows(ctx context.Context, db *storage.DB, physical string, schema tab
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+func rawJSONColumn(value any) (json.RawMessage, error) {
+	if value == nil {
+		return json.RawMessage("null"), nil
+	}
+	var raw []byte
+	switch typed := value.(type) {
+	case string:
+		raw = []byte(typed)
+	case []byte:
+		raw = typed
+	default:
+		return nil, fmt.Errorf("%w: corrupt json value", ErrInvalid)
+	}
+	if !json.Valid(raw) {
+		return nil, fmt.Errorf("%w: corrupt json value", ErrInvalid)
+	}
+	return json.RawMessage(append([]byte(nil), raw...)), nil
 }
 
 // ValidateOwnerSnapshot validates the structural snapshot before any mutation.

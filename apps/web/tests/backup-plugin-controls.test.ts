@@ -95,6 +95,14 @@ try {
     },
   ];
   const calls: { url: string; method?: string; size?: number }[] = [];
+  const downloadedFiles: string[] = [];
+  URL.createObjectURL = () => 'blob:synthetic-plugin-filter';
+  URL.revokeObjectURL = () => {};
+  dom.window.HTMLAnchorElement.prototype.click = function (
+    this: HTMLAnchorElement,
+  ) {
+    downloadedFiles.push(this.download);
+  };
   type PendingResponse = {
     url: string;
     resolve: (response: Response) => void;
@@ -109,6 +117,11 @@ try {
     let size: number | undefined;
     if (init?.body instanceof Blob) size = init.body.size;
     calls.push({ url, method: init?.method, size });
+    if (url.includes('/backup?plugins=')) {
+      return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+        headers: { 'Content-Type': 'application/zip' },
+      });
+    }
     if (url.endsWith('/plugins/data')) return Response.json(overview);
     if (url.includes('/plugins/restore?dry_run=true')) {
       if (holdNextPreview) {
@@ -169,11 +182,37 @@ try {
     2,
     'selective backup must list residual and installed owners',
   );
+  const selectiveSection = query<HTMLElement>(root, '#plugin-selective-backup');
+  const scopeWarning = query<HTMLElement>(
+    root,
+    '#plugin-selective-backup-warning',
+  );
+  assert.match(selectiveSection.querySelector('h3')!.textContent!, /实例 ZIP/);
+  assert.match(scopeWarning.textContent!, /实例 ZIP/);
+  assert.match(scopeWarning.textContent!, /(私有|私聊|记忆|设置|会话|贴图)/);
+  assert.match(scopeWarning.textContent!, /仅.*插件|插件部分/);
   const download = query<HTMLButtonElement>(root, '#plugin-selective-download');
+  assert.match(download.textContent!, /实例 ZIP/);
   assert.equal(download.disabled, true);
   boxes[0].click();
   await settle();
   assert.equal(download.disabled, false);
+  const downloadsBefore = downloadedFiles.length;
+  download.click();
+  await settle();
+  await settle();
+  assert.equal(downloadedFiles.length, downloadsBefore + 1);
+  assert.equal(
+    downloadedFiles.at(-1),
+    `frostagent-${instance.id}-instance-plugins-filtered.zip`,
+  );
+  assert.ok(
+    calls.some(
+      (call) =>
+        call.method === 'POST' &&
+        call.url.includes('/backup?plugins=residual-owner'),
+    ),
+  );
   boxes[0].click();
   await settle();
   assert.equal(download.disabled, true);
