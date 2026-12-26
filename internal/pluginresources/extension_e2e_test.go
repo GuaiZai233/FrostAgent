@@ -3,12 +3,15 @@
 package pluginresources_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -149,6 +152,273 @@ func mustTS(t *testing.T, ext *pluginpoc.Extension, request map[string]any) stri
 		t.Fatalf("fixture %v: %v", request, err)
 	}
 	return out
+}
+
+type goResourceClient struct {
+	files  pluginresources.FilesClient
+	assets pluginresources.AssetsClient
+}
+
+func waitActive(t *testing.T, h *resourceTSHarness, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, ok := h.manager.Status(id)
+		if ok && status.State == pluginlife.Active {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plugin %s state = %+v (%v), want %s", id, status, status.Err, pluginlife.Active)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (h *resourceTSHarness) registerGo(id string) *goResourceClient {
+	h.t.Helper()
+	ready := make(chan *goResourceClient, 1)
+	def := pluginlife.Definition{
+		ID: id, Version: "1", Source: pluginlife.Local,
+		RequiresServices: []string{"files", "assets", "cache"},
+		Activate: func(_ context.Context, run *pluginlife.Run) error {
+			select {
+			case ready <- &goResourceClient{
+				files:  pluginresources.FilesForRun(run),
+				assets: pluginresources.AssetsForRun(run),
+			}:
+			default:
+			}
+			return nil
+		},
+	}
+	if err := h.manager.Register(h.t.Context(), def, true); err != nil {
+		h.t.Fatal(err)
+	}
+	select {
+	case client := <-ready:
+		waitActive(h.t, h, id)
+		return client
+	case <-time.After(5 * time.Second):
+		h.t.Fatalf("go resource consumer %s did not activate", id)
+		return nil
+	}
+}
+
+func (h *resourceTSHarness) remove(id string) {
+	h.t.Helper()
+	if err := h.manager.Remove(id); err != nil {
+		h.t.Fatalf("remove %s: %v", id, err)
+	}
+}
+
+func binaryPattern(size, seed int) []byte {
+	const patternBlockBytes = 768
+	var block [patternBlockBytes]byte
+	for i := range block {
+		block[i] = byte((uint32(i)*37 ^
+			uint32(i)>>7 ^
+			uint32(i)>>17 ^
+			uint32(seed)*53) & 0xff)
+	}
+	out := make([]byte, size)
+	for offset := 0; offset < size; offset += patternBlockBytes {
+		copy(out[offset:], block[:])
+	}
+	return out
+}
+
+func pluginUsageFor(snapshot pluginquota.Snapshot, id string) pluginquota.PluginUsage {
+	for _, usage := range snapshot.Plugins {
+		if usage.PluginID == id {
+			return usage
+		}
+	}
+	return pluginquota.PluginUsage{PluginID: id}
+}
+
+func TestControlledTypeScriptBinaryResourcesRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	h := newResourceTSHarness(t)
+	a := h.register("ts-bin-a")
+	other := h.register("ts-bin-b")
+
+	type resourceItem struct {
+		path string
+		ref  string
+		size int
+		seed int
+		data []byte
+	}
+	var legacy []resourceItem
+	legacySizes := []int{1 << 10, 3 << 10, 8 << 10}
+	for _, n := range legacySizes {
+		seed := 101 + n
+		data := binaryPattern(n, seed)
+		encoded := base64.StdEncoding.EncodeToString(data)
+		path := fmt.Sprintf("data/legacy-%d.bin", n)
+		if out := mustTS(t, a, map[string]any{
+			"service": "files", "op": "write", "path": path, "dataBase64": encoded,
+		}); out != strconv.Itoa(n) {
+			t.Fatalf("legacy files write %d = %s", n, out)
+		}
+		out := mustTS(t, a, map[string]any{
+			"service": "files", "op": "read", "path": path,
+		})
+		var got string
+		if err := json.Unmarshal([]byte(out), &got); err != nil || got != encoded {
+			t.Fatalf("legacy files read %d mismatch: %s %v", n, out, err)
+		}
+		out = mustTS(t, a, map[string]any{
+			"service": "assets", "op": "put", "dataBase64": encoded,
+		})
+		var ref string
+		if err := json.Unmarshal([]byte(out), &ref); err != nil || ref == "" {
+			t.Fatalf("legacy assets put %d = %s %v", n, out, err)
+		}
+		out = mustTS(t, a, map[string]any{
+			"service": "assets", "op": "get", "ref": ref,
+		})
+		if err := json.Unmarshal([]byte(out), &got); err != nil || got != encoded {
+			t.Fatalf("legacy assets get %d mismatch: %s %v", n, out, err)
+		}
+		if _, err := callTS(t, other, map[string]any{"service": "files", "op": "read", "path": path}); err == nil {
+			t.Fatalf("other plugin read private legacy file %d", n)
+		}
+		if _, err := callTS(t, other, map[string]any{"service": "assets", "op": "get", "ref": ref}); err == nil {
+			t.Fatalf("other plugin read foreign legacy asset %d", n)
+		}
+		legacy = append(legacy, resourceItem{path: path, ref: ref, size: n, seed: seed, data: data})
+	}
+
+	allSizes := []int{1 << 10, 3 << 10, 8 << 10, 2 << 20, 2<<20 + 1}
+	var generated []resourceItem
+	for _, n := range allSizes {
+		seed := 1009 + n
+		path := fmt.Sprintf("data/generated-%d.bin", n)
+		if out := mustTS(t, a, map[string]any{
+			"service": "files", "op": "writeGenerated", "path": path, "size": n, "seed": seed,
+		}); out != strconv.Itoa(n) {
+			t.Fatalf("generated files write %d = %s", n, out)
+		}
+		if out := mustTS(t, a, map[string]any{
+			"service": "files", "op": "verifyGenerated", "path": path, "size": n, "seed": seed,
+		}); out != "true" {
+			t.Fatalf("generated files verify %d = %s", n, out)
+		}
+		out := mustTS(t, a, map[string]any{
+			"service": "assets", "op": "putGenerated", "size": n, "seed": seed,
+		})
+		var ref string
+		if err := json.Unmarshal([]byte(out), &ref); err != nil || ref == "" {
+			t.Fatalf("generated assets put %d = %s %v", n, out, err)
+		}
+		if out := mustTS(t, a, map[string]any{
+			"service": "assets", "op": "verifyGenerated", "ref": ref, "size": n, "seed": seed,
+		}); out != "true" {
+			t.Fatalf("generated assets verify %d = %s", n, out)
+		}
+		generated = append(generated, resourceItem{
+			path: path, ref: ref, size: n, seed: seed, data: binaryPattern(n, seed),
+		})
+	}
+
+	// Go public clients read the exact bytes stored through the TypeScript VM.
+	h.remove("ts-bin-a")
+	goClient := h.registerGo("ts-bin-a")
+	for _, item := range append(legacy, generated...) {
+		got, err := goClient.files.Read(ctx, item.path)
+		if err != nil || !bytes.Equal(got, item.data) {
+			t.Fatalf("go client file read %s: err=%v", item.path, err)
+		}
+		got, err = goClient.assets.Get(ctx, item.ref)
+		if err != nil || !bytes.Equal(got, item.data) {
+			t.Fatalf("go client asset read %s: err=%v", item.path, err)
+		}
+	}
+
+	// Go public clients write bytes; the TypeScript VM must verify them exactly.
+	var goItems []resourceItem
+	for _, n := range allSizes {
+		seed := 2027 + n
+		data := binaryPattern(n, seed)
+		path := fmt.Sprintf("data/go-%d.bin", n)
+		if _, err := goClient.files.Write(ctx, path, data); err != nil {
+			t.Fatalf("go client file write %d: %v", n, err)
+		}
+		ref, err := goClient.assets.Put(ctx, data)
+		if err != nil || ref == "" {
+			t.Fatalf("go client asset put %d: %v", n, err)
+		}
+		goItems = append(goItems, resourceItem{path: path, ref: ref, size: n, seed: seed, data: data})
+	}
+	h.remove("ts-bin-a")
+	a = h.register("ts-bin-a")
+	for _, item := range goItems {
+		if out := mustTS(t, a, map[string]any{
+			"service": "files", "op": "verifyGenerated", "path": item.path, "size": item.size, "seed": item.seed,
+		}); out != "true" {
+			t.Fatalf("ts verify go file %s = %s", item.path, out)
+		}
+		if out := mustTS(t, a, map[string]any{
+			"service": "assets", "op": "verifyGenerated", "ref": item.ref, "size": item.size, "seed": item.seed,
+		}); out != "true" {
+			t.Fatalf("ts verify go asset %s = %s", item.path, out)
+		}
+	}
+
+	// References remain isolated per owner after replacements.
+	for _, item := range append(generated, goItems...) {
+		if _, err := callTS(t, other, map[string]any{"service": "files", "op": "read", "path": item.path}); err == nil {
+			t.Fatalf("other plugin read private file %s", item.path)
+		}
+		if _, err := callTS(t, other, map[string]any{"service": "assets", "op": "get", "ref": item.ref}); err == nil {
+			t.Fatalf("other plugin read foreign asset %s", item.path)
+		}
+	}
+
+	// Quota denies growth through the byte path without creating partial data.
+	beforeLimit, err := h.quota.Usage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := pluginUsageFor(beforeLimit, "ts-bin-a")
+	if usage.TotalBytes <= 0 {
+		t.Fatalf("missing ts-bin-a usage: %+v", beforeLimit)
+	}
+	if err := h.quota.SetPluginLimit(ctx, "ts-bin-a", usage.TotalBytes+5); err != nil {
+		t.Fatal(err)
+	}
+	beforeQuota, err := h.quota.Usage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quotaPath := "data/quota-new.bin"
+	if _, err := callTS(t, a, map[string]any{
+		"service": "files", "op": "writeGenerated", "path": quotaPath, "size": 32, "seed": 5,
+	}); err == nil {
+		t.Fatal("byte files write bypassed quota")
+	}
+	if _, err := callTS(t, a, map[string]any{"service": "files", "op": "read", "path": quotaPath}); err == nil {
+		t.Fatal("quota-failed byte write created a file")
+	}
+	if _, err := callTS(t, a, map[string]any{
+		"service": "assets", "op": "putGenerated", "size": 32, "seed": 5,
+	}); err == nil {
+		t.Fatal("byte assets put bypassed quota")
+	}
+	afterQuota, err := h.quota.Usage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeUsage := pluginUsageFor(beforeQuota, "ts-bin-a")
+	afterUsage := pluginUsageFor(afterQuota, "ts-bin-a")
+	if beforeQuota.InstanceBytes != afterQuota.InstanceBytes ||
+		beforeQuota.AssetPhysicalBytes != afterQuota.AssetPhysicalBytes ||
+		beforeUsage.TotalBytes != afterUsage.TotalBytes ||
+		beforeUsage.FileBytes != afterUsage.FileBytes ||
+		beforeUsage.AssetBytes != afterUsage.AssetBytes {
+		t.Fatalf("quota failure changed usage: before=%+v after=%+v", beforeQuota, afterQuota)
+	}
 }
 
 func TestControlledTypeScriptResourcesIntegration(t *testing.T) {

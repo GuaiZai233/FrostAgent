@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -286,6 +288,77 @@ func TestModulePayloadPostgresConcurrentWrites(t *testing.T) {
 			var count int
 			if err := db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM module_payloads`).Scan(&count); err != nil || count != tc.existing+1 {
 				t.Fatalf("unexpected module record count: %d, %v", count, err)
+			}
+		})
+	}
+}
+
+func TestModulePayloadFilteredReadsIsolateDamage(t *testing.T) {
+	for _, backend := range []Backend{SQLite, Postgres} {
+		t.Run(string(backend), func(t *testing.T) {
+			_, _, db := compatibilityDatabase(t, backend)
+			ctx := context.Background()
+			for _, id := range []string{"synthetic-a", "synthetic-b", "synthetic-restored"} {
+				compatibilityExec(t, db, `INSERT INTO instances(id,name,created_at) VALUES (?,?, 'now')`, id, id)
+			}
+			target := ModulePayload{ModuleID: "future.target", RecordID: "one", FormatVersion: 2, Data: []byte("target")}
+			target.SHA256 = ModulePayloadDigest(target.Data)
+			if err := db.SaveModulePayload(ctx, "synthetic-a", target, nil); err != nil {
+				t.Fatal(err)
+			}
+			other := target
+			other.Data = []byte("other instance")
+			other.SHA256 = ModulePayloadDigest(other.Data)
+			if err := db.SaveModulePayload(ctx, "synthetic-b", other, nil); err != nil {
+				t.Fatal(err)
+			}
+			damaged := base64.StdEncoding.EncodeToString([]byte("tampered"))
+			for _, row := range []struct{ instance, module, record string }{
+				{"synthetic-a", "future.other", "bad"},
+				{"synthetic-b", "future.target", "bad"},
+			} {
+				compatibilityExec(t, db, `INSERT INTO module_payloads(instance_id,module_id,record_id,format_version,payload_base64,sha256,requires_rebind) VALUES (?,?,?,1,?,?,0)`, row.instance, row.module, row.record, damaged, ModulePayloadDigest([]byte("expected")))
+			}
+			rows, err := db.ModulePayloadsByModule(ctx, "synthetic-a", "future.target")
+			if err != nil || len(rows) != 1 || rows[0].RecordID != "one" || !bytes.Equal(rows[0].Data, target.Data) {
+				t.Fatalf("filtered module read: %+v %v", rows, err)
+			}
+			one, found, err := db.ModulePayloadByID(ctx, "synthetic-a", "future.target", "one")
+			if err != nil || !found || one.RecordID != "one" || !bytes.Equal(one.Data, target.Data) || one.FormatVersion != 2 {
+				t.Fatalf("filtered record read: %+v %t %v", one, found, err)
+			}
+			if _, found, err := db.ModulePayloadByID(ctx, "synthetic-a", "future.target", "missing"); err != nil || found {
+				t.Fatalf("missing record read: found=%t err=%v", found, err)
+			}
+			if _, err := db.ModulePayloadsByModule(ctx, "synthetic-a", "future.other"); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Fatalf("damaged target module read = %v", err)
+			}
+			if _, _, err := db.ModulePayloadByID(ctx, "synthetic-a", "future.other", "bad"); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Fatalf("damaged target record read = %v", err)
+			}
+			if _, err := db.ModulePayloads(ctx, "synthetic-a"); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Fatalf("full strict read = %v", err)
+			}
+			if _, err := db.ModulePayloadsByModule(ctx, "synthetic-b", "future.target"); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Fatalf("other instance damage not visible to its module read = %v", err)
+			}
+			if err := db.RestoreModulePayloads(ctx, "synthetic-restored", []ModulePayload{target}); err != nil {
+				t.Fatal(err)
+			}
+			restored, found, err := db.ModulePayloadByID(ctx, "synthetic-restored", "future.target", "one")
+			if err != nil || !found || !restored.RequiresRebind {
+				t.Fatalf("restored record binding state: %+v %t %v", restored, found, err)
+			}
+			upgraded := target
+			upgraded.FormatVersion = 3
+			upgraded.Data = []byte("updated")
+			upgraded.SHA256 = ModulePayloadDigest(upgraded.Data)
+			revision := rows[0].Revision()
+			if err := db.SaveModulePayload(ctx, "synthetic-a", upgraded, &revision); err != nil {
+				t.Fatalf("CAS update from filtered revision: %v", err)
+			}
+			if err := db.SaveModulePayload(ctx, "synthetic-a", target, &revision); !errors.Is(err, ErrModulePayloadConflict) {
+				t.Fatalf("stale filtered revision accepted: %v", err)
 			}
 		})
 	}

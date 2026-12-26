@@ -15,6 +15,17 @@ export interface PluginResources {
   memoryLimitHits: number;
 }
 
+export interface NativePlugin {
+  id: string;
+  source: 'native';
+  version: string;
+  installed: boolean;
+  enabled: boolean;
+  active: boolean;
+  state: 'disabled' | 'waiting' | 'starting' | 'active' | 'failed';
+  error?: string;
+}
+
 export interface Plugin {
   id: string;
   source: 'bundled' | 'local';
@@ -125,32 +136,29 @@ function selectedInstanceId(): string {
   return id;
 }
 
-async function parsePluginResponse(
-  response: Response,
-  action?: string,
-): Promise<Plugin[]> {
-  // A non-experimental host may return a plain 404 rather than JSON.
-  const result = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw new PluginRequestError(
-      response.status,
-      action === 'reload' && result?.state === 'reloaded'
-        ? '热重载已完成，但宿主未能返回最新状态。请勿重复提交。'
-        : result?.error || `HTTP ${response.status}`,
-    );
-  }
-  if (!Array.isArray(result?.plugins)) throw new Error('无法读取插件列表');
-  return result.plugins;
+function pluginList<T>(result: unknown): T[] {
+  const plugins = (result as { plugins?: unknown } | null)?.plugins;
+  if (!Array.isArray(plugins)) throw new Error('无法读取插件列表');
+  return plugins as T[];
+}
+
+function listInit(body?: unknown): RequestInit {
+  if (!body) return {};
+  return {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  };
 }
 
 async function pluginRequest<T>(
-  lifecycle: AbortSignal,
+  signal: AbortSignal,
   path: string,
   init: RequestInit = {},
+  action?: string,
 ): Promise<T> {
-  const id = selectedInstanceId();
-  const signal = AbortSignal.any([instanceState.signal, lifecycle]);
   signal.throwIfAborted();
+  const id = selectedInstanceId();
   const response = await controlPlaneFetch(
     `/api/instances/${encodeURIComponent(id)}${path}`,
     {
@@ -162,12 +170,31 @@ async function pluginRequest<T>(
   const result = await response.json().catch(() => null);
   signal.throwIfAborted();
   if (!response.ok) {
-    throw new PluginRequestError(
-      response.status,
-      result?.error || `HTTP ${response.status}`,
-    );
+    const message =
+      action === 'reload' && result?.state === 'reloaded'
+        ? '热重载已完成，但宿主未能返回最新状态。请勿重复提交。'
+        : result?.error || `HTTP ${response.status}`;
+    throw new PluginRequestError(response.status, message);
   }
   return result as T;
+}
+
+export function createNativePluginsAPI(lifecycle: AbortSignal) {
+  const signal = AbortSignal.any([instanceState.signal, lifecycle]);
+  async function request(body?: {
+    id: string;
+    action: 'enable' | 'disable';
+  }): Promise<NativePlugin[]> {
+    return pluginList<NativePlugin>(
+      await pluginRequest<unknown>(signal, '/plugins/native', listInit(body)),
+    );
+  }
+  return {
+    signal,
+    list: () => request(),
+    change: (id: string, action: 'enable' | 'disable') =>
+      request({ id, action }),
+  };
 }
 
 export function createPluginsAPI(lifecycle: AbortSignal) {
@@ -176,20 +203,14 @@ export function createPluginsAPI(lifecycle: AbortSignal) {
   async function request(
     body?: PluginChange & Pick<Plugin, 'id' | 'revision'>,
   ): Promise<Plugin[]> {
-    const id = selectedInstanceId();
-    signal.throwIfAborted();
-    const response = await controlPlaneFetch(
-      `/api/instances/${encodeURIComponent(id)}/plugins`,
-      {
+    return pluginList<Plugin>(
+      await pluginRequest<unknown>(
         signal,
-        cache: 'no-store',
-        method: body ? 'POST' : 'GET',
-        headers: body ? { 'Content-Type': 'application/json' } : undefined,
-        body: body ? JSON.stringify(body) : undefined,
-      },
+        '/plugins',
+        listInit(body),
+        body?.action,
+      ),
     );
-    signal.throwIfAborted();
-    return parsePluginResponse(response, body?.action);
   }
 
   return {
@@ -197,27 +218,26 @@ export function createPluginsAPI(lifecycle: AbortSignal) {
     list: () => request(),
     change: ({ id, revision }: Plugin, change: PluginChange) =>
       request({ id, revision, ...change }),
-    overview: () =>
-      pluginRequest<PluginDataOverview>(lifecycle, '/plugins/data'),
+    overview: () => pluginRequest<PluginDataOverview>(signal, '/plugins/data'),
     saveQuota: (change: {
       instanceBytes?: number;
       pluginId?: string;
       limitBytes?: number;
     }) =>
-      pluginRequest<PluginDataOverview>(lifecycle, '/plugins/quota', {
+      pluginRequest<PluginDataOverview>(signal, '/plugins/quota', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(change),
       }),
     purge: (pluginId: string) =>
-      pluginRequest<PluginDataOverview>(lifecycle, '/plugins/purge', {
+      pluginRequest<PluginDataOverview>(signal, '/plugins/purge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: pluginId, confirm: true }),
       }),
     previewRestore: (file: Blob) =>
       pluginRequest<{ plugins: PluginRestorePreview[] }>(
-        lifecycle,
+        signal,
         '/plugins/restore?dry_run=true',
         { method: 'POST', body: file },
       ),
@@ -230,7 +250,7 @@ export function createPluginsAPI(lifecycle: AbortSignal) {
         query.append('choice', `${id}=${choice}`);
       const suffix = query.toString() ? `?${query.toString()}` : '';
       return pluginRequest<PluginRestoreResult>(
-        lifecycle,
+        signal,
         `/plugins/restore${suffix}`,
         { method: 'POST', body: file },
       );

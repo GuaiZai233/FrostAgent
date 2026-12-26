@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
@@ -38,6 +39,8 @@ import (
 const (
 	maxExtensionScript      = 1 << 20
 	extensionDispatchGlobal = "\nFrostExtension.dispatch;"
+	extensionPutBytesMethod = "service.putBytes"
+	extensionGetBytesMethod = "service.getBytes"
 )
 
 var (
@@ -80,11 +83,11 @@ func (s ControlledScript) valid() bool {
 // trust list and grants no production authority; callers cannot supply an
 // arbitrary source paired with a self-computed digest.
 var controlledFixtureDigests = map[string]string{
-	"extension-provider":     "abf743b78adcb3f38608b97b01248bcde142512c69cee1acb0423bf50283c975",
-	"extension-consumer":     "bc464bcb5e6e18ae21f87fbaea265b753ab6af8de3daecfd330c89347a04b9ed",
-	"extension-storage":      "474fd349131685c313ce6614c2e58bc6f5e827e27732087591e976e64062aa62",
-	"extension-storage-fail": "db1114221fa8cb2209675ab1776f3d47f91c50b1da39b4c5461a9307f1bf0a48",
-	"extension-resources":    "717985cd1522e8ee918b6453f48b636cdf890df1d5a6df1b97e1bb6f7ec29090",
+	"extension-provider":     "f91cf99e6b3cfecb6b4bbce2ce4db4b501bd764351a78e7009952103c2c85ecf",
+	"extension-consumer":     "542cb0e53c4af7a1ed75209c7d6454fcbb9a1fc9e9207fa9f2b383d55e1c8410",
+	"extension-storage":      "0a9852fbad0ed43170cb38e4f4655b7b64dbd9b7b51986523de0f9a6a779d814",
+	"extension-storage-fail": "20bc8d42d1b4cb25d1c1b8a04502c0127711f1c47d365cecf0bb63cd3028c9b1",
+	"extension-resources":    "d009def51349a09f15165b61f45f25f12ac638329e9d4bf6285243c593b0c5fe",
 }
 
 // LoadControlledExtension returns a ControlledScript only for bytes matching
@@ -963,7 +966,7 @@ func (e *Extension) callWithBridge(ctx context.Context, method, payload string, 
 		admit:    func(context.Context) error { return guard() },
 		complete: func(context.Context) error { return guard() },
 	}
-	out, err := e.session.dispatch(callCtx, method, payload, checks, wait, bridge.serve)
+	out, err := e.session.dispatch(callCtx, method, payload, checks, wait, bridge.serve, bridge.serveBytes)
 	if rejected := bridge.rejection(); rejected != nil {
 		if safe, ok := safeBridgeRejection(rejected); ok && (err == nil || errors.Is(err, ErrRuntime)) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1059,36 +1062,61 @@ func (b *extensionBridge) serve(ctx context.Context, req request) (string, error
 	}
 }
 
-func (b *extensionBridge) serveService(ctx context.Context, payload string) (string, error) {
+type extensionServiceCall struct {
+	service         pluginlife.Service
+	name, operation string
+	input           any
+}
+
+func (b *extensionBridge) serviceCall(payload string) (extensionServiceCall, error) {
 	if b.ext == nil || b.ext.run == nil {
-		return b.fail(ErrDenied)
+		return extensionServiceCall{}, ErrDenied
 	}
 	var request extensionServicePayload
 	if !decodeBounded(payload, &request, maxText) ||
 		!extensionServiceName.MatchString(request.Service) ||
 		!extensionOperationName.MatchString(request.Operation) ||
 		len(request.Input) > maxText || !json.Valid([]byte(request.Input)) {
-		return b.fail(ErrInvalid)
+		return extensionServiceCall{}, ErrInvalid
 	}
 	if request.Service == pluginstorage.ServiceName && request.Operation == "declare" {
 		// Migrations are only applied by the trusted host activation path,
 		// never through a guest service call or tool input.
-		return b.fail(ErrDenied)
+		return extensionServiceCall{}, ErrDenied
 	}
 	declared := slices.Contains(b.ext.spec.RequiresServices, request.Service) ||
 		slices.Contains(b.ext.spec.OptionalServices, request.Service)
 	if !declared {
-		return b.fail(ErrDenied)
+		return extensionServiceCall{}, ErrDenied
 	}
 	service := b.ext.run.ServiceByName(request.Service)
 	if !service.Available() {
-		return b.fail(ErrDenied)
+		return extensionServiceCall{}, ErrDenied
 	}
 	input, err := decodeExtensionJSON(request.Input)
 	if err != nil {
-		return b.fail(ErrInvalid)
+		return extensionServiceCall{}, ErrInvalid
 	}
-	value, err := service.CallOperation(ctx, request.Operation, input)
+	return extensionServiceCall{service: service, name: request.Service, operation: request.Operation, input: input}, nil
+}
+
+func extensionByteOperation(service, operation string) (upload, ok bool) {
+	switch service + "\x00" + operation {
+	case "files\x00write", "assets\x00put":
+		return true, true
+	case "files\x00read", "assets\x00get":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func (b *extensionBridge) serveService(ctx context.Context, payload string) (string, error) {
+	call, err := b.serviceCall(payload)
+	if err != nil {
+		return b.fail(err)
+	}
+	value, err := call.service.CallOperation(ctx, call.operation, call.input)
 	if err != nil {
 		return b.fail(extensionServiceError(err))
 	}
@@ -1100,6 +1128,93 @@ func (b *extensionBridge) serveService(ctx context.Context, payload string) (str
 		return b.fail(ErrQuota)
 	}
 	return string(raw), nil
+}
+
+// serveBytes is the narrow call-scoped byte transfer for the public files and
+// assets operations. The caller supplies the typed array in the same bridge
+// call; no handle, buffer or callback survives the call. Transfers are bounded
+// by the existing VM allocation budget and call deadline, with pre-conversion
+// size checks so a host Base64 conversion cannot run past that budget.
+func (b *extensionBridge) serveBytes(ctx context.Context, req request, data []byte, hasData bool) (out []byte, binary, handled bool, err error) {
+	upload := false
+	switch req.Method {
+	case extensionPutBytesMethod:
+		upload = true
+	case extensionGetBytesMethod:
+		binary = true
+	default:
+		return nil, false, false, nil
+	}
+	fail := func(err error) ([]byte, bool, bool, error) {
+		b.reject(err)
+		return nil, binary, true, err
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	if b.ext == nil || b.ext.recheck() != nil {
+		return fail(ErrDenied)
+	}
+	if b.guard != nil {
+		if err := b.guard(); err != nil {
+			return fail(ErrDenied)
+		}
+	}
+	if upload != hasData {
+		return fail(ErrInvalid)
+	}
+	call, err := b.serviceCall(req.Payload)
+	if err != nil {
+		return fail(err)
+	}
+	isUpload, ok := extensionByteOperation(call.name, call.operation)
+	if !ok || isUpload != upload {
+		return fail(ErrDenied)
+	}
+	if upload {
+		if len(data) > jsBudget {
+			return fail(ErrQuota)
+		}
+		record, ok := call.input.(map[string]any)
+		if !ok {
+			return fail(ErrInvalid)
+		}
+		if _, exists := record["dataBase64"]; exists {
+			return fail(ErrInvalid)
+		}
+		record["dataBase64"] = base64.StdEncoding.EncodeToString(data)
+		value, err := call.service.CallOperation(ctx, call.operation, record)
+		if err != nil {
+			return fail(extensionServiceError(err))
+		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return fail(ErrRuntime)
+		}
+		if len(raw) > sessionLimits.result {
+			return fail(ErrQuota)
+		}
+		return raw, false, true, nil
+	}
+	value, err := call.service.CallOperation(ctx, call.operation, call.input)
+	if err != nil {
+		return fail(extensionServiceError(err))
+	}
+	encoded, ok := value.(string)
+	if !ok {
+		return fail(ErrInvalid)
+	}
+	if len(encoded) > base64.StdEncoding.EncodedLen(jsBudget) {
+		return fail(ErrQuota)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return fail(ErrInvalid)
+	}
+	if len(decoded) > jsBudget {
+		return fail(ErrQuota)
+	}
+	return decoded, true, true, nil
 }
 
 func (b *extensionBridge) serveHost(ctx context.Context, requestID, payload string) (string, error) {
@@ -1261,7 +1376,7 @@ func openExtensionSession(ctx context.Context, script ControlledScript) (*extens
 		gate: make(chan struct{}, 1), stopped: make(chan struct{}),
 		limits: sessionLimits,
 	}
-	out, err := session.dispatch(ctx, "start", "", dispatchChecks{}, extensionCallWait{}, nil)
+	out, err := session.dispatch(ctx, "start", "", dispatchChecks{}, extensionCallWait{}, nil, nil)
 	if err != nil {
 		_ = session.close(nil)
 		return nil, "", err
@@ -1269,7 +1384,7 @@ func openExtensionSession(ctx context.Context, script ControlledScript) (*extens
 	return session, out, nil
 }
 
-func (s *extensionSession) dispatch(parent context.Context, method, payload string, checks dispatchChecks, wait extensionCallWait, serve service) (string, error) {
+func (s *extensionSession) dispatch(parent context.Context, method, payload string, checks dispatchChecks, wait extensionCallWait, serve service, bytes byteService) (string, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -1377,7 +1492,7 @@ func (s *extensionSession) dispatch(parent context.Context, method, payload stri
 		s.next++
 		id = strconv.FormatUint(s.next, 10)
 	}
-	out, err := s.vm.callBounded(ctx, request{1, id, method, payload}, serve, s.limits.wire, s.limits.result)
+	out, err := s.vm.callBoundedWithBytes(ctx, request{1, id, method, payload}, serve, bytes, s.limits.wire, s.limits.result)
 	if shouldCheck && s.check != nil {
 		if checkErr := s.check(); checkErr != nil {
 			return "", checkErr
