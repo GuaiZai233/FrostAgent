@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -408,6 +409,161 @@ func TestNativeBuiltinStaleGraphCannotChangePersistedIntent(t *testing.T) {
 	current = closed
 	if status, ok := current.Status("cache"); !ok || status.Enabled || status.State != pluginlife.Disabled {
 		t.Fatalf("stale graph changed disabled cache: %+v %t", status, ok)
+	}
+}
+
+func insertDamagedUnrelatedModulePayload(t *testing.T, m *Manager, instanceID string) (storage.ModulePayload, string) {
+	t.Helper()
+	payload := storage.ModulePayload{
+		ModuleID: "synthetic.unrelated", RecordID: "damaged", FormatVersion: 1,
+		Data: []byte("original"),
+	}
+	payload.SHA256 = storage.ModulePayloadDigest(payload.Data)
+	if err := m.db.SaveModulePayload(t.Context(), instanceID, payload, nil); err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte("tampered"))
+	if _, err := m.db.SQL.Exec(m.db.Bind(
+		`UPDATE module_payloads SET payload_base64=? WHERE instance_id=? AND module_id=? AND record_id=?`,
+	), encoded, instanceID, payload.ModuleID, payload.RecordID); err != nil {
+		t.Fatal(err)
+	}
+	return payload, encoded
+}
+
+func nativeInstanceGraph(t *testing.T, m *Manager, id string) *pluginlife.Manager {
+	t.Helper()
+	managed := m.instances[id]
+	if managed == nil || managed.runtime == nil || managed.runtime.assembly == nil {
+		startupErr := ""
+		for _, info := range m.registry.Instances {
+			if info.ID == id {
+				startupErr = info.Error
+			}
+		}
+		t.Fatalf("instance %s runtime missing after startup: %s", id, startupErr)
+	}
+	return managed.runtime.assembly.lifecycle
+}
+
+func TestNativeBuiltinIntentIgnoresUnrelatedDamagedPayload(t *testing.T) {
+	t.Setenv("FROSTAGENT_DB_DRIVER", "sqlite")
+	t.Setenv("FROSTAGENT_DB_DSN", "")
+	root := t.TempDir()
+	m := openSQLiteManager(t, root)
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			m.Close()
+		}
+	})
+	id := create(t, m, "native-damaged-source").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	graph := m.instances[id].runtime.assembly.lifecycle
+	if err := graph.Disable("cache"); err != nil {
+		t.Fatal(err)
+	}
+	damaged, encoded := insertDamagedUnrelatedModulePayload(t, m, id)
+	m.Close()
+	closed = true
+	m = openSQLiteManager(t, root)
+	closed = false
+	graph = nativeInstanceGraph(t, m, id)
+	if status, ok := graph.Status("cache"); !ok || status.Enabled || status.State != pluginlife.Disabled {
+		t.Fatalf("disabled intent lost after reopen with unrelated damage: %+v %t", status, ok)
+	}
+	if err := graph.Enable(t.Context(), "cache"); err != nil {
+		t.Fatalf("enable with unrelated damaged payload: %v", err)
+	}
+	m.Close()
+	closed = true
+	m = openSQLiteManager(t, root)
+	closed = false
+	graph = nativeInstanceGraph(t, m, id)
+	if status, ok := graph.Status("cache"); !ok || !status.Enabled || status.State != pluginlife.Active {
+		t.Fatalf("enabled intent lost after reopen with unrelated damage: %+v %t", status, ok)
+	}
+	var gotEncoded, gotSHA string
+	if err := m.db.SQL.QueryRow(m.db.Bind(
+		`SELECT payload_base64,sha256 FROM module_payloads WHERE instance_id=? AND module_id=? AND record_id=?`,
+	), id, damaged.ModuleID, damaged.RecordID).Scan(&gotEncoded, &gotSHA); err != nil {
+		t.Fatal(err)
+	}
+	if gotEncoded != encoded || gotSHA != damaged.SHA256 {
+		t.Fatalf("unrelated damaged row changed: %q %q", gotEncoded, gotSHA)
+	}
+	if _, err := m.db.ModulePayloads(t.Context(), id); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("full read accepted unrelated damaged payload: %v", err)
+	}
+}
+
+func TestNativeBuiltinIntentSaveIgnoresUnrelatedDamagedPayload(t *testing.T) {
+	t.Setenv("FROSTAGENT_DB_DRIVER", "sqlite")
+	t.Setenv("FROSTAGENT_DB_DSN", "")
+	m := openSQLiteManager(t, t.TempDir())
+	defer m.Close()
+	id := create(t, m, "native-damaged-save").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	graph := m.instances[id].runtime.assembly.lifecycle
+	insertDamagedUnrelatedModulePayload(t, m, id)
+	if err := graph.Disable("cache"); err != nil {
+		t.Fatalf("disable with unrelated damaged payload: %v", err)
+	}
+	if status, ok := graph.Status("cache"); !ok || status.Enabled || status.State != pluginlife.Disabled {
+		t.Fatalf("disable state with unrelated damage: %+v %t", status, ok)
+	}
+	if err := graph.Enable(t.Context(), "cache"); err != nil {
+		t.Fatalf("enable with unrelated damaged payload: %v", err)
+	}
+	if status, ok := graph.Status("cache"); !ok || !status.Enabled || status.State != pluginlife.Active {
+		t.Fatalf("enable state with unrelated damage: %+v %t", status, ok)
+	}
+}
+
+func TestNativeBuiltinIntentSelectedCorruptionFailsStartup(t *testing.T) {
+	t.Setenv("FROSTAGENT_DB_DRIVER", "sqlite")
+	t.Setenv("FROSTAGENT_DB_DSN", "")
+	root := t.TempDir()
+	m := openSQLiteManager(t, root)
+	id := create(t, m, "native-corrupt-target").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	graph := m.instances[id].runtime.assembly.lifecycle
+	if err := graph.Disable("cache"); err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte("tampered"))
+	if _, err := m.db.SQL.Exec(m.db.Bind(
+		`UPDATE module_payloads SET payload_base64=? WHERE instance_id=? AND module_id=? AND record_id=?`,
+	), encoded, id, nativeIntentModuleID, "cache"); err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	reopened, err := NewDatabase(root)
+	if err == nil {
+		defer reopened.Close()
+		managed := reopened.instances[id]
+		if managed != nil && managed.runtime != nil {
+			t.Fatal("corrupt native intent was ignored at startup")
+		}
+		startupErr := ""
+		for _, info := range reopened.registry.Instances {
+			if info.ID == id {
+				startupErr = info.Error
+			}
+		}
+		if !strings.Contains(startupErr, "load native plugin intents") || !strings.Contains(startupErr, "checksum mismatch") {
+			t.Fatalf("startup corruption error = %q", startupErr)
+		}
+		return
+	}
+	if !strings.Contains(err.Error(), "load native plugin intents") || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("startup corruption error = %v", err)
 	}
 }
 

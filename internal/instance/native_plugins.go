@@ -52,14 +52,11 @@ func loadNativePluginIntents(ctx context.Context, db *storage.DB, instanceID str
 	if db == nil || instanceID == "" {
 		return intents, nil
 	}
-	rows, err := db.ModulePayloads(ctx, instanceID)
+	rows, err := db.ModulePayloadsByModule(ctx, instanceID, nativeIntentModuleID)
 	if err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
-		if row.ModuleID != nativeIntentModuleID {
-			continue
-		}
 		if !nativeBuiltinPluginIDs[row.RecordID] || row.FormatVersion != 1 {
 			return nil, fmt.Errorf("unsupported native plugin intent record %q", row.RecordID)
 		}
@@ -89,17 +86,14 @@ func saveNativePluginIntent(ctx context.Context, db *storage.DB, instanceID, id 
 		ModuleID: nativeIntentModuleID, RecordID: id, FormatVersion: 1,
 		Data: data, SHA256: storage.ModulePayloadDigest(data),
 	}
-	rows, err := db.ModulePayloads(ctx, instanceID)
+	current, found, err := db.ModulePayloadByID(ctx, instanceID, nativeIntentModuleID, id)
 	if err != nil {
 		return err
 	}
 	var previous *storage.ModulePayloadRevision
-	for i := range rows {
-		if rows[i].ModuleID == nativeIntentModuleID && rows[i].RecordID == id {
-			revision := rows[i].Revision()
-			previous = &revision
-			break
-		}
+	if found {
+		revision := current.Revision()
+		previous = &revision
 	}
 	return db.SaveModulePayload(ctx, instanceID, payload, previous)
 }

@@ -1,4 +1,4 @@
-import { createNativePluginsAPI } from '../api/plugins';
+import { createNativePluginsAPI, createPluginsAPI } from '../api/plugins';
 import { instanceState } from '../instance-state';
 import { router } from '../router';
 import { icon } from './icons';
@@ -16,14 +16,18 @@ export function mountPluginNavigation(closeDrawer: () => void) {
       .forEach((item) => item.remove());
     if (!instanceState.selected) return;
     probe = new AbortController();
-    const api = createNativePluginsAPI(probe.signal);
+    const signal = probe.signal;
     try {
-      await api.list();
+      await createNativePluginsAPI(signal).list();
     } catch {
-      // Unsupported builds and unauthorized sessions have no plugin entry.
-      return;
+      try {
+        await createPluginsAPI(signal).list();
+      } catch {
+        // Unsupported builds and unauthorized sessions have no plugin entry.
+        return;
+      }
     }
-    if (api.signal.aborted) return;
+    if (signal.aborted) return;
     document
       .querySelectorAll('.nav-item[data-path="/skills"]')
       .forEach((anchor) => {

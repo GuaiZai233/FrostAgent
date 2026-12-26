@@ -50,7 +50,7 @@ try {
     },
   ];
   let native = [...initialNative];
-  const communityPlugin: Plugin = {
+  let communityPlugin: Plugin = {
     id: 'test-local',
     source: 'local',
     version: '1.0.0',
@@ -67,6 +67,9 @@ try {
     audit: [],
   };
   let communityAvailable = false;
+  let communityErrorStatus = 0;
+  let nativeErrorStatus = 0;
+  let nativeNotFound = false;
   let failNextNativePost = false;
   const calls: {
     url: string;
@@ -84,6 +87,13 @@ try {
         : undefined;
     calls.push({ url, method, auth, body });
     if (url.endsWith('/plugins/native')) {
+      if (method === 'GET' && nativeNotFound)
+        return new Response('not found', { status: 404 });
+      if (method === 'GET' && nativeErrorStatus)
+        return Response.json(
+          { error: 'native runtime unavailable' },
+          { status: nativeErrorStatus },
+        );
       if (method === 'POST') {
         if (failNextNativePost) {
           failNextNativePost = false;
@@ -132,7 +142,23 @@ try {
       });
     }
     if (url.endsWith('/plugins')) {
-      if (method === 'GET' && !communityAvailable)
+      if (method === 'POST') {
+        if (body.action === 'disable')
+          communityPlugin = {
+            ...communityPlugin,
+            enabled: false,
+            active: false,
+          };
+        if (body.action === 'enable')
+          communityPlugin = { ...communityPlugin, enabled: true, active: true };
+        return Response.json({ plugins: [communityPlugin] });
+      }
+      if (communityErrorStatus)
+        return Response.json(
+          { error: 'community list failed' },
+          { status: communityErrorStatus },
+        );
+      if (!communityAvailable)
         return new Response('not found', { status: 404 });
       return Response.json({ plugins: [communityPlugin] });
     }
@@ -153,6 +179,11 @@ try {
   );
   assert.equal(calls.at(-1)!.url, '/api/instances/fixture-a/plugins/native');
   assert.equal(calls.at(-1)!.auth, 'Bearer synthetic-token');
+  assert.equal(
+    calls.filter((call) => call.url.endsWith('/plugins')).length,
+    0,
+    'successful native navigation probe must not load community data',
+  );
 
   const root = dom.root();
   const dispose = mountPluginsPage(root);
@@ -268,6 +299,139 @@ try {
     nativePosts + 1,
   );
   both();
+
+  nativeErrorStatus = 409;
+  communityAvailable = true;
+  communityErrorStatus = 0;
+  instanceState.select(instance);
+  await settle();
+  assert.equal(
+    links().length,
+    2,
+    'working community endpoint must keep navigation when native returns 409',
+  );
+  const communityDeliver = mountPluginsPage(root);
+  await settle();
+  assert.equal(
+    query<HTMLElement>(root, '#community-plugins-section').hidden,
+    false,
+  );
+  assert.equal(
+    query<HTMLElement>(root, '#native-plugins-section').hidden,
+    true,
+  );
+  assert.ok(root.querySelector('[data-plugin="test-local"]'));
+  assert.equal(root.querySelector('[data-native-plugin]'), null);
+  assert.match(
+    query<HTMLElement>(root, '[role="alert"]').textContent!,
+    /native runtime unavailable/,
+  );
+  query<HTMLButtonElement>(
+    query(root, '[data-plugin="test-local"]'),
+    '[data-action="disable"]',
+  ).click();
+  await settle();
+  assert.equal(calls.at(-1)!.url, '/api/instances/fixture-a/plugins');
+  assert.deepEqual(calls.at(-1)!.body, {
+    id: 'test-local',
+    revision: 'opaque:1',
+    action: 'disable',
+  });
+  assert.match(
+    query(root, '[data-plugin="test-local"]').textContent!,
+    /已停用/,
+  );
+  query<HTMLButtonElement>(root, '#plugins-refresh').click();
+  await settle();
+  assert.equal(
+    query<HTMLElement>(root, '#community-plugins-section').hidden,
+    false,
+  );
+  assert.equal(
+    query<HTMLElement>(root, '#native-plugins-section').hidden,
+    true,
+  );
+  assert.ok(root.querySelector('[data-plugin="test-local"]'));
+  assert.match(
+    query<HTMLElement>(root, '[role="alert"]').textContent!,
+    /native runtime unavailable/,
+  );
+  communityDeliver();
+
+  native = [...initialNative];
+  nativeErrorStatus = 0;
+  communityAvailable = true;
+  communityErrorStatus = 500;
+  const communityGets = () =>
+    calls.filter(
+      (call) => call.url.endsWith('/plugins') && call.method === 'GET',
+    ).length;
+  const communityBefore = communityGets();
+  instanceState.select(instance);
+  await settle();
+  assert.equal(links().length, 2, 'valid native must keep navigation');
+  assert.equal(
+    communityGets(),
+    communityBefore,
+    'successful native navigation probe must not load failing community data',
+  );
+  const nativeOnly = mountPluginsPage(root);
+  await settle();
+  assert.equal(
+    query<HTMLElement>(root, '#native-plugins-section').hidden,
+    false,
+  );
+  assert.equal(
+    query<HTMLElement>(root, '#community-plugins-section').hidden,
+    true,
+  );
+  assert.ok(root.querySelector('[data-native-plugin="cache"]'));
+  assert.equal(query(root, '#community-plugins').children.length, 0);
+  assert.match(
+    query<HTMLElement>(root, '[role="alert"]').textContent!,
+    /community list failed/,
+  );
+  query<HTMLButtonElement>(
+    query(root, '[data-native-plugin="cache"]'),
+    '[data-native-action="disable"]',
+  ).click();
+  await settle();
+  assert.equal(calls.at(-1)!.url, '/api/instances/fixture-a/plugins/native');
+  assert.deepEqual(calls.at(-1)!.body, { id: 'cache', action: 'disable' });
+  assert.match(
+    query(root, '[data-native-plugin="cache"]').textContent!,
+    /已停用/,
+  );
+  nativeOnly();
+
+  nativeNotFound = true;
+  communityAvailable = false;
+  communityErrorStatus = 0;
+  instanceState.select(instance);
+  await settle();
+  assert.equal(
+    links().length,
+    0,
+    'both endpoints missing must hide navigation',
+  );
+  const bothMissing = mountPluginsPage(root);
+  await settle();
+  assert.equal(root.querySelector('[data-plugin]'), null);
+  assert.equal(root.querySelector('[data-native-plugin]'), null);
+  assert.equal(
+    query<HTMLElement>(root, '#native-plugins-section').hidden,
+    true,
+  );
+  assert.equal(
+    query<HTMLElement>(root, '#community-plugins-section').hidden,
+    true,
+  );
+  bothMissing();
+  nativeNotFound = false;
+  communityAvailable = false;
+  nativeErrorStatus = 0;
+  communityErrorStatus = 0;
+  communityPlugin = { ...communityPlugin, enabled: true, active: true };
 
   const lifecycle = new AbortController();
   instanceState.select(instance);

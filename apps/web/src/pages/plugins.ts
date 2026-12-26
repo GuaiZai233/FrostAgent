@@ -543,40 +543,45 @@ export function mountPluginsPage(container: HTMLElement): () => void {
           nativeApi.list(),
         ]);
         if (signal.aborted) return;
-        let failure: unknown;
+        const failures: string[] = [];
         let communityNotFound = false;
         let nativeNotFound = false;
+        const failed = (reason: unknown) =>
+          reason instanceof Error ? reason.message : String(reason);
         if (community.status === 'fulfilled') {
           communitySection.hidden = false;
           render(community.value);
-        } else if (
-          community.reason instanceof PluginRequestError &&
-          community.reason.status === 404
-        ) {
-          communityNotFound = true;
+        } else {
           communitySection.hidden = true;
           list.replaceChildren();
-        } else {
-          failure = community.reason;
+          if (
+            community.reason instanceof PluginRequestError &&
+            community.reason.status === 404
+          )
+            communityNotFound = true;
+          else failures.push(failed(community.reason));
         }
         if (native.status === 'fulfilled') {
           nativeSection.hidden = false;
           renderNative(native.value);
-        } else if (
-          native.reason instanceof PluginRequestError &&
-          native.reason.status === 404
-        ) {
-          nativeNotFound = true;
+        } else {
           nativeSection.hidden = true;
           renderNative([]);
-        } else if (!failure) {
-          failure = native.reason;
+          if (
+            native.reason instanceof PluginRequestError &&
+            native.reason.status === 404
+          )
+            nativeNotFound = true;
+          else failures.push(failed(native.reason));
         }
         if (communityNotFound && nativeNotFound) {
           router.navigate('/overview');
           return;
         }
-        if (failure) throw failure;
+        if (failures.length) {
+          error.hidden = false;
+          error.textContent = failures.join(' ');
+        }
         return;
       }
       const card = button.closest<HTMLElement>('article')!;
