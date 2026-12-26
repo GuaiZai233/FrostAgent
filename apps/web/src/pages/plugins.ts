@@ -1,6 +1,8 @@
 import {
+  createNativePluginsAPI,
   createPluginsAPI,
   PluginRequestError,
+  type NativePlugin,
   type Plugin,
   type PluginChange,
   type PluginDataOverview,
@@ -113,6 +115,56 @@ function resourceDetails(r: Plugin['resources']) {
         <p class="text-muted">仅统计本代 JS 调用，不代表业务提交或消息送达。热重载后重置，点击「刷新」查看最新状态。</p>
       </div>
     </details>`;
+}
+
+function nativeStateLabel(plugin: NativePlugin) {
+  switch (plugin.state) {
+    case 'active':
+      return '运行中';
+    case 'disabled':
+      return '已停用';
+    case 'waiting':
+      return '等待依赖';
+    case 'starting':
+      return '启动中';
+    case 'failed':
+      return '启动失败';
+    default:
+      return plugin.active
+        ? '运行中'
+        : plugin.enabled
+          ? '已启用，尚未运行'
+          : '已停用';
+  }
+}
+
+function nativeCard(plugin: NativePlugin) {
+  const state = nativeStateLabel(plugin);
+  const retry =
+    plugin.enabled && plugin.state === 'failed'
+      ? '<button class="btn btn-outline btn-sm" data-native-action="enable">重试启用</button>'
+      : '';
+  return `
+    <article class="card p-4 flex flex-col gap-3 text-sm break-words" data-native-plugin="${escapeHtml(plugin.id)}">
+      <header class="flex items-center flex-wrap gap-2">
+        <h3 class="font-semibold break-all">${escapeHtml(plugin.id)}</h3>
+        <span class="badge badge-outline">内置 Go 插件</span>
+        <span class="badge badge-outline">${state}</span>
+      </header>
+      <div class="flex flex-col gap-1">
+        <p>版本：${escapeHtml(plugin.version) || '未知'} · 来源：随程序分发</p>
+        <p class="text-muted">可显式启用或停用，不能卸载；停用保留插件数据。</p>
+        ${plugin.error ? `<p class="text-destructive">${escapeHtml(plugin.error)}</p>` : ''}
+      </div>
+      <div class="flex flex-wrap gap-2">
+        ${
+          plugin.enabled
+            ? '<button class="btn btn-outline btn-sm" data-native-action="disable">停用</button>'
+            : '<button class="btn btn-primary btn-sm" data-native-action="enable">启用</button>'
+        }
+        ${retry}
+      </div>
+    </article>`;
 }
 
 function pluginCard(plugin: Plugin, index: number) {
@@ -314,6 +366,7 @@ async function prepareChange(
 export function mountPluginsPage(container: HTMLElement): () => void {
   const lifecycle = new AbortController();
   const api = createPluginsAPI(lifecycle.signal);
+  const nativeApi = createNativePluginsAPI(lifecycle.signal);
   const { signal } = api;
   let plugins: Plugin[] = [];
   container.innerHTML = `
@@ -322,13 +375,29 @@ export function mountPluginsPage(container: HTMLElement): () => void {
         <h1 class="page-title">插件管理</h1>
         <button class="btn btn-outline btn-sm" id="plugins-refresh">刷新</button>
       </header>
-      <p class="text-sm text-muted">实验功能 · 仅接受宿主预置信任摘要的仓库制品。安装或升级后默认停用，需重新授权。停用和卸载保留业务数据与审计记录；重新安装同一插件 ID 会复用原有数据，永久删除需显式确认。</p>
+      <p class="text-sm text-muted">内置 Go 插件随程序分发，可显式启用或停用，不能卸载；停用保留插件数据。社区插件为实验功能 · 仅接受宿主预置信任摘要的仓库制品。安装或升级后默认停用，需重新授权。停用和卸载保留业务数据与审计记录；重新安装同一插件 ID 会复用原有数据，永久删除需显式确认。</p>
       <p role="status" class="text-sm break-words"></p>
       <p role="alert" class="text-sm text-destructive break-words" tabindex="-1" hidden></p>
-      <fieldset class="flex flex-col gap-4 min-w-0" aria-live="polite">加载中…</fieldset>
+      <section id="native-plugins-section" class="flex flex-col gap-2">
+        <h2 class="font-semibold">内置插件</h2>
+        <fieldset id="native-plugins" class="flex flex-col gap-4 min-w-0" aria-live="polite">加载中…</fieldset>
+      </section>
+      <section id="community-plugins-section" class="flex flex-col gap-2">
+        <h2 class="font-semibold">社区与受信插件</h2>
+        <fieldset id="community-plugins" class="flex flex-col gap-4 min-w-0" aria-live="polite">加载中…</fieldset>
+      </section>
       <section id="plugin-data-section" class="card p-4 mt-4 flex flex-col gap-3 text-sm" aria-live="polite"></section>
     </div>`;
-  const list = container.querySelector('fieldset')!;
+  const list =
+    container.querySelector<HTMLFieldSetElement>('#community-plugins')!;
+  const nativeList =
+    container.querySelector<HTMLFieldSetElement>('#native-plugins')!;
+  const communitySection = container.querySelector<HTMLElement>(
+    '#community-plugins-section',
+  )!;
+  const nativeSection = container.querySelector<HTMLElement>(
+    '#native-plugins-section',
+  )!;
   const dataSection = container.querySelector<HTMLElement>(
     '#plugin-data-section',
   )!;
@@ -395,6 +464,16 @@ export function mountPluginsPage(container: HTMLElement): () => void {
     list.innerHTML = items.map(pluginCard).join('') || '<p>暂无受信插件。</p>';
   }
 
+  function renderNative(items: NativePlugin[]) {
+    if (signal.aborted) return;
+    const visible = items.filter(
+      (item) => item && item.source === 'native' && typeof item.id === 'string',
+    );
+    nativeList.innerHTML =
+      visible.map(nativeCard).join('') ||
+      '<p class="text-muted">暂无内置插件。</p>';
+  }
+
   async function performOverview(button: HTMLButtonElement) {
     const action = button.dataset.overviewAction;
     if (signal.aborted || !action) return;
@@ -452,14 +531,52 @@ export function mountPluginsPage(container: HTMLElement): () => void {
   }
 
   async function perform(button?: HTMLButtonElement) {
-    if (signal.aborted || list.disabled) return;
-    refresh.disabled = list.disabled = true;
+    if (signal.aborted || list.disabled || nativeList.disabled) return;
+    refresh.disabled = list.disabled = nativeList.disabled = true;
     error.hidden = true;
     notice.textContent = '';
     let reconcile = false;
     try {
       if (!button) {
-        render(await api.list());
+        const [community, native] = await Promise.allSettled([
+          api.list(),
+          nativeApi.list(),
+        ]);
+        if (signal.aborted) return;
+        let failure: unknown;
+        let communityNotFound = false;
+        let nativeNotFound = false;
+        if (community.status === 'fulfilled') {
+          communitySection.hidden = false;
+          render(community.value);
+        } else if (
+          community.reason instanceof PluginRequestError &&
+          community.reason.status === 404
+        ) {
+          communityNotFound = true;
+          communitySection.hidden = true;
+          list.replaceChildren();
+        } else {
+          failure = community.reason;
+        }
+        if (native.status === 'fulfilled') {
+          nativeSection.hidden = false;
+          renderNative(native.value);
+        } else if (
+          native.reason instanceof PluginRequestError &&
+          native.reason.status === 404
+        ) {
+          nativeNotFound = true;
+          nativeSection.hidden = true;
+          renderNative([]);
+        } else if (!failure) {
+          failure = native.reason;
+        }
+        if (communityNotFound && nativeNotFound) {
+          router.navigate('/overview');
+          return;
+        }
+        if (failure) throw failure;
         return;
       }
       const card = button.closest<HTMLElement>('article')!;
@@ -477,19 +594,14 @@ export function mountPluginsPage(container: HTMLElement): () => void {
         notice.textContent = `${plugin.id}（${plugin.version}）已热重载。`;
     } catch (reason) {
       if (signal.aborted) return;
-      if (
-        !button &&
-        reason instanceof PluginRequestError &&
-        reason.status === 404
-      ) {
-        router.navigate('/overview');
-        return;
-      }
       error.hidden = false;
       error.textContent =
         reason instanceof Error ? reason.message : String(reason);
       if (button) error.focus();
-      else list.replaceChildren();
+      else {
+        list.replaceChildren();
+        nativeList.replaceChildren();
+      }
       // The host may already have switched providers or generations.
       // Read current state without retrying the mutation or inferring success.
       if (
@@ -510,14 +622,61 @@ export function mountPluginsPage(container: HTMLElement): () => void {
         }
       }
     } finally {
-      refresh.disabled = list.disabled = false;
+      refresh.disabled = list.disabled = nativeList.disabled = false;
     }
   }
 
-  signal.addEventListener('abort', () => list.replaceChildren(), {
-    once: true,
-  });
+  async function performNative(button: HTMLButtonElement) {
+    if (signal.aborted || list.disabled || nativeList.disabled) return;
+    const card = button.closest<HTMLElement>('[data-native-plugin]');
+    const id = card?.dataset.nativePlugin;
+    const action = button.dataset.nativeAction;
+    if (!id || (action !== 'enable' && action !== 'disable')) return;
+    refresh.disabled = list.disabled = nativeList.disabled = true;
+    error.hidden = true;
+    notice.textContent = '';
+    try {
+      const items = await nativeApi.change(id, action);
+      if (signal.aborted) return;
+      renderNative(items);
+      notice.textContent = `${id} 已${action === 'disable' ? '停用' : '启用'}。`;
+    } catch (reason) {
+      if (signal.aborted) return;
+      error.hidden = false;
+      error.textContent =
+        reason instanceof Error ? reason.message : String(reason);
+      error.focus();
+      try {
+        const items = await nativeApi.list();
+        if (!signal.aborted) renderNative(items);
+      } catch {
+        if (!signal.aborted)
+          error.textContent += ' 无法重新获取状态，请刷新后重试。';
+      }
+    } finally {
+      refresh.disabled = list.disabled = nativeList.disabled = false;
+    }
+  }
+
+  signal.addEventListener(
+    'abort',
+    () => {
+      list.replaceChildren();
+      nativeList.replaceChildren();
+    },
+    { once: true },
+  );
   refresh.addEventListener('click', () => void perform(), { signal });
+  nativeList.addEventListener(
+    'click',
+    (event) => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
+        'button[data-native-action]',
+      );
+      if (button && !button.disabled) void performNative(button);
+    },
+    { signal },
+  );
   list.addEventListener(
     'change',
     (event) => {

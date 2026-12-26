@@ -1,10 +1,12 @@
-import { createPluginsAPI } from '../api/plugins';
+import { createNativePluginsAPI } from '../api/plugins';
 import { instanceState } from '../instance-state';
 import { router } from '../router';
 import { icon } from './icons';
 
-// Only expose the experimental entry after an authenticated, instance-scoped
-// response. Never keep the previous instance's entry while probing the next.
+// Only expose the management entry after an authenticated, instance-scoped
+// response. Native builtins exist in both default and plugin builds; the
+// community path may legitimately return 404. Never keep the previous
+// instance's entry while probing the next.
 export function mountPluginNavigation(closeDrawer: () => void) {
   let probe: AbortController | undefined;
   async function update() {
@@ -14,7 +16,7 @@ export function mountPluginNavigation(closeDrawer: () => void) {
       .forEach((item) => item.remove());
     if (!instanceState.selected) return;
     probe = new AbortController();
-    const api = createPluginsAPI(probe.signal);
+    const api = createNativePluginsAPI(probe.signal);
     try {
       await api.list();
     } catch {
@@ -31,7 +33,7 @@ export function mountPluginNavigation(closeDrawer: () => void) {
         link.className = 'nav-item';
         link.classList.toggle('active', router.getCurrentPath() === '/plugins');
         link.innerHTML = `<span class="nav-icon">${icon('grid')}</span><span class="nav-label">插件管理</span>`;
-        if (anchor.classList.contains('mobile-nav-link')) {
+        if (anchor.matches('.mobile-nav-link')) {
           link.classList.add('mobile-nav-link');
           link.addEventListener('click', closeDrawer);
         }
