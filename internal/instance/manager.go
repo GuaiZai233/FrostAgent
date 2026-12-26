@@ -1251,6 +1251,21 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(path, "/")
+	if len(parts) == 3 && parts[1] == "plugins" {
+		switch parts[2] {
+		case "data":
+			m.handlePluginData(w, r, parts[0])
+		case "quota":
+			m.handlePluginQuota(w, r, parts[0])
+		case "purge":
+			m.handlePluginPurge(w, r, parts[0])
+		case "restore":
+			m.handlePluginRestore(w, r, parts[0])
+		default:
+			http.NotFound(w, r)
+		}
+		return
+	}
 	if len(parts) == 2 && parts[1] == "plugins" {
 		m.servePlugins(w, r, parts[0])
 		return
@@ -1282,7 +1297,12 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 2 && parts[1] == "backup" && (r.Method == http.MethodGet || isBlobDownloadRequest(r)) {
-		data, err := m.InstanceZIP(parts[0])
+		selected, err := parsePluginSelection(append(r.URL.Query()["plugins"], r.URL.Query()["plugin"]...))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		data, err := m.InstanceZIPSelected(parts[0], selected)
 		if err != nil {
 			writeError(w, err)
 			return

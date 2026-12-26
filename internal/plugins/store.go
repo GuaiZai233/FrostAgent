@@ -17,16 +17,9 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
-const (
-	moduleID   = "frostagent.plugins"
-	GoMode     = "go"
-	PluginMode = "plugin"
-)
-
 var (
 	ErrCommand  = errors.New("invalid plugin operation or missing confirmation")
 	ErrConflict = errors.New("plugin revision changed; refresh before confirming")
-	ErrRecord   = errors.New("invalid or unsupported plugin record")
 )
 
 type Access struct {
@@ -68,6 +61,9 @@ type Command struct {
 	Revision string `json:"revision"`
 	Artifact string `json:"artifact"`
 	Confirm  bool   `json:"confirm"`
+	// DeleteData opts a single uninstall into explicit purge; omitted/false
+	// keeps business data by default.
+	DeleteData bool `json:"deleteData,omitempty"`
 	Access
 }
 
@@ -79,6 +75,13 @@ type record struct {
 	Artifact       string `json:"artifact"`
 	ApprovedDigest string `json:"approvedDigest"`
 	Enabled        bool   `json:"enabled"`
+	// EnabledIntent records a restored desire to enable a community plugin.
+	// It never authorizes execution; a fresh grant plus explicit enable is
+	// required after offline restore.
+	EnabledIntent bool `json:"enabledIntent,omitempty"`
+	// RequiresReauthorization marks restored records until a fresh grant and
+	// explicit enable clear it.
+	RequiresReauthorization bool `json:"requiresReauthorization,omitempty"`
 	Access
 	Count   uint64   `json:"count"`
 	Audit   []string `json:"audit"`
@@ -96,6 +99,10 @@ type Status struct {
 	Active         bool     `json:"active"`
 	RequiresRebind bool     `json:"requiresRebind"`
 	Revision       string   `json:"revision"`
+	EnabledIntent  bool     `json:"enabledIntent,omitempty"`
+	// RequiresReauthorization flags a restored community installation whose
+	// grants were revoked and which cannot execute before explicit approval.
+	RequiresReauthorization bool `json:"requiresReauthorization,omitempty"`
 	Access
 	Count uint64   `json:"count"`
 	Audit []string `json:"audit"`
@@ -170,8 +177,10 @@ func Read(ctx context.Context, db *storage.DB, instance string) ([]Entry, error)
 func (e Entry) Status() Status {
 	d := e.data
 	s := Status{ID: e.id, Source: "local", Version: e.pkg.Version(), Installed: d.Artifact != "", Enabled: d.Enabled, Revision: d.Revision,
-		RequiresRebind: e.previous != nil && e.previous.RequiresRebind, Count: d.Count, Audit: append([]string{}, d.Audit...),
+		RequiresRebind: e.previous != nil && e.previous.RequiresRebind, EnabledIntent: d.EnabledIntent,
+		Count: d.Count, Audit: append([]string{}, d.Audit...),
 		Permissions: append([]string{}, e.pkg.permissions...), Access: Access{Grants: append([]string{}, d.Grants...), Sessions: append([]string{}, d.Sessions...), AllSessions: d.AllSessions}}
+	s.RequiresReauthorization = d.RequiresReauthorization && s.Installed && !s.Enabled && !s.RequiresRebind
 	if e.id == Sticker {
 		s.StickerMode = d.StickerMode
 		if e.problem == ErrRecord {
@@ -236,6 +245,9 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 	if cmd.Action != "grant" && (cmd.Grants != nil || cmd.Sessions != nil || cmd.AllSessions) {
 		return Entry{}, ErrCommand
 	}
+	if cmd.DeleteData && cmd.Action != "uninstall" {
+		return Entry{}, ErrCommand
+	}
 	installed := e.data.Artifact != ""
 	e.data.Audit = slices.Clone(e.data.Audit)
 	detail := cmd.Action
@@ -271,7 +283,8 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 		if (e.id == Sticker && pkg.Version() != cmd.Version) || (e.id != Sticker && installed && !pkg.NewerThan(e.pkg.Version())) {
 			return Entry{}, ErrCommand
 		}
-		e.data = record{StickerMode: e.data.StickerMode, Artifact: raw, Count: e.data.Count, Audit: e.data.Audit}
+		e.data = record{StickerMode: e.data.StickerMode, Artifact: raw, Count: e.data.Count, Audit: e.data.Audit,
+			EnabledIntent: e.data.EnabledIntent, RequiresReauthorization: e.data.RequiresReauthorization}
 		e.pkg = pkg
 		detail += " " + pkg.Version()
 	case "grant":
@@ -279,6 +292,8 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 			return Entry{}, ErrCommand
 		}
 		e.data.Enabled = false
+		e.data.EnabledIntent = false
+		e.data.RequiresReauthorization = false
 		e.data.Access = Access{Sessions: slices.Clone(cmd.Sessions), AllSessions: cmd.AllSessions}
 		// Preserve the declaration order for exact comparison with the manifest.
 		for _, name := range e.pkg.permissions {
@@ -299,6 +314,8 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 			e.data.StickerMode = PluginMode
 		}
 		e.data.Enabled = true
+		e.data.EnabledIntent = false
+		e.data.RequiresReauthorization = false
 	case "rollback":
 		if e.id != Sticker || e.data.StickerMode != PluginMode || !cmd.Confirm {
 			return Entry{}, ErrCommand
@@ -316,7 +333,7 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 		if !installed {
 			return Entry{}, ErrCommand
 		}
-		e.data = record{StickerMode: e.data.StickerMode, Count: e.data.Count, Audit: e.data.Audit}
+		e.data = record{StickerMode: e.data.StickerMode, Count: e.data.Count, Audit: e.data.Audit, EnabledIntent: e.data.EnabledIntent, RequiresReauthorization: e.data.RequiresReauthorization}
 		e.pkg = Verified{}
 	case "purge":
 		if e.id == Sticker || installed || !cmd.Confirm {

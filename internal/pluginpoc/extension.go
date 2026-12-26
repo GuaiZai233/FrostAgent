@@ -169,6 +169,12 @@ type ExtensionConfig struct {
 	// "event:<name>". A non-nil error fails closed as ErrDenied. The callback,
 	// operation labels and host context values are never exposed to guest code.
 	AuthorizeCall func(ctx context.Context, operation string) error
+	// MergeBackup optionally supplies a host-trusted pure-data backup merge
+	// callback for this fixture's owner. It receives detached JSON owner
+	// snapshots and never exposes SQL, host or authority handles to guest code.
+	MergeBackup func(context.Context, []byte, []byte) ([]byte, error)
+	// MergeBackupVersion optionally declares the supported data version.
+	MergeBackupVersion int
 }
 
 func cloneExtensionSpec(spec ExtensionSpec) (ExtensionSpec, error) {
@@ -346,6 +352,7 @@ func NewExtensionDefinition(cfg ExtensionConfig) (pluginlife.Definition, error) 
 		Activate: func(ctx context.Context, run *pluginlife.Run) error {
 			return activateExtension(ctx, run, cfg)
 		},
+		MergeBackup: cfg.MergeBackup, MergeBackupVersion: cfg.MergeBackupVersion,
 	}, nil
 }
 

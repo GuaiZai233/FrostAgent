@@ -44,6 +44,13 @@ type Definition struct {
 	Activate         func(context.Context, *Run) error
 	Changed          func(*Run, Key, Service)
 	ChangedService   func(*Run, string, Service)
+	// MergeBackup is an optional owner-scoped pure-data merge capability. It
+	// receives detached JSON snapshots and must not access SQL or host APIs;
+	// archive/JS artifacts can never populate this host-only field.
+	MergeBackup func(context.Context, []byte, []byte) ([]byte, error)
+	// MergeBackupVersion optionally declares the highest owner data version
+	// this merge implementation accepts (0 means undeclared).
+	MergeBackupVersion int
 }
 
 type State string
@@ -218,6 +225,23 @@ func (m *Manager) Status(id string) (Status, bool) {
 		}
 	}
 	return status, true
+}
+
+// MergeBackup returns an explicitly registered local plugin merge capability
+// for id. Capabilities are host-registered Go callbacks; guest scripts and
+// archive bytes never populate them.
+func (m *Manager) MergeBackup(id string) (func(context.Context, []byte, []byte) ([]byte, error), int, bool) {
+	if m == nil || id == "" {
+		return nil, 0, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	slot := m.slots[id]
+	if slot == nil || slot.def.MergeBackup == nil ||
+		(slot.def.Source != Native && slot.def.Source != Local && slot.def.Source != Bundled) {
+		return nil, 0, false
+	}
+	return slot.def.MergeBackup, slot.def.MergeBackupVersion, true
 }
 
 // OwnsRun reports whether r belongs to this exact manager generation graph.

@@ -1,5 +1,5 @@
 import type { Plugin, PluginChange } from '../api/plugins';
-import { confirmDialog } from '../components/confirm';
+import { confirmCheckboxDialog, confirmDialog } from '../components/confirm';
 
 const strategies = [
   { version: '1.0.0', label: '加权选图' },
@@ -75,12 +75,12 @@ export function stickerControls(
     </div>`;
 }
 
-export function prepareStickerChange(
+export async function prepareStickerChange(
   plugin: Plugin,
   button: HTMLButtonElement,
   target: string,
   signal: AbortSignal,
-) {
+): Promise<PluginChange | undefined> {
   const { action, version } = button.dataset;
   const go = plugin.stickerMode === 'go';
   const stopped = go
@@ -138,12 +138,26 @@ export function prepareStickerChange(
         { action, confirm: true },
       );
     case 'disable':
-    case 'uninstall':
       return confirm(
-        action === 'disable' ? '停用 TS 插件' : '解除绑定',
-        `${target} 将${action === 'disable' ? '停用，保留授权' : '解除绑定并撤销授权'}。${stopped}原有图片、设置与审计记录将保留。`,
+        '停用 TS 插件',
+        `${target} 将停用，保留授权。${stopped}原有图片、设置与审计记录将保留。`,
         { action },
       );
+    case 'uninstall': {
+      const outcome = await confirmCheckboxDialog({
+        title: '解除绑定',
+        confirmLabel: '解除绑定',
+        message: `${target} 将解除绑定并撤销授权。${stopped}原有图片、设置与审计记录默认保留。`,
+        checkboxLabel: '同时删除该插件的全部数据（不可恢复）',
+        destructive: true,
+        signal,
+      });
+      if (outcome.confirmed)
+        return outcome.checked
+          ? { action: 'uninstall' as const, deleteData: true }
+          : { action: 'uninstall' as const };
+      break;
+    }
     case 'rollback':
       return confirm(
         '恢复旧版 Go',

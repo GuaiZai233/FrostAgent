@@ -219,11 +219,9 @@ func TestPluginInstanceRestoreAndUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := pluginAdmin{t, m, restored.ID, plugins.Local}
-	if s := b.do(nil, 200); !s.RequiresRebind || s.Active || s.Enabled || s.Installed || s.Count != 2 {
+	if s := b.do(nil, 200); s.RequiresRebind || s.Active || s.Enabled || !s.Installed || len(s.Grants) != 0 || !s.RequiresReauthorization || s.Count != 2 {
 		t.Fatal(s)
 	}
-	b.do(map[string]any{"action": "enable"}, 400)
-	b.do(map[string]any{"action": "install", "artifact": upgrade}, 200)
 	b.do(map[string]any{"action": "enable"}, 400)
 	b.grant(plugins.Echo, plugins.Count)
 	b.action("enable")

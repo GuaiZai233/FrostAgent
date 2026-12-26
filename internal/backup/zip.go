@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
@@ -16,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -23,10 +25,27 @@ import (
 // BuildInstanceZIP returns a self-contained backup without creating a server
 // side archive. Sticker bytes are separate members, never embedded in JSON.
 func BuildInstanceZIP(db *storage.DB, instanceID, imageDir string, checkpoints ...[]sessionstate.Record) ([]byte, error) {
+	instanceDir := imageDir
+	if filepath.Base(imageDir) == "sticker" {
+		instanceDir = filepath.Dir(imageDir)
+	}
+	return BuildInstanceZIPWithDir(db, instanceID, instanceDir, imageDir, nil, checkpoints...)
+}
+
+// BuildInstanceZIPWithDir is the centralized instance backup entry used by the
+// Manager. selected limits plugin owners when non-empty; the default is full.
+func BuildInstanceZIPWithDir(db *storage.DB, instanceID, instanceDir, imageDir string, selected []string, checkpoints ...[]sessionstate.Record) ([]byte, error) {
+	if instanceDir != "" {
+		unlock, err := pluginbackup.Lock(db, instanceDir, instanceID)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+	}
 	var data *instanceZIPData
 	err := db.ReadSnapshot(context.Background(), func(snapshot *storage.DB) error {
 		var err error
-		data, err = collectInstanceZIPData(snapshot, instanceID, checkpoints...)
+		data, err = collectInstanceZIPData(snapshot, instanceID, instanceDir, selected, checkpoints...)
 		return err
 	})
 	if err != nil {
@@ -42,12 +61,15 @@ type zipJSONMember struct {
 }
 
 type instanceZIPData struct {
-	members  []zipJSONMember
-	sessions SessionStates
-	stickers []sticker.Entry
+	members      []zipJSONMember
+	sessions     SessionStates
+	stickers     []sticker.Entry
+	plugins      *pluginbackup.Section
+	pluginFiles  map[string][]byte
+	pluginAssets map[string][]byte
 }
 
-func collectInstanceZIPData(db *storage.DB, instanceID string, checkpoints ...[]sessionstate.Record) (*instanceZIPData, error) {
+func collectInstanceZIPData(db *storage.DB, instanceID, instanceDir string, selected []string, checkpoints ...[]sessionstate.Record) (*instanceZIPData, error) {
 	if err := db.RequireNativeSchema(context.Background(), "export a complete instance backup"); err != nil {
 		return nil, err
 	}
@@ -94,6 +116,24 @@ func collectInstanceZIPData(db *storage.DB, instanceID string, checkpoints ...[]
 	if err != nil {
 		return nil, err
 	}
+	filtered := make([]storage.ModulePayload, 0, len(modules))
+	for _, module := range modules {
+		if !pluginbackup.IsManagedPluginRecord(module.ModuleID, module.RecordID) {
+			filtered = append(filtered, module)
+		}
+	}
+	modules = filtered
+	var plugins *pluginbackup.Section
+	var pluginFiles, pluginAssets map[string][]byte
+	if instanceDir != "" {
+		plugins, pluginFiles, pluginAssets, err = pluginbackup.Export(context.Background(), db, instanceID, instanceDir, selected)
+		if err != nil {
+			return nil, err
+		}
+		if len(plugins.Plugins) == 0 {
+			plugins, pluginFiles, pluginAssets = nil, nil, nil
+		}
+	}
 	toolHistory, err := ExportToolHistory(db, instanceID)
 	if err != nil {
 		return nil, err
@@ -137,7 +177,12 @@ func collectInstanceZIPData(db *storage.DB, instanceID string, checkpoints ...[]
 			members = append(members, zipJSONMember{"scheduled_tasks.json", snapshot})
 		}
 	}
-	return &instanceZIPData{sessions: sessions, stickers: stickers.Entries, members: members}, nil
+	data := &instanceZIPData{sessions: sessions, stickers: stickers.Entries, members: members,
+		plugins: plugins, pluginFiles: pluginFiles, pluginAssets: pluginAssets}
+	if plugins != nil {
+		data.members = append(data.members, zipJSONMember{"plugins.json", *plugins})
+	}
+	return data, nil
 }
 
 func (data *instanceZIPData) build(imageDir string) ([]byte, error) {
@@ -154,6 +199,14 @@ func (data *instanceZIPData) build(imageDir string) ([]byte, error) {
 		}
 	}
 	if err := addStickerFiles(writer, &budget, data.stickers, imageDir); err != nil {
+		writer.Close()
+		return nil, err
+	}
+	if err := addNamedFiles(writer, &budget, data.pluginFiles); err != nil {
+		writer.Close()
+		return nil, err
+	}
+	if err := addNamedFiles(writer, &budget, data.pluginAssets); err != nil {
 		writer.Close()
 		return nil, err
 	}
@@ -254,6 +307,28 @@ func addStickerFiles(writer *zip.Writer, budget *zipBudget, entries []sticker.En
 		}
 		if closeErr != nil {
 			return closeErr
+		}
+	}
+	return nil
+}
+
+func addNamedFiles(writer *zip.Writer, budget *zipBudget, files map[string][]byte) error {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		data := files[name]
+		if err := budget.reserve(uint64(len(data))); err != nil {
+			return err
+		}
+		member, err := writer.Create(name)
+		if err != nil {
+			return err
+		}
+		if _, err := member.Write(data); err != nil {
+			return err
 		}
 	}
 	return nil

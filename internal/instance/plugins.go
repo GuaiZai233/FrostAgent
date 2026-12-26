@@ -15,6 +15,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
@@ -773,6 +774,14 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 			p.failures[cmd.ID] = pluginLabel(cmd.ID) + " update failed; reload and retry"
 			return err
 		}
+		purgeOnUninstall := cmd.Action == "uninstall" && cmd.DeleteData
+		if purgeOnUninstall || cmd.Action == "purge" {
+			if err := pluginbackup.PurgeOwnerData(context.Background(), p.db, p.instance, p.dir, cmd.ID); err != nil {
+				p.failures[cmd.ID] = "plugin data purge failed; retry purge"
+				return err
+			}
+		}
+
 		if s := next.Status(); s.Installed && !s.Enabled && s.Error == "" && r != nil {
 			entry := next
 			p.afterCleanup = append(p.afterCleanup, func() {
