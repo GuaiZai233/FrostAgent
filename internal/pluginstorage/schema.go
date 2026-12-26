@@ -670,18 +670,20 @@ func (s *Service) define(ctx context.Context, o owner, req DefineRequest) error 
 		return err
 	}
 	return g.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		stored, exists, err := loadOwnerTx(ctx, tx, o)
-		if err != nil {
-			return err
-		}
-		desired := 1
-		if stored > 0 {
-			desired = stored
-		}
-		if err := s.reconcileTable(ctx, tx, o, schema.Table, schema, false); err != nil {
-			return err
-		}
-		return saveOwnerTx(ctx, tx, o, desired, exists)
+		return s.quotaTx(ctx, o, tx, func() error {
+			stored, exists, err := loadOwnerTx(ctx, tx, o)
+			if err != nil {
+				return err
+			}
+			desired := 1
+			if stored > 0 {
+				desired = stored
+			}
+			if err := s.reconcileTable(ctx, tx, o, schema.Table, schema, false); err != nil {
+				return err
+			}
+			return saveOwnerTx(ctx, tx, o, desired, exists)
+		})
 	})
 }
 
@@ -717,19 +719,21 @@ func (s *Service) declare(ctx context.Context, o owner, req DeclareRequest) erro
 	if stored == 0 || stored == desired {
 		expected := stored
 		return g.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			current, exists, err := loadOwnerTx(ctx, tx, o)
-			if err != nil {
-				return err
-			}
-			if current != expected {
-				return fmt.Errorf("%w: storage version changed concurrently", ErrMigration)
-			}
-			for _, table := range declaration.tables {
-				if err := s.reconcileTable(ctx, tx, o, table.name, table.schema, false); err != nil {
+			return s.quotaTx(ctx, o, tx, func() error {
+				current, exists, err := loadOwnerTx(ctx, tx, o)
+				if err != nil {
 					return err
 				}
-			}
-			return saveOwnerTx(ctx, tx, o, desired, exists)
+				if current != expected {
+					return fmt.Errorf("%w: storage version changed concurrently", ErrMigration)
+				}
+				for _, table := range declaration.tables {
+					if err := s.reconcileTable(ctx, tx, o, table.name, table.schema, false); err != nil {
+						return err
+					}
+				}
+				return saveOwnerTx(ctx, tx, o, desired, exists)
+			})
 		})
 	}
 	for version := stored + 1; version <= desired; version++ {
@@ -743,17 +747,19 @@ func (s *Service) declare(ctx context.Context, o owner, req DeclareRequest) erro
 		expected := version - 1
 		migration := declaration.migrations[version]
 		if err := g.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			current, exists, err := loadOwnerTx(ctx, tx, o)
-			if err != nil {
-				return err
-			}
-			if current != expected {
-				return fmt.Errorf("%w: storage version changed concurrently", ErrMigration)
-			}
-			if err := s.applyMigration(ctx, tx, o, migration); err != nil {
-				return err
-			}
-			return saveOwnerTx(ctx, tx, o, version, exists)
+			return s.quotaTx(ctx, o, tx, func() error {
+				current, exists, err := loadOwnerTx(ctx, tx, o)
+				if err != nil {
+					return err
+				}
+				if current != expected {
+					return fmt.Errorf("%w: storage version changed concurrently", ErrMigration)
+				}
+				if err := s.applyMigration(ctx, tx, o, migration); err != nil {
+					return err
+				}
+				return saveOwnerTx(ctx, tx, o, version, exists)
+			})
 		}); err != nil {
 			return err
 		}
@@ -763,22 +769,24 @@ func (s *Service) declare(ctx context.Context, o owner, req DeclareRequest) erro
 	expected := desired - 1
 	finalMigration := declaration.migrations[desired]
 	return g.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		current, exists, err := loadOwnerTx(ctx, tx, o)
-		if err != nil {
-			return err
-		}
-		if current != expected {
-			return fmt.Errorf("%w: storage version changed concurrently", ErrMigration)
-		}
-		if err := s.applyMigration(ctx, tx, o, finalMigration); err != nil {
-			return err
-		}
-		for _, table := range declaration.tables {
-			if err := s.reconcileTable(ctx, tx, o, table.name, table.schema, true); err != nil {
+		return s.quotaTx(ctx, o, tx, func() error {
+			current, exists, err := loadOwnerTx(ctx, tx, o)
+			if err != nil {
 				return err
 			}
-		}
-		return saveOwnerTx(ctx, tx, o, desired, exists)
+			if current != expected {
+				return fmt.Errorf("%w: storage version changed concurrently", ErrMigration)
+			}
+			if err := s.applyMigration(ctx, tx, o, finalMigration); err != nil {
+				return err
+			}
+			for _, table := range declaration.tables {
+				if err := s.reconcileTable(ctx, tx, o, table.name, table.schema, true); err != nil {
+					return err
+				}
+			}
+			return saveOwnerTx(ctx, tx, o, desired, exists)
+		})
 	})
 }
 

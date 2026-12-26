@@ -23,8 +23,8 @@ import (
 
 const (
 	extensionInstance       = "fixture-instance"
-	extensionProviderDigest = "559c5878e65e96a7e5269d5015f68e452603d0ffd9f6af5b34b6fcb4153994fc"
-	extensionConsumerDigest = "8124f76914334fd2625a241c64f74982e0b7c77277f4b4552cfd9846ff45aad0"
+	extensionProviderDigest = "abf743b78adcb3f38608b97b01248bcde142512c69cee1acb0423bf50283c975"
+	extensionConsumerDigest = "bc464bcb5e6e18ae21f87fbaea265b753ab6af8de3daecfd330c89347a04b9ed"
 )
 
 func extensionFixture(t *testing.T, id, _ string) ControlledScript {

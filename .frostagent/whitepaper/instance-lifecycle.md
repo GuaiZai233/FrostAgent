@@ -54,7 +54,7 @@
 
 Go 入口使用正式构建可用的生命周期与工具接缝。插件 `Definition`/`Activate` 获得 `Run`，用 `ProvideService`、`Own`、`Go`、`Every` 等登记服务与资源。宿主适配器通过 `toolruntime.Registry.PrepareExtension` 或 `llm.Engine` 的扩展宿主准备普通工具组，并交给 `Run.Stage` / `StagePrepared` 在提交期发布。Go 到 Go 的服务调用保持原生值传递，不要求经过 JavaScript 引擎或 JSON 序列化。
 
-TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider`、`extension-consumer`、`extension-storage` 和 `extension-storage-fail` 这几份仓库内固定摘要的 fixture。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对引擎、事件 Hub 和运行代是否属于同一个运行时。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
+TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider`、`extension-consumer`、`extension-storage`、`extension-storage-fail` 和 `extension-resources` 这几份仓库内固定摘要的 fixture。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对引擎、事件 Hub 和运行代是否属于同一个运行时。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
 
 宿主能力使用 `CapabilityGate` 的 `Stage` 与 `Commit`。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只拿到宿主签发的 `CapabilityScope`，其中包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。服务调用、事件 `next`、能力调用和工具执行每次桥接都重新核验身份、运行代、授权与撤销。该入口的内部线路是本阶段私有实验协议，不是长期跨语言契约。它不改变旧 P7 制品信任，也不允许任意目录、任意脚本或未经固定摘要校验的源码安装。普通第三方安装、稳定 SDK/API 兼容承诺和正式跨语言协议均未开放。
 
@@ -69,6 +69,22 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 每个实例与消费方插件 ID 组合拥有独立的 `storageVersion`、表元数据和 KV 命名空间；同一逻辑表映射到按所有者哈希命名的物理表，实例之间、插件之间、以及替换后的存储提供方之间都不会共享数据。版本独立于插件发布版本。读取到更高版本时在任何迁移前直接拒绝降级。自动结构演进只允许新表、可空或带默认值的安全新列和普通索引；类型变更、删除字段/表、唯一索引及重命名等破坏性变化需要显式提升版本并提供顺序迁移。字段声明中的 `legacy` 数组允许在提升版本后把旧列重命名为新逻辑名；最终多表核对与版本号更新在同一事务提交。`declare` 的顺序迁移逐版本独立提交：每个成功版本及其步骤在进入下一版本前原子落库，后续版本失败会保留上一个成功版本并可重试；最终版本迁移、所有声明表的核对（含多表 `legacy`）与最终版本号仍为一个原子事务。存储元数据会与物理列、主键/自增、可空性、默认值和精确逻辑类型核对，未匹配显式迁移的合同变化会被拒绝，失败不会覆盖元数据。显式迁移支持删字段/表、改类型、显式改动字段属性或主键、声明式数据变换、建表、拆表和合表。JSON KV 持久化在数据库表中。
 
 内置存储插件只在自身查询上通过内部 GORM 连接适配器传递 PostgreSQL `QueryExecModeDescribeExec`，不修改共享连接池上其他使用方的查询执行模式，也不依赖错误字符串重试写入。未经后续备份阶段接入前，含插件存储数据的实例仍会被完整备份/恢复的未知表校验拒绝，避免静默遗漏；实例删除校验只精确识别内置存储元数据表布局及由目录记录按所有者和逻辑名重新计算、且与目录一致的生成物理表，不信任前缀，任何同名/相似命名的外来表继续按未知表拒绝，删除在同一事务中完成并检查目录遍历错误。
+
+### 文件、资产与内存缓存内置插件（Phase 3B）
+
+编译进二进制的三个独立原生插件 `files`、`assets`、`cache` 与 `storage` 一起注册在实例生命周期中。它们同样可被宿主显式停用并重新启用，但因 `Source=Native` 不可卸载；停用提供方会按现有依赖撤销规则退休消费方，重新启用后以新运行代恢复。公共稳定服务名分别为 `files`、`assets`、`cache`，操作集合与 Go 客户端（`pluginresources.FilesForRun` / `AssetsForRun` / `CacheForRun`）及受控 TypeScript SDK（`ctx.files` / `ctx.assets` / `ctx.cache`）完全一致，所有者始终是 `pluginlife` 在调用边界注入的调用方插件 ID。
+
+`files` 为每个实例与调用方插件 ID 建立独立物理命名空间和私有虚拟根 `data/`（默认，持久）、`cache/`（可重建）、`temp/`（临时，提供方激活时清理）。路径只接受虚拟相对路径，拒绝绝对路径、`..` 与反斜杠，所有访问经由 `os.Root` 限制在私有根内，包括阻止符号链接逃逸；支持 `mkdir`、字节 `write`/`read`、`list`、`move`、`remove`，仅使用本地文件系统，不提供任意宿主机路径或远程存储。受控桥接以 Base64 承载字节，SDK 暴露 `Uint8Array`。
+
+`assets` 以 SHA-256 内容哈希在同一实例内做物理去重，但 `put(bytes)` 每次都返回由宿主生成的独立随机不透明引用 ID，引用与权限按调用方插件 ID 持久隔离，哈希本身不授予访问权。`get`/`remove` 只匹配调用方自己的引用；最后一个引用释放时删除物理二进制，提供方激活时清理无引用残留并核对引用计数。并发引用增删在同一实例配额锁与数据库事务内串行化，物理文件只在最后一个引用提交删除后移除；不同实例各有独立目录与元数据行，不跨实例共享。
+
+`cache` 是独立于持久 GORM KV 的进程内 JSON 服务，`set(key, jsonValue, ttlMilliseconds)`、`get`、`delete`、`clear` 全部按调用方隔离；TTL 到期后读取视为不存在，删除与清空只影响调用方，进程或运行时重建后为空，不进入任何备份。它不使用 Redis 或 S3。
+
+### 插件资源配额与受信配置/用量接缝
+
+`pluginquota.Manager` 为每个实例串行化跨 `storage`、`files`、`assets` 的持久写，并按实例与调用方插件 ID 持久化可选上限（0 表示无限，默认无限）。用量快照在每次受配额约束的写入前后从持久状态重新计算：插件声明表的逻辑值字节、KV JSON 字节、私有文件字节与资产逻辑引用字节计入插件；实例总用量只把唯一物理资产内容计一次，因此两个插件各引用同一个 2MB 资产时两个插件各计 2MB、实例只计 2MB。达到或超过上限时读取、删除、同大小覆盖与缩小仍允许，只有增长会以 `ErrQuotaExceeded` 拒绝；数据库写入在单事务内校验并在失败时回滚，`define`/`declare` 的每个模式事务（包括逐版本独立提交的迁移）也执行同一前后校验并在失败时回滚该步的 DDL、数据、目录与版本，文件与资产在持锁状态下先校验后写入，因此并发跨服务写不会越过上限，重启后用量与上限从持久数据恢复。默认不限额时在既有实例锁下只查询适用上限并跳过高成本的全量扫描；`Limits` 只读取配额配置，按需 `Usage` 仍从持久状态准确计算。PostgreSQL 的配额扫描使用 `QueryExecModeDescribeExec`，避免模式变化后 `SELECT *` 复用失效的缓存计划。
+
+配额配置与用量只通过可信 Go 接缝 `Runtime.PluginQuota()`（`SetInstanceLimit`、`SetPluginLimit`、`Limits`、`Usage`）暴露给后续 Phase 3C 管理 UI；公共服务没有修改配额或指定所有者的操作，访客无法抬高自己的配额。资源元数据表（`plugin_asset_blobs`、`plugin_asset_refs`、`plugin_resource_quotas`）沿用插件存储元数据的精确布局校验与实例删除清理；在 Phase 3C 备份接入前，非空资源元数据同样使完整备份/恢复的未知表校验拒绝，避免静默遗漏。
 
 ### 权限、资源归属与清理
 
@@ -85,10 +101,12 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 - `pnpm --filter frostagent_core test`
 - `go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'`
 - `go test -tags plugins,purego ./internal/pluginstorage`
-- `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle'`
+- `go test ./internal/pluginquota`
+- `go test -tags plugins,purego ./internal/pluginresources`
+- `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltin.*PluginRuntimeLifecycle'`
 - `go test ./internal/toolruntime ./internal/llm -run '^TestExtension'`
 
-`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
+`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle（包含 Phase 3B 的 `extension-resources`）。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
 
 ### 兼容性与尚未完成的架构目标
 

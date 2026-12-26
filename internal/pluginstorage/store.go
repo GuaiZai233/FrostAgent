@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -52,6 +53,7 @@ type owner struct {
 type Service struct {
 	db         *storage.DB
 	instanceID string
+	quota      *pluginquota.Manager
 	gormMu     sync.Mutex
 	gormDB     *sql.DB
 	gorm       *gorm.DB
@@ -61,13 +63,19 @@ type Service struct {
 }
 
 func NewService(db *storage.DB, instanceID string) (*Service, error) {
+	return NewServiceWithQuota(db, instanceID, nil)
+}
+
+// NewServiceWithQuota binds storage mutations to the instance's shared quota
+// accounting manager.
+func NewServiceWithQuota(db *storage.DB, instanceID string, quota *pluginquota.Manager) (*Service, error) {
 	if db == nil || db.SQL == nil || strings.TrimSpace(instanceID) == "" || instanceID != strings.TrimSpace(instanceID) {
 		return nil, ErrInvalid
 	}
 	if db.Backend != storage.SQLite && db.Backend != storage.Postgres {
 		return nil, fmt.Errorf("%w: unsupported backend", ErrInvalid)
 	}
-	return &Service{db: db, instanceID: instanceID}, nil
+	return &Service{db: db, instanceID: instanceID, quota: quota}, nil
 }
 
 // engine returns the GORM facade bound to the current shared connection. It is
@@ -135,6 +143,112 @@ func (s *Service) ensureMeta(ctx context.Context) error {
 	}
 	s.metaReady = true
 	return nil
+}
+
+func gormQuerier(tx *gorm.DB) (pluginquota.Querier, error) {
+	if tx == nil || tx.Statement == nil {
+		return nil, fmt.Errorf("%w: transaction querier unavailable", ErrInvalid)
+	}
+	if q, ok := tx.Statement.ConnPool.(pluginquota.Querier); ok {
+		return q, nil
+	}
+	return nil, fmt.Errorf("%w: transaction querier unavailable", ErrInvalid)
+}
+
+// mutate serializes persistent writes with files/assets quota accounting,
+// runs the mutation in one transaction and rejects growth that would exceed a
+// configured cap, rolling the transaction back atomically. Uncapped instances
+// and owners bypass expensive usage scans entirely.
+func (s *Service) mutate(ctx context.Context, o owner, fn func(*gorm.DB) (any, error)) (any, error) {
+	if s.quota != nil {
+		unlock := s.quota.Lock()
+		defer unlock()
+	}
+	if err := s.ensureMeta(ctx); err != nil {
+		return nil, err
+	}
+	enforce := false
+	if s.quota != nil {
+		if err := s.quota.Ensure(ctx); err != nil {
+			return nil, err
+		}
+		instanceLimit, pluginLimit, err := s.quota.ApplicableLimitsLocked(ctx, o.plugin)
+		if err != nil {
+			return nil, err
+		}
+		enforce = instanceLimit > 0 || pluginLimit > 0
+	}
+	g, err := s.engine()
+	if err != nil {
+		return nil, err
+	}
+	var result any
+	err = g.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var before pluginquota.Snapshot
+		var q pluginquota.Querier
+		if enforce {
+			var qerr error
+			q, qerr = gormQuerier(tx)
+			if qerr != nil {
+				return qerr
+			}
+			before, qerr = s.quota.UsageInQuerier(ctx, q)
+			if qerr != nil {
+				return qerr
+			}
+		}
+		value, err := fn(tx)
+		if err != nil {
+			return err
+		}
+		if enforce {
+			after, err := s.quota.UsageInQuerier(ctx, q)
+			if err != nil {
+				return err
+			}
+			if err := s.quota.CheckTransition(o.plugin, before, after); err != nil {
+				return err
+			}
+		}
+		result = value
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// quotaTx runs one schema transaction body with the same before/after quota
+// check used by data mutations, rolling back DDL, data, catalog and version on
+// failure. Uncapped instances/owners skip usage scans.
+func (s *Service) quotaTx(ctx context.Context, o owner, tx *gorm.DB, mutate func() error) error {
+	if s.quota == nil {
+		return mutate()
+	}
+	q, err := gormQuerier(tx)
+	if err != nil {
+		return err
+	}
+	instanceLimit, pluginLimit, err := s.quota.LimitsForQuerier(ctx, q, o.plugin)
+	if err != nil {
+		return err
+	}
+	if instanceLimit == 0 && pluginLimit == 0 {
+		return mutate()
+	}
+	before, err := s.quota.UsageInQuerier(ctx, q)
+	if err != nil {
+		return err
+	}
+	if err := mutate(); err != nil {
+		return err
+	}
+	after, err := s.quota.UsageInQuerier(ctx, q)
+	if err != nil {
+		return err
+	}
+	return s.quota.CheckTransition(o.plugin, before, after)
 }
 
 func (s *Service) callerOwner(ctx context.Context) (owner, error) {
@@ -345,6 +459,13 @@ func (s *Service) handleDefine(ctx context.Context, input any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.quota != nil {
+		unlock := s.quota.Lock()
+		defer unlock()
+		if err := s.quota.Ensure(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.define(ctx, o, req); err != nil {
 		return nil, err
 	}
@@ -363,6 +484,13 @@ func (s *Service) handleDeclare(ctx context.Context, input any) (any, error) {
 	o, err := s.callerOwner(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if s.quota != nil {
+		unlock := s.quota.Lock()
+		defer unlock()
+		if err := s.quota.Ensure(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.declare(ctx, o, req); err != nil {
 		return nil, err
@@ -383,11 +511,9 @@ func (s *Service) handleCreate(ctx context.Context, input any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	g, err := s.engine()
-	if err != nil {
-		return nil, err
-	}
-	return s.create(ctx, g, o, req.Table, req.Values)
+	return s.mutate(ctx, o, func(tx *gorm.DB) (any, error) {
+		return s.create(ctx, tx, o, req.Table, req.Values)
+	})
 }
 
 func (s *Service) handleSelect(ctx context.Context, input any) (any, error) {
@@ -415,11 +541,9 @@ func (s *Service) handleUpdate(ctx context.Context, input any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	g, err := s.engine()
-	if err != nil {
-		return nil, err
-	}
-	return s.update(ctx, g, o, req)
+	return s.mutate(ctx, o, func(tx *gorm.DB) (any, error) {
+		return s.update(ctx, tx, o, req)
+	})
 }
 
 func (s *Service) handleRemove(ctx context.Context, input any) (any, error) {
@@ -431,11 +555,9 @@ func (s *Service) handleRemove(ctx context.Context, input any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	g, err := s.engine()
-	if err != nil {
-		return nil, err
-	}
-	return s.remove(ctx, g, o, req)
+	return s.mutate(ctx, o, func(tx *gorm.DB) (any, error) {
+		return s.remove(ctx, tx, o, req)
+	})
 }
 
 func (s *Service) handleAggregate(ctx context.Context, input any) (any, error) {
@@ -463,7 +585,12 @@ func (s *Service) handleKVSet(ctx context.Context, input any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return true, s.kvSet(ctx, o, req.Key, req.Value)
+	return s.mutate(ctx, o, func(tx *gorm.DB) (any, error) {
+		if err := s.kvSetTx(ctx, tx, o, req.Key, req.Value); err != nil {
+			return nil, err
+		}
+		return true, nil
+	})
 }
 
 func (s *Service) handleKVGet(ctx context.Context, input any) (any, error) {
@@ -487,7 +614,9 @@ func (s *Service) handleKVDelete(ctx context.Context, input any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.kvDelete(ctx, o, req.Key)
+	return s.mutate(ctx, o, func(tx *gorm.DB) (any, error) {
+		return s.kvDeleteTx(ctx, tx, o, req.Key)
+	})
 }
 
 func (s *Service) handleBatch(ctx context.Context, input any) (any, error) {
@@ -500,19 +629,16 @@ func (s *Service) handleBatch(ctx context.Context, input any) (any, error) {
 		return nil, err
 	}
 	var results []any
-	g, err := s.engine()
-	if err != nil {
-		return nil, err
-	}
-	err = g.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	_, err = s.mutate(ctx, o, func(tx *gorm.DB) (any, error) {
+		results = nil
 		for _, op := range req.Operations {
 			value, err := s.executeOperation(ctx, tx, o, op, false)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			results = append(results, value)
 		}
-		return nil
+		return map[string]any{"results": results}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -530,19 +656,16 @@ func (s *Service) handleTransaction(ctx context.Context, input any) (any, error)
 		return nil, err
 	}
 	var results []any
-	g, err := s.engine()
-	if err != nil {
-		return nil, err
-	}
-	err = g.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	_, err = s.mutate(ctx, o, func(tx *gorm.DB) (any, error) {
+		results = nil
 		for _, op := range req.Operations {
 			value, err := s.executeOperation(ctx, tx, o, op, true)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			results = append(results, value)
 		}
-		return nil
+		return map[string]any{"results": results}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -678,33 +801,25 @@ func (s *Service) create(ctx context.Context, tx *gorm.DB, o owner, table string
 	if len(row) == 0 {
 		return nil, fmt.Errorf("%w: no values to insert", ErrInvalid)
 	}
-	var output map[string]any
-	err = tx.WithContext(ctx).Transaction(func(inner *gorm.DB) error {
-		if err := inner.Table(physical).Create(row).Error; err != nil {
-			return err
-		}
-		if schema.Primary != "" && schema.AutoInc {
-			if _, ok := row[schema.Primary]; !ok || row[schema.Primary] == nil {
-				var id int64
-				if s.db.Backend == storage.Postgres {
-					if err := inner.Raw(`SELECT currval(pg_catalog.pg_get_serial_sequence(?, ?))`, physical, schema.Primary).Scan(&id).Error; err != nil {
-						return err
-					}
-				} else {
-					if err := inner.Raw(`SELECT last_insert_rowid()`).Scan(&id).Error; err != nil {
-						return err
-					}
-				}
-				row[schema.Primary] = id
-			}
-		}
-		output = rowToOutput(schema, row)
-		return nil
-	})
-	if err != nil {
+	if err := tx.WithContext(ctx).Table(physical).Create(row).Error; err != nil {
 		return nil, err
 	}
-	return output, nil
+	if schema.Primary != "" && schema.AutoInc {
+		if _, ok := row[schema.Primary]; !ok || row[schema.Primary] == nil {
+			var id int64
+			if s.db.Backend == storage.Postgres {
+				if err := tx.WithContext(ctx).Raw(`SELECT currval(pg_catalog.pg_get_serial_sequence(?, ?))`, physical, schema.Primary).Scan(&id).Error; err != nil {
+					return nil, err
+				}
+			} else {
+				if err := tx.WithContext(ctx).Raw(`SELECT last_insert_rowid()`).Scan(&id).Error; err != nil {
+					return nil, err
+				}
+			}
+			row[schema.Primary] = id
+		}
+	}
+	return rowToOutput(schema, row), nil
 }
 
 func (s *Service) selectRows(ctx context.Context, tx *gorm.DB, o owner, req SelectRequest) (any, error) {

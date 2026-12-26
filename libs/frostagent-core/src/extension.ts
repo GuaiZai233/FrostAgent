@@ -4,6 +4,14 @@ import {
   type StorageApi,
   type StorageDeclaration,
 } from './storage';
+import {
+  createAssets,
+  createCache,
+  createFiles,
+  type AssetsApi,
+  type CacheApi,
+  type FilesApi,
+} from './resources';
 
 /**
  * Experimental extension boundary used only by controlled fixtures. It is not
@@ -84,6 +92,15 @@ export interface ExtensionCore {
    * public `storage` service. Accessing it declares the required service.
    */
   readonly storage: StorageApi;
+  /**
+   * Private virtual file roots (`data/`, `cache/`, `temp/`) bound to this
+   * extension's own plugin owner via the public `files` service.
+   */
+  readonly files: FilesApi;
+  /** Opaque per-owner asset references via the public `assets` service. */
+  readonly assets: AssetsApi;
+  /** Caller-scoped in-memory JSON cache via the public `cache` service. */
+  readonly cache: CacheApi;
 }
 
 export type ExtensionPlugin = (core: Readonly<ExtensionCore>) => () => void;
@@ -237,6 +254,9 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
 
     let storage: StorageApi | undefined;
     let storageDeclaration: StorageDeclaration | undefined;
+    let files: FilesApi | undefined;
+    let assets: AssetsApi | undefined;
+    let cache: CacheApi | undefined;
     const core: ExtensionCore = {
       service(name, operations) {
         check();
@@ -334,6 +354,21 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
           });
         }
         return storage;
+      },
+      get files() {
+        check();
+        if (!files) files = createFiles(requireService('files'));
+        return files;
+      },
+      get assets() {
+        check();
+        if (!assets) assets = createAssets(requireService('assets'));
+        return assets;
+      },
+      get cache() {
+        check();
+        if (!cache) cache = createCache(requireService('cache'));
+        return cache;
       },
     };
     const release = root.reflect.provide(
