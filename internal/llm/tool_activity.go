@@ -165,28 +165,29 @@ func appendToContent(content any, block string) any {
 	}
 }
 
+func scrubToolActivityTags(text string) string {
+	if !strings.Contains(strings.ToLower(text), toolActivityTag) {
+		return text
+	}
+	return toolActivityTagPattern.ReplaceAllString(text, "＜$1")
+}
+
 // neutralizeToolActivityTags rewrites the opening angle bracket of any lookalike
 // tag to its full-width form. System messages are backend-owned and skipped.
 func neutralizeToolActivityTags(messages []ChatMessage) []ChatMessage {
 	result := append([]ChatMessage(nil), messages...)
-	scrub := func(text string) string {
-		if !strings.Contains(strings.ToLower(text), toolActivityTag) {
-			return text
-		}
-		return toolActivityTagPattern.ReplaceAllString(text, "＜$1")
-	}
 	for i := range result {
 		if result[i].Role == "system" {
 			continue
 		}
 		switch value := result[i].Content.(type) {
 		case string:
-			result[i].Content = scrub(value)
+			result[i].Content = scrubToolActivityTags(value)
 		case []core.ContentPart:
 			parts := append([]core.ContentPart(nil), value...)
 			for j := range parts {
 				if parts[j].Type == string(core.ContentPartTypeText) {
-					parts[j].Text = scrub(parts[j].Text)
+					parts[j].Text = scrubToolActivityTags(parts[j].Text)
 				}
 			}
 			result[i].Content = parts

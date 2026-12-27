@@ -11,6 +11,9 @@ type ToolExecutionResult struct {
 	// must be replaced by a fixed notice. The current turn still receives
 	// Content; only later archive reads are denied the original text.
 	HistoryModelPrivate bool
+	// ContextPin is a verified, JSON-encoded excerpt pending result inspection.
+	// Only the dialogue loop may commit it, never the interruptible worker.
+	ContextPin string
 	// RawResult preserves the logical MCP response before display formatting.
 	RawResult      string
 	HistoryRefID   string

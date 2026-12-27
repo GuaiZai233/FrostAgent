@@ -357,6 +357,8 @@ func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconf
 	engine.ToolRegistry[historyTool.Name()] = historyTool
 	toolHistoryTool := tools.NewToolHistoryTool(engine)
 	engine.ToolRegistry[toolHistoryTool.Name()] = toolHistoryTool
+	pinTool := tools.NewPinToolResultToContextTool(engine)
+	engine.ToolRegistry[pinTool.Name()] = pinTool
 	memTool := tools.NewMemoryTool(engine)
 	engine.ToolRegistry[memTool.Name()] = memTool
 	overrideConfigTool := tools.OverrideFrostAgentConfigTool(engine, settingsWriteMu)

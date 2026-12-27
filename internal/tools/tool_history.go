@@ -10,9 +10,62 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 )
+
+func NewPinToolResultToContextTool(engine *llm.Engine) Tool {
+	return Tool{
+		name:        llm.PinToolResultName,
+		description: "对于你认为重要或可能被反复召回的单轮工具调用结果，注入进上下文持久化，避免后续反复回查历史造成额外开销。尽量避免大段内容和低价值内容。",
+		parameter: map[string]any{"type": "object", "additionalProperties": false,
+			"properties": map[string]any{
+				"ref_id":  map[string]any{"type": "string", "description": "本轮已完成的工具返回中的完整 fa_toolcall_<UUIDv4> 引用。"},
+				"excerpt": map[string]any{"type": "string", "minLength": 1, "maxLength": llm.MaxPinExcerptChars, "description": "逐字摘录结果中的一段连续原文，不含引用附记。仅在本轮正常结束后写入，随会话压缩、裁剪。"},
+			}, "required": []string{"ref_id", "excerpt"}},
+		configuredForContext: func(ctx context.Context) bool {
+			run, ok := llm.RunContextFromContext(ctx)
+			return !ok || run.CanPinToolResult()
+		},
+		executeResult: func(ctx context.Context, raw string) (core.ToolExecutionResult, error) {
+			ref, excerpt, ok := parsePinArguments(raw)
+			if !ok {
+				return core.ToolExecutionResult{}, invalidToolArguments("请提供仅含 ref_id 和 excerpt 的 JSON 对象，字段名须小写且不能重复", nil)
+			}
+			return engine.PrepareToolPin(ctx, ref, excerpt), nil
+		},
+	}
+}
+
+// Successful calls expose the original arguments through read_tool_history.
+// Struct decoding would silently accept duplicate keys and case aliases,
+// leaving earlier values in the archive without ever validating them.
+func parsePinArguments(raw string) (string, string, bool) {
+	d := json.NewDecoder(strings.NewReader(raw))
+	if start, err := d.Token(); err != nil || start != json.Delim('{') {
+		return "", "", false
+	}
+	fields := make(map[string]string, 2)
+	for d.More() {
+		key, err := d.Token()
+		if err != nil || (key != "ref_id" && key != "excerpt") {
+			return "", "", false
+		}
+		name := key.(string)
+		if _, seen := fields[name]; seen {
+			return "", "", false
+		}
+		value, err := d.Token()
+		text, ok := value.(string)
+		if err != nil || !ok {
+			return "", "", false
+		}
+		fields[name] = text
+	}
+	end, err := d.Token()
+	return fields["ref_id"], fields["excerpt"], len(fields) == 2 && err == nil && end == json.Delim('}') && d.Decode(new(any)) == io.EOF
+}
 
 func NewToolHistoryTool(engine *llm.Engine) Tool {
 	return Tool{
