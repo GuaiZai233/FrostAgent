@@ -137,6 +137,75 @@ func TestQQRejectsInvalidRequestsAndRawActions(t *testing.T) {
 	}
 }
 
+func TestQQDiscoveryTargetIDContract(t *testing.T) {
+	tool := QQTool()
+	checkTypes := func(source, text string) {
+		t.Helper()
+		for _, field := range []string{"target_user_id", "target_group_id"} {
+			if !strings.Contains(text, field+" (string)") {
+				t.Errorf("%s: missing string type for %s", source, field)
+			}
+		}
+	}
+	checkTypes("description", tool.Description())
+	for _, action := range []string{"", "send", "forward_message", "forward_bundle"} {
+		result, err := tool.ExecuteResult(qqTestContext(), `{"action":"discover","capability":"`+action+`"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var help struct{ Scope, Parameters string }
+		if err := json.Unmarshal([]byte(result.Content), &help); err != nil {
+			t.Fatal(err)
+		}
+		if action == "" {
+			checkTypes("discover", help.Scope)
+			continue
+		}
+		checkTypes(action, help.Parameters)
+		if action == "send" {
+			var example string
+			for line := range strings.SplitSeq(help.Parameters, "\n") {
+				if strings.HasPrefix(line, "{") {
+					example = line
+					break
+				}
+			}
+			prepared, err := tool.ExecuteResult(qqTestContext(), example)
+			if err != nil || !strings.Contains(prepared.PlatformActionPayload, `"target_user_id":"`) {
+				t.Fatalf("missing or invalid cross-session send example: %s: %v", example, err)
+			}
+		}
+	}
+}
+
+func TestQQTargetIDRepairHint(t *testing.T) {
+	for _, field := range []string{"target_user_id", "target_group_id"} {
+		for _, value := range []string{`42`, `null`, `""`, `{"private":"secret"}`} {
+			raw := `{"action":"send","arguments":{"` + field + `":` + value + `,"messages":[{"type":"plain","text":"fixture"}]}}`
+			result, err := QQTool().ExecuteResult(qqTestContext(), raw)
+			if err == nil || result.PlatformActionPayload != "" {
+				t.Fatalf("invalid target prepared: %s", raw)
+			}
+			hint := core.ToolFailureSummary("", err)
+			if !strings.Contains(hint, "arguments."+field) || !strings.Contains(hint, "字符串") || strings.Contains(hint, "secret") || strings.Contains(hint, "42") || strings.Contains(hint, "json:") {
+				t.Errorf("unexpected model hint for %s=%s: %s", field, value, hint)
+			}
+		}
+	}
+}
+
+func TestQQTargetHintDoesNotApplyToOtherErrors(t *testing.T) {
+	for _, raw := range []string{
+		`{"action":"poke","arguments":{"target_user_id":42}}`,
+		`{"action":"send","arguments":{"target_user_id":"42","messages":false}}`,
+	} {
+		result, err := QQTool().ExecuteResult(qqTestContext(), raw)
+		if err == nil || result.PlatformActionPayload != "" || strings.Contains(core.ToolFailureSummary("", err), "arguments.target_user_id") {
+			t.Errorf("unexpected result for %s: %+v %v", raw, result, err)
+		}
+	}
+}
+
 func TestQQDiscoveryShowsOnlyConfiguredTargets(t *testing.T) {
 	config, err := instanceconfig.Open(filepath.Join(t.TempDir(), "instance.env"), false)
 	if err != nil {
