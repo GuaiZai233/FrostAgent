@@ -68,6 +68,11 @@ func ModulePayloadDigest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ValidModuleRecordID checks whether an ID fits the persisted record envelope.
+func ValidModuleRecordID(id string) bool {
+	return len(id) <= 256 && modulePayloadID.MatchString(id)
+}
+
 func ValidateModulePayloads(records []ModulePayload) error {
 	if len(records) > MaxModulePayloadRecords {
 		return fmt.Errorf("too many module payload records")
@@ -75,7 +80,7 @@ func ValidateModulePayloads(records []ModulePayload) error {
 	seen := make(map[string]bool, len(records))
 	total := 0
 	for _, p := range records {
-		if len(p.ModuleID) > 128 || len(p.RecordID) > 256 || !modulePayloadID.MatchString(p.ModuleID) || !modulePayloadID.MatchString(p.RecordID) {
+		if len(p.ModuleID) > 128 || !modulePayloadID.MatchString(p.ModuleID) || !ValidModuleRecordID(p.RecordID) {
 			return fmt.Errorf("invalid module payload identity")
 		}
 		key := p.ModuleID + "\x00" + p.RecordID

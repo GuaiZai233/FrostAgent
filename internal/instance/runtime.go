@@ -56,15 +56,7 @@ type runtimeHost struct {
 	securityController                    *security.Controller
 	db                                    *storage.DB
 	settingsWriteMu                       tools.ConfigWriteLock
-}
-
-func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconfig.Store, logger *logs.Store, billingClient *billing.Client, mcpManager *mcp.Manager, mcpGetenv func(string) string, sandboxManager *sandbox.ConfigManager, instanceID string, enabled bool, securityController *security.Controller, db *storage.DB, settingsWriteMu tools.ConfigWriteLock) (*Runtime, error) {
-	return buildRuntimeWithModules(runtimeHost{
-		dir: dir, prefix: prefix, wsListenAddr: wsListenAddr, instanceID: instanceID, enabled: enabled,
-		config: config, global: global, logger: logger, billingClient: billingClient,
-		mcpManager: mcpManager, mcpGetenv: mcpGetenv, sandboxManager: sandboxManager,
-		securityController: securityController, db: db, settingsWriteMu: settingsWriteMu,
-	}, builtinRuntimeModules())
+	additionalPlugins                     pluginDefinitions
 }
 
 func builtinRuntimeModules() []RuntimeModule {

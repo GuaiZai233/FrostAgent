@@ -61,7 +61,6 @@ type runtimeServices struct {
 }
 
 type RuntimeContribution struct {
-	plugins    []pluginlife.Definition
 	catalog    []llm.ToolExecutor
 	services   runtimeServices
 	tools      []llm.ToolExecutor
@@ -310,7 +309,6 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 			owner.state = moduleFailed
 			return fmt.Errorf("runtime module %s: %w", m.Name, err)
 		}
-		definitions = append(definitions, c.plugins...)
 		catalog = append(catalog, c.catalog...)
 		tools = append(tools, c.tools...)
 		childTools = append(childTools, c.childTools...)
@@ -328,10 +326,15 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 		if err != nil {
 			return err
 		}
-		definitions = append(builtins, definitions...)
+		definitions = builtins
 		catalog = append(catalog, tools...)
+	} else if deps.additionalPlugins != nil {
+		definitions = deps.additionalPlugins()
 	}
-	a.nativeIDs = nativeDefinitionIDs(definitions)
+	a.nativeIDs, err = nativeDefinitionIDs(definitions)
+	if err != nil {
+		return err
+	}
 	toolBackup := deps.engine.BackupTools()
 	rollbackTools := func() { deps.engine.RestoreTools(toolBackup) }
 	// P1 validates schemas and duplicates across both scopes atomically. Never

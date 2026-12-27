@@ -32,7 +32,8 @@ func jsonDecodeStrict(r *http.Request, dst any) error {
 	if err := decoder.Decode(dst); err != nil {
 		return err
 	}
-	if decoder.More() {
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
 		return fmt.Errorf("trailing content")
 	}
 	return nil

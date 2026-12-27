@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -630,6 +631,49 @@ func TestNativeBuiltinIntentBackupRoundTripAndOldDefault(t *testing.T) {
 	}
 }
 
+func TestNativeBuiltinDisableRetiresPendingEnable(t *testing.T) {
+	m := testManager(t)
+	entered := make(chan struct{})
+	block := make(chan struct{})
+	const plugin = "pending-enable"
+	m.additionalPlugins = func() []pluginlife.Definition {
+		return []pluginlife.Definition{{ID: plugin, Source: pluginlife.Native, Version: "1", Activate: func(_ context.Context, r *pluginlife.Run) error {
+			select {
+			case <-block:
+				close(entered)
+				<-r.Context().Done()
+			default:
+			}
+			return nil
+		}}}
+	}
+	id := create(t, m, "native-interleaving").ID
+	graph := nativeInstanceGraph(t, m, id)
+	if err := graph.Disable(plugin); err != nil {
+		t.Fatal(err)
+	}
+	close(block)
+	result := make(chan error, 1)
+	go func() { result <- graph.Enable(t.Context(), plugin) }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("activation did not start")
+	}
+	if err := graph.Disable(plugin); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, pluginlife.ErrRetired) {
+		t.Fatalf("superseded activation: %v", err)
+	}
+	if err := m.Restart(id); err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := nativeInstanceGraph(t, m, id).Status(plugin); !ok || s.Enabled || s.State != pluginlife.Disabled {
+		t.Fatalf("lost superseding disable: %+v", s)
+	}
+}
+
 func TestNativeBuiltinConcurrentToggleIntentConsistent(t *testing.T) {
 	t.Setenv("FROSTAGENT_DB_DRIVER", "sqlite")
 	t.Setenv("FROSTAGENT_DB_DSN", "")
@@ -658,6 +702,11 @@ func TestNativeBuiltinConcurrentToggleIntentConsistent(t *testing.T) {
 					err = graph.Disable("cache")
 				} else {
 					err = graph.Enable(t.Context(), "cache")
+					// Intent commits before activation. A later concurrent Disable
+					// may retire this candidate before it can publish.
+					if errors.Is(err, pluginlife.ErrRetired) {
+						continue
+					}
 				}
 				if err != nil {
 					errs <- err

@@ -223,6 +223,17 @@ func (m *Manager) handleNativePlugins(w http.ResponseWriter, r *http.Request, id
 	rt := i.runtime
 	i.mu.RUnlock()
 	if rt == nil || rt.assembly == nil || rt.assembly.lifecycle == nil {
+		if r.Method == http.MethodPost {
+			ids, err := m.nativePluginIDs(i)
+			if err != nil {
+				writeNativePluginError(w, err)
+				return
+			}
+			if !slices.Contains(ids, command.ID) {
+				writeNativePluginBadRequest(w)
+				return
+			}
+		}
 		writeNativePluginError(w, ErrBusy)
 		return
 	}

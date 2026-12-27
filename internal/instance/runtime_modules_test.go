@@ -175,15 +175,9 @@ func TestRuntimeModuleDeferredNativeWorkers(t *testing.T) {
 		var started, ticks atomic.Int32
 		var consumer pluginlife.Service
 		changes := make(chan string, 4)
-		modules := builtinRuntimeModules()
-		last := &modules[len(modules)-1]
-		base := last.Init
-		last.Init = func(d RuntimeDependencies) (RuntimeContribution, error) {
-			c, err := base(d)
-			if err != nil {
-				return c, err
-			}
-			c.plugins = append(c.plugins,
+		host := candidateHost(m, item, item.config, enabled)
+		host.additionalPlugins = func() []pluginlife.Definition {
+			return []pluginlife.Definition{
 				pluginlife.Definition{ID: "probe", Version: "1", Source: pluginlife.Native, Activate: func(ctx context.Context, r *pluginlife.Run) error {
 					if err := r.Provide(key.Name, func(context.Context, any) (any, error) { return "ok", nil }); err != nil {
 						return err
@@ -210,10 +204,9 @@ func TestRuntimeModuleDeferredNativeWorkers(t *testing.T) {
 				pluginlife.Definition{ID: "probe-observer", Version: "1", Source: pluginlife.Native, Optional: []pluginlife.Key{key},
 					Changed:  func(_ *pluginlife.Run, _ pluginlife.Key, _ pluginlife.Service) { changes <- "changed" },
 					Activate: func(context.Context, *pluginlife.Run) error { return nil }},
-			)
-			return c, nil
+			}
 		}
-		rt, err := buildRuntimeWithModules(candidateHost(m, item, item.config, enabled), modules)
+		rt, err := buildRuntimeWithModules(host, builtinRuntimeModules())
 		if fail {
 			if err == nil || rt != nil {
 				t.Fatalf("failing native activation was accepted: %p %v", rt, err)
@@ -319,6 +312,13 @@ func TestRuntimeModuleToolRollbackRestoresEngine(t *testing.T) {
 			}
 			oldMain, oldChild := engine.ToolRegistry, engine.SubagentTools
 			var a runtimeAssembly
+			if failure == "native activation" {
+				d.additionalPlugins = func() []pluginlife.Definition {
+					return []pluginlife.Definition{{ID: "failing", Version: "1", Source: pluginlife.Native, Activate: func(context.Context, *pluginlife.Run) error {
+						return errors.New("fixture activation failure")
+					}}}
+				}
+			}
 			module := RuntimeModule{Name: "app", Init: func(RuntimeDependencies) (RuntimeContribution, error) {
 				var c RuntimeContribution
 				c.services.engine = engine
@@ -326,10 +326,6 @@ func TestRuntimeModuleToolRollbackRestoresEngine(t *testing.T) {
 				if failure == "duplicate catalog" {
 					c.tools = []llm.ToolExecutor{rollbackTestTool{"duplicate"}}
 					c.catalog = []llm.ToolExecutor{rollbackTestTool{"duplicate"}}
-				} else {
-					c.plugins = []pluginlife.Definition{{ID: "failing", Version: "1", Source: pluginlife.Native, Activate: func(context.Context, *pluginlife.Run) error {
-						return errors.New("fixture activation failure")
-					}}}
 				}
 				return c, nil
 			}}

@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
@@ -9,8 +10,14 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginresources"
+	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
+
+// Definition factories must be side-effect free and return the same IDs even
+// when there is no runtime. Only pluginlife may activate their handlers.
+type pluginDefinitions func() []pluginlife.Definition
 
 // Construct definitions only. Offline data management must be able to identify
 // protected owners without starting a runtime or activating any plugin.
@@ -30,17 +37,25 @@ func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.En
 	}
 	balance, query, tool := balancePlugins(version, host.config.Get, router, engine)
 	defs := append([]pluginlife.Definition{store}, resources...)
-	return append(defs, balance, query), []llm.ToolExecutor{tool}, nil
+	defs = append(defs, balance, query)
+	if host.additionalPlugins != nil {
+		defs = append(defs, host.additionalPlugins()...)
+	}
+	return defs, []llm.ToolExecutor{tool}, nil
 }
 
-func nativeDefinitionIDs(defs []pluginlife.Definition) []string {
+func nativeDefinitionIDs(defs []pluginlife.Definition) ([]string, error) {
 	ids := make([]string, 0, len(defs))
 	for _, def := range defs {
-		if def.Source == pluginlife.Native {
-			ids = append(ids, def.ID)
+		if def.Source != pluginlife.Native {
+			continue
 		}
+		if plugins.BackupRecordID(def.ID) || !storage.ValidModuleRecordID(def.ID) || slices.Contains(ids, def.ID) {
+			return nil, fmt.Errorf("invalid or reserved native plugin ID %q", def.ID)
+		}
+		ids = append(ids, def.ID)
 	}
-	return ids
+	return ids, nil
 }
 
 func (m *Manager) nativePluginIDs(i *managed) ([]string, error) {
@@ -50,10 +65,10 @@ func (m *Manager) nativePluginIDs(i *managed) ([]string, error) {
 	if rt != nil && rt.assembly != nil {
 		return slices.Clone(rt.assembly.nativeIDs), nil
 	}
-	host := runtimeHost{db: m.db, dir: m.dir(i.id), instanceID: i.id}
+	host := runtimeHost{db: m.db, dir: m.dir(i.id), instanceID: i.id, additionalPlugins: m.additionalPlugins}
 	defs, _, err := builtinPlugins(host, nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	return nativeDefinitionIDs(defs), nil
+	return nativeDefinitionIDs(defs)
 }

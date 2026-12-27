@@ -44,27 +44,30 @@ func TestRuntimeModuleEventHubLifecycleAndInstanceIsolation(t *testing.T) {
 				if d.eventHub == nil {
 					return RuntimeContribution{}, errors.New("missing runtime event hub")
 				}
-				var contribution RuntimeContribution
-				if enabled {
-					contribution.plugins = []pluginlife.Definition{{
-						ID: "fixture-event-listener", Version: "1", Source: pluginlife.Native,
-						Activate: func(_ context.Context, r *pluginlife.Run) error {
-							generation := r.Generation
-							_, err := d.eventHub.SubscribeRun(r, "fixture/event", func(ctx context.Context, call *events.Call) (any, error) {
-								if runtimescope.FromContext(ctx) != nil {
-									return nil, errors.New("event listener inherited host scope")
-								}
-								fixture.got <- generation
-								return generation, nil
-							}, false)
-							return err
-						},
-					}}
-				}
-				return contribution, nil
+				return RuntimeContribution{}, nil
 			},
 		})
-		runtime, err := buildRuntimeWithModules(candidateHost(manager, item, config, enabled), modules)
+		host := candidateHost(manager, item, config, enabled)
+		host.additionalPlugins = func() []pluginlife.Definition {
+			return []pluginlife.Definition{{
+				ID: "fixture-event-listener", Version: "1", Source: pluginlife.Native,
+				Activate: func(_ context.Context, r *pluginlife.Run) error {
+					if !enabled {
+						return nil
+					}
+					generation := r.Generation
+					_, err := fixture.hub.SubscribeRun(r, "fixture/event", func(ctx context.Context, call *events.Call) (any, error) {
+						if runtimescope.FromContext(ctx) != nil {
+							return nil, errors.New("event listener inherited host scope")
+						}
+						fixture.got <- generation
+						return generation, nil
+					}, false)
+					return err
+				},
+			}}
+		}
+		runtime, err := buildRuntimeWithModules(host, modules)
 		if err != nil {
 			return nil, err
 		}
