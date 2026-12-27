@@ -97,8 +97,37 @@ func ValidateModulePayloads(records []ModulePayload) error {
 	return nil
 }
 
-func (d *DB) ModulePayloads(ctx context.Context, instanceID string) ([]ModulePayload, error) {
-	rows, err := d.SQL.QueryContext(ctx, d.Bind(`SELECT module_id,record_id,format_version,payload_base64,sha256,requires_rebind FROM module_payloads WHERE instance_id=? ORDER BY module_id,record_id`), instanceID)
+type modulePayloadRow interface {
+	Scan(dest ...any) error
+}
+
+func scanModulePayload(row modulePayloadRow) (ModulePayload, error) {
+	var p ModulePayload
+	var encoded string
+	var rebind int
+	if err := row.Scan(&p.ModuleID, &p.RecordID, &p.FormatVersion, &encoded, &p.SHA256, &rebind); err != nil {
+		return ModulePayload{}, err
+	}
+	if len(encoded) > base64.StdEncoding.EncodedLen(MaxModulePayloadBytes) {
+		return ModulePayload{}, fmt.Errorf("module payload exceeds size limit")
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return ModulePayload{}, fmt.Errorf("invalid module payload encoding: %w", err)
+	}
+	if rebind != 0 && rebind != 1 {
+		return ModulePayload{}, fmt.Errorf("invalid module payload binding state")
+	}
+	p.Data = data
+	p.RequiresRebind = rebind == 1
+	if err := ValidateModulePayloads([]ModulePayload{p}); err != nil {
+		return ModulePayload{}, err
+	}
+	return p, nil
+}
+
+func (d *DB) modulePayloads(ctx context.Context, query string, args ...any) ([]ModulePayload, error) {
+	rows, err := d.SQL.QueryContext(ctx, d.Bind(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -106,33 +135,41 @@ func (d *DB) ModulePayloads(ctx context.Context, instanceID string) ([]ModulePay
 	records := []ModulePayload{}
 	total := 0
 	for rows.Next() {
-		var p ModulePayload
-		var encoded string
-		var rebind int
-		if err := rows.Scan(&p.ModuleID, &p.RecordID, &p.FormatVersion, &encoded, &p.SHA256, &rebind); err != nil {
+		p, err := scanModulePayload(rows)
+		if err != nil {
 			return nil, err
 		}
-		if len(encoded) > base64.StdEncoding.EncodedLen(MaxModulePayloadBytes) {
-			return nil, fmt.Errorf("module payload exceeds size limit")
-		}
-		p.Data, err = base64.StdEncoding.Strict().DecodeString(encoded)
-		if err != nil {
-			return nil, fmt.Errorf("invalid module payload encoding: %w", err)
-		}
-		if rebind != 0 && rebind != 1 {
-			return nil, fmt.Errorf("invalid module payload binding state")
-		}
-		p.RequiresRebind = rebind == 1
 		records = append(records, p)
 		total += len(p.Data)
 		if len(records) > MaxModulePayloadRecords || total > MaxModulePayloadTotalBytes {
 			return nil, fmt.Errorf("module payload exceeds size limit")
 		}
-		if err := ValidateModulePayloads([]ModulePayload{p}); err != nil {
-			return nil, err
-		}
 	}
 	return records, rows.Err()
+}
+
+func (d *DB) ModulePayloads(ctx context.Context, instanceID string) ([]ModulePayload, error) {
+	return d.modulePayloads(ctx, `SELECT module_id,record_id,format_version,payload_base64,sha256,requires_rebind FROM module_payloads WHERE instance_id=? ORDER BY module_id,record_id`, instanceID)
+}
+
+// ModulePayloadsByModule reads one instance-owned module strictly without
+// decoding unrelated module rows. Corrupt or oversized target rows still fail.
+func (d *DB) ModulePayloadsByModule(ctx context.Context, instanceID, moduleID string) ([]ModulePayload, error) {
+	return d.modulePayloads(ctx, `SELECT module_id,record_id,format_version,payload_base64,sha256,requires_rebind FROM module_payloads WHERE instance_id=? AND module_id=? ORDER BY record_id`, instanceID, moduleID)
+}
+
+// ModulePayloadByID reads one strict record for a conditional save. A missing
+// record returns found=false; invalid target data returns an error.
+func (d *DB) ModulePayloadByID(ctx context.Context, instanceID, moduleID, recordID string) (ModulePayload, bool, error) {
+	row := d.SQL.QueryRowContext(ctx, d.Bind(`SELECT module_id,record_id,format_version,payload_base64,sha256,requires_rebind FROM module_payloads WHERE instance_id=? AND module_id=? AND record_id=?`), instanceID, moduleID, recordID)
+	p, err := scanModulePayload(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ModulePayload{}, false, nil
+	}
+	if err != nil {
+		return ModulePayload{}, false, err
+	}
+	return p, true, nil
 }
 
 // SaveModulePayload is insert-only when expected is nil, otherwise a conditional

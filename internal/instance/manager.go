@@ -1253,6 +1253,8 @@ func (m *Manager) api(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(path, "/")
 	if len(parts) == 3 && parts[1] == "plugins" {
 		switch parts[2] {
+		case "native":
+			m.handleNativePlugins(w, r, parts[0])
 		case "data":
 			m.handlePluginData(w, r, parts[0])
 		case "quota":

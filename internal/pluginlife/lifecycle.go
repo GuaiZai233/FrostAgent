@@ -158,6 +158,31 @@ type Manager struct {
 	started   bool
 	closeOnce sync.Once
 	closeErr  error
+	// intentMu serializes explicit enable/disable intent changes and their
+	// optional host-owned persistence. Close takes it before detaching or
+	// marking closed, so a retired graph can never write stale intent after
+	// its replacement starts. Generic lifecycle never imports persistence.
+	intentMu      sync.Mutex
+	persistIntent func(context.Context, string, bool) error
+}
+
+// SetIntentPersister installs an optional host callback for explicit
+// Enable/Disable calls. Registration, cancellation, reconciliation and close
+// never call it, so transient runtime states are not persisted as user intent.
+func (m *Manager) SetIntentPersister(persist func(context.Context, string, bool) error) {
+	m.intentMu.Lock()
+	defer m.intentMu.Unlock()
+	m.persistIntent = persist
+}
+
+func (m *Manager) persistIntentChange(ctx context.Context, id string, enabled bool) error {
+	if m.persistIntent == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return m.persistIntent(ctx, id, enabled)
 }
 
 func New(parent context.Context, sequence *atomic.Uint64) *Manager {
@@ -512,34 +537,123 @@ func (m *Manager) refreshCyclesLocked() {
 	}
 }
 
+func (m *Manager) enableCycleLocked(s *slot) error {
+	if s.live != nil {
+		return nil
+	}
+	previousEnabled, previousFailure, previousFailureRun := s.enabled, s.failure, s.failureRun
+	s.enabled, s.failure, s.failureRun = true, nil, nil
+	err := m.serviceCycleLocked(s.def.ID)
+	s.enabled, s.failure, s.failureRun = previousEnabled, previousFailure, previousFailureRun
+	return err
+}
+
+func (m *Manager) enableSlotLocked(s *slot) (*Run, error) {
+	if s.live == nil {
+		previousEnabled, previousFailure, previousFailureRun := s.enabled, s.failure, s.failureRun
+		s.enabled, s.failure, s.failureRun = true, nil, nil
+		if err := m.serviceCycleLocked(s.def.ID); err != nil {
+			s.enabled, s.failure, s.failureRun = previousEnabled, previousFailure, previousFailureRun
+			return nil, err
+		}
+		return m.reserve(s), nil
+	}
+	s.enabled = true
+	s.failure = nil
+	s.failureRun = nil
+	return nil, nil
+}
+
+func (m *Manager) stopSlotLocked(s *slot) ([]*Run, []*Run) {
+	s.enabled = false
+	s.failure = nil
+	s.failureRun = nil
+	var retired, pending []*Run
+	m.detach(s, &retired, &pending)
+	m.notifyLocked()
+	return retired, pending
+}
+
 // Enable also permits an explicit retry of a failed activation. An unrelated
 // service change must never repeat a failed activation or business operation.
 func (m *Manager) Enable(ctx context.Context, id string) error {
+	m.intentMu.Lock()
 	m.mu.Lock()
 	s := m.slots[id]
 	if m.closed || s == nil {
 		m.mu.Unlock()
+		m.intentMu.Unlock()
 		return ErrConflict
 	}
-	var r *Run
-	if s.live == nil {
-		previousEnabled, previousFailure, previousFailureRun := s.enabled, s.failure, s.failureRun
-		s.enabled, s.failure, s.failureRun = true, nil, nil
-		if err := m.serviceCycleLocked(id); err != nil {
-			s.enabled, s.failure, s.failureRun = previousEnabled, previousFailure, previousFailureRun
-			m.mu.Unlock()
+	if m.persistIntent == nil || s.def.Source != Native {
+		r, err := m.enableSlotLocked(s)
+		m.mu.Unlock()
+		m.intentMu.Unlock()
+		if err != nil {
 			return err
 		}
-		r = m.reserve(s)
-	} else {
-		s.enabled = true
-		s.failure = nil
-		s.failureRun = nil
+		return m.launch(ctx, r)
+	}
+	if err := m.enableCycleLocked(s); err != nil {
+		m.mu.Unlock()
+		m.intentMu.Unlock()
+		return err
 	}
 	m.mu.Unlock()
+	if err := m.persistIntentChange(ctx, id, true); err != nil {
+		m.intentMu.Unlock()
+		return err
+	}
+	m.mu.Lock()
+	if m.closed || m.slots[id] != s {
+		m.mu.Unlock()
+		m.intentMu.Unlock()
+		return ErrConflict
+	}
+	r, err := m.enableSlotLocked(s)
+	m.mu.Unlock()
+	m.intentMu.Unlock()
+	if err != nil {
+		return err
+	}
 	return m.launch(ctx, r)
 }
-func (m *Manager) Disable(id string) error { return m.stop(id, false) }
+
+func (m *Manager) Disable(id string) error {
+	m.intentMu.Lock()
+	m.mu.Lock()
+	s := m.slots[id]
+	if m.closed || s == nil {
+		m.mu.Unlock()
+		m.intentMu.Unlock()
+		return ErrConflict
+	}
+	if m.persistIntent == nil || s.def.Source != Native {
+		retired, pending := m.stopSlotLocked(s)
+		m.mu.Unlock()
+		m.intentMu.Unlock()
+		err := m.drainDetached(retired, pending)
+		m.reconcile()
+		return err
+	}
+	m.mu.Unlock()
+	if err := m.persistIntentChange(context.Background(), id, false); err != nil {
+		m.intentMu.Unlock()
+		return err
+	}
+	m.mu.Lock()
+	if m.closed || m.slots[id] != s {
+		m.mu.Unlock()
+		m.intentMu.Unlock()
+		return ErrConflict
+	}
+	retired, pending := m.stopSlotLocked(s)
+	m.mu.Unlock()
+	m.intentMu.Unlock()
+	err := m.drainDetached(retired, pending)
+	m.reconcile()
+	return err
+}
 func (m *Manager) Remove(id string) error {
 	cleanup, err := m.RemoveDeferred(id)
 	if err != nil {
@@ -590,32 +704,6 @@ func (m *Manager) RemoveDeferred(id string) (func() error, error) {
 		m.reconcile()
 		return err
 	}, nil
-}
-
-func (m *Manager) stop(id string, remove bool) error {
-	if remove {
-		cleanup, err := m.RemoveDeferred(id)
-		if err != nil {
-			return err
-		}
-		return cleanup()
-	}
-	m.mu.Lock()
-	s := m.slots[id]
-	if m.closed || s == nil {
-		m.mu.Unlock()
-		return ErrConflict
-	}
-	s.enabled = false
-	s.failure = nil
-	s.failureRun = nil
-	var retired, pending []*Run
-	m.detach(s, &retired, &pending)
-	m.notifyLocked()
-	m.mu.Unlock()
-	err := m.drainDetached(retired, pending)
-	m.reconcile()
-	return err
 }
 
 func (m *Manager) finalizeRemovalLocked(s *slot) {
@@ -763,6 +851,7 @@ func (m *Manager) Close() error {
 		if m.stopParent != nil {
 			m.stopParent()
 		}
+		m.intentMu.Lock()
 		m.mu.Lock()
 		m.closed = true
 		var retired, pending []*Run
@@ -771,6 +860,7 @@ func (m *Manager) Close() error {
 			m.detach(s, &retired, &pending)
 		}
 		m.mu.Unlock()
+		m.intentMu.Unlock()
 		m.closeErr = m.drainDetached(retired, pending)
 		m.pending.Wait()
 	})

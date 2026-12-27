@@ -115,7 +115,7 @@ declare module 'cordis' {
   }
 }
 
-type Send = (wire: string) => string;
+type Send = (wire: string, bytes?: Uint8Array) => string | Uint8Array;
 
 interface ServiceRegistration {
   operations: Map<string, ExtensionServiceHandler>;
@@ -153,23 +153,13 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
   let dispose: (() => Promise<void>) | undefined;
   let active = false;
 
-  function bridge(method: string, payload: unknown): unknown {
-    const request = current;
-    if (!request) throw Error();
-    const wire = request.send(
-      JSON.stringify({
-        protocolVersion: 1,
-        requestId: request.requestId,
-        method,
-        payload: JSON.stringify(payload),
-      }),
-    );
+  function decodeReply(wire: unknown, requestId: string): unknown {
     if (typeof wire !== 'string') throw Error();
     const reply: unknown = JSON.parse(wire);
     if (
       !isObject(reply) ||
       reply.protocolVersion !== 1 ||
-      reply.requestId !== request.requestId ||
+      reply.requestId !== requestId ||
       reply.ok !== true ||
       typeof reply.data !== 'string'
     )
@@ -177,16 +167,74 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
     return JSON.parse(reply.data);
   }
 
-  function callService(name: string, operation: string, input?: unknown) {
+  function requestWire(
+    method: string,
+    payload: unknown,
+  ): [ActiveRequest, string] {
+    const request = current;
+    if (!request) throw Error();
+    return [
+      request,
+      JSON.stringify({
+        protocolVersion: 1,
+        requestId: request.requestId,
+        method,
+        payload: JSON.stringify(payload),
+      }),
+    ];
+  }
+
+  function bridge(method: string, payload: unknown): unknown {
+    const [request, wire] = requestWire(method, payload);
+    return decodeReply(request.send(wire), request.requestId);
+  }
+
+  function serviceDependency(name: string, operation: string) {
     if (!serviceName.test(name) || !operationName.test(operation))
       throw Error();
-    const dependency = requires.get(name);
-    if (!dependency) throw Error();
+    if (!requires.get(name)) throw Error();
+  }
+
+  function callService(name: string, operation: string, input?: unknown) {
+    serviceDependency(name, operation);
     return bridge('service.call', {
       service: name,
       operation,
       input: JSON.stringify(input === undefined ? null : input),
     });
+  }
+
+  function callServicePutBytes(
+    name: string,
+    operation: string,
+    input: unknown,
+    bytes: Uint8Array,
+  ) {
+    serviceDependency(name, operation);
+    if (!(bytes instanceof Uint8Array)) throw Error();
+    const [request, wire] = requestWire('service.putBytes', {
+      service: name,
+      operation,
+      input: JSON.stringify(input === undefined ? null : input),
+    });
+    return decodeReply(request.send(wire, bytes), request.requestId);
+  }
+
+  function callServiceGetBytes(
+    name: string,
+    operation: string,
+    input: unknown,
+  ): Uint8Array {
+    serviceDependency(name, operation);
+    const [request, wire] = requestWire('service.getBytes', {
+      service: name,
+      operation,
+      input: JSON.stringify(input === undefined ? null : input),
+    });
+    const result = request.send(wire);
+    if (result instanceof Uint8Array) return result;
+    if (typeof result === 'string') decodeReply(result, request.requestId);
+    throw Error();
   }
 
   function callCapability(name: string, operation: string, input?: unknown) {
@@ -357,12 +405,30 @@ export function createExtensionDispatch(activate: ExtensionPlugin) {
       },
       get files() {
         check();
-        if (!files) files = createFiles(requireService('files'));
+        if (!files) {
+          files = createFiles(requireService('files'), {
+            put(operation, input, bytes) {
+              return callServicePutBytes('files', operation, input, bytes);
+            },
+            get(operation, input) {
+              return callServiceGetBytes('files', operation, input);
+            },
+          });
+        }
         return files;
       },
       get assets() {
         check();
-        if (!assets) assets = createAssets(requireService('assets'));
+        if (!assets) {
+          assets = createAssets(requireService('assets'), {
+            put(operation, input, bytes) {
+              return callServicePutBytes('assets', operation, input, bytes);
+            },
+            get(operation, input) {
+              return callServiceGetBytes('assets', operation, input);
+            },
+          });
+        }
         return assets;
       },
       get cache() {

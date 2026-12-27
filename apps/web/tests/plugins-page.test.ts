@@ -86,7 +86,7 @@ try {
   instanceState.select(a);
   await settle();
   assert.equal(links().length, 2);
-  assert.equal(calls.at(-1)!.url, '/api/instances/fixture-a/plugins');
+  assert.equal(calls.at(-1)!.url, '/api/instances/fixture-a/plugins/native');
   assert.equal(calls.at(-1)!.auth, 'Bearer synthetic-token');
   query(nav, '.mobile-nav-link[data-path="/plugins"]').click();
   assert.ok(closed);
@@ -428,7 +428,7 @@ try {
     plugin = { ...running, ...source, resources };
     const start = calls.length;
     await refresh();
-    assert.equal(calls.length, start + 1);
+    assert.equal(calls.length, start + 2);
     assert.equal(calls.at(-1)!.body, undefined);
     assert.match(
       root.textContent!,

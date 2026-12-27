@@ -9,6 +9,16 @@ export interface ResourceCall {
   call(operation: string, input?: unknown): unknown;
 }
 
+export interface ResourceBytes {
+  put(operation: string, input: unknown, bytes: Uint8Array): unknown;
+  get(operation: string, input: unknown): Uint8Array;
+}
+
+function checkedBytes(value: unknown): Uint8Array {
+  if (!(value instanceof Uint8Array)) throw Error();
+  return value;
+}
+
 export interface FileEntry {
   name: string;
   path: string;
@@ -74,19 +84,29 @@ export function base64ToBytes(text: string): Uint8Array {
   return Uint8Array.from(bytes);
 }
 
-export function createFiles(service: ResourceCall): FilesApi {
+export function createFiles(
+  service: ResourceCall,
+  bytes?: ResourceBytes,
+): FilesApi {
   const call = (operation: string, input: unknown = {}) =>
     service.call(operation, input);
   return Object.freeze({
     mkdir(path: string) {
       return call('mkdir', { path }) === true;
     },
-    write(path: string, bytes: Uint8Array) {
-      const size = call('write', { path, dataBase64: bytesToBase64(bytes) });
+    write(path: string, data: Uint8Array) {
+      const value = checkedBytes(data);
+      if (bytes) {
+        const size = bytes.put('write', { path }, value);
+        if (typeof size !== 'number') throw Error();
+        return size;
+      }
+      const size = call('write', { path, dataBase64: bytesToBase64(value) });
       if (typeof size !== 'number') throw Error();
       return size;
     },
     read(path: string) {
+      if (bytes) return checkedBytes(bytes.get('read', { path }));
       const value = call('read', { path });
       if (typeof value !== 'string') throw Error();
       return base64ToBytes(value);
@@ -105,16 +125,26 @@ export function createFiles(service: ResourceCall): FilesApi {
   });
 }
 
-export function createAssets(service: ResourceCall): AssetsApi {
-  const call = (operation: string, input: unknown) =>
+export function createAssets(
+  service: ResourceCall,
+  bytes?: ResourceBytes,
+): AssetsApi {
+  const call = (operation: string, input: unknown = {}) =>
     service.call(operation, input);
   return Object.freeze({
-    put(bytes: Uint8Array) {
-      const ref = call('put', { dataBase64: bytesToBase64(bytes) });
+    put(data: Uint8Array) {
+      const value = checkedBytes(data);
+      if (bytes) {
+        const ref = bytes.put('put', {}, value);
+        if (typeof ref !== 'string') throw Error();
+        return ref;
+      }
+      const ref = call('put', { dataBase64: bytesToBase64(value) });
       if (typeof ref !== 'string') throw Error();
       return ref;
     },
     get(ref: string) {
+      if (bytes) return checkedBytes(bytes.get('get', { ref }));
       const value = call('get', { ref });
       if (typeof value !== 'string') throw Error();
       return base64ToBytes(value);

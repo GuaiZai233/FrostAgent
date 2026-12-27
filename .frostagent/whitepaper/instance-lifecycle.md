@@ -74,7 +74,7 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 
 编译进二进制的三个独立原生插件 `files`、`assets`、`cache` 与 `storage` 一起注册在实例生命周期中。它们同样可被宿主显式停用并重新启用，但因 `Source=Native` 不可卸载；停用提供方会按现有依赖撤销规则退休消费方，重新启用后以新运行代恢复。公共稳定服务名分别为 `files`、`assets`、`cache`，操作集合与 Go 客户端（`pluginresources.FilesForRun` / `AssetsForRun` / `CacheForRun`）及受控 TypeScript SDK（`ctx.files` / `ctx.assets` / `ctx.cache`）完全一致，所有者始终是 `pluginlife` 在调用边界注入的调用方插件 ID。
 
-`files` 为每个实例与调用方插件 ID 建立独立物理命名空间和私有虚拟根 `data/`（默认，持久）、`cache/`（可重建）、`temp/`（临时，提供方激活时清理）。路径只接受虚拟相对路径，拒绝绝对路径、`..` 与反斜杠，所有访问经由 `os.Root` 限制在私有根内，包括阻止符号链接逃逸；支持 `mkdir`、字节 `write`/`read`、`list`、`move`、`remove`，仅使用本地文件系统，不提供任意宿主机路径或远程存储。受控桥接以 Base64 承载字节，SDK 暴露 `Uint8Array`。
+`files` 为每个实例与调用方插件 ID 建立独立物理命名空间和私有虚拟根 `data/`（默认，持久）、`cache/`（可重建）、`temp/`（临时，提供方激活时清理）。路径只接受虚拟相对路径，拒绝绝对路径、`..` 与反斜杠，所有访问经由 `os.Root` 限制在私有根内，包括阻止符号链接逃逸；支持 `mkdir`、字节 `write`/`read`、`list`、`move`、`remove`，仅使用本地文件系统，不提供任意宿主机路径或远程存储。受控 TypeScript SDK 暴露 `Uint8Array`：仅 `files.write`/`read` 与 `assets.put`/`get` 使用调用级、窄小且有界的原生 typed-array 字节传输，不设固定大小上限，单次传输受现有 VM 分配预算、运行内存计费、调用期限以及编码前/解码前的预算预检查约束；宿主在 Go 侧与同一公共服务的 Base64 字段互转，不保留跨调用句柄、Go 缓冲或回调；桥接每次调用仍复核运行代、授权、撤销与取消。文字/JSON 服务调用、事件、能力与工具结果继续保留 4096 字节文本负载、`maxWire` 与 32 KiB 会话返回限制；SDK 在无原生字节传输时保留 Base64 JSON 回退，所有者、配额、引用隔离和生命周期语义不变。
 
 `assets` 以 SHA-256 内容哈希在同一实例内做物理去重，但 `put(bytes)` 每次都返回由宿主生成的独立随机不透明引用 ID，引用与权限按调用方插件 ID 持久隔离，哈希本身不授予访问权。`get`/`remove` 只匹配调用方自己的引用；最后一个引用释放时删除物理二进制，提供方激活时清理无引用残留并核对引用计数。并发引用增删在同一实例配额锁与数据库事务内串行化，物理文件只在最后一个引用提交删除后移除；不同实例各有独立目录与元数据行，不跨实例共享。
 
@@ -121,7 +121,7 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 - `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltin.*PluginRuntimeLifecycle|TestPluginFullBackup|TestPluginManagementAPI|TestPluginBackupRoundTripPostgresInstance'`
 - `go test ./internal/toolruntime ./internal/llm -run '^TestExtension'`
 
-`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle（包含 Phase 3B 的 `extension-resources`）。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
+`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle（包含 Phase 3B 的 `extension-resources`）。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。真实 VM 资源回归通过公共 `files`/`assets` 服务覆盖 1 KiB、3 KiB、8 KiB、2 MiB 与 2 MiB+1 非平凡二进制字节精确往返（大体积数据在 VM 内生成与校验，经 Go 公共客户端互读确认，且包含非零偏移 `Uint8Array` 视图），并验证旧 3/8 KiB Base64 fixture 动作、字节桥接守卫/预算拒绝、配额拒绝与引用隔离；受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
 
 ### 兼容性与尚未完成的架构目标
 

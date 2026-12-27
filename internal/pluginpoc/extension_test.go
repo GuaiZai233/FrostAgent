@@ -4,12 +4,14 @@ package pluginpoc
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,8 +25,8 @@ import (
 
 const (
 	extensionInstance       = "fixture-instance"
-	extensionProviderDigest = "abf743b78adcb3f38608b97b01248bcde142512c69cee1acb0423bf50283c975"
-	extensionConsumerDigest = "bc464bcb5e6e18ae21f87fbaea265b753ab6af8de3daecfd330c89347a04b9ed"
+	extensionProviderDigest = "f91cf99e6b3cfecb6b4bbce2ce4db4b501bd764351a78e7009952103c2c85ecf"
+	extensionConsumerDigest = "542cb0e53c4af7a1ed75209c7d6454fcbb9a1fc9e9207fa9f2b383d55e1c8410"
 )
 
 func extensionFixture(t *testing.T, id, _ string) ControlledScript {
@@ -981,6 +983,163 @@ func TestExtensionAuthorizeCallGuardsVMAndBridge(t *testing.T) {
 			t.Fatalf("revoked queued call reached service: %d", serviceCalls.Load())
 		}
 	})
+}
+
+func TestExtensionResourceByteBridgeGuardAndBudget(t *testing.T) {
+	script := extensionFixture(t, "extension-resources", "")
+	registerProvider := func(h *extensionHarness, readValue string) (*atomic.Int64, *atomic.Int64) {
+		t.Helper()
+		var writes, size atomic.Int64
+		provider := pluginlife.Definition{
+			ID: "resource-provider", Version: "1", Source: pluginlife.Native,
+			ProvidesServices: []string{"files", "assets", "cache"},
+			Activate: func(_ context.Context, run *pluginlife.Run) error {
+				files := map[string]pluginlife.Handler{
+					"write": func(_ context.Context, input any) (any, error) {
+						writes.Add(1)
+						record := extensionRecord(input)
+						encoded, ok := record["dataBase64"].(string)
+						if !ok {
+							return nil, ErrInvalid
+						}
+						raw, err := base64.StdEncoding.DecodeString(encoded)
+						if err != nil {
+							return nil, ErrInvalid
+						}
+						size.Store(int64(len(raw)))
+						return int64(len(raw)), nil
+					},
+					"read": func(context.Context, any) (any, error) { return readValue, nil },
+				}
+				assets := map[string]pluginlife.Handler{
+					"put": func(context.Context, any) (any, error) { return "ref", nil },
+					"get": func(context.Context, any) (any, error) {
+						return base64.StdEncoding.EncodeToString([]byte{4, 5, 6}), nil
+					},
+				}
+				cache := map[string]pluginlife.Handler{
+					"clear": func(context.Context, any) (any, error) { return int64(0), nil },
+				}
+				if err := run.ProvideService("files", files); err != nil {
+					return err
+				}
+				if err := run.ProvideService("assets", assets); err != nil {
+					return err
+				}
+				return run.ProvideService("cache", cache)
+			},
+		}
+		if err := h.manager.Register(t.Context(), provider, true); err != nil {
+			t.Fatal(err)
+		}
+		waitExtensionState(t, h.manager, "resource-provider", pluginlife.Active)
+		return &writes, &size
+	}
+	registerExtension := func(t *testing.T, h *extensionHarness, id string, authorize func(context.Context, string) error) *extensionBox {
+		t.Helper()
+		var box extensionBox
+		def, err := NewExtensionDefinition(ExtensionConfig{
+			Identity: ExtensionIdentity{
+				Instance: extensionInstance, PluginID: id,
+				ArtifactID: script.Fixture(), ArtifactDigest: script.Digest(),
+			},
+			Spec: ExtensionSpec{
+				RequiresServices: []string{"files", "assets", "cache"},
+				Tools:            []string{"fixture_resources"},
+			},
+			Script:        script,
+			AuthorizeCall: authorize,
+			OnStart:       box.onStart,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.manager.Register(t.Context(), def, true); err != nil {
+			t.Fatal(err)
+		}
+		waitExtensionState(t, h.manager, id, pluginlife.Active)
+		return &box
+	}
+
+	t.Run("guard denies byte bridge before side effect", func(t *testing.T) {
+		h := newExtensionHarness(t, nil)
+		writes, size := registerProvider(&h, base64.StdEncoding.EncodeToString([]byte{1, 2, 3}))
+		guardCalls := 0
+		box := registerExtension(t, &h, "fixture-res-guard", func(context.Context, string) error {
+			guardCalls++
+			if guardCalls > 2 {
+				return ErrDenied
+			}
+			return nil
+		})
+		encoded := base64.StdEncoding.EncodeToString([]byte("abc"))
+		args := fmt.Sprintf(`{"service":"files","op":"write","path":"data/x.bin","dataBase64":%q}`, encoded)
+		if out, err := box.get().CallTool(t.Context(), "fixture_resources", args); !errors.Is(err, ErrDenied) || out != "" {
+			t.Fatalf("guarded byte write = %q %v", out, err)
+		}
+		if writes.Load() != 0 || size.Load() != 0 {
+			t.Fatalf("guarded byte write reached service: writes=%d size=%d", writes.Load(), size.Load())
+		}
+	})
+
+	t.Run("over-budget byte transfer rejected before conversion", func(t *testing.T) {
+		h := newExtensionHarness(t, nil)
+		// A single over-budget upload/download exercises the pre-conversion
+		// bounds without a multi-million-iteration JavaScript allocation loop.
+		overEncoded := strings.Repeat("!", base64.StdEncoding.EncodedLen(jsBudget)+1)
+		writes, size := registerProvider(&h, overEncoded)
+		box := registerExtension(t, &h, "fixture-res-budget", nil)
+		ext := box.get()
+		if ext == nil {
+			t.Fatal("resource extension missing")
+		}
+		bridge := &extensionBridge{ext: ext}
+		putPayload := `{"service":"files","operation":"write","input":"{\"path\":\"data/over.bin\"}"}`
+		if out, binary, handled, err := bridge.serveBytes(
+			t.Context(), request{1, "1", extensionPutBytesMethod, putPayload},
+			make([]byte, jsBudget+1), true,
+		); !handled || binary || out != nil || !errors.Is(err, ErrQuota) {
+			t.Fatalf("over-budget byte upload = %q binary=%t handled=%t err=%v", out, binary, handled, err)
+		}
+		if writes.Load() != 0 || size.Load() != 0 {
+			t.Fatalf("over-budget byte upload reached service: writes=%d size=%d", writes.Load(), size.Load())
+		}
+		getPayload := `{"service":"files","operation":"read","input":"{\"path\":\"data/big.bin\"}"}`
+		if out, binary, handled, err := bridge.serveBytes(
+			t.Context(), request{1, "2", extensionGetBytesMethod, getPayload}, nil, false,
+		); !handled || !binary || out != nil || !errors.Is(err, ErrQuota) {
+			t.Fatalf("over-budget byte download = %q binary=%t handled=%t err=%v", out, binary, handled, err)
+		}
+	})
+}
+
+func TestExtensionByteBridgeRuntimeChargeOverBudget(t *testing.T) {
+	v, err := newVM(t.Context(), `(async (wire, send) => {
+		const request = JSON.parse(wire);
+		send(JSON.stringify({
+			protocolVersion: 1,
+			requestId: request.requestId,
+			method: "service.getBytes",
+			payload: "{}",
+		}));
+		return JSON.stringify({
+			protocolVersion: 1,
+			requestId: request.requestId,
+			ok: true,
+			data: "done",
+		});
+	})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := v.callBoundedWithBytes(t.Context(), request{1, "1", "tool", ""},
+		func(context.Context, request) (string, error) { return "", nil },
+		func(context.Context, request, []byte, bool) ([]byte, bool, bool, error) {
+			return make([]byte, jsBudget+1), true, true, nil
+		}, sessionLimits.wire, sessionLimits.result)
+	if !errors.Is(err, ErrQuota) || out != "" {
+		t.Fatalf("over-budget byte response = %q %v", out, err)
+	}
 }
 
 func TestExtensionCandidatePrepareAbortCommitAuthorization(t *testing.T) {

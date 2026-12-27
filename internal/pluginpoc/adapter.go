@@ -78,7 +78,27 @@ func boundedWireValue(v moejs.Value, limit int) string {
 	return v.String()
 }
 
+func typedArrayBytes(v moejs.Value) ([]byte, bool) {
+	if !v.IsObject() {
+		return nil, false
+	}
+	elems, ok := v.AsObject().TypedArrayElements()
+	if !ok {
+		return nil, false
+	}
+	data, ok := elems.([]byte)
+	return data, ok
+}
+
 type service func(context.Context, request) (string, error)
+
+// byteService carries one call-scoped native typed-array transfer. handled is
+// false for the ordinary text methods, keeping their wire limits unchanged.
+type byteService func(context.Context, request, []byte, bool) (out []byte, binary, handled bool, err error)
+
+// errByteBridge is the generic JS exception for a rejected binary bridge
+// request; serveBytes already recorded the safe host rejection.
+var errByteBridge = errors.New("")
 
 // Native functions are minted per invocation. Retaining an old JS closure
 // cannot route a later request through a mutable "current call" global.
@@ -86,7 +106,11 @@ func (v *vm) call(parent context.Context, req request, serve service) (string, e
 	return v.callBounded(parent, req, serve, maxWire, maxText)
 }
 
-func (v *vm) callBounded(parent context.Context, req request, serve service, wireLimit, resultLimit int) (out string, err error) {
+func (v *vm) callBounded(parent context.Context, req request, serve service, wireLimit, resultLimit int) (string, error) {
+	return v.callBoundedWithBytes(parent, req, serve, nil, wireLimit, resultLimit)
+}
+
+func (v *vm) callBoundedWithBytes(parent context.Context, req request, serve service, bytes byteService, wireLimit, resultLimit int) (out string, err error) {
 	var started time.Time
 	defer func() {
 		if recover() != nil {
@@ -101,9 +125,10 @@ func (v *vm) callBounded(parent context.Context, req request, serve service, wir
 	ctx, cancel := context.WithTimeout(parent, callLimit)
 	defer cancel()
 	rt := v.rt
-	// This VM only exchanges strings, not FromGo graphs. ReleaseCallData
-	// would also reset charges between paced measurements, losing the
-	// contribution of small requests. Drop scratch without erasing the budget.
+	// This VM exchanges strings and call-scoped typed arrays, not FromGo
+	// graphs. ReleaseCallData would also reset charges between paced
+	// measurements, losing the contribution of small requests. Drop scratch
+	// without erasing the budget.
 	defer func() {
 		rt.ClearInterrupt()
 		rt.Realm().ReleaseScratch()
@@ -115,16 +140,18 @@ func (v *vm) callBounded(parent context.Context, req request, serve service, wir
 	// every host entry and completion, even for short-lived JS allocations.
 	base := rt.Stats().AllocatedBytes
 	over := func() bool { return rt.Stats().AllocatedBytes-base > jsBudget }
-	defer func() { serve = nil }()
+	defer func() { serve = nil; bytes = nil }()
 	var res response
 	err = rt.RunContext(ctx, func(rt *moejs.Runtime) error {
 		// A canceled context or pending interrupt can prevent callback entry.
 		if req.Method != "start" && req.Method != "stop" {
 			started = v.begin()
 		}
-		send := rt.Function("bridge", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		send := rt.Function("bridge", 1, func(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			var r request
 			var data string
+			var input []byte
+			var hasInput bool
 			var e error
 			switch {
 			case serve == nil:
@@ -133,10 +160,55 @@ func (v *vm) callBounded(parent context.Context, req request, serve service, wir
 				e = ctx.Err()
 			case over():
 				e = ErrQuota
-			case len(args) != 1 || !decode(wireValue(args[0]), &r) || r.Version != 1 || r.ID != req.ID || len(r.Payload) > maxText:
+			case len(args) < 1 || len(args) > 2 || (len(args) == 2 && bytes == nil) ||
+				!args[0].IsString() || args[0].AsString().Len() > maxWire:
 				e = ErrInvalid
 			default:
-				data, e = serve(ctx, r)
+				if len(args) == 2 {
+					input, hasInput = typedArrayBytes(args[1])
+					if !hasInput {
+						e = ErrInvalid
+					}
+				}
+				if e == nil && (!decode(wireValue(args[0]), &r) || r.Version != 1 || r.ID != req.ID || len(r.Payload) > maxText) {
+					e = ErrInvalid
+				}
+			}
+			if e == nil {
+				if bytes != nil {
+					var outBytes []byte
+					var binary, handled bool
+					outBytes, binary, handled, e = bytes(ctx, r, input, hasInput)
+					if handled {
+						if !binary {
+							return moejs.String(reply(req.ID, string(outBytes), e)), nil
+						}
+						if e != nil {
+							return moejs.Undefined(), errByteBridge
+						}
+						if chargeErr := realm.ChargeMemory(len(outBytes)); chargeErr != nil {
+							return moejs.Undefined(), chargeErr
+						}
+						obj, newErr := realm.NewUint8Array(outBytes, nil)
+						if newErr != nil {
+							return moejs.Undefined(), newErr
+						}
+						value, convErr := realm.FromGo(obj)
+						if convErr != nil {
+							return moejs.Undefined(), convErr
+						}
+						return value, nil
+					}
+					if hasInput {
+						e = ErrInvalid
+					} else {
+						data, e = serve(ctx, r)
+					}
+				} else if hasInput {
+					e = ErrDenied
+				} else {
+					data, e = serve(ctx, r)
+				}
 			}
 			return moejs.String(reply(req.ID, data, e)), nil
 		})

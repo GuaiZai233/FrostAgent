@@ -12,6 +12,73 @@ function text(value: unknown): string {
   return value;
 }
 
+function size(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+    throw Error();
+  return value;
+}
+
+function seed(value: unknown): number {
+  if (value === undefined) return 0;
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > 0x7fffffff
+  )
+    throw Error();
+  return value;
+}
+
+const patternBlockBytes = 768;
+
+function byteAt(index: number, value: number): number {
+  return ((index * 37) ^ (index >>> 7) ^ (index >>> 17) ^ (value * 53)) & 255;
+}
+
+function patternBlock(value: number): Uint8Array {
+  const block = new Uint8Array(patternBlockBytes);
+  for (let index = 0; index < patternBlockBytes; index++)
+    block[index] = byteAt(index, value);
+  return block;
+}
+
+function fillGenerated(target: Uint8Array, value: number) {
+  const block = patternBlock(value);
+  for (let offset = 0; offset < target.length; offset += patternBlockBytes) {
+    const count = Math.min(patternBlockBytes, target.length - offset);
+    target.set(
+      count === patternBlockBytes ? block : block.subarray(0, count),
+      offset,
+    );
+  }
+}
+
+function generated(count: number, value: number): Uint8Array {
+  const bytes = new Uint8Array(count);
+  fillGenerated(bytes, value);
+  return bytes;
+}
+
+function generatedView(count: number, value: number): Uint8Array {
+  const backing = new Uint8Array(count + 17);
+  backing.fill(0xa5);
+  const bytes = new Uint8Array(backing.buffer, 5, count);
+  fillGenerated(bytes, value);
+  return bytes;
+}
+
+function matches(bytes: Uint8Array, count: number, value: number): boolean {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== count) return false;
+  const expected = generated(count, value);
+  const toBase64 = (bytes as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (typeof toBase64 === 'function')
+    return toBase64.call(bytes) === toBase64.call(expected);
+  for (let index = 0; index < count; index++)
+    if (bytes[index] !== expected[index]) return false;
+  return true;
+}
+
 /** Controlled resource fixture: files, assets and cache public services. */
 export const resources = defineExtension((core) => {
   const files = core.files;
@@ -34,6 +101,8 @@ export const resources = defineExtension((core) => {
         key: { type: 'string' },
         value: {},
         ttlMilliseconds: { type: 'number' },
+        size: { type: 'number' },
+        seed: { type: 'number' },
       },
       required: ['service', 'op'],
       additionalProperties: false,
@@ -55,6 +124,21 @@ export const resources = defineExtension((core) => {
             );
           case 'read':
             return JSON.stringify(bytesToBase64(files.read(text(input.path))));
+          case 'writeGenerated':
+            return JSON.stringify(
+              files.write(
+                text(input.path),
+                generatedView(size(input.size), seed(input.seed)),
+              ),
+            );
+          case 'verifyGenerated':
+            return JSON.stringify(
+              matches(
+                files.read(text(input.path)),
+                size(input.size),
+                seed(input.seed),
+              ),
+            );
           case 'list':
             return JSON.stringify(files.list(input.path as string));
           case 'move':
@@ -73,6 +157,18 @@ export const resources = defineExtension((core) => {
             );
           case 'get':
             return JSON.stringify(bytesToBase64(assets.get(text(input.ref))));
+          case 'putGenerated':
+            return JSON.stringify(
+              assets.put(generated(size(input.size), seed(input.seed))),
+            );
+          case 'verifyGenerated':
+            return JSON.stringify(
+              matches(
+                assets.get(text(input.ref)),
+                size(input.size),
+                seed(input.seed),
+              ),
+            );
           case 'remove':
             return JSON.stringify(assets.remove(text(input.ref)));
           default:

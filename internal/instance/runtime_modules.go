@@ -346,12 +346,22 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 		life = context.Background()
 	}
 	a.lifecycle = pluginlife.NewDeferred(life, &pluginGeneration)
+	configureNativePluginPersistence(a.lifecycle, deps.db, deps.instanceID)
 	if err := a.eventHub.BindLifecycle(a.lifecycle); err != nil {
 		rollbackTools()
 		return fmt.Errorf("bind runtime event hub: %w", err)
 	}
+	intents, err := loadNativePluginIntents(context.Background(), deps.db, deps.instanceID)
+	if err != nil {
+		rollbackTools()
+		return fmt.Errorf("load native plugin intents: %w", err)
+	}
 	for _, def := range definitions {
-		if err := a.lifecycle.Register(life, def, true); err != nil {
+		enabled := true
+		if nativeBuiltinPluginIDs[def.ID] {
+			enabled = intents[def.ID]
+		}
+		if err := a.lifecycle.Register(life, def, enabled); err != nil {
 			rollbackTools()
 			return fmt.Errorf("native plugin %s: %w", def.ID, err)
 		}
