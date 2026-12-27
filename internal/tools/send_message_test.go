@@ -55,16 +55,45 @@ func TestSendMsgToolAdvertisesNativeMentionContract(t *testing.T) {
 	properties := tool.Parameters()["properties"].(map[string]any)
 	messages := properties["messages"].(map[string]any)
 	items := messages["items"].(map[string]any)
-	messageProperties := items["properties"].(map[string]any)
-	typeSchema := messageProperties["type"].(map[string]any)
-	allowedTypes := typeSchema["enum"].([]string)
-	if !slices.Contains(allowedTypes, "mention_user") {
-		t.Fatalf("send_message type enum does not include mention_user: %v", allowedTypes)
+	branches := messageComponentBranches(t, items)
+	mentionUser := findMessageComponentBranch(t, branches, "mention_user")
+	if mentionUser == nil {
+		t.Fatalf("send_message component union does not include mention_user: %v", branches)
+	}
+	messageProperties := mentionUser["properties"].(map[string]any)
+	if !slices.Contains(mentionUser["required"].([]string), "mention_user_id") {
+		t.Fatal("mention_user must require mention_user_id")
 	}
 	mentionUserIDSchema := messageProperties["mention_user_id"].(map[string]any)
 	if mentionUserIDSchema["type"] != "string" {
 		t.Fatalf("mention_user_id must be declared as a string: %v", mentionUserIDSchema)
 	}
+}
+
+func messageComponentBranches(t *testing.T, items map[string]any) []map[string]any {
+	t.Helper()
+	raw, ok := items["anyOf"].([]any)
+	if !ok {
+		t.Fatalf("send_message items must be an anyOf union, got %v", items)
+	}
+	branches := make([]map[string]any, 0, len(raw))
+	for _, item := range raw {
+		branches = append(branches, item.(map[string]any))
+	}
+	return branches
+}
+
+func findMessageComponentBranch(t *testing.T, branches []map[string]any, kind string) map[string]any {
+	t.Helper()
+	for _, branch := range branches {
+		properties := branch["properties"].(map[string]any)
+		typeSchema := properties["type"].(map[string]any)
+		enum := typeSchema["enum"].([]string)
+		if slices.Contains(enum, kind) {
+			return branch
+		}
+	}
+	return nil
 }
 
 func TestSendMsgToolKeepsBasicSchemaAndCurrentSession(t *testing.T) {
@@ -74,14 +103,74 @@ func TestSendMsgToolKeepsBasicSchemaAndCurrentSession(t *testing.T) {
 		t.Fatal("basic schema must not advertise a session override")
 	}
 	items := properties["messages"].(map[string]any)["items"].(map[string]any)
-	messageProperties := items["properties"].(map[string]any)
-	wantTypes := []string{"plain", "image", "record", "video", "file", "mention_user", "quote", "mention_specific"}
-	if got := messageProperties["type"].(map[string]any)["enum"].([]string); !slices.Equal(got, wantTypes) {
-		t.Fatalf("basic types = %v", got)
+	branches := messageComponentBranches(t, items)
+	var gotTypes []string
+	for _, branch := range branches {
+		branchProperties := branch["properties"].(map[string]any)
+		typeEnum := branchProperties["type"].(map[string]any)["enum"].([]string)
+		if len(typeEnum) != 1 {
+			t.Fatalf("each component branch must declare exactly one type, got %v", typeEnum)
+		}
+		gotTypes = append(gotTypes, typeEnum[0])
+		for _, field := range []string{"name", "folder_id", "thumb", "summary", "transfer", "data", "sticker_index", "target_group_id"} {
+			if _, exists := branchProperties[field]; exists {
+				t.Fatalf("QQ field %q leaked into the %s schema", field, typeEnum[0])
+			}
+		}
 	}
-	for _, field := range []string{"name", "folder_id", "thumb", "summary", "transfer", "data", "sticker_index", "target_group_id"} {
-		if _, exists := messageProperties[field]; exists {
-			t.Fatalf("QQ field %q leaked into the basic schema", field)
+	wantTypes := []string{"plain", "image", "record", "video", "file", "mention_user", "quote", "mention_specific"}
+	if !slices.Equal(gotTypes, wantTypes) {
+		t.Fatalf("basic types = %v, want %v", gotTypes, wantTypes)
+	}
+	for kind, wantFields := range map[string][]string{
+		"plain":            {"type", "text"},
+		"image":            {"type", "path", "url", "is_sticker"},
+		"record":           {"type", "path", "url"},
+		"video":            {"type", "path", "url"},
+		"file":             {"type", "path", "url"},
+		"mention_user":     {"type", "mention_user_id"},
+		"quote":            {"type", "message_id"},
+		"mention_specific": {"type", "message_id"},
+	} {
+		branch := findMessageComponentBranch(t, branches, kind)
+		if branch == nil {
+			t.Fatalf("component branch %q is missing", kind)
+		}
+		var gotFields []string
+		for field := range branch["properties"].(map[string]any) {
+			gotFields = append(gotFields, field)
+		}
+		slices.Sort(gotFields)
+		slices.Sort(wantFields)
+		if !slices.Equal(gotFields, wantFields) {
+			t.Fatalf("%s component fields = %v, want %v", kind, gotFields, wantFields)
+		}
+		if branch["additionalProperties"] != false {
+			t.Fatalf("%s component must reject unknown fields", kind)
+		}
+	}
+	for kind, required := range map[string]string{
+		"plain":            "text",
+		"mention_user":     "mention_user_id",
+		"quote":            "message_id",
+		"mention_specific": "message_id",
+	} {
+		branch := findMessageComponentBranch(t, branches, kind)
+		if !slices.Contains(branch["required"].([]string), required) {
+			t.Fatalf("%s component must require %s", kind, required)
+		}
+	}
+	for _, kind := range []string{"image", "record", "video", "file"} {
+		branch := findMessageComponentBranch(t, branches, kind)
+		alternatives, ok := branch["anyOf"].([]any)
+		if !ok || len(alternatives) != 2 {
+			t.Fatalf("%s component must require either path or url, got %v", kind, branch["anyOf"])
+		}
+		for i, field := range []string{"path", "url"} {
+			branchRequirement := alternatives[i].(map[string]any)["required"].([]string)
+			if !slices.Equal(branchRequirement, []string{field}) {
+				t.Fatalf("%s component anyOf[%d] must require %s, got %v", kind, i, field, branchRequirement)
+			}
 		}
 	}
 	for _, args := range []string{

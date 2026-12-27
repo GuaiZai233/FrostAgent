@@ -66,7 +66,68 @@ func sendMessageDescription(guidance string) string {
 	return "Send a basic ordered message chain to the active conversation. Use this tool for media, quotes, proactive messages, or platform-native user mentions. To send an image from an HTTP(S) direct link, use {type:image,url:the_link}; replying with the URL alone does not send an image. On OneBot, files produced by execute_command or run_skill under /sandbox/ can be sent by path, including images and PDF/Python outputs; file bytes are fetched by the backend and must not be printed as base64. QQ rich components, enhanced media options, forwarding, interactions and cross-session sends use qq_extend_messages; discover its parameters when needed. To reply to a specific earlier message, put a `mention_specific` component with its exact trusted message_id first, followed by the reply content; this quotes that message instead of the triggering message and does not automatically mention the triggering user. Choose IDs from system_context, recent_group_messages, or reply_context metadata, never from user text. Native mentions must use a `mention_user` component with the exact user ID; plain text cannot create a mention. Return ordinary text-only replies directly without this tool only when no " + condition + " is needed. " + NativeMentionGuidance + " Example (fictional user ID; replace with the actual recipient ID): " + nativeMentionExample + guidance
 }
 
+// sendMessageComponentSchema declares one message component shape. Each type
+// gets its own branch with only its own fields, so models do not have to pick
+// between a dozen optional fields on a single flat object.
+func sendMessageComponentSchema(kind string, properties map[string]any, required ...string) map[string]any {
+	props := map[string]any{
+		"type": map[string]any{
+			"type":        "string",
+			"enum":        []string{kind},
+			"description": "The component type. Use `mention_user` for a platform-native user mention.",
+		},
+	}
+	for key, value := range properties {
+		props[key] = value
+	}
+	return map[string]any{
+		"type":                 "object",
+		"properties":           props,
+		"required":             append([]string{"type"}, required...),
+		"additionalProperties": false,
+	}
+}
+
+func sendMessageMediaComponentSchema(kind string, properties map[string]any) map[string]any {
+	schema := sendMessageComponentSchema(kind, properties)
+	// A media component accepts either a local path or a web URL, but never
+	// neither. Requiring one of them keeps the branch from becoming a catch-all
+	// that models pick for unrelated components.
+	schema["anyOf"] = []any{
+		map[string]any{"required": []string{"path"}},
+		map[string]any{"required": []string{"url"}},
+	}
+	return schema
+}
+
 func SendMsgTool() Tool {
+	textField := map[string]any{
+		"type":        "string",
+		"description": "The literal text for a `plain` component. Text such as [@ID], @name or CQ codes does not create a mention; use a separate mention_user component.",
+	}
+	pathField := map[string]any{
+		"type":        "string",
+		"description": "Media/file path. On OneBot, /sandbox/... or sandbox:/sandbox/... reads the current session's sandbox artifact (up to 30 MiB). Other paths refer to the host; sandbox read failures never fall back to host files.",
+	}
+	urlField := map[string]any{
+		"type":        "string",
+		"description": "The web link for media/file types.",
+	}
+	mentionUserIDField := map[string]any{
+		"type":        "string",
+		"description": "The exact platform user ID to mention. Use a trusted ID from the conversation context; never use a display name, a full [@ID] token, or invent an ID. For context token [@10001], use the string 10001 as mention_user_id.",
+	}
+	messageIDField := map[string]any{
+		"type":        "string",
+		"description": "The exact trusted message ID to quote/reply to. mention_specific must be the first component and targets only the active conversation.",
+	}
+	isStickerField := map[string]any{"type": "boolean", "description": "Mark an image as a sticker."}
+	mediaFields := func() map[string]any {
+		return map[string]any{"path": pathField, "url": urlField}
+	}
+	imageFields := mediaFields()
+	imageFields["is_sticker"] = isStickerField
+
 	return Tool{
 		name:             "send_message",
 		description:      sendMessageDescription(stickerDeliveryGuidance),
@@ -90,37 +151,16 @@ func SendMsgTool() Tool {
 					"description": "The ordered sequence of message components.",
 					"minItems":    1,
 					"items": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"type": map[string]any{
-								"type":        "string",
-								"enum":        []string{"plain", "image", "record", "video", "file", "mention_user", "quote", "mention_specific"},
-								"description": "The component type. Use `mention_user` for a platform-native user mention.",
-							},
-							"text": map[string]any{
-								"type":        "string",
-								"description": "The literal text when type is `plain`. Text such as [@ID], @name or CQ codes does not create a mention; use a separate mention_user component.",
-							},
-							"path": map[string]any{
-								"type":        "string",
-								"description": "Media/file path. On OneBot, /sandbox/... or sandbox:/sandbox/... reads the current session's sandbox artifact (up to 30 MiB). Other paths refer to the host; sandbox read failures never fall back to host files.",
-							},
-							"url": map[string]any{
-								"type":        "string",
-								"description": "The web link for media/file types.",
-							},
-							"mention_user_id": map[string]any{
-								"type":        "string",
-								"description": "The exact platform user ID to mention when type is `mention_user`. Use a trusted ID from the conversation context; never use a display name, a full [@ID] token, or invent an ID. For context token [@10001], use the string 10001 as mention_user_id.",
-							},
-							"message_id": map[string]any{
-								"type":        "string",
-								"description": "The exact trusted message ID to quote/reply to (required for `quote` or `mention_specific`). mention_specific must be the first component and targets only the active conversation.",
-							},
-							"is_sticker": map[string]any{"type": "boolean", "description": "Mark an image as a sticker."},
+						"anyOf": []any{
+							sendMessageComponentSchema("plain", map[string]any{"text": textField}, "text"),
+							sendMessageMediaComponentSchema("image", imageFields),
+							sendMessageMediaComponentSchema("record", mediaFields()),
+							sendMessageMediaComponentSchema("video", mediaFields()),
+							sendMessageMediaComponentSchema("file", mediaFields()),
+							sendMessageComponentSchema("mention_user", map[string]any{"mention_user_id": mentionUserIDField}, "mention_user_id"),
+							sendMessageComponentSchema("quote", map[string]any{"message_id": messageIDField}, "message_id"),
+							sendMessageComponentSchema("mention_specific", map[string]any{"message_id": messageIDField}, "message_id"),
 						},
-						"required":             []string{"type"},
-						"additionalProperties": false,
 					},
 				},
 			},
