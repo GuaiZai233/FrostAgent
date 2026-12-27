@@ -320,6 +320,9 @@ func TestPluginExtensionAdapterRealBalanceQueryReplacement(t *testing.T) {
 	if !ok || initial.State != pluginlife.Active {
 		t.Fatalf("initial balance-query: %+v %t", initial, ok)
 	}
+	if err := rt.Scope.Config.Update(llm.DisabledToolsKey, `["balance_query"]`, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := graph.Disable("balance"); err != nil {
 		t.Fatal(err)
 	}
@@ -339,6 +342,12 @@ func TestPluginExtensionAdapterRealBalanceQueryReplacement(t *testing.T) {
 	tool := engine.ToolRegistry[balancequery.ToolName]
 	if tool == nil {
 		t.Fatal("real balance_query tool missing")
+	}
+	if got, err := tool.Execute("{}"); !errors.Is(err, toolruntime.ErrUnavailable) || got != "" {
+		t.Fatal("replacing the balance service bypassed the tool switch")
+	}
+	if err := rt.Scope.Config.Update(llm.DisabledToolsKey, `[]`, false); err != nil {
+		t.Fatal(err)
 	}
 	if got, err := tool.Execute("{}"); err != nil || got != `{"balance":777}` {
 		t.Fatalf("real balance_query through TS provider = %q %v", got, err)

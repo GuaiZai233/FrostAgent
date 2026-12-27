@@ -2,6 +2,7 @@ package instance
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,7 +10,10 @@ import (
 	"testing"
 
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
+	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
 func TestBalanceQueryManagementKeepsSecretsOnServerAndIsolatesInstances(t *testing.T) {
@@ -75,6 +79,65 @@ func TestBalanceQueryManagementKeepsSecretsOnServerAndIsolatesInstances(t *testi
 	settings := rpc(t, m, a.ID, "SettingsService/ListEnvVars", "{}", false)
 	if settings.Code != http.StatusOK || strings.Contains(settings.Body.String(), key) {
 		t.Fatal("generic settings list exposed balance credentials")
+	}
+}
+
+func TestBalanceQueryManagementViewRespectsRevocation(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"balance":42}`))
+	}))
+	defer server.Close()
+	m := testManager(t)
+	id := create(t, m, "balance-view").ID
+	cfg, _ := json.Marshal(balancequery.Config{Curl: "curl " + server.URL + " -H 'Authorization: Bearer {{API_KEY}}'", Keyless: true})
+	if err := m.instances[id].config.Update(balancequery.ConfigKey, string(cfg), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	current := func() tools.Tool {
+		return m.instances[id].runtime.Engine.ToolRegistry[balancequery.ToolName].(tools.Tool)
+	}
+	setEnabled := func(enabled bool) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"name": balancequery.ToolName, "enabled": enabled})
+		response := rpc(t, m, id, "BotStatusService/SetToolEnabled", string(body), false)
+		if response.Code != http.StatusOK || m.instances[id].runtime.Engine.ToolEnabled(balancequery.ToolName) != enabled {
+			t.Fatalf("set enabled=%t: %d %s", enabled, response.Code, response.Body)
+		}
+	}
+	deny := func(view tools.Tool, instanceID string) {
+		t.Helper()
+		before := calls.Load()
+		ctx := llm.WithRunContext(t.Context(), llm.RunContext{InstanceID: instanceID})
+		if out, err := view.ExecuteContext(ctx, "{}"); !errors.Is(err, toolruntime.ErrUnavailable) || out != "" || calls.Load() != before {
+			t.Errorf("management view bypassed restrictions: %v, requests=%d", err, calls.Load()-before)
+		}
+	}
+	// The RPC rebuilds the runtime. Both its predecessor and the new
+	// management view must refuse calls while the tool switch is off.
+	previous := current()
+	setEnabled(false)
+	deny(previous, id)
+	disabled := current()
+	deny(disabled, id)
+	graph := m.instances[id].runtime.assembly.lifecycle
+	if err := graph.Disable("balance-query"); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.Enable(t.Context(), "balance-query"); err != nil {
+		t.Fatal(err)
+	}
+	deny(disabled, id)
+	setEnabled(true)
+	deny(disabled, id)
+	deny(current(), "other-instance")
+	ctx := llm.WithRunContext(t.Context(), llm.RunContext{InstanceID: id})
+	if out, err := current().ExecuteContext(ctx, "{}"); err != nil || out != `{"balance":42}` || calls.Load() != 1 {
+		t.Fatalf("re-enabled view: %v, requests=%d", err, calls.Load())
 	}
 }
 

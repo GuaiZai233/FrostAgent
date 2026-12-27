@@ -3,10 +3,10 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,7 +14,51 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 )
+
+func installBalanceQuery(t *testing.T, engine *llm.Engine, get func(string) string) Tool {
+	t.Helper()
+	if err := engine.InstallTools(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	graph := pluginlife.New(t.Context(), nil)
+	t.Cleanup(func() {
+		if err := graph.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	provider, consumer, view := BalancePlugins("1", get, engine)
+	engine.ToolRegistry[view.Name()] = view
+	for _, def := range []pluginlife.Definition{provider, consumer} {
+		if err := graph.Register(t.Context(), def, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return view.(Tool)
+}
+
+func balanceRouter(t *testing.T, url string) *modelrouter.Manager {
+	t.Helper()
+	router := modelrouter.New(filepath.Join(t.TempDir(), "router.json"))
+	cfg := router.Draft()
+	cfg.Endpoints = []modelrouter.Endpoint{{ID: "fixture-provider", DisplayName: "Fixture", BaseURL: url, Enabled: true}}
+	if err := router.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	return router
+}
+
+func publishBalanceKey(t *testing.T, router *modelrouter.Manager, key string) {
+	t.Helper()
+	if _, err := router.SetDraftEndpointSecret("fixture-provider", key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.Publish(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestBalanceQueryHasNoModelControlledRequestParameters(t *testing.T) {
 	var calls atomic.Int32
@@ -28,7 +72,7 @@ func TestBalanceQueryHasNoModelControlledRequestParameters(t *testing.T) {
 	defer server.Close()
 	cfg := balancequery.Config{Curl: "curl " + server.URL + " -H 'Authorization: Bearer {{API_KEY}}'", APIKey: "synthetic-tool-secret"}
 	raw, _ := json.Marshal(cfg)
-	tool := BalanceQueryTool(func(string) string { return string(raw) }, nil)
+	tool := installBalanceQuery(t, &llm.Engine{}, func(string) string { return string(raw) })
 	if !tool.IsEnabled() {
 		t.Fatal("configured tool unavailable")
 	}
@@ -47,7 +91,7 @@ func TestBalanceQueryHasNoModelControlledRequestParameters(t *testing.T) {
 	if out, err := tool.Execute("{}"); err != nil || out != `{"balance":42}` || calls.Load() != 1 {
 		t.Fatalf("query failed: %q %v", out, err)
 	}
-	if BalanceQueryTool(nil, nil).IsEnabled() {
+	if installBalanceQuery(t, &llm.Engine{}, nil).IsEnabled() {
 		t.Fatal("unconfigured tool advertised to model")
 	}
 }
@@ -65,6 +109,9 @@ func (p *balanceModelProvider) Chat(_ context.Context, req core.ChatRequest) (*c
 		p.t.Fatal("model request exposed balance credentials or endpoint")
 	}
 	if p.rounds == 1 {
+		if len(req.Tools) != 1 || req.Tools[0].Name != balancequery.ToolName {
+			p.t.Fatal("balance tool was not published to the model")
+		}
 		return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{{ID: "balance-fixture-call", Type: "function", Function: core.ToolCallFunction{Name: balancequery.ToolName, Arguments: "{}"}}}}}, nil
 	}
 	last := req.Messages[len(req.Messages)-1]
@@ -81,11 +128,18 @@ func TestBalanceQueryModelRoundTripNeverExposesRequestMaterial(t *testing.T) {
 	cfg := balancequery.Config{Curl: "curl " + server.URL + " -H 'Authorization: Bearer {{API_KEY}}'", ProviderID: "fixture-provider"}
 	raw, _ := json.Marshal(cfg)
 	scope := newTestScope(t, map[string]string{balancequery.ConfigKey: string(raw)})
-	tool := BalanceQueryTool(scope.Config.Get, func(string) (balancequery.ProviderCredential, error) {
-		return balancequery.ProviderCredential{APIKey: key, BaseURL: server.URL}, nil
-	})
+	t.Cleanup(scope.Cancel)
+	router := balanceRouter(t, server.URL)
+	draft := router.Draft()
+	draft.Models = []modelrouter.Model{{ID: "dialogue", DisplayName: "Dialogue", EndpointID: "fixture-provider", UpstreamModel: "fixture-model", Enabled: true}}
+	draft.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "dialogue"}
+	if err := router.SaveDraft(draft); err != nil {
+		t.Fatal(err)
+	}
+	publishBalanceKey(t, router, key)
 	provider := &balanceModelProvider{t: t, key: key, endpoint: server.URL}
-	engine := &llm.Engine{Scope: scope, MaxIterations: 2, Provider: provider, ToolRegistry: map[string]llm.ToolExecutor{tool.Name(): tool}}
+	engine := &llm.Engine{Scope: scope, MaxIterations: 2, Provider: provider, ModelRouter: router}
+	installBalanceQuery(t, engine, scope.Config.Get)
 	if got := engine.Run("query synthetic balance"); got != "checked" || provider.rounds != 2 {
 		t.Fatalf("roundtrip failed: %q, rounds=%d", got, provider.rounds)
 	}
@@ -93,8 +147,7 @@ func TestBalanceQueryModelRoundTripNeverExposesRequestMaterial(t *testing.T) {
 
 func TestBalanceQueryUsesCurrentProviderKeyAndFailsClosed(t *testing.T) {
 	var key atomic.Value
-	key.Store("synthetic-first-provider-key")
-	var unavailable, echo atomic.Bool
+	var echo atomic.Bool
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -110,17 +163,14 @@ func TestBalanceQueryUsesCurrentProviderKeyAndFailsClosed(t *testing.T) {
 	defer server.Close()
 	raw, _ := json.Marshal(balancequery.Config{Curl: "curl " + server.URL + " -H 'Authorization: Bearer {{API_KEY}}'", ProviderID: "fixture-provider"})
 	get := func(string) string { return string(raw) }
-	tool := BalanceQueryTool(get, func(id string) (balancequery.ProviderCredential, error) {
-		if id != "fixture-provider" {
-			t.Fatal("resolved a provider other than the saved selection")
-		}
-		if unavailable.Load() {
-			return balancequery.ProviderCredential{}, errors.New("synthetic backend detail: " + key.Load().(string))
-		}
-		return balancequery.ProviderCredential{APIKey: key.Load().(string), BaseURL: server.URL}, nil
-	})
+	router := balanceRouter(t, server.URL)
+	tool := installBalanceQuery(t, &llm.Engine{ModelRouter: router}, get)
+	if tool.IsEnabled() {
+		t.Fatal("unpublished provider was advertised")
+	}
 	for _, current := range []string{"synthetic-first-provider-key", "synthetic-rotated-provider-key"} {
 		key.Store(current)
+		publishBalanceKey(t, router, current)
 		if !tool.IsEnabled() {
 			t.Fatal("available provider was not advertised")
 		}
@@ -132,9 +182,16 @@ func TestBalanceQueryUsesCurrentProviderKeyAndFailsClosed(t *testing.T) {
 	if result, err := tool.Execute("{}"); err == nil || result != "" || strings.Contains(err.Error(), key.Load().(string)) {
 		t.Fatal("provider credential echo crossed the model boundary")
 	}
-	unavailable.Store(true)
+	draft := router.Draft()
+	draft.Endpoints[0].Enabled = false
+	if err := router.SaveDraft(draft); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.Publish(); err != nil {
+		t.Fatal(err)
+	}
 	before := calls.Load()
-	if tool.IsEnabled() || BalanceQueryTool(get, nil).IsEnabled() {
+	if tool.IsEnabled() || installBalanceQuery(t, &llm.Engine{}, get).IsEnabled() {
 		t.Fatal("unavailable provider was advertised")
 	}
 	if result, err := tool.Execute("{}"); err == nil || result != "" || strings.Contains(err.Error(), key.Load().(string)) {

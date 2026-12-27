@@ -10,6 +10,8 @@
 
 实例适配器要求宿主提供 `SessionAllowed`。工具展示和执行均须通过前台请求、会话、平台及操作人身份检查。字段缺失或回调拒绝时，宿主不会调用工具。受控适配器的工具入口还会通过 `Handle.CheckExtensionCall` 复核精确发布句柄和当前授权。`CallTool` 进入 VM 前与取得 VM gate 后、每次桥接副作用前以及接受结果前都会再次复核。通用工具运行时在准入时验证请求快照、策略和注册检查，不自动为所有 Go 工具的结果再执行检查。
 
+`balance-query` 通过公共服务 `balance` 的 `configured` 和 `query` 操作探测可用性和查询余额。`configured` 表示提供方是否已配置，不授予执行权限。替换提供方不会重置 `balance_query` 的单项开关，也不会把内置提供方的凭据交给 TS。
+
 真实 `balance_query` 替换已有集成测试覆盖。停用内置 `balance` 后，`balance-query` 进入等待。启动受控 TS provider 后，`balance` 由其提供，`balance-query` 以新运行代恢复，`balance_query` 返回 provider 结果。停用该 provider 并重新启用内置 `balance` 后，原提供方与工具恢复。原生 `balance` 仍活跃时，新 provider 声明 `balance` 返回冲突且不扰动原提供方。显式停用后旧句柄失效，不能调用新 provider。
 
 `ModelVisible` 是可选目录策略。未提供时沿用原注册检查决定目录可见性，默认行为不变。显式提供时，前台限制与会话授权仍然生效，目录发现按该策略独立决定。显式可见工具即使实例工具开关停用仍可进入模型目录，但执行会重新通过完整检查并因停用被拒绝。隐藏工具既不进入模型目录，也不能凭名称直接绑定。

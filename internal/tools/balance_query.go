@@ -6,38 +6,46 @@ import (
 	"errors"
 
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
-func BalanceQueryTool(get func(string) string, resolve balancequery.KeyResolver) Tool {
-	return BalanceQueryBinding(func() bool { return balancequery.Configured(get, resolve) }, func(ctx context.Context) (string, error) { return balancequery.Query(ctx, get, resolve) })
-}
-
-// BalanceQueryBinding keeps credentials and configuration on the provider
-// side. Only the result and the configured flag are exposed to the tool.
-func BalanceQueryBinding(configured func() bool, query func(context.Context) (string, error)) Tool {
-	return BalanceQueryBindingContext(func(context.Context) bool {
-		if configured == nil {
-			return true
+func balanceQueryBinding(engine *llm.Engine, load func() *pluginlife.Run) Tool {
+	call := func(ctx context.Context, operation string) (any, error) {
+		r := load()
+		run, _ := llm.RunContextFromContext(ctx)
+		if r == nil || (run.InstanceID != "" && run.InstanceID != engine.InstanceID) {
+			return nil, toolruntime.ErrUnavailable
 		}
-		return configured()
-	}, query)
-}
-
-// BalanceQueryBindingContext preserves the management IsEnabled() probe while
-// allowing a provider-side configured check to observe request cancellation
-// and deadlines during catalog discovery.
-func BalanceQueryBindingContext(configured func(context.Context) bool, query func(context.Context) (string, error)) Tool {
+		return r.ServiceByName(balanceService).CallOperation(ctx, operation, nil)
+	}
 	return Tool{
-		name:                 balancequery.ToolName,
-		description:          "查询管理员配置的 API 账户额度。请求端点、参数和 API key 由 FrostAgent 后端管理，不接受模型传入。返回查询接口的原始响应正文。",
-		parameter:            map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
-		configuredForContext: configured,
+		name:        balancequery.ToolName,
+		description: "查询管理员配置的 API 账户额度。请求端点、参数和 API key 由 FrostAgent 后端管理，不接受模型传入。返回查询接口的原始响应正文。",
+		parameter:   map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+		// The console checks prerequisites before switching a disabled tool back on.
+		configuredForContext: func(ctx context.Context) bool {
+			value, err := call(ctx, "configured")
+			return err == nil && value == true
+		},
 		executeContext: func(ctx context.Context, args string) (string, error) {
 			var input map[string]json.RawMessage
 			if json.Unmarshal([]byte(args), &input) != nil || input == nil || len(input) != 0 {
 				return "", errors.New("balance_query 不接受参数")
 			}
-			return query(ctx)
+			if !engine.ToolEnabled(balancequery.ToolName) {
+				return "", toolruntime.ErrUnavailable
+			}
+			value, err := call(ctx, "query")
+			if err != nil {
+				return "", err
+			}
+			text, ok := value.(string)
+			if !ok {
+				return "", pluginlife.ErrOperation
+			}
+			return text, nil
 		},
 	}
 }
