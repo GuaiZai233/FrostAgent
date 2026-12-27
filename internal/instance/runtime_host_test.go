@@ -160,18 +160,46 @@ func TestRuntimeHostOnlyManagementAndRecovery(t *testing.T) {
 }
 
 func TestRuntimeHostOnlyBackupKeepsLocalCheckpoint(t *testing.T) {
+	t.Run("no agent", func(t *testing.T) { testOfflineCheckpointBackup(t, false) })
+	t.Run("restart during deletion", func(t *testing.T) { testOfflineCheckpointBackup(t, true) })
+}
+
+func testOfflineCheckpointBackup(t *testing.T, deleting bool) {
+	t.Helper()
 	seed := testManager(t)
 	id := create(t, seed, "checkpoint-source").ID
-	// Disabled runtimes never start the SQL flush worker. This revision is
-	// durable in the mirror only, and must not disappear when the agent is absent.
-	const key = "private:synthetic"
+	const key, resetKey = "private:synthetic", "private:reset"
 	sessions := seed.instances[id].runtime.Engine.SessionManager
+	sessions.GetOrCreate(resetKey).AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "before reset"})
+	if err := sessions.Checkpoints.Flush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The disabled runtime has no SQL flush worker. Both the reset and the
+	// new conversation below are durable only in the local mirrors.
+	if err := sessions.ResetSession(resetKey); err != nil {
+		t.Fatal(err)
+	}
 	sessions.GetOrCreate(key).AddMessage(core.ChatMessage{Role: core.RoleUser, Content: "pending checkpoint"})
 	seed.Close()
 	m := openHostOnly(t, seed.root)
+	if deleting {
+		if err := m.PrepareDeletion(id); err != nil {
+			t.Fatal(err)
+		}
+		m.Close()
+		m = openHostOnly(t, seed.root)
+		if m.instances[id].runtime != nil {
+			t.Fatal("deleting instance acquired a runtime after restart")
+		}
+	}
 	archive, err := m.InstanceZIP(id)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if deleting {
+		if err := m.ConfirmDeletion(id); err != nil {
+			t.Fatal(err)
+		}
 	}
 	restored, err := m.RestoreInstanceZIP("checkpoint-restored", archive)
 	if err != nil {
@@ -180,8 +208,11 @@ func TestRuntimeHostOnlyBackupKeepsLocalCheckpoint(t *testing.T) {
 	m.Close()
 	full := openSQLiteManager(t, seed.root)
 	t.Cleanup(full.Close)
-	history := full.instances[restored.ID].runtime.Engine.SessionManager.GetOrCreate(key).Snapshot()
-	if len(history) != 1 || history[0].Content != "pending checkpoint" {
-		t.Fatalf("lost local-only checkpoint: %+v", history)
+	sessions = full.instances[restored.ID].runtime.Engine.SessionManager
+	if history := sessions.GetOrCreate(key).Snapshot(); len(history) != 1 || history[0].Content != "pending checkpoint" {
+		t.Errorf("lost local-only checkpoint: %+v", history)
+	}
+	if history := sessions.GetOrCreate(resetKey).Snapshot(); len(history) != 0 {
+		t.Errorf("resurrected reset conversation: %+v", history)
 	}
 }

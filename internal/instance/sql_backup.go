@@ -52,23 +52,21 @@ func (m *Manager) InstanceZIPSelected(id string, selected []string) ([]byte, err
 	runtime := i.runtime
 	i.mu.RUnlock()
 	imageDir := filepath.Join(m.dir(i.id), "sticker")
+	var records []sessionstate.Record
 	if runtime != nil && runtime.Engine != nil && runtime.Engine.SessionManager != nil && runtime.Engine.SessionManager.Checkpoints != nil {
-		records, err := runtime.Engine.SessionManager.Checkpoints.Records()
+		records, err = runtime.Engine.SessionManager.Checkpoints.Records()
 		if err != nil {
 			return nil, err
 		}
-		return backup.BuildInstanceZIPWithDir(m.db, i.id, m.dir(i.id), imageDir, selected, records)
-	}
-	if runtime != nil && runtime.Engine == nil {
-		// An absent agent has no flush worker. SQL alone can be older than the
-		// last durable session revision, including a reset tombstone.
-		records, err := sessionstate.OfflineRecords(context.Background(), m.db, i.id, filepath.Join(m.dir(i.id), "session-checkpoints"), llm.ValidateCheckpoint)
+	} else {
+		// A deleting instance has no runtime after restart. Without a live
+		// checkpoint store SQL can lag the mirror, including a reset tombstone.
+		records, err = sessionstate.OfflineRecords(context.Background(), m.db, i.id, filepath.Join(m.dir(i.id), "session-checkpoints"), llm.ValidateCheckpoint)
 		if err != nil {
 			return nil, fmt.Errorf("read offline session checkpoints: %w", err)
 		}
-		return backup.BuildInstanceZIPWithDir(m.db, i.id, m.dir(i.id), imageDir, selected, records)
 	}
-	return backup.BuildInstanceZIPWithDir(m.db, i.id, m.dir(i.id), imageDir, selected)
+	return backup.BuildInstanceZIPWithDir(m.db, i.id, m.dir(i.id), imageDir, selected, records)
 }
 
 func (m *Manager) InstancePart(id, part string) (data []byte, mediaType, fileName string, err error) {
