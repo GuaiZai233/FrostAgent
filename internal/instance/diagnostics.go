@@ -151,6 +151,11 @@ func (m *Manager) instanceDiagnostic(id, name string) diagnostic {
 			d.Reason = "no real OneBot connection"
 		}
 	case "model-router":
+		if rt.Engine == nil || rt.Engine.ModelRouter == nil {
+			d.Status = "unavailable"
+			d.Reason = "model configuration unavailable"
+			return d
+		}
 		router := rt.Engine.ModelRouter
 		active, err := router.ActiveChecked()
 		if err != nil {

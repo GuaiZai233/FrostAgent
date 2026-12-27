@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/backup"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
+	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 	"io"
@@ -50,10 +52,19 @@ func (m *Manager) InstanceZIPSelected(id string, selected []string) ([]byte, err
 	runtime := i.runtime
 	i.mu.RUnlock()
 	imageDir := filepath.Join(m.dir(i.id), "sticker")
-	if runtime != nil && runtime.Engine.SessionManager.Checkpoints != nil {
+	if runtime != nil && runtime.Engine != nil && runtime.Engine.SessionManager != nil && runtime.Engine.SessionManager.Checkpoints != nil {
 		records, err := runtime.Engine.SessionManager.Checkpoints.Records()
 		if err != nil {
 			return nil, err
+		}
+		return backup.BuildInstanceZIPWithDir(m.db, i.id, m.dir(i.id), imageDir, selected, records)
+	}
+	if runtime != nil && runtime.Engine == nil {
+		// An absent agent has no flush worker. SQL alone can be older than the
+		// last durable session revision, including a reset tombstone.
+		records, err := sessionstate.OfflineRecords(context.Background(), m.db, i.id, filepath.Join(m.dir(i.id), "session-checkpoints"), llm.ValidateCheckpoint)
+		if err != nil {
+			return nil, fmt.Errorf("read offline session checkpoints: %w", err)
 		}
 		return backup.BuildInstanceZIPWithDir(m.db, i.id, m.dir(i.id), imageDir, selected, records)
 	}
@@ -536,7 +547,7 @@ func (m *Manager) ConfirmDeletion(id string) (resultErr error) {
 		}
 	}
 	i.logger.StopPersistence()
-	if i.runtime != nil && i.runtime.Engine.SessionManager.Checkpoints != nil {
+	if i.runtime != nil && i.runtime.Engine != nil && i.runtime.Engine.SessionManager != nil && i.runtime.Engine.SessionManager.Checkpoints != nil {
 		i.runtime.Engine.SessionManager.Checkpoints.Close()
 	}
 	stage, err := m.createDeletionStage(i.id)

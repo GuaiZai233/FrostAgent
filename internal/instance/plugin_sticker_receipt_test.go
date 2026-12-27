@@ -23,7 +23,7 @@ func TestPluginStickerCommittedCollectionSurvivesFormatterLoss(t *testing.T) {
 			admin := enableStickerPlugin(t, m, id)
 			item := m.instances[id]
 			r := item.runtime
-			assets := r.assembly.services.stickers
+			assets := r.stickers
 			call := stickerCall{stickerHost: activeStickerHost(t, r), run: stickerRun(id)}
 			call.run.TempChat = &llm.TempChat{NoMemory: true}
 			if err := item.config.Update(admincmd.AdminQQIDsEnv, call.run.ActorUserID, false); err != nil {

@@ -37,6 +37,31 @@ func activateStickerPlugin(a pluginAdmin, s plugins.Status) {
 	}
 }
 
+func TestPluginStickerAbsentFromAgentCandidate(t *testing.T) {
+	m := testManager(t)
+	id := create(t, m, "optional-sticker").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	admin := enableStickerPlugin(t, m, id)
+	item := m.instances[id]
+	candidate, err := buildRuntime(candidateHost(m, item, item.config, true), func(b *runtimeBuild) error {
+		b.Engine = &llm.Engine{InstanceID: id, Scope: b.Scope}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidate.Stop()
+	candidate.StartBackground()
+	if candidate.stickers != nil || candidate.plugins.live[plugins.Sticker] != nil || candidate.plugins.failures[plugins.Sticker] == "" {
+		t.Fatal("an absent sticker backend must not publish the opted-in provider")
+	}
+	if !admin.do(nil, 200).Active {
+		t.Fatal("candidate changed the published generation")
+	}
+}
+
 func TestPluginStickerDeclarationContract(t *testing.T) {
 	tool := func(name string) core.Tool {
 		return core.Tool{Name: name, Description: "fixture", Parameters: map[string]any{"type": "object"}}
@@ -155,7 +180,7 @@ func TestPluginStickerOldDataVersionSwitchAndRestore(t *testing.T) {
 		}
 	}
 	r := item.runtime
-	store := r.assembly.services.stickers.store
+	store := r.stickers.store
 	var keys []string
 	for i := range 36 {
 		data := []byte(fmt.Sprintf("GIF89a fixture %d", i))
@@ -300,7 +325,7 @@ func TestPluginStickerLargeLibraryMetadata(t *testing.T) {
 	if err := item.config.Update(sticker.ActivityEnvKey, "1", false); err != nil {
 		t.Fatal(err)
 	}
-	store := item.runtime.assembly.services.stickers.store
+	store := item.runtime.stickers.store
 	add := func(description string, keywords ...string) string {
 		t.Helper()
 		data := []byte("GIF89a " + description[:4])
@@ -401,7 +426,7 @@ func TestPluginStickerTempCollectionAndCommitRevocation(t *testing.T) {
 	a := enableStickerPlugin(t, m, id)
 	item := m.instances[id]
 	r := item.runtime
-	assets := r.assembly.services.stickers
+	assets := r.stickers
 	run := stickerRun(id)
 	run.TempChat = &llm.TempChat{NoMemory: true}
 	if err := item.config.Update("ADMIN_QQ_IDS", run.ActorUserID, false); err != nil {
@@ -488,7 +513,7 @@ func TestPluginStickerInFlightSwitch(t *testing.T) {
 	}
 	data := []byte("GIF89a handoff")
 	key := sticker.HashBytes(data)
-	store := r.assembly.services.stickers.store
+	store := r.stickers.store
 	if err := store.Add(key, key+".gif", data); err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +572,7 @@ func TestPluginStickerRevokedWhileLoading(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := m.instances[id].runtime
-	assets := r.assembly.services.stickers
+	assets := r.stickers
 	run := stickerRun(id)
 	if err := m.instances[id].config.Update("ADMIN_QQ_IDS", run.ActorUserID, false); err != nil {
 		t.Fatal(err)

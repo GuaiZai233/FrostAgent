@@ -102,6 +102,23 @@ func (s *Store) path(id string) string {
 // Load merges SQL and local records. No original chat archive is consulted.
 // Source errors are returned alongside all records that remain readable.
 func (s *Store) Load(ctx context.Context) ([]Record, error) {
+	return s.load(ctx, true)
+}
+
+// OfflineRecords includes unflushed mirrors when no session manager is running.
+// Backup must not repair mirrors, create conflict files or start a SQL writer.
+func OfflineRecords(ctx context.Context, db *storage.DB, instanceID, dir string, validate func(Record) error) ([]Record, error) {
+	s := New(db, instanceID, dir, nil)
+	s.SetValidator(validate)
+	records, err := s.load(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].SessionID < records[j].SessionID })
+	return records, nil
+}
+
+func (s *Store) load(ctx context.Context, restore bool) ([]Record, error) {
 	merged := make(map[string]Record)
 	var loadErr error
 	if s.db != nil {
@@ -137,6 +154,11 @@ func (s *Store) Load(ctx context.Context) ([]Record, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A read-only backup returns the conflict without writing diagnostic copies.
+	preserve := s.preserveConflict
+	if !restore {
+		preserve = func(Record) error { return nil }
+	}
 	conflictPaths := make(map[string]bool)
 	for _, file := range files {
 		if filepath.Ext(file.Name()) == ".conflict" {
@@ -176,7 +198,7 @@ func (s *Store) Load(ctx context.Context) ([]Record, error) {
 			if exists && !record.descendsFrom(old) {
 				loadErr = errors.Join(loadErr, ErrConflict)
 				s.conflicts[record.SessionID] = old
-				loadErr = errors.Join(loadErr, s.preserveConflict(record), s.preserveConflict(old))
+				loadErr = errors.Join(loadErr, preserve(record), preserve(old))
 			}
 			merged[record.SessionID] = record
 			s.pending[record.SessionID] = record
@@ -185,7 +207,7 @@ func (s *Store) Load(ctx context.Context) ([]Record, error) {
 			// prove that the still-readable local branch is safe to discard.
 			loadErr = errors.Join(loadErr, ErrConflict)
 			s.conflicts[record.SessionID] = old
-			if err := s.preserveConflict(record); err != nil {
+			if err := preserve(record); err != nil {
 				loadErr = errors.Join(loadErr, err)
 				merged[record.SessionID] = record
 				s.pending[record.SessionID] = record
@@ -195,7 +217,7 @@ func (s *Store) Load(ctx context.Context) ([]Record, error) {
 			s.conflicts[record.SessionID] = old
 			// Preserve the local alternative before replacing its mirror with SQL.
 			// Conflict files are diagnostic data, never automatic replay sources.
-			if err := s.preserveConflict(record); err != nil {
+			if err := preserve(record); err != nil {
 				loadErr = errors.Join(loadErr, fmt.Errorf("preserve conflicting checkpoint: %w", err))
 				// Keep the readable local record when its alternative cannot be saved.
 				merged[record.SessionID] = record
@@ -204,6 +226,10 @@ func (s *Store) Load(ctx context.Context) ([]Record, error) {
 	}
 	result := make([]Record, 0, len(merged))
 	for _, record := range merged {
+		result = append(result, record)
+		if !restore {
+			continue
+		}
 		if conflictPaths[s.path(record.SessionID)] {
 			if _, known := s.conflicts[record.SessionID]; !known {
 				s.conflicts[record.SessionID] = record
@@ -218,7 +244,6 @@ func (s *Store) Load(ctx context.Context) ([]Record, error) {
 			s.localPending[record.SessionID] = record
 			s.localError = "本地会话快照写入失败"
 		}
-		result = append(result, record)
 	}
 	if loadErr != nil {
 		s.loadError = "会话存储读取异常，已恢复仍可读取的快照"

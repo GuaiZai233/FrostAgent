@@ -12,8 +12,10 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
+	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
@@ -26,13 +28,13 @@ type runtimeModels struct {
 	classifier *security.LLMClassifier
 }
 
-func initModels(d RuntimeDependencies) (RuntimeContribution, error) {
-	db, instanceID, scope, enabled := d.db, d.instanceID, d.scope, d.enabled
+func newRuntimeModels(d *runtimeBuild) (*runtimeModels, error) {
+	db, instanceID, scope, enabled := d.db, d.instanceID, d.Scope, d.enabled
 	routerManager := modelrouter.NewSQL(db, instanceID, scope)
 	routerManager.EnableRuntimeFallback()
 	if err := routerManager.LoadError(); err != nil {
 		if enabled {
-			return RuntimeContribution{}, err
+			return nil, err
 		}
 		scope.Log().Error(logs.SYSTEM, fmt.Sprintf("模型路由配置不可用，已进入未配置状态: %v", err))
 	}
@@ -48,14 +50,13 @@ func initModels(d RuntimeDependencies) (RuntimeContribution, error) {
 		provider := routerManager.Provider(modelrouter.WorkloadDialogue, false, timeout)
 		models.classifier = security.NewLLMClassifier(provider, "model-router-security-gateway", timeout)
 	}
-	return RuntimeContribution{services: runtimeServices{models: models}}, nil
+	return models, nil
 }
 
-func initAgent(d RuntimeDependencies) (RuntimeContribution, error) {
-	scope, db, instanceID := d.scope, d.db, d.instanceID
-	router := d.models.router
+func newRuntimeAgent(d *runtimeBuild, models *runtimeModels, mem *runtimeMemory, skills *skills.Module, backend sandbox.Backend, dispatcher *core.DefaultDispatcher) *llm.Engine {
+	scope, db, instanceID := d.Scope, d.db, d.instanceID
+	router := models.router
 	billingCfg := billing.LoadConfig(scope.Getenv)
-	dispatcher := core.NewDefaultDispatcher()
 
 	dialoguePrompt, err := dialogue.LoadPromptSQL(db, instanceID)
 	if err != nil {
@@ -71,18 +72,18 @@ func initAgent(d RuntimeDependencies) (RuntimeContribution, error) {
 	engine := &llm.Engine{Scope: scope,
 		MaxIterations:  maxIterations,
 		Provider:       router.Provider(modelrouter.WorkloadDialogue, false, 120*time.Second),
-		VisionProvider: d.models.vision,
+		VisionProvider: models.vision,
 		MediaProvider:  router.Provider(modelrouter.WorkloadMedia, false, 180*time.Second),
-		TokenUsage:     d.models.usage,
+		TokenUsage:     models.usage,
 		ModelRouter:    router,
 		ModelName:      "model-router",
-		SessionManager: d.memory.sessions,
+		SessionManager: mem.sessions,
 		Dispatcher:     dispatcher,
 		StartedAt:      startedAt,
 		Version:        version,
 		MCPManager:     d.mcpManager,
-		SkillPolicy:    d.skills,
-		SandboxBackend: d.features.sandbox,
+		SkillPolicy:    skills,
+		SandboxBackend: backend,
 		// Subagent components
 		SubagentProvider:      router.Provider(modelrouter.WorkloadSubagent, false, 120*time.Second),
 		SubagentMaxIterations: positiveIntFromEnv(scope, "SUBAGENT_MAX_ITERATIONS", 0),
@@ -92,31 +93,29 @@ func initAgent(d RuntimeDependencies) (RuntimeContribution, error) {
 		// Billing components
 		BillingClient: d.billingClient,
 		BillingConfig: billingCfg,
-		MemoryPolicy:  d.memory.Module,
+		MemoryPolicy:  mem.Module,
 		// Host services and compatibility views reference this same generation.
-		MemoryReader:      d.memory.Reader,
-		MemoryWriter:      d.memory.Writer,
-		MemoryGateway:     d.memory.Gateway,
-		MemoryCatalog:     d.memory.Catalog,
-		MemoryReflections: d.memory.Reflections,
-		GroupManager:      d.memory.Groups,
-		GroupCompactor:    d.memory.compactor,
-		GroupSummaryStore: d.memory.summaries,
+		MemoryReader:      mem.Reader,
+		MemoryWriter:      mem.Writer,
+		MemoryGateway:     mem.Gateway,
+		MemoryCatalog:     mem.Catalog,
+		MemoryReflections: mem.Reflections,
+		GroupManager:      mem.Groups,
+		GroupCompactor:    mem.compactor,
+		GroupSummaryStore: mem.summaries,
 		// Persona dialogue prompt
 		DialoguePrompt:   dialoguePrompt,
-		MemoryEmbeddings: d.memory.Embeddings,
+		MemoryEmbeddings: mem.Embeddings,
 		ToolHistory:      toolhistory.NewStore(db, instanceID),
 		ChatHistory: chathistory.NewRecorder(chathistory.NewStore(db, instanceID), scope.Getenv,
 			func(message string) { scope.Log().Warn(logs.SYSTEM, message) }),
 	}
 	scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 智能体引擎初始化完成", "✓ 智能体引擎初始化完成")
-	return RuntimeContribution{services: runtimeServices{engine: engine, dispatcher: dispatcher}}, nil
+	return engine
 }
 
-func initStorageUsage(d RuntimeDependencies) (RuntimeContribution, error) {
+func initStorageUsage(d *runtimeBuild, engine *llm.Engine) {
 	usage := storageusage.New(d.db, d.instanceID, filepath.Join(d.dir, "sticker"), filepath.Join(d.dir, "logs"), filepath.Join(d.dir, "session-checkpoints"))
-	var c RuntimeContribution
-	c.services.usage = usage
-	c.onClose(usage.Close)
-	return c, nil
+	d.onClose("storage-usage", usage.Close)
+	engine.StorageUsage = usage
 }

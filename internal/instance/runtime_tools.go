@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -14,30 +15,25 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
-type runtimeFeatures struct {
-	sandbox sandbox.Backend
-}
-
-func initTools(d RuntimeDependencies) (RuntimeContribution, error) {
+func newRuntimeSandbox(d *runtimeBuild) sandbox.BackendFactory {
 	manager, logger := d.sandboxManager, d.logger
-	return initToolsWithSandbox(d, func(cfg sandbox.Config) sandbox.Backend {
+	return func(cfg sandbox.Config) sandbox.Backend {
 		return codeinterpreter.New(cfg, codeinterpreter.WithLogger(logger),
 			codeinterpreter.WithNetworkPolicy(func() bool { return manager.Get().AllowNetwork }))
-	})
+	}
 }
 
 // Only the isolated client is replaceable. Host assembly always scopes the
 // namespace, preserves the policy owner and shares the same DynamicBackend
 // with the engine (including destination-bound imports and releases).
-func initToolsWithSandbox(d RuntimeDependencies, factory sandbox.BackendFactory) (RuntimeContribution, error) {
-	var c RuntimeContribution
+func initToolsWithSandbox(d *runtimeBuild, factory sandbox.BackendFactory) sandbox.Backend {
 	config, sandboxManager, instanceID := d.config, d.sandboxManager, d.instanceID
-	c.tools = []llm.ToolExecutor{
+	d.tools = append(d.tools,
 		tools.SendMsgTool(), tools.QQTool(), tools.SendRichImageTool(config.Get),
 		tools.StaySilentTool(), tools.TimeSleepTool(config.Get),
-	}
+	)
 	if d.securityController != nil {
-		c.tools = append(c.tools, tools.NewBanUserTool(d.securityController))
+		d.tools = append(d.tools, tools.NewBanUserTool(d.securityController))
 	}
 
 	var dynamicSandbox *sandbox.DynamicBackend
@@ -48,15 +44,14 @@ func initToolsWithSandbox(d RuntimeDependencies, factory sandbox.BackendFactory)
 			cfg.SessionNamespace = strings.TrimRight(cfg.SessionNamespace, "/") + "/" + instanceID
 			return cfg
 		}, factory)
-		c.tools = append(c.tools, tools.ExecuteCommandTool(dynamicSandbox))
+		d.tools = append(d.tools, tools.ExecuteCommandTool(dynamicSandbox))
 		// Sandbox file tools are subagent-only and never reach the main model.
-		c.childTools = []llm.ToolExecutor{tools.SandboxReadFileTool(dynamicSandbox), tools.SandboxWriteFileTool(dynamicSandbox)}
+		d.childTools = []llm.ToolExecutor{tools.SandboxReadFileTool(dynamicSandbox), tools.SandboxWriteFileTool(dynamicSandbox)}
 	}
 	// Always registered: the adapter reports a disabled or unhealthy sandbox
 	// for each import instead of the model seeing an unknown tool.
-	c.tools = append(c.tools, tools.ImportReceivedFileTool())
-	c.services.features = &runtimeFeatures{sandbox: sandboxBackend(dynamicSandbox)}
-	return c, nil
+	d.tools = append(d.tools, tools.ImportReceivedFileTool())
+	return sandboxBackend(dynamicSandbox)
 }
 
 type runtimeStickers struct {
@@ -65,38 +60,32 @@ type runtimeStickers struct {
 	stealer    *sticker.Stealer
 }
 
-func initStickers(d RuntimeDependencies) (RuntimeContribution, error) {
+func newRuntimeStickers(d *runtimeBuild, provider core.LLMProvider) (*runtimeStickers, error) {
 	store, err := sticker.NewSQLStore(d.db, d.instanceID, filepath.Join(d.dir, "sticker"))
 	if err != nil {
-		return RuntimeContribution{}, err
+		return nil, err
 	}
-	vision := &sticker.LLMVisionCaller{Scope: d.scope, Provider: d.models.vision, ModelName: "model-router-vision"}
-	summarizer := sticker.NewInactiveSummarizer(store, vision, d.scope)
+	vision := &sticker.LLMVisionCaller{Scope: d.Scope, Provider: provider, ModelName: "model-router-vision"}
+	summarizer := sticker.NewInactiveSummarizer(store, vision, d.Scope)
 	stealer := sticker.NewStealer(store, summarizer)
-	d.scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 表情包摘取子系统已初始化", "✓ 表情包摘取子系统已初始化")
-	return RuntimeContribution{
-		services: runtimeServices{stickers: &runtimeStickers{store: store, summarizer: summarizer, stealer: stealer}},
-		tools:    []llm.ToolExecutor{tools.SendStickerTool(store, d.prefix), tools.StealStickerTool(stealer)},
-	}, nil
+	d.Scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 表情包摘取子系统已初始化", "✓ 表情包摘取子系统已初始化")
+	d.tools = append(d.tools, tools.SendStickerTool(store, d.prefix), tools.StealStickerTool(stealer))
+	return &runtimeStickers{store: store, summarizer: summarizer, stealer: stealer}, nil
 }
 
-func initSkills(d RuntimeDependencies) (RuntimeContribution, error) {
+func initSkills(d *runtimeBuild, backend sandbox.Backend, sessions *llm.SessionManager) *skills.Module {
 	module := &skills.Module{Store: skills.NewStore(d.db, d.instanceID)}
-	c := RuntimeContribution{services: runtimeServices{skills: module}}
-	for _, tool := range tools.NativeSkillTools(module, d.features.sandbox, d.memory.sessions) {
-		c.tools = append(c.tools, tool)
+	for _, tool := range tools.NativeSkillTools(module, backend, sessions) {
+		d.tools = append(d.tools, tool)
 	}
 	handler := skillservice.New(module.Store, d.mcpGetenv)
-	c.handle("/api/skills", handler)
-	c.handle("/api/skills/", handler)
-	return c, nil
+	d.handle("/api/skills", handler)
+	d.handle("/api/skills/", handler)
+	return module
 }
 
-func initAgentTools(d RuntimeDependencies) (RuntimeContribution, error) {
-	var c RuntimeContribution
-	engine := d.engine
-	c.tools = append(c.tools,
+func initAgentTools(d *runtimeBuild, engine *llm.Engine) {
+	d.tools = append(d.tools,
 		tools.OverrideFrostAgentConfigTool(engine, d.settingsWriteMu),
 		tools.InspectMessageImageTool(engine), tools.SubAgentTool(engine))
-	return c, nil
 }

@@ -1,14 +1,15 @@
 package instance
 
 import (
+	"errors"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 func TestNativeAwarenessGenerationAndIsolation(t *testing.T) {
@@ -22,7 +23,7 @@ func TestNativeAwarenessGenerationAndIsolation(t *testing.T) {
 	check := func(id string) *Runtime {
 		t.Helper()
 		rt := m.instances[id].runtime
-		if rt == nil || rt.Scope.Context().Err() != nil || rt.Engine.Awareness == nil || rt.assembly.services.awareness == nil || rt.Engine.Awareness.Module != rt.assembly.services.awareness {
+		if rt == nil || rt.Scope.Context().Err() != nil || rt.Engine == nil || rt.Engine.Awareness == nil || rt.Engine.Awareness.Engine != rt.Engine || rt.Engine.Awareness.Module == nil {
 			t.Fatal("runtime did not bind its own native awareness module")
 		}
 		return rt
@@ -37,11 +38,11 @@ func TestNativeAwarenessGenerationAndIsolation(t *testing.T) {
 	noon := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.Local)
 	verify := func(rt *Runtime) {
 		t.Helper()
-		policy := rt.assembly.services.awareness
+		policy := rt.Engine.Awareness.Module
 		if !policy.Allowed(target, noon) || policy.Candidates(nil)[target.SessionID] != target {
 			t.Fatal("observed route or instance setting missing from native module")
 		}
-		peer := other.assembly.services.awareness
+		peer := other.Engine.Awareness.Module
 		if policy == peer || peer.Allowed(target, noon) || len(peer.Candidates(nil)) != 0 || check(b.ID) != other {
 			t.Fatal("another instance inherited the route, settings or lifecycle")
 		}
@@ -60,25 +61,27 @@ func TestNativeAwarenessGenerationAndIsolation(t *testing.T) {
 	before.Engine.Awareness.Observe(late)
 	verify(after)
 
-	// Reject an incomplete native contribution, then allow the real SQL reload
-	// fallback to rebuild from previous settings and the retired route snapshot.
+	// Fail the first candidate after constructing awareness. The real SQL reload
+	// fallback rebuilds from previous settings and the retired route snapshot.
 	build := m.buildRuntime
+	injected := errors.New("failure after assembling awareness")
+	var failedScope *runtimescope.Scope
 	m.buildRuntime = func(m *Manager, item *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
 		m.buildRuntime = build
-		modules := builtinRuntimeModules()
-		for n := range modules {
-			if modules[n].Name == "awareness" {
-				modules[n].Init = func(RuntimeDependencies) (RuntimeContribution, error) { return RuntimeContribution{}, nil }
+		return buildRuntime(candidateHost(m, item, config, enabled), func(b *runtimeBuild) error {
+			if err := configureLegacy(b); err != nil {
+				return err
 			}
-		}
-		return buildRuntimeWithModules(candidateHost(m, item, config, enabled), modules)
+			failedScope = b.Scope
+			return injected
+		})
 	}
 	item := m.instances[a.ID]
 	item.op.Lock()
 	err := m.reloadSQLRuntimeLocked(item, true, item.config.Snapshot())
 	item.op.Unlock()
-	if err == nil || !strings.Contains(err.Error(), "runtime module awareness") {
-		t.Fatalf("missing module was not rejected at its producer: %v", err)
+	if !errors.Is(err, injected) || failedScope == nil || failedScope.Context().Err() == nil {
+		t.Fatalf("failed awareness candidate escaped rollback: %v", err)
 	}
 	fallback := check(a.ID)
 	if after.Scope.Context().Err() == nil || fallback.Engine.Awareness.Module == after.Engine.Awareness.Module {

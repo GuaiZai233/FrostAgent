@@ -132,6 +132,39 @@ func TestSQLRecoveryUsesNewestLocalRevision(t *testing.T) {
 	}
 }
 
+func TestOfflineRecordsDoesNotModifyMirrors(t *testing.T) {
+	db := checkpointDatabase(t)
+	dir := t.TempDir()
+	s := New(db, "instance", dir, nil)
+	sql := checkpoint("private:synthetic", 1)
+	if err := s.writeSQL(t.Context(), sql); err != nil {
+		t.Fatal(err)
+	}
+	records, err := OfflineRecords(t.Context(), db, "instance", dir, nil)
+	if err != nil || len(records) != 1 || records[0].SessionID != sql.SessionID {
+		t.Fatalf("SQL snapshot: %v %v", records, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("backup wrote SQL mirrors: %v %v", entries, err)
+	}
+	local := sql
+	local.Payload = json.RawMessage(`{"version":1,"content":"local"}`)
+	if err := s.Save(local); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := OfflineRecords(t.Context(), db, "instance", dir, nil); !errors.Is(err, ErrConflict) || records != nil {
+		t.Fatalf("ambiguous snapshot: %v %v", records, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("backup wrote conflict files: %v %v", entries, err)
+	}
+	data, err := os.ReadFile(s.path(local.SessionID))
+	var after Record
+	if err != nil || json.Unmarshal(data, &after) != nil || !equalPayload(after.Payload, local.Payload) {
+		t.Fatal("backup replaced the local branch")
+	}
+}
+
 func TestConflictingCheckpointPreservesLocalAlternative(t *testing.T) {
 	db, err := storage.Open(context.Background(), t.TempDir())
 	if err != nil {

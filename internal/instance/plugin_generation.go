@@ -41,7 +41,7 @@ func (r *Runtime) beginReload(ctx context.Context, id, revision string, cancel c
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if p.stopped || p.db == nil || p.instance != r.Engine.InstanceID || r.Scope.Context().Err() != nil {
+	if p.stopped || p.db == nil || r.Engine == nil || p.instance != r.Engine.InstanceID || r.Scope.Context().Err() != nil {
 		return nil, nil, plugins.ErrCommand
 	}
 	if p.preparing[id] != nil {

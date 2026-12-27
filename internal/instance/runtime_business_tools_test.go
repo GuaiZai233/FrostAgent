@@ -39,7 +39,7 @@ func TestNativeBusinessToolsRequestRevocation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rt, err := buildRuntimeWithModules(candidateHost(m, item, item.config, true), builtinRuntimeModules())
+	rt, err := buildRuntime(candidateHost(m, item, item.config, true), configureLegacy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestNativeBusinessToolsRequestRevocation(t *testing.T) {
 		}
 		features, err := e.ToolRegistry[tools.FrostAgentInfoToolName].Execute(`{"section":"features"}`)
 		want := fmt.Sprintf(`{"name":"actionscat","available":%t}`, enabled)
-		if err != nil || !strings.Contains(features, want) || rt.assembly.services.actions.IsEnabled() != enabled {
+		if err != nil || !strings.Contains(features, want) || e.ToolRegistry["actionscat"].(tools.Tool).IsEnabled() != enabled {
 			t.Fatalf("ActionsCat availability drifted: %s, %v", features, err)
 		}
 	}
@@ -129,6 +129,13 @@ func TestNativeBusinessToolsGenerationIsolation(t *testing.T) {
 	m := testManager(t)
 	a, b := create(t, m, "fixture-a"), create(t, m, "fixture-b")
 	for _, id := range []string{a.ID, b.ID} {
+		config := m.instances[id].config
+		if err := config.Update("ACTIONSCAT_ENDPOINT", "https://fixture.invalid", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.Update("ACTIONSCAT_ENABLED", fmt.Sprint(id == a.ID), false); err != nil {
+			t.Fatal(err)
+		}
 		if err := m.Enable(id, true); err != nil {
 			t.Fatal(err)
 		}
@@ -163,8 +170,8 @@ func TestNativeBusinessToolsGenerationIsolation(t *testing.T) {
 				t.Fatalf("wrong archive scope or projection: %s, %s", chat, read)
 			}
 		}
-		if rt.assembly.services.actions == other.assembly.services.actions {
-			t.Fatal("shared ActionsCat client across instances")
+		if !rt.Engine.ToolRegistry["actionscat"].(tools.Tool).IsEnabled() || other.Engine.ToolRegistry["actionscat"].(tools.Tool).IsEnabled() {
+			t.Fatal("ActionsCat availability crossed instance boundaries")
 		}
 	}
 	verify(first)
@@ -179,10 +186,16 @@ func TestNativeBusinessToolsGenerationIsolation(t *testing.T) {
 		t.Fatal(resp.Body.String())
 	}
 	next := m.instances[a.ID].runtime
-	if first.Scope.Context().Err() == nil || first.assembly.services.actions == next.assembly.services.actions {
+	if first.Scope.Context().Err() == nil || first.Engine == next.Engine {
 		t.Fatal("reload retained retired services")
 	}
 	verify(next)
+	if err := next.Scope.Config.Update("ACTIONSCAT_ENABLED", "false", false); err != nil {
+		t.Fatal(err)
+	}
+	if next.Engine.ToolRegistry["actionscat"].(tools.Tool).IsEnabled() || !first.Engine.ToolRegistry["actionscat"].(tools.Tool).IsEnabled() {
+		t.Fatal("ActionsCat tools read configuration from the wrong generation")
+	}
 	if got := invoke(next, run, "get_frostagent_info", `{"section":"overview"}`); !strings.Contains(got, "fixture-replaced") {
 		t.Fatalf("stale overview %s", got)
 	}

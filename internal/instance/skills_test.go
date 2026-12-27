@@ -20,12 +20,13 @@ func TestNativeSkillsGenerationAndIsolation(t *testing.T) {
 	build := func(id string) *Runtime {
 		t.Helper()
 		item := m.instances[id]
-		rt, err := buildRuntimeWithModules(candidateHost(m, item, item.config, true), builtinRuntimeModules())
+		rt, err := buildRuntime(candidateHost(m, item, item.config, true), configureLegacy)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(rt.Stop)
-		if rt.Engine.SkillPolicy != rt.assembly.services.skills || rt.Engine.Skills != nil {
+		policy, ok := rt.Engine.SkillPolicy.(*skills.Module)
+		if !ok || policy == nil || policy.Store == nil || rt.Engine.Skills != nil {
 			t.Fatal("engine did not bind the runtime's native policy")
 		}
 		rt.Engine.ModelRouter = nil
@@ -41,7 +42,7 @@ func TestNativeSkillsGenerationAndIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rt.assembly.services.skills.Store.ImportPackages([]skills.Package{pkg}); err != nil {
+		if err := rt.Engine.SkillPolicy.(*skills.Module).Store.ImportPackages([]skills.Package{pkg}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -125,7 +126,7 @@ func TestNativeSkillsGenerationAndIsolation(t *testing.T) {
 	run(replacement, "ordinary")
 	toggle(replacement, true)
 	run(replacement, "/probe manual")
-	if _, err := other.assembly.services.skills.Store.Enabled("probe"); err != nil {
+	if _, err := other.Engine.SkillPolicy.(*skills.Module).Store.Enabled("probe"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -133,7 +134,7 @@ func TestNativeSkillsGenerationAndIsolation(t *testing.T) {
 func TestNativeSkillsSpecialTurns(t *testing.T) {
 	m := testManager(t)
 	item := m.instances[create(t, m, "skills-turns").ID]
-	rt, err := buildRuntimeWithModules(candidateHost(m, item, item.config, true), builtinRuntimeModules())
+	rt, err := buildRuntime(candidateHost(m, item, item.config, true), configureLegacy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +145,7 @@ func TestNativeSkillsSpecialTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	pkg.Info.Enabled = true
-	if err := rt.assembly.services.skills.Store.ImportPackages([]skills.Package{pkg}); err != nil {
+	if err := rt.Engine.SkillPolicy.(*skills.Module).Store.ImportPackages([]skills.Package{pkg}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

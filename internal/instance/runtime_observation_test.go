@@ -13,7 +13,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
-func TestRuntimeModuleObservationGenerations(t *testing.T) {
+func TestRuntimeObservationGenerations(t *testing.T) {
 	m := testManager(t)
 	a := create(t, m, "observer-a").ID
 	b := create(t, m, "observer-b").ID
@@ -26,9 +26,12 @@ func TestRuntimeModuleObservationGenerations(t *testing.T) {
 	build := func(item *managed, config *instanceconfig.Store, enabled, fail bool) (*Runtime, error) {
 		l := &listener{got: make(chan observation.Event, 8)}
 		current = l
-		modules := append(builtinRuntimeModules(), RuntimeModule{Name: "fixture-observer", Dependencies: []string{"agent"}, Init: func(d RuntimeDependencies) (RuntimeContribution, error) {
-			l.feed = d.events
-			_, err := d.events.Subscribe(func(ctx context.Context, ev observation.Event) error {
+		r, err := buildRuntime(candidateHost(m, item, config, enabled), func(b *runtimeBuild) error {
+			if err := configureLegacy(b); err != nil {
+				return err
+			}
+			l.feed = b.assembly.events.ForOwner("fixture-observer")
+			_, err := l.feed.Subscribe(func(ctx context.Context, ev observation.Event) error {
 				if runtimescope.FromContext(ctx) != nil {
 					t.Error("observer sees host scope")
 				}
@@ -39,20 +42,19 @@ func TestRuntimeModuleObservationGenerations(t *testing.T) {
 				return nil
 			})
 			if !enabled && errors.Is(err, context.Canceled) {
-				return RuntimeContribution{}, nil
+				return nil
 			}
 			if err != nil {
-				return RuntimeContribution{}, err
+				return err
 			}
 			if !enabled {
 				t.Error("disabled runtime admitted observer")
 			}
 			if fail {
-				return RuntimeContribution{}, injected
+				return injected
 			}
-			return RuntimeContribution{}, nil
-		}})
-		r, err := buildRuntimeWithModules(candidateHost(m, item, config, enabled), modules)
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}

@@ -30,23 +30,13 @@ func receiveEvent[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-func TestRuntimeModuleEventHubLifecycleAndInstanceIsolation(t *testing.T) {
+func TestRuntimeEventHubLifecycleAndInstanceIsolation(t *testing.T) {
 	m := testManager(t)
 	fixtures := make(map[string]*runtimeEventFixture)
 	var mu sync.Mutex
 	build := m.buildRuntime
 	m.buildRuntime = func(manager *Manager, item *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
 		fixture := &runtimeEventFixture{got: make(chan uint64, 8)}
-		modules := append(builtinRuntimeModules(), RuntimeModule{
-			Name: "fixture-events", Dependencies: []string{"agent"},
-			Init: func(d RuntimeDependencies) (RuntimeContribution, error) {
-				fixture.hub = d.eventHub
-				if d.eventHub == nil {
-					return RuntimeContribution{}, errors.New("missing runtime event hub")
-				}
-				return RuntimeContribution{}, nil
-			},
-		})
 		host := candidateHost(manager, item, config, enabled)
 		host.additionalPlugins = func() []pluginlife.Definition {
 			return []pluginlife.Definition{{
@@ -67,7 +57,16 @@ func TestRuntimeModuleEventHubLifecycleAndInstanceIsolation(t *testing.T) {
 				},
 			}}
 		}
-		runtime, err := buildRuntimeWithModules(host, modules)
+		runtime, err := buildRuntime(host, func(b *runtimeBuild) error {
+			if err := configureLegacy(b); err != nil {
+				return err
+			}
+			fixture.hub = b.assembly.eventHub
+			if fixture.hub == nil {
+				return errors.New("missing runtime event hub")
+			}
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -141,22 +140,18 @@ func TestRuntimeModuleEventHubLifecycleAndInstanceIsolation(t *testing.T) {
 	}
 
 	var failedHub *events.Hub
-	injected := errors.New("fixture event module failure")
-	failedModules := append(builtinRuntimeModules(), RuntimeModule{
-		Name: "fixture-event-failure", Dependencies: []string{"agent"},
-		Init: func(d RuntimeDependencies) (RuntimeContribution, error) {
-			failedHub = d.eventHub
-			if failedHub == nil {
-				return RuntimeContribution{}, errors.New("missing runtime event hub")
-			}
-			return RuntimeContribution{}, injected
-		},
-	})
+	injected := errors.New("candidate failure after assembling the event hub")
 	item := m.instances[second.ID]
 	item.mu.RLock()
 	config := item.config
 	item.mu.RUnlock()
-	failedRuntime, err := buildRuntimeWithModules(candidateHost(m, item, config, true), failedModules)
+	failedRuntime, err := buildRuntime(candidateHost(m, item, config, true), func(b *runtimeBuild) error {
+		if err := configureLegacy(b); err != nil {
+			return err
+		}
+		failedHub = b.assembly.eventHub
+		return injected
+	})
 	if failedRuntime != nil || !errors.Is(err, injected) || failedHub == nil {
 		t.Fatalf("failed candidate runtime=%p err=%v hub=%p", failedRuntime, err, failedHub)
 	}

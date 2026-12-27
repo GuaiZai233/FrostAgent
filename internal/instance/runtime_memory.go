@@ -18,17 +18,14 @@ import (
 )
 
 type runtimeMemory struct {
-	store *memory.Store
 	*memory.Module
 	compactor *llm.GroupCompactor
 	summaries *groupsummary.Store
 	sessions  *llm.SessionManager
 }
 
-func initMemory(d RuntimeDependencies) (RuntimeContribution, error) {
-	var c RuntimeContribution
-	db, instanceID, scope, dir := d.db, d.instanceID, d.scope, d.dir
-	routerManager := d.models.router
+func newRuntimeMemory(d *runtimeBuild, routerManager *modelrouter.Manager) (*runtimeMemory, error) {
+	db, instanceID, scope, dir := d.db, d.instanceID, d.Scope, d.dir
 	memoryProvider := routerManager.Provider(modelrouter.WorkloadMemoryExtract, false, 120*time.Second)
 	memoryConfig := memory.DefaultConfig()
 	memoryConfig.ReflectTimeout = durationFromEnv(scope,
@@ -45,7 +42,7 @@ func initMemory(d RuntimeDependencies) (RuntimeContribution, error) {
 	writer.SetLLM(memoryProvider, "model-router-memory-extract")
 	groupSummaryStore, err := groupsummary.NewSQLStore(db, instanceID)
 	if err != nil {
-		return c, err
+		return nil, err
 	}
 	sessionManager := llm.NewInactiveSessionManager(scope)
 	sessionManager.SetGroupSummaryStore(groupSummaryStore)
@@ -66,7 +63,7 @@ func initMemory(d RuntimeDependencies) (RuntimeContribution, error) {
 	)
 	groupCompactor.Scope = scope
 	groupCompactor.SetGroupManager(groupManager)
-	c.onClose(groupCompactor.StopTimers)
+	d.onClose("memory", groupCompactor.StopTimers)
 
 	if groupCompactMaxBufferSize > 0 {
 		if groupCompactMaxBufferSize < groupCompactBufferSize {
@@ -111,7 +108,7 @@ func initMemory(d RuntimeDependencies) (RuntimeContribution, error) {
 	if strings.EqualFold(scope.Getenv("ENABLE_EMBEDDING"), "true") {
 		embeddings, err := memory.NewEmbeddings(scope, store, groupManager, routerManager, reflector)
 		if err != nil {
-			return c, err
+			return nil, err
 		}
 		module.Embeddings = embeddings
 		embeddings.BindWriter(writer)
@@ -122,10 +119,10 @@ func initMemory(d RuntimeDependencies) (RuntimeContribution, error) {
 		groupCompactMinInterval,
 	)
 	scope.Log().InfoWithConsoleSummary(logs.SYSTEM, compactSummary, compactSummary)
-	c.services.memory = &runtimeMemory{Module: module, store: store, compactor: groupCompactor, summaries: groupSummaryStore, sessions: sessionManager}
-	c.tools = []llm.ToolExecutor{tools.NativeMemoryTool(module)}
+	result := &runtimeMemory{Module: module, compactor: groupCompactor, summaries: groupSummaryStore, sessions: sessionManager}
+	d.tools = append(d.tools, tools.NativeMemoryTool(module))
 	memoryService := memsvc.New(store, groupManager, reflections)
 	memoryService.SetEmbeddings(module.Embeddings)
-	c.handle(pbconnect.NewMemoryServiceHandler(memoryService))
-	return c, nil
+	d.handle(pbconnect.NewMemoryServiceHandler(memoryService))
+	return result, nil
 }

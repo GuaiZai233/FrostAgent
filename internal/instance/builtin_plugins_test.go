@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
@@ -80,14 +81,21 @@ func TestNativeCatalogProtectsDataWithoutRuntime(t *testing.T) {
 	}
 	id := create(t, m, "offline-catalog").ID
 	i := m.instances[id]
-	want := i.runtime.assembly.nativeIDs
-	if err := m.stop(id, i); err != nil {
-		t.Fatal(err)
+	want := slices.Clone(i.runtime.assembly.nativeIDs)
+	injected := errors.New("offline candidate fault")
+	var failedCandidates int
+	m.buildRuntime = func(m *Manager, item *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
+		return buildRuntime(candidateHost(m, item, config, enabled), func(b *runtimeBuild) error {
+			if err := configureLegacy(b); err != nil {
+				return err
+			}
+			failedCandidates++
+			return injected
+		})
 	}
-	// A failed rebuild can leave the managed entry without a runtime.
-	i.mu.Lock()
-	i.runtime = nil
-	i.mu.Unlock()
+	if err := m.Restart(id); !errors.Is(err, injected) || failedCandidates != 2 || i.runtime != nil {
+		t.Fatalf("restart did not leave an offline instance: runtime=%p failed candidates=%d err=%v", i.runtime, failedCandidates, err)
+	}
 	overview, err := m.PluginDataOverview(t.Context(), id)
 	if err != nil || len(want) == 0 || !slices.Equal(overview.NativeIDs, want) {
 		t.Fatalf("offline definitions: %v, want %v, err %v", overview.NativeIDs, want, err)
@@ -125,7 +133,7 @@ func TestNativeCatalogRejectsUnmanageableIDs(t *testing.T) {
 				return nil
 			}}}
 		}
-		if rt, err := buildRuntimeWithModules(host, builtinRuntimeModules()); rt != nil || err == nil || !strings.Contains(err.Error(), "native plugin ID") {
+		if rt, err := buildRuntime(host, configureLegacy); rt != nil || err == nil || !strings.Contains(err.Error(), "native plugin ID") {
 			t.Fatalf("invalid owner %q built: %p %v", invalid, rt, err)
 		}
 	}

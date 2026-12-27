@@ -29,7 +29,7 @@ func stickerHistoryFixture(t *testing.T) (*Manager, *llm.Engine, llm.RunContext,
 	}
 	data := []byte("GIF89a history fixture")
 	key := sticker.HashBytes(data)
-	store := item.runtime.assembly.services.stickers.store
+	store := item.runtime.stickers.store
 	if err := store.Add(key, key+".gif", data); err != nil {
 		t.Fatal(err)
 	}
