@@ -77,8 +77,6 @@ func builtinRuntimeModules() []RuntimeModule {
 		{"skills", []string{"memory", "tools"}, initSkills},
 		{"awareness", nil, initAwareness},
 		{"agent", []string{"models", "memory", "tools", "skills"}, initAgent},
-		{"balance-query", []string{"agent"}, initBalanceQuery},
-		{"plugin-storage", []string{"agent"}, initPluginStorage},
 		{"history-tools", []string{"agent"}, initHistoryTools},
 		{"agent-tools", []string{"agent"}, initAgentTools},
 		{"management", []string{"agent", "stickers", "actionscat"}, initManagement},
@@ -156,7 +154,7 @@ func (r *Runtime) PluginQuota() *pluginquota.Manager {
 	if r == nil || r.assembly == nil {
 		return nil
 	}
-	return r.assembly.services.quotas
+	return r.assembly.quotas
 }
 
 // publish installs the instance classifier under the Manager's publication

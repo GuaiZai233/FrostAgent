@@ -10,6 +10,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -23,8 +24,7 @@ const (
 
 // The native provider owns credential resolution. Consumers get revocable
 // calls, never the router, configuration store, API key or endpoint.
-func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
-	router, get := d.models.router, d.config.Get
+func balancePlugins(version string, get func(string) string, router *modelrouter.Manager, engine *llm.Engine) (pluginlife.Definition, pluginlife.Definition, llm.ToolExecutor) {
 	resolve := func(endpointID string) (balancequery.ProviderCredential, error) {
 		credential, err := router.EndpointCredential(endpointID)
 		return balancequery.ProviderCredential{APIKey: credential.APIKey, BaseURL: credential.BaseURL}, err
@@ -32,7 +32,7 @@ func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
 	configured := func(context.Context, any) (any, error) { return balancequery.Configured(get, resolve), nil }
 	query := func(ctx context.Context, _ any) (any, error) { return balancequery.Query(ctx, get, resolve) }
 	provider := pluginlife.Definition{
-		ID: "balance", Source: pluginlife.Native, Version: d.engine.Version,
+		ID: "balance", Source: pluginlife.Native, Version: version,
 		ProvidesServices: []string{balanceServiceName},
 		Activate: func(_ context.Context, r *pluginlife.Run) error {
 			// Keep the phase 1 private exports available for existing native
@@ -80,10 +80,10 @@ func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
 			return text, nil
 		})
 	}
-	consumer := pluginlife.Definition{ID: "balance-query", Source: pluginlife.Native, Version: d.engine.Version, RequiresServices: []string{balanceServiceName}}
+	consumer := pluginlife.Definition{ID: "balance-query", Source: pluginlife.Native, Version: version, RequiresServices: []string{balanceServiceName}}
 	consumer.Activate = func(_ context.Context, r *pluginlife.Run) error {
 		next := &binding{run: r}
-		group, err := d.engine.PrepareNativeTool(bind(func() *binding { return next }), "balance-query", r.Generation)
+		group, err := engine.PrepareNativeTool(bind(func() *binding { return next }), r.ID(), r.Generation)
 		if err != nil {
 			return err
 		}
@@ -101,7 +101,7 @@ func initBalanceQuery(d RuntimeDependencies) (RuntimeContribution, error) {
 			return group.Publish(ctx, previous, func() { current.Store(next) })
 		}, nil)
 	}
-	return RuntimeContribution{plugins: []pluginlife.Definition{provider, consumer}, catalog: []llm.ToolExecutor{bind(current.Load)}}, nil
+	return provider, consumer, bind(current.Load)
 }
 
 func initActionsCat(d RuntimeDependencies) (RuntimeContribution, error) {
