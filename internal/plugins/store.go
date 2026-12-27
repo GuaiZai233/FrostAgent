@@ -29,20 +29,21 @@ type Access struct {
 }
 
 func (a Access) valid(pkg Verified) bool {
-	if len(a.Sessions) > 128 || len(a.Grants) > len(pkg.permissions) {
+	permissions := pkg.Permissions()
+	if len(a.Sessions) > 128 || len(a.Grants) > len(permissions) {
 		return false
 	}
 	if len(a.Grants) == 0 {
 		return !a.AllSessions && len(a.Sessions) == 0
 	}
-	if pkg.ID() == Sticker && (!a.AllSessions || len(a.Grants) != len(pkg.permissions)) {
+	if pkg.ID() == Sticker && (!a.AllSessions || len(a.Grants) != len(permissions)) {
 		return false
 	}
 	if a.AllSessions != (len(a.Sessions) == 0) {
 		return false
 	}
 	for i, name := range a.Grants {
-		if !slices.Contains(pkg.permissions, name) || slices.Contains(a.Grants[:i], name) {
+		if !slices.Contains(permissions, name) || slices.Contains(a.Grants[:i], name) {
 			return false
 		}
 	}
@@ -179,7 +180,10 @@ func (e Entry) Status() Status {
 	s := Status{ID: e.id, Source: "local", Version: e.pkg.Version(), Installed: d.Artifact != "", Enabled: d.Enabled, Revision: d.Revision,
 		RequiresRebind: e.previous != nil && e.previous.RequiresRebind, EnabledIntent: d.EnabledIntent,
 		Count: d.Count, Audit: append([]string{}, d.Audit...),
-		Permissions: append([]string{}, e.pkg.permissions...), Access: Access{Grants: append([]string{}, d.Grants...), Sessions: append([]string{}, d.Sessions...), AllSessions: d.AllSessions}}
+		Permissions: e.pkg.Permissions(), Access: Access{Grants: append([]string{}, d.Grants...), Sessions: append([]string{}, d.Sessions...), AllSessions: d.AllSessions}}
+	if s.Permissions == nil {
+		s.Permissions = []string{}
+	}
 	s.RequiresReauthorization = d.RequiresReauthorization && s.Installed && !s.Enabled && !s.RequiresRebind
 	if e.id == Sticker {
 		s.StickerMode = d.StickerMode
@@ -197,7 +201,7 @@ func (e Entry) Status() Status {
 }
 
 func (e Entry) approved() bool {
-	return e.pkg.ID() != "" && slices.Equal(e.data.Grants, e.pkg.permissions)
+	return e.pkg.ID() != "" && e.pkg.MatchesPermissions(e.data.Grants)
 }
 
 // Activation is intentionally unavailable for unbound or partially granted
@@ -296,7 +300,7 @@ func (e Entry) Change(cmd Command) (Entry, error) {
 		e.data.RequiresReauthorization = false
 		e.data.Access = Access{Sessions: slices.Clone(cmd.Sessions), AllSessions: cmd.AllSessions}
 		// Preserve the declaration order for exact comparison with the manifest.
-		for _, name := range e.pkg.permissions {
+		for _, name := range e.pkg.Permissions() {
 			if slices.Contains(cmd.Grants, name) {
 				e.data.Grants = append(e.data.Grants, name)
 			}

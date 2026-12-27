@@ -1,4 +1,4 @@
-package plugins
+package artifacts
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	moduleID   = "frostagent.plugins"
+	ModuleID   = "frostagent.plugins"
 	GoMode     = "go"
 	PluginMode = "plugin"
 )
@@ -75,7 +75,7 @@ func ExportBackupRecords(ctx context.Context, db *storage.DB, instance string) (
 	}
 	out := []BackupRecord{}
 	for _, row := range rows {
-		if row.ModuleID != moduleID || !BackupRecordID(row.RecordID) {
+		if row.ModuleID != ModuleID || !BackupRecordID(row.RecordID) {
 			continue
 		}
 		fmtVersion := row.FormatVersion
@@ -103,7 +103,7 @@ func LegacyRecordInstalled(ctx context.Context, db *storage.DB, instance, id str
 		return false, err
 	}
 	for _, row := range rows {
-		if row.ModuleID != moduleID || row.RecordID != id {
+		if row.ModuleID != ModuleID || row.RecordID != id {
 			continue
 		}
 		if row.FormatVersion != 1 {
@@ -232,7 +232,7 @@ func SanitizeModulePayload(ctx context.Context, db *storage.DB, instance, id str
 	if err != nil {
 		return err
 	}
-	payload := storage.ModulePayload{ModuleID: moduleID, RecordID: id, FormatVersion: 1, Data: data}
+	payload := storage.ModulePayload{ModuleID: ModuleID, RecordID: id, FormatVersion: 1, Data: data}
 	payload.SHA256 = storage.ModulePayloadDigest(data)
 	if err := storage.ValidateModulePayloads([]storage.ModulePayload{payload}); err != nil {
 		return err
@@ -242,10 +242,10 @@ func SanitizeModulePayload(ctx context.Context, db *storage.DB, instance, id str
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, db.Bind(`DELETE FROM module_payloads WHERE instance_id=? AND module_id=? AND record_id=?`), instance, moduleID, id); err != nil {
+	if _, err := tx.ExecContext(ctx, db.Bind(`DELETE FROM module_payloads WHERE instance_id=? AND module_id=? AND record_id=?`), instance, ModuleID, id); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, db.Bind(`INSERT INTO module_payloads(instance_id,module_id,record_id,format_version,payload_base64,sha256,requires_rebind) VALUES (?,?,?,?,?,?,0)`), instance, moduleID, id, 1, base64Encode(data), payload.SHA256); err != nil {
+	if _, err := tx.ExecContext(ctx, db.Bind(`INSERT INTO module_payloads(instance_id,module_id,record_id,format_version,payload_base64,sha256,requires_rebind) VALUES (?,?,?,?,?,?,0)`), instance, ModuleID, id, 1, base64Encode(data), payload.SHA256); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -254,7 +254,7 @@ func SanitizeModulePayload(ctx context.Context, db *storage.DB, instance, id str
 // SanitizeLegacyPluginModules rewrites every restored P7 module record so all
 // imported grants are revoked even when the archive predates plugin backups.
 func SanitizeLegacyPluginModules(ctx context.Context, db *storage.DB, instance string) error {
-	rows, err := db.SQL.QueryContext(ctx, db.Bind(`SELECT record_id, payload_base64 FROM module_payloads WHERE instance_id=? AND module_id=?`), instance, moduleID)
+	rows, err := db.SQL.QueryContext(ctx, db.Bind(`SELECT record_id, payload_base64 FROM module_payloads WHERE instance_id=? AND module_id=?`), instance, ModuleID)
 	if err != nil {
 		return err
 	}
@@ -308,7 +308,7 @@ func PurgeUninstalledRecordData(ctx context.Context, db *storage.DB, instance, p
 	var found *storage.ModulePayload
 	for i := range rows {
 		row := rows[i]
-		if row.ModuleID == moduleID && row.RecordID == pluginID {
+		if row.ModuleID == ModuleID && row.RecordID == pluginID {
 			found = &row
 			break
 		}
@@ -332,7 +332,7 @@ func PurgeUninstalledRecordData(ctx context.Context, db *storage.DB, instance, p
 	if err != nil {
 		return err
 	}
-	payload := storage.ModulePayload{ModuleID: moduleID, RecordID: pluginID, FormatVersion: 1, Data: data}
+	payload := storage.ModulePayload{ModuleID: ModuleID, RecordID: pluginID, FormatVersion: 1, Data: data}
 	payload.SHA256 = storage.ModulePayloadDigest(data)
 	if err := storage.ValidateModulePayloads([]storage.ModulePayload{payload}); err != nil {
 		return err
@@ -342,10 +342,10 @@ func PurgeUninstalledRecordData(ctx context.Context, db *storage.DB, instance, p
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, db.Bind(`DELETE FROM module_payloads WHERE instance_id=? AND module_id=? AND record_id=?`), instance, moduleID, pluginID); err != nil {
+	if _, err := tx.ExecContext(ctx, db.Bind(`DELETE FROM module_payloads WHERE instance_id=? AND module_id=? AND record_id=?`), instance, ModuleID, pluginID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, db.Bind(`INSERT INTO module_payloads(instance_id,module_id,record_id,format_version,payload_base64,sha256,requires_rebind) VALUES (?,?,?,?,?,?,?)`), instance, moduleID, pluginID, 1, base64Encode(data), payload.SHA256, found.RequiresRebind); err != nil {
+	if _, err := tx.ExecContext(ctx, db.Bind(`INSERT INTO module_payloads(instance_id,module_id,record_id,format_version,payload_base64,sha256,requires_rebind) VALUES (?,?,?,?,?,?,?)`), instance, ModuleID, pluginID, 1, base64Encode(data), payload.SHA256, found.RequiresRebind); err != nil {
 		return err
 	}
 	return tx.Commit()

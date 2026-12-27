@@ -6,10 +6,10 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginresources"
-	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -65,7 +65,7 @@ func nativeDefinitionIDs(defs []pluginlife.Definition) ([]string, error) {
 		if def.Source != pluginlife.Native {
 			continue
 		}
-		if plugins.BackupRecordID(def.ID) || !storage.ValidModuleRecordID(def.ID) || occurrences[def.ID] > 1 {
+		if pluginbackup.IsManagedPluginRecord(pluginbackup.MiddlewareID, def.ID) || !storage.ValidModuleRecordID(def.ID) || occurrences[def.ID] > 1 {
 			return nil, fmt.Errorf("invalid or reserved native plugin ID %q", def.ID)
 		}
 		ids = append(ids, def.ID)

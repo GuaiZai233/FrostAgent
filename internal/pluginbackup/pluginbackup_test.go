@@ -20,7 +20,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginresources"
-	"github.com/GuaiZai233/FrostAgent/internal/plugins"
+	"github.com/GuaiZai233/FrostAgent/internal/plugins/artifacts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
@@ -599,11 +599,11 @@ func TestPluginBackupMergeCapabilitySQLite(t *testing.T) {
 
 func TestResidualEnabledIntentSurvivesSanitizationWithoutArtifact(t *testing.T) {
 	raw := []byte(`{"revision":"legacy-residual","artifact":"","approvedDigest":"","enabled":false,"enabledIntent":true,"grants":["demo.echo"],"sessions":["synthetic"],"allSessions":false,"count":3,"audit":["disable"]}`)
-	rec, err := plugins.ParseLegacyBackupRecord(plugins.Local, raw)
+	rec, err := artifacts.ParseLegacyBackupRecord(artifacts.Local, raw)
 	if err != nil || rec.Installed || !rec.EnabledIntent || rec.Count != 3 {
 		t.Fatalf("residual legacy record = %+v %v", rec, err)
 	}
-	data, err := plugins.SanitizedRecordData(rec)
+	data, err := artifacts.SanitizedRecordData(rec)
 	if err != nil {
 		t.Fatal(err)
 	}

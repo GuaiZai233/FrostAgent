@@ -16,7 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginresources"
-	"github.com/GuaiZai233/FrostAgent/internal/plugins"
+	"github.com/GuaiZai233/FrostAgent/internal/plugins/artifacts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -43,7 +43,7 @@ func TestRuntimeAssemblyDefinitionValidation(t *testing.T) {
 	}{
 		{name: "duplicate", defs: []pluginlife.Definition{leaf, leaf}, want: "native plugin ID"},
 		{name: "blank", defs: []pluginlife.Definition{{ID: " ", Source: pluginlife.Native}}, want: "native plugin ID"},
-		{name: "reserved backup ID", defs: []pluginlife.Definition{{ID: plugins.Sticker, Source: pluginlife.Native}}, want: "native plugin ID"},
+		{name: "reserved backup ID", defs: []pluginlife.Definition{{ID: artifacts.Sticker, Source: pluginlife.Native}}, want: "native plugin ID"},
 		{name: "hidden business ID", defs: []pluginlife.Definition{{ID: balanceServiceName, Source: pluginlife.Native, Version: "1", Activate: leaf.Activate}}, want: "native plugin ID"},
 		{name: "local shadow of hidden business ID", defs: []pluginlife.Definition{{ID: balanceServiceName, Source: pluginlife.Local, Version: "1", Activate: leaf.Activate}}, want: "native plugin ID"},
 		{name: "nil activation", defs: []pluginlife.Definition{{ID: "missing-activate", Source: pluginlife.Native, Version: "1"}}, cause: pluginlife.ErrConflict},

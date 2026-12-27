@@ -1,6 +1,6 @@
 //go:build plugins
 
-package plugins
+package artifacts
 
 import (
 	"encoding/json/v2"
@@ -9,6 +9,16 @@ import (
 
 	"github.com/MoeForge/moejs"
 )
+
+func TestVerifiedDispatchScript(t *testing.T) {
+	v, err := verify(Local, sample, "unknown", pin(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.DispatchScript(); got != v.Script()+"\nP7.dispatch;" || (Verified{}).DispatchScript() != "" {
+		t.Fatalf("unexpected dispatch script: %q", got)
+	}
+}
 
 type compatReply struct {
 	Version   int    `json:"protocolVersion"`

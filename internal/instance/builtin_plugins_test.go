@@ -12,7 +12,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
-	"github.com/GuaiZai233/FrostAgent/internal/plugins"
+	"github.com/GuaiZai233/FrostAgent/internal/plugins/artifacts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 )
 
@@ -100,7 +100,7 @@ func TestNativeCatalogProtectsDataWithoutRuntime(t *testing.T) {
 	if err != nil || len(want) == 0 || !slices.Equal(overview.NativeIDs, want) {
 		t.Fatalf("offline definitions: %v, want %v, err %v", overview.NativeIDs, want, err)
 	}
-	for _, invalid := range []string{"missing", plugins.Local} {
+	for _, invalid := range []string{"missing", artifacts.Local} {
 		if response, _ := nativeStatusHTTP(t, m, id, token, http.MethodPost, `{"id":"`+invalid+`","action":"disable"}`); response.Code != http.StatusBadRequest {
 			t.Fatalf("unknown offline plugin %q: %d", invalid, response.Code)
 		}
@@ -125,7 +125,7 @@ func TestNativeCatalogRejectsUnmanageableIDs(t *testing.T) {
 	m := testManager(t)
 	id := create(t, m, "catalog-validation").ID
 	i := m.instances[id]
-	for _, invalid := range []string{plugins.Local, plugins.Bundled, plugins.Sticker, "team:alerts", strings.Repeat("x", 257), "cache"} {
+	for _, invalid := range []string{artifacts.Local, artifacts.Bundled, artifacts.Sticker, "team:alerts", strings.Repeat("x", 257), "cache"} {
 		host := candidateHost(m, i, i.config, true)
 		host.additionalPlugins = func() []pluginlife.Definition {
 			return []pluginlife.Definition{{ID: invalid, Source: pluginlife.Native, Version: "1", Activate: func(context.Context, *pluginlife.Run) error {

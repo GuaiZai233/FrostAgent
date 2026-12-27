@@ -188,10 +188,11 @@ jobs:
           if grep -E 'MoeForge/moejs|/internal/pluginpoc$|/internal/plugins$' "$RUNNER_TEMP/default-dependencies"; then
             exit 1
           fi
+          test "$(go list -f '{{join .EmbedFiles " "}}' ./internal/plugins/artifacts)" = 'trust.json'
           go build -tags plugins,purego ./...
-          go vet -tags plugins,purego ./internal/plugins ./internal/pluginpoc ./internal/instance ./internal/llm ./internal/toolruntime ./internal/sticker ./internal/adapter/onebot ./internal/tools
-          go test -tags plugins,purego -count=1 -timeout 180s ./internal/plugins
-          go test -race -short -tags plugins,purego -count=1 -timeout 180s ./internal/plugins ./internal/pluginpoc ./internal/toolruntime ./internal/sticker
+          go vet -tags plugins,purego ./internal/plugins/... ./internal/pluginpoc ./internal/instance ./internal/llm ./internal/toolruntime ./internal/sticker ./internal/adapter/onebot ./internal/tools
+          go test -tags plugins,purego -count=1 -timeout 180s ./internal/plugins/...
+          go test -race -short -tags plugins,purego -count=1 -timeout 180s ./internal/plugins/... ./internal/pluginpoc ./internal/toolruntime ./internal/sticker
           go test -race -tags plugins,purego -count=1 -timeout 180s -run '^TestPlugin' ./internal/instance
           go test -race -tags plugins,purego -count=1 -timeout 180s -run 'Sticker|Steal|Summarizer|PluginPolicy|SendMsgToolReplacesOnlyActivePolicyGuidance' ./internal/adapter/onebot ./internal/llm ./internal/tools ./internal/service/sticker
 
