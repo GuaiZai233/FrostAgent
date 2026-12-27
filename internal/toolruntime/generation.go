@@ -9,9 +9,10 @@ import (
 // PluginGroup reserves registration identities, not names or authority. A
 // candidate is invisible until the entire group replaces the expected handles.
 type PluginGroup struct {
-	registry  *Registry
-	entries   map[string]*entry
-	published bool // guarded by registry.mu
+	registry *Registry
+	entries  map[string]*entry
+	owner    Owner
+	sealed   bool // published or disposed, guarded by registry.mu
 }
 
 // PluginName qualifies a local tool identically for native and hosted plugins.
@@ -24,28 +25,28 @@ func PluginName(id, local string) (string, error) {
 	return name, nil
 }
 
-// PrepareBuiltin stages a trusted native tool with its original public name.
+// PrepareBuiltin stages one trusted native generation under its original names.
 // Guest registrations must always use PreparePlugin or the verified alias path.
-func (r *Registry) PrepareBuiltin(reg Registration) (*PluginGroup, error) {
-	if reg.Owner.Source != Builtin || reg.Owner.ID == "host" {
-		return nil, ErrInvalid
-	}
-	e, err := prepare(reg)
-	if err != nil {
-		return nil, err
-	}
-	return r.reservePlugin(e), nil
+func (r *Registry) PrepareBuiltin(registrations ...Registration) (*PluginGroup, error) {
+	return r.prepareGroup(Builtin, registrations)
 }
 
 func (r *Registry) PreparePlugin(registrations ...Registration) (*PluginGroup, error) {
+	return r.prepareGroup(Plugin, registrations)
+}
+
+func (r *Registry) prepareGroup(source Source, registrations []Registration) (*PluginGroup, error) {
 	if len(registrations) == 0 {
+		return nil, ErrInvalid
+	}
+	owner := registrations[0].Owner
+	if owner.Source != source || (source == Builtin && owner.ID == "host") {
 		return nil, ErrInvalid
 	}
 	entries := make([]*entry, 0, len(registrations))
 	names := make(map[string]struct{}, len(registrations))
-	owner := registrations[0].Owner
 	for _, reg := range registrations {
-		if reg.Owner != owner || reg.Owner.Source != Plugin {
+		if reg.Owner != owner {
 			return nil, ErrInvalid
 		}
 		e, err := prepare(reg)
@@ -79,7 +80,7 @@ func (r *Registry) PrepareSticker(first, second Registration) (*PluginGroup, err
 }
 
 func (r *Registry) reservePlugin(entries ...*entry) *PluginGroup {
-	g := &PluginGroup{registry: r, entries: make(map[string]*entry, len(entries))}
+	g := &PluginGroup{registry: r, owner: entries[0].owner, entries: make(map[string]*entry, len(entries))}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, e := range entries {
@@ -91,7 +92,8 @@ func (r *Registry) reservePlugin(entries ...*entry) *PluginGroup {
 }
 
 func (g *PluginGroup) IsStickerGroup(r *Registry) bool {
-	return g.registry == r && g.entries["send_sticker"] != nil && g.entries["steal_sticker"] != nil
+	return g.registry == r && g.owner.Source == Plugin && g.owner.ID == "sticker" &&
+		len(g.entries) == 2 && g.entries["send_sticker"] != nil && g.entries["steal_sticker"] != nil
 }
 
 func (g *PluginGroup) Handle(name string) Handle {
@@ -101,6 +103,32 @@ func (g *PluginGroup) Handle(name string) Handle {
 	return Handle{}
 }
 
+func (g *PluginGroup) Handles() []Handle {
+	handles := make([]Handle, 0, len(g.entries))
+	for name := range g.entries {
+		handles = append(handles, g.Handle(name))
+	}
+	return handles
+}
+
+// Dispose retires the group atomically. A failed candidate or late cleanup
+// cannot remove a different generation under the same names.
+func (g *PluginGroup) Dispose() {
+	r := g.registry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g.sealed = true
+	before := len(r.entries)
+	for name, entry := range g.entries {
+		if r.entries[name] == entry {
+			delete(r.entries, name)
+		}
+	}
+	if len(r.entries) != before {
+		r.replacements++
+	}
+}
+
 // Publish admits either a fresh group or an exact replacement. The host has
 // already pinned both generations' commit gates. activate may only flip local
 // admission bits and publish immutable pointers; no locks, callbacks or I/O.
@@ -108,14 +136,23 @@ func (g *PluginGroup) Publish(ctx context.Context, previous []Handle, activate f
 	r := g.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if g.published {
+	if g.sealed {
 		return ErrConflict
 	}
-	if g.isExtensionGroup() {
+	if g.owner.Source == Extension {
 		return g.publishExtensionLocked(ctx, previous, activate)
 	}
 	if len(previous) != 0 && len(previous) != len(g.entries) {
 		return ErrConflict
+	}
+	// A native plugin publishes its complete set under one owner. A smaller
+	// candidate must not replace just one sibling or add a parallel generation.
+	if g.owner.Source == Builtin {
+		for name, live := range r.entries {
+			if live.owner.Source == Builtin && live.owner.ID == g.owner.ID && g.entries[name] == nil {
+				return ErrConflict
+			}
+		}
 	}
 	var owner Owner
 	for name, next := range g.entries {
@@ -143,7 +180,7 @@ func (g *PluginGroup) Publish(ctx context.Context, previous []Handle, activate f
 	for name, next := range g.entries {
 		r.entries[name] = next
 	}
-	g.published = true
+	g.sealed = true
 	if len(previous) != 0 {
 		r.replacements++
 	}
@@ -151,13 +188,6 @@ func (g *PluginGroup) Publish(ctx context.Context, previous []Handle, activate f
 		activate()
 	}
 	return nil
-}
-
-func (g *PluginGroup) isExtensionGroup() bool {
-	for _, entry := range g.entries {
-		return entry.owner.Source == Extension
-	}
-	return false
 }
 
 // publishExtensionLocked replaces the complete previous extension generation.
@@ -252,7 +282,7 @@ func (g *PluginGroup) publishExtensionLocked(ctx context.Context, previous []Han
 	for name, next := range g.entries {
 		r.entries[name] = next
 	}
-	g.published = true
+	g.sealed = true
 	if len(previous) != 0 {
 		r.replacements++
 	}

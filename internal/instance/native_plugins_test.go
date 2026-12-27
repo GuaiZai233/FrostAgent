@@ -171,8 +171,14 @@ func TestNativeBuiltinAuthenticatedManagementPathSurvivesRestart(t *testing.T) {
 		t.Fatalf("unauthenticated native list = %d", rec.Code)
 	}
 	rec, statuses := nativeStatusHTTP(t, m, a, token, http.MethodGet, "")
-	if rec.Code != http.StatusOK || len(statuses) != 6 {
-		t.Fatalf("native list = %d %+v", rec.Code, statuses)
+	ids := m.instances[a].runtime.assembly.nativeIDs
+	if rec.Code != http.StatusOK || len(statuses) != len(ids) {
+		t.Fatalf("native list = %d %+v, registered %v", rec.Code, statuses, ids)
+	}
+	for index, status := range statuses {
+		if status.ID != ids[index] || !status.Installed {
+			t.Fatalf("unexpected native entry %d: %+v, want %s", index, status, ids[index])
+		}
 	}
 	if cache := nativeEntry(t, statuses, "cache"); !cache.Enabled || !cache.Active || cache.State != string(pluginlife.Active) || cache.Source != "native" || !cache.Installed {
 		t.Fatalf("initial native cache status: %+v", cache)
@@ -782,9 +788,14 @@ func TestPostgresNativeBuiltinIntentSurvivesRestart(t *testing.T) {
 	if err := graphA.Disable("cache"); err != nil {
 		t.Fatal(err)
 	}
+	if err := graphA.Disable(historyPluginID); err != nil {
+		t.Fatal(err)
+	}
 	m.Close()
 	m = open()
 	graphA = m.instances[a].runtime.assembly.lifecycle
+	requireHistoryCatalog(t, m.instances[a].runtime.Engine, false)
+	requireHistoryCatalog(t, m.instances[b].runtime.Engine, true)
 	if status, ok := graphA.Status("cache"); !ok || status.Enabled || status.State != pluginlife.Disabled {
 		t.Fatalf("postgres cache disable lost after reopen: %+v %t", status, ok)
 	}
@@ -797,9 +808,13 @@ func TestPostgresNativeBuiltinIntentSurvivesRestart(t *testing.T) {
 	if err := graphA.Enable(t.Context(), "cache"); err != nil {
 		t.Fatal(err)
 	}
+	if err := graphA.Enable(t.Context(), historyPluginID); err != nil {
+		t.Fatal(err)
+	}
 	m.Close()
 	m = open()
 	graphA = m.instances[a].runtime.assembly.lifecycle
+	requireHistoryCatalog(t, m.instances[a].runtime.Engine, true)
 	if status, ok := graphA.Status("cache"); !ok || !status.Enabled || status.State != pluginlife.Active {
 		t.Fatalf("postgres cache enable lost after reopen: %+v %t", status, ok)
 	}

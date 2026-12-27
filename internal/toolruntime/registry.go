@@ -64,7 +64,7 @@ type entry struct {
 type Registry struct {
 	mu              sync.RWMutex
 	nextID          uint64
-	replacements    uint64 // changes only when one active plugin generation replaces another
+	replacements    uint64 // retry discovery across group replacement or disposal
 	instance        string // host instance bound by the assembly
 	hostReserved    func(string) bool
 	extensionAccess ExtensionAccessPolicy

@@ -24,12 +24,19 @@ func (e *Engine) registerGoTool(r *toolruntime.Registry, tool ToolExecutor, suba
 	return r.Register(e.goRegistration(tool, subagentOnly, legacy))
 }
 
-// PrepareNativeTool retains the same turn, subagent and settings checks as
-// static host tools. The instance host supplies the owner and generation.
-func (e *Engine) PrepareNativeTool(tool ToolExecutor, id string, generation uint64) (*toolruntime.PluginGroup, error) {
-	reg := e.goRegistration(tool, false, false)
-	reg.Owner = toolruntime.Owner{Source: toolruntime.Builtin, ID: id, Generation: generation}
-	return e.toolRegistry.PrepareBuiltin(reg)
+// PrepareNativeTools retains the same turn, subagent and settings checks as
+// static host tools. All registrations belong to one native generation.
+func (e *Engine) PrepareNativeTools(id string, generation uint64, tools ...ToolExecutor) (*toolruntime.PluginGroup, error) {
+	if e == nil || e.toolRegistry == nil {
+		return nil, toolruntime.ErrInvalid
+	}
+	owner := toolruntime.Owner{Source: toolruntime.Builtin, ID: id, Generation: generation}
+	regs := make([]toolruntime.Registration, len(tools))
+	for i, tool := range tools {
+		regs[i] = e.goRegistration(tool, false, false)
+		regs[i].Owner = owner
+	}
+	return e.toolRegistry.PrepareBuiltin(regs...)
 }
 
 func (e *Engine) goRegistration(tool ToolExecutor, subagentOnly, legacy bool) toolruntime.Registration {

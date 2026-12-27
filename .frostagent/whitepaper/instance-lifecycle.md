@@ -26,6 +26,14 @@
 
 原生 `balance` 通过该机制提供 `configured` 与 `query` 操作。`balance-query` 消费这些稳定服务名并持有 `balance_query` 工具。真实替换验证中，停用原生 `balance` 后 `balance-query` 进入 `waiting`。注册受控 TS provider 后，`balance` 由该 provider 提供，`balance-query` 以新运行代恢复 `active`，真实 `balance_query` 工具返回 provider 结果 `{"balance":777}`。停用该 provider 并重新启用原生 `balance` 后，`balance-query` 恢复原提供方与工具。
 
+### 历史检索工具的启停（Phase 4A）
+
+`history-tools` 使用同一个 `pluginlife.Run` 发布 `search_chat_history` 和 `read_tool_history`。原生工具按所有者和运行代成组校验、发布、替换与撤销。名称冲突或候选中止时保留原工具组。模型请求只持有本次目录中的注册，重新启用后旧请求也不能借用新一代。管理页保留两个工具的独立开关，插件停用时两项均不可用。
+
+每次查询通过 `Run.Enter` 固定运行代，保留请求中由适配器确定的身份、平台和会话范围。运行代退出会取消查询，等待回调离开，并丢弃迟到结果。群聊和私聊仍隔离，Mock 没有档案读取权限，禁用记忆的临时会话看不到这些工具。工具历史只返回允许给模型的内容。
+
+本次只迁移检索。聊天与工具档案仍由现有记录器写入，沿用原表、备份和恢复流程。停用检索不会清除历史，也不会改变记录策略。社区扩展不能占用这两个保留名称，SDK 没有新增访问原始档案的接口。
+
 ### 服务冲突与提供方替换
 
 同一公共名称同时只能有一个已提交的 live 提供方。不同插件 ID 的候选声明已被占用的服务名时，在不可逆发布阶段之前返回结构化 `ServiceConflict`，其中包含服务名、现有提供方及其运行代、候选及其运行代。现有提供方不受扰动，候选回滚清理。宿主不会按加载顺序静默择一，也不会自动进行冲突切换。真实 `balance` 替换测试覆盖了冲突路径。原生 `balance` 仍活跃时，新 provider 声明 `balance` 返回 `ServiceConflict`，原 provider、旧句柄与 `balance-query` 保持可用。显式停用原生 `balance` 后，旧句柄失效并返回已退休错误。

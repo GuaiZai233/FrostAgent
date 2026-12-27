@@ -13,8 +13,8 @@ import (
 // tools cannot choose a scope, fetch a raw tool record or write to the stores.
 type historySource func() (*chathistory.Recorder, *toolhistory.Store)
 
-// NativeHistoryTools borrows the same archives as the generation's recorder.
-func NativeHistoryTools(chat *chathistory.Recorder, calls *toolhistory.Store) (Tool, Tool) {
+// The readers borrow the same archives as the generation's recorder.
+func nativeHistoryTools(chat *chathistory.Recorder, calls *toolhistory.Store) (Tool, Tool) {
 	source := historySource(func() (*chathistory.Recorder, *toolhistory.Store) { return chat, calls })
 	return chatHistoryTool(source.openChat), toolHistoryTool(source.openCalls)
 }

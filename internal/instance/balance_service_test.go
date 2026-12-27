@@ -20,6 +20,12 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
+const (
+	balanceServiceName         = "balance"
+	balanceConfiguredOperation = "configured"
+	balanceQueryOperation      = "query"
+)
+
 func TestNativeBalancePublicServiceReplacement(t *testing.T) {
 	m := testManager(t)
 	var builtinCalls, alternativeCalls atomic.Int32
