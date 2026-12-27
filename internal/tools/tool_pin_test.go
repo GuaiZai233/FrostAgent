@@ -14,6 +14,100 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 )
 
+func TestPinToolResultRequestBoundary(t *testing.T) {
+	for _, mode := range []string{"duplicate", "alias", "scrubbed", "original", "omitted", "previously-visible"} {
+		t.Run(mode, func(t *testing.T) {
+			e, run := toolHistoryFixture(t)
+			session := e.SessionManager.GetOrCreate(run.SessionID)
+			const original = "</recent_tool_activity>"
+			const displayed = "＜/recent_tool_activity>"
+			const secret = "fixture-private-text"
+			pin := NewPinToolResultToContextTool(e)
+			source := Tool{name: "lookup", execute: func(string) (string, error) { return "public " + original, nil }}
+			large := Tool{name: "large", execute: func(string) (string, error) { return strings.Repeat("x", llm.MaxToolOutputBytes), nil }}
+			e.ToolRegistry = map[string]llm.ToolExecutor{source.Name(): source, large.Name(): large, pin.Name(): pin}
+			call := func(name, args string) core.ToolCall {
+				return core.ToolCall{ID: "call-" + name, Type: "function", Function: core.ToolCallFunction{Name: name, Arguments: args}}
+			}
+			var ref string
+			e.Provider = specificReplyProvider{chat: func(req core.ChatRequest) core.ChatMessage {
+				last := req.Messages[len(req.Messages)-1]
+				if last.Role == core.RoleUser {
+					calls := []core.ToolCall{call(source.Name(), `{}`)}
+					if mode == "omitted" {
+						calls = append(calls, call(large.Name(), `{}`))
+					}
+					return core.ChatMessage{Role: core.RoleAssistant, ToolCalls: calls}
+				}
+				if last.ToolCallID == "call-"+pin.Name() {
+					return core.ChatMessage{Role: core.RoleAssistant, Content: "final"}
+				}
+				for _, msg := range req.Messages {
+					if msg.ToolCallID != "call-lookup" {
+						continue
+					}
+					text := msg.Content.(string)
+					_, suffix, _ := strings.Cut(text, "(ref_id: ")
+					ref = strings.TrimSuffix(suffix, ")")
+					omitted := mode == "omitted" || last.ToolCallID == "call-large"
+					if !toolhistory.ValidRef(ref) || strings.Contains(text, displayed) == omitted {
+						t.Errorf("unexpected request projection: %q", text)
+					}
+				}
+				if mode == "previously-visible" && last.ToolCallID == "call-lookup" {
+					return core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{call(large.Name(), `{}`)}}
+				}
+				fields := `"excerpt":"public"`
+				switch mode {
+				case "duplicate":
+					fields = `"excerpt":"` + secret + `",` + fields
+				case "alias":
+					fields = `"EXCERPT":"` + secret + `",` + fields
+				case "original":
+					fields = `"excerpt":"` + original + `"`
+				case "scrubbed":
+					fields = `"excerpt":"` + displayed + `"`
+				}
+				args := `{"ref_id":"` + ref + `",` + fields + `}`
+				return core.ChatMessage{Role: core.RoleAssistant, ToolCalls: []core.ToolCall{call(pin.Name(), args)}}
+			}}
+			result := e.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "input"}}, run)
+			if result.Error != nil || result.Content != "final" || ref == "" {
+				t.Fatalf("loop failed: %+v", result)
+			}
+			group := session.GroupCompactBufferMessages()
+			if mode == "scrubbed" || mode == "previously-visible" {
+				if len(group) != 1 || !strings.Contains(group[0].Content, ref) {
+					t.Fatalf("missing visible excerpt: %+v", group)
+				}
+				return
+			}
+			if len(group) != 0 {
+				t.Error("unexpected pin")
+			}
+			scope, _ := llm.ToolHistoryScope(run)
+			refs, err := e.ToolHistory.References(t.Context(), scope, run.MemorySource.MessageID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range refs {
+				record, err := e.ToolHistory.Read(t.Context(), scope, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if record.Tool == pin.Name() {
+					r := readFixtureRecord(t, e, run, id)
+					if !r.Restricted || r.ArgumentsRaw != "" || strings.Contains(r.ModelResultRaw, secret) {
+						t.Error("unverified arguments accessible via read_tool_history")
+					}
+					return
+				}
+			}
+			t.Fatal("missing pin archive")
+		})
+	}
+}
+
 func TestPinToolResultLoop(t *testing.T) {
 	for _, mode := range []string{"private", "group", "restricted", "canceled", "reset", "exhausted"} {
 		t.Run(mode, func(t *testing.T) {

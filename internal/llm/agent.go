@@ -1264,6 +1264,9 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
 		}
 
+		if runCtx.CanPinToolResult() {
+			runCtx.toolPins.observe(requestMessages)
+		}
 		if resp.Usage != nil {
 			totalUsage.PromptTokens += resp.Usage.PromptTokens
 			totalUsage.CompletionTokens += resp.Usage.CompletionTokens

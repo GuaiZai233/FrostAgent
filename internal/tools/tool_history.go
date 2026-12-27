@@ -29,18 +29,42 @@ func NewPinToolResultToContextTool(engine *llm.Engine) Tool {
 			return !ok || run.CanPinToolResult()
 		},
 		executeResult: func(ctx context.Context, raw string) (core.ToolExecutionResult, error) {
-			var args struct {
-				RefID   string `json:"ref_id"`
-				Excerpt string `json:"excerpt"`
+			ref, excerpt, ok := parsePinArguments(raw)
+			if !ok {
+				return core.ToolExecutionResult{}, invalidToolArguments("请提供仅含 ref_id 和 excerpt 的 JSON 对象，字段名须小写且不能重复", nil)
 			}
-			decoder := json.NewDecoder(strings.NewReader(raw))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&args); err != nil || decoder.Decode(new(any)) != io.EOF {
-				return core.ToolExecutionResult{}, invalidToolArguments("请提供仅含 ref_id 和 excerpt 的 JSON 对象", err)
-			}
-			return engine.PrepareToolPin(ctx, args.RefID, args.Excerpt), nil
+			return engine.PrepareToolPin(ctx, ref, excerpt), nil
 		},
 	}
+}
+
+// Successful calls expose the original arguments through read_tool_history.
+// Struct decoding would silently accept duplicate keys and case aliases,
+// leaving earlier values in the archive without ever validating them.
+func parsePinArguments(raw string) (string, string, bool) {
+	d := json.NewDecoder(strings.NewReader(raw))
+	if start, err := d.Token(); err != nil || start != json.Delim('{') {
+		return "", "", false
+	}
+	fields := make(map[string]string, 2)
+	for d.More() {
+		key, err := d.Token()
+		if err != nil || (key != "ref_id" && key != "excerpt") {
+			return "", "", false
+		}
+		name := key.(string)
+		if _, seen := fields[name]; seen {
+			return "", "", false
+		}
+		value, err := d.Token()
+		text, ok := value.(string)
+		if err != nil || !ok {
+			return "", "", false
+		}
+		fields[name] = text
+	}
+	end, err := d.Token()
+	return fields["ref_id"], fields["excerpt"], len(fields) == 2 && err == nil && end == json.Delim('}') && d.Decode(new(any)) == io.EOF
 }
 
 func NewToolHistoryTool(engine *llm.Engine) Tool {

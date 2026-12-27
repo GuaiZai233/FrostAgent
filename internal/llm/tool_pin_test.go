@@ -18,7 +18,7 @@ func TestToolPinRequiresCurrentVisibleResult(t *testing.T) {
 	run.Epoch = session.Epoch()
 	e.enableToolPins(&run, session)
 	ctx = WithRunContext(ctx, run)
-	const excerpt = "原文\n\"</recent_tool_activity>"
+	const excerpt = "原文\n\"<fixture>"
 	for _, tc := range []struct {
 		name string
 		edit func(*toolhistory.Record)
@@ -47,6 +47,7 @@ func TestToolPinRequiresCurrentVisibleResult(t *testing.T) {
 			if err := e.ToolHistory.Save(ctx, r); err != nil {
 				t.Fatal(err)
 			}
+			run.toolPins.observe([]ChatMessage{{Role: "tool", ToolHistoryRefID: r.RefID, Content: r.ModelResultRaw}})
 			out := e.PrepareToolPin(ctx, r.RefID, tc.text)
 			if tc.name != "valid" {
 				if out.ContextPin != "" || !out.HistoryRestricted {

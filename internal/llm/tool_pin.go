@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -23,6 +24,22 @@ const (
 // publish anything to the session or to the next attempt's batch.
 type toolPinBatch struct {
 	lines []string
+	shown map[string][sha256.Size]byte
+}
+
+// Remember the first request that included each result, after budget trimming
+// and tag escaping. A later compacted placeholder must not erase that evidence.
+// Keep only fingerprints so eviction still releases large result bodies.
+func (b *toolPinBatch) observe(messages []ChatMessage) {
+	for _, msg := range messages {
+		ref := msg.ToolHistoryRefID
+		if ref == "" || msg.Role != "tool" || msg.ToolHistoryPrivate {
+			continue
+		}
+		if _, seen := b.shown[ref]; !seen {
+			b.shown[ref] = sha256.Sum256([]byte(contentToText(msg.Content)))
+		}
+	}
 }
 
 func (r RunContext) CanPinToolResult() bool { return r.toolPins != nil }
@@ -34,7 +51,7 @@ func (e *Engine) enableToolPins(run *RunContext, session *SessionContext) {
 	}
 	key := memory.CanonicalSessionKey(scope.Platform + ":" + scope.MessageType + ":" + scope.TargetID)
 	if key == memory.CanonicalSessionKey(session.ConversationID) {
-		run.toolPins = &toolPinBatch{}
+		run.toolPins = &toolPinBatch{shown: make(map[string][sha256.Size]byte)}
 	}
 }
 
@@ -60,8 +77,10 @@ func (e *Engine) PrepareToolPin(ctx context.Context, ref, excerpt string) core.T
 		return reject("仅可摘录本轮已完成且允许跨轮使用的工具结果")
 	}
 	record = e.ToolHistory.ModelRecord(readCtx, record)
-	body := strings.TrimSuffix(record.ModelResultRaw, "\n(ref_id: "+ref+")")
-	if record.Restricted || !strings.Contains(body, excerpt) {
+	projected := scrubToolActivityTags(record.ModelResultRaw)
+	fingerprint, shown := run.toolPins.shown[ref]
+	body := strings.TrimSuffix(projected, "\n(ref_id: "+ref+")")
+	if record.Restricted || !shown || fingerprint != sha256.Sum256([]byte(projected)) || !strings.Contains(body, excerpt) {
 		return reject("结果受限或摘录与本轮工具返回的连续原文不符")
 	}
 	data, _ := json.Marshal(map[string]string{"ref_id": ref, "tool": record.Tool, "excerpt": excerpt})
