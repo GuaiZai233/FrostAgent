@@ -79,7 +79,7 @@ func archiveFixtureCall(t *testing.T, engine *llm.Engine, run llm.RunContext, na
 func readFixtureRecord(t *testing.T, engine *llm.Engine, run llm.RunContext, ref string) toolhistory.Record {
 	t.Helper()
 	ctx := llm.WithRunContext(context.Background(), run)
-	body, err := NewToolHistoryTool(engine).ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, ref))
+	body, err := fixtureHistoryReader(t, engine).ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, ref))
 	var record toolhistory.Record
 	if err != nil || json.Unmarshal([]byte(body), &record) != nil || record.RefID != ref {
 		t.Fatalf("failed to read archived call %s: %s, %v", ref, body, err)
@@ -193,9 +193,8 @@ func TestToolHistoryCrossTurnAndReadOfRead(t *testing.T) {
 	session := engine.SessionManager.GetOrCreate(run.SessionID)
 	orderRaw := `{"orderId":7700000000000000001,"orderIdStr":"7700000000000000001","needPay":true}`
 	createCount := 0
-	create := Tool{name: "fixture_create_order", executeContext: func(context.Context, string) (string, error) { createCount++; return orderRaw, nil }}
-	read := NewToolHistoryTool(engine)
-	engine.ToolRegistry = map[string]llm.ToolExecutor{create.Name(): create, read.Name(): read}
+	create := Tool{name: "fixture_create_order", parameter: map[string]any{"type": "object"}, executeContext: func(context.Context, string) (string, error) { createCount++; return orderRaw, nil }}
+	_, read := installHistoryReaders(t, engine, create)
 	var target string
 	for phase := 0; phase < 3; phase++ {
 		turn := session.ReserveSequenceTurn("fixture-lane", false, false)
@@ -282,7 +281,7 @@ func TestToolHistoryScopePagingAndInvalidArguments(t *testing.T) {
 	if err := engine.ToolHistory.Save(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
-	tool := NewToolHistoryTool(engine)
+	tool := fixtureHistoryReader(t, engine)
 	ctx := llm.WithRunContext(context.Background(), run)
 	var joined strings.Builder
 	for offset := 0; ; {
@@ -333,7 +332,12 @@ func TestToolHistoryScopePagingAndInvalidArguments(t *testing.T) {
 func TestHistoryToolsLateBindingAndAwarenessScope(t *testing.T) {
 	archives, run := toolHistoryFixture(t)
 	engine := new(llm.Engine)
-	chat, calls := NewChatHistoryTool(engine), NewToolHistoryTool(engine)
+	// Exercise the scope checks with an archive that becomes available late.
+	// Only this unit test needs a mutable source; plugin runs pin their stores.
+	source := historySource(func() (*chathistory.Recorder, *toolhistory.Store) {
+		return engine.ChatHistory, engine.ToolHistory
+	})
+	chat, calls := chatHistoryTool(source.openChat), toolHistoryTool(source.openCalls)
 	ctx := llm.WithRunContext(t.Context(), run)
 	check := func(ctx context.Context, tool Tool, args, want string) {
 		t.Helper()
@@ -397,7 +401,8 @@ func TestToolHistoryReferencesDiscoverableFromChatSearch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	body, err := NewChatHistoryTool(engine).ExecuteContext(ctx, `{"keywords":["fixture-matcha"]}`)
+	chat, _ := installHistoryReaders(t, engine)
+	body, err := chat.ExecuteContext(ctx, `{"keywords":["fixture-matcha"]}`)
 	var result struct {
 		Records []struct {
 			ToolRefs []string `json:"tool_refs"`
@@ -412,7 +417,7 @@ func TestToolHistoryStickerSelectionProjection(t *testing.T) {
 	engine, run := toolHistoryFixture(t)
 	scope, _ := llm.ToolHistoryScope(run)
 	ctx := t.Context()
-	reader := NewToolHistoryTool(engine)
+	reader := fixtureHistoryReader(t, engine)
 	archive := func(tool, args, result, model string) toolhistory.Record {
 		t.Helper()
 		r := toolhistory.Record{Scope: scope, RefID: toolhistory.NewRef(), RunID: "fixture-run", ActorID: run.ActorUserID,
@@ -630,7 +635,7 @@ func TestToolHistoryOversizedStickerPairReadStaysQuarantined(t *testing.T) {
 				if archived.State != "complete" || archived.ResultRaw != output.Content || archived.MCPResultRaw != output.RawResult {
 					t.Fatal("oversized execution original was not retained")
 				}
-				body, err := NewToolHistoryTool(engine).ExecuteContext(llm.WithRunContext(context.Background(), run), fmt.Sprintf(`{"read_target_ref_id":%q}`, archived.RefID))
+				body, err := fixtureHistoryReader(t, engine).ExecuteContext(llm.WithRunContext(context.Background(), run), fmt.Sprintf(`{"read_target_ref_id":%q}`, archived.RefID))
 				var read toolhistory.Record
 				if err != nil || json.Unmarshal([]byte(body), &read) != nil || read.RefID != archived.RefID || !read.Restricted || read.ArgumentsRaw != "" || read.ResultRaw != "" || read.MCPResultRaw != "" || !strings.Contains(read.ModelResultRaw, "工具结果过大") {
 					t.Fatalf("read exposed an uninspected oversized original: restricted=%t ref=%s bytes=%d err=%v", read.Restricted, read.RefID, len(body), err)
@@ -672,7 +677,7 @@ func TestToolHistoryPanelInspectionDoesNotRelaxModelQuarantine(t *testing.T) {
 	if err != nil || !resResp.Msg.ResultAvailable || resResp.Msg.ResultRaw != record.ResultRaw || resResp.Msg.McpResultRaw != record.MCPResultRaw || resResp.Msg.ErrorRaw != record.Error {
 		t.Fatalf("panel could not inspect restricted diagnostics: %+v %v", resResp, err)
 	}
-	modelBody, err := NewToolHistoryTool(engine).ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, record.RefID))
+	modelBody, err := fixtureHistoryReader(t, engine).ExecuteContext(ctx, fmt.Sprintf(`{"read_target_ref_id":%q}`, record.RefID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -689,8 +694,7 @@ func TestToolHistoryPreservesRestrictedPagesAfterSourceCompletes(t *testing.T) {
 	for _, state := range []string{"running", "executed"} {
 		t.Run(state, func(t *testing.T) {
 			engine, run := toolHistoryFixture(t)
-			reader := NewToolHistoryTool(engine)
-			engine.ToolRegistry = map[string]llm.ToolExecutor{reader.Name(): reader}
+			_, reader := installHistoryReaders(t, engine)
 			ctx := context.Background()
 			scope, _ := llm.ToolHistoryScope(run)
 			const private = "fixture-private-result"
@@ -750,7 +754,7 @@ func TestToolHistoryHidesLegacyDiagnosticsAndPagedCopies(t *testing.T) {
 	engine, run := toolHistoryFixture(t)
 	scope, _ := llm.ToolHistoryScope(run)
 	ctx := llm.WithRunContext(context.Background(), run)
-	reader := NewToolHistoryTool(engine)
+	reader := fixtureHistoryReader(t, engine)
 	const private = "fixture-private-host-path"
 	for _, tc := range []struct {
 		tool, result, rawError string

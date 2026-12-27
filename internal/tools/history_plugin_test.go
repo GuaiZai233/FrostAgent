@@ -11,6 +11,37 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
+func installHistoryReaders(t *testing.T, engine *llm.Engine, builtins ...llm.ToolExecutor) (Tool, Tool) {
+	t.Helper()
+	if err := engine.InstallTools(builtins, nil); err != nil {
+		t.Fatal(err)
+	}
+	graph := pluginlife.New(t.Context(), nil)
+	t.Cleanup(func() {
+		if err := graph.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	def, catalog := HistoryPlugin("1", engine)
+	if err := graph.Register(t.Context(), def, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range catalog {
+		engine.ToolRegistry[tool.Name()] = tool
+	}
+	return engine.ToolRegistry["search_chat_history"].(Tool), engine.ToolRegistry["read_tool_history"].(Tool)
+}
+
+// Archive inspection must not replace a fixture's existing dialogue tools.
+func fixtureHistoryReader(t *testing.T, source *llm.Engine) Tool {
+	t.Helper()
+	_, reader := installHistoryReaders(t, &llm.Engine{
+		InstanceID: source.InstanceID, Scope: source.Scope,
+		ChatHistory: source.ChatHistory, ToolHistory: source.ToolHistory,
+	})
+	return reader
+}
+
 func TestHistoryBindingDrainsAndDropsLateResult(t *testing.T) {
 	graph := pluginlife.New(t.Context(), nil)
 	defer graph.Close()

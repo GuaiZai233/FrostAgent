@@ -19,19 +19,6 @@ func nativeHistoryTools(chat *chathistory.Recorder, calls *toolhistory.Store) (T
 	return chatHistoryTool(source.openChat), toolHistoryTool(source.openCalls)
 }
 
-// Direct constructors also support engines populated after tool creation.
-func engineHistory(engine *llm.Engine) historySource {
-	return func() (*chathistory.Recorder, *toolhistory.Store) { return engine.ChatHistory, engine.ToolHistory }
-}
-
-func NewChatHistoryTool(engine *llm.Engine) Tool {
-	return chatHistoryTool(engineHistory(engine).openChat)
-}
-
-func NewToolHistoryTool(engine *llm.Engine) Tool {
-	return toolHistoryTool(engineHistory(engine).openCalls)
-}
-
 const chatAccessDenied = "当前会话没有聊天档案访问权限"
 
 func (source historySource) openChat(ctx context.Context) (chatReader, string) {

@@ -106,9 +106,9 @@ func TestSendRichImageDiagnosticsDisclosureBoundary(t *testing.T) {
 		if err != nil || len(records) != 1 {
 			t.Fatalf("archive missing: %v %v", records, err)
 		}
-		historyTool := NewToolHistoryTool(e)
+		historyTool := fixtureHistoryReader(t, e)
 		readCtx := llm.WithRunContext(context.Background(), run)
-		out, err := historyTool.executeContext(readCtx, fmt.Sprintf(`{"read_target_ref_id":%q}`, records[0].RefID))
+		out, err := historyTool.ExecuteContext(readCtx, fmt.Sprintf(`{"read_target_ref_id":%q}`, records[0].RefID))
 		if err != nil {
 			t.Fatal(err)
 		}
