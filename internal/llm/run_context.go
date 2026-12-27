@@ -34,6 +34,7 @@ type BillingRunState struct {
 // shared Engine, otherwise concurrent sessions can cross-send or mix owners.
 type RunContext struct {
 	ToolHistoryRunID string
+	toolPins         *toolPinBatch
 	Turn             *SessionTurn // Sender-local execution authority; SessionID remains the shared sandbox key.
 	SkillState       *SessionContext
 	Context          context.Context // Optional request-local cancellation context (falls back to Engine.Context)

@@ -577,6 +577,7 @@ func (e *Engine) RunMessagesWithContext(
 		// session key. Adapters should always provide SessionID explicitly.
 		sessionID = owner
 	}
+	var pinSession *SessionContext
 	if sessionID != "" && e.SessionManager != nil {
 		if sessCore, ok := e.SessionManager.Get(sessionID); ok {
 			if sess, isSess := sessCore.(*SessionContext); isSess {
@@ -605,12 +606,16 @@ func (e *Engine) RunMessagesWithContext(
 				if runContext.Epoch == 0 {
 					runContext.Epoch = currentEpoch
 				}
+				pinSession = sess
+				e.enableToolPins(&runContext, sess)
 				ctx = withRunContext(ctx, runContext)
 			}
 		}
 	}
 
-	return e.runLoopWithResult(ctx, messages)
+	result := e.runLoopWithResult(ctx, messages)
+	e.commitToolPins(ctx, runContext, pinSession, result)
+	return result
 }
 
 // EnqueueExtractionTurn buffers one completed turn. Extraction runs only when
@@ -1648,6 +1653,9 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 			toolResult, archiveErr = e.finishToolHistory(ctx, execution, toolResult, historyRestricted)
 			if archiveErr != nil {
 				return AgentRunResult{Error: archiveErr}
+			}
+			if tc.Function.Name == PinToolResultName && runCtx.CanPinToolResult() && toolSucceeded && !historyRestricted && !execution.HistoryRestricted && execution.ContextPin != "" {
+				runCtx.toolPins.lines = append(runCtx.toolPins.lines, execution.ContextPin)
 			}
 			toolMsg := ChatMessage{
 				ToolHistoryRefID:   execution.HistoryRefID,

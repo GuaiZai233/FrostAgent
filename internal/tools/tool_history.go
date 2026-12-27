@@ -10,9 +10,38 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 )
+
+func NewPinToolResultToContextTool(engine *llm.Engine) Tool {
+	return Tool{
+		name:        llm.PinToolResultName,
+		description: "对于你认为重要或可能被反复召回的单轮工具调用结果，注入进上下文持久化，避免后续反复回查历史造成额外开销。尽量避免大段内容和低价值内容。",
+		parameter: map[string]any{"type": "object", "additionalProperties": false,
+			"properties": map[string]any{
+				"ref_id":  map[string]any{"type": "string", "description": "本轮已完成的工具返回中的完整 fa_toolcall_<UUIDv4> 引用。"},
+				"excerpt": map[string]any{"type": "string", "minLength": 1, "maxLength": llm.MaxPinExcerptChars, "description": "逐字摘录结果中的一段连续原文，不含引用附记。仅在本轮正常结束后写入，随会话压缩、裁剪。"},
+			}, "required": []string{"ref_id", "excerpt"}},
+		configuredForContext: func(ctx context.Context) bool {
+			run, ok := llm.RunContextFromContext(ctx)
+			return !ok || run.CanPinToolResult()
+		},
+		executeResult: func(ctx context.Context, raw string) (core.ToolExecutionResult, error) {
+			var args struct {
+				RefID   string `json:"ref_id"`
+				Excerpt string `json:"excerpt"`
+			}
+			decoder := json.NewDecoder(strings.NewReader(raw))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&args); err != nil || decoder.Decode(new(any)) != io.EOF {
+				return core.ToolExecutionResult{}, invalidToolArguments("请提供仅含 ref_id 和 excerpt 的 JSON 对象", err)
+			}
+			return engine.PrepareToolPin(ctx, args.RefID, args.Excerpt), nil
+		},
+	}
+}
 
 func NewToolHistoryTool(engine *llm.Engine) Tool {
 	return Tool{
