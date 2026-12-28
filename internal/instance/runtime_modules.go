@@ -58,11 +58,9 @@ type runtimeServices struct {
 	dispatcher *core.DefaultDispatcher
 	platform   *runtimePlatform
 	usage      *storageusage.Collector
-	quotas     *pluginquota.Manager
 }
 
 type RuntimeContribution struct {
-	plugins    []pluginlife.Definition
 	catalog    []llm.ToolExecutor
 	services   runtimeServices
 	tools      []llm.ToolExecutor
@@ -111,6 +109,8 @@ var pluginGeneration atomic.Uint64
 // one writer during construction; after handoff only Close changes module state.
 type runtimeAssembly struct {
 	lifecycle *pluginlife.Manager
+	nativeIDs []string
+	quotas    *pluginquota.Manager
 	scope     *runtimescope.Scope
 	events    *observation.Bus
 	eventHub  *events.Hub
@@ -202,7 +202,6 @@ func (s *runtimeServices) merge(next runtimeServices) error {
 		registerService(&s.dispatcher, next.dispatcher, "dispatcher"),
 		registerService(&s.platform, next.platform, "platform"),
 		registerService(&s.usage, next.usage, "usage"),
-		registerService(&s.quotas, next.quotas, "plugin-quota"),
 	)
 }
 
@@ -244,8 +243,6 @@ func (s runtimeServices) validateOutput(name string) error {
 		missing = s.platform == nil || s.platform.adapter == nil || s.platform.scheduled == nil
 	case "storage-usage":
 		missing = s.usage == nil
-	case "plugin-storage":
-		missing = s.quotas == nil
 	}
 	if missing {
 		return errors.New("incomplete runtime service contribution")
@@ -312,7 +309,6 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 			owner.state = moduleFailed
 			return fmt.Errorf("runtime module %s: %w", m.Name, err)
 		}
-		definitions = append(definitions, c.plugins...)
 		catalog = append(catalog, c.catalog...)
 		tools = append(tools, c.tools...)
 		childTools = append(childTools, c.childTools...)
@@ -320,6 +316,24 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 	}
 	if deps.engine == nil {
 		return errors.New("missing runtime engine")
+	}
+	if deps.db != nil {
+		a.quotas, err = pluginquota.NewManager(deps.db, deps.dir, deps.instanceID)
+		if err != nil {
+			return err
+		}
+		builtins, tools, err := builtinPlugins(deps.runtimeHost, a.quotas, deps.engine)
+		if err != nil {
+			return err
+		}
+		definitions = builtins
+		catalog = append(catalog, tools...)
+	} else if deps.additionalPlugins != nil {
+		definitions = deps.additionalPlugins()
+	}
+	a.nativeIDs, err = nativeDefinitionIDs(definitions)
+	if err != nil {
+		return err
 	}
 	toolBackup := deps.engine.BackupTools()
 	rollbackTools := func() { deps.engine.RestoreTools(toolBackup) }
@@ -346,19 +360,19 @@ func (a *runtimeAssembly) init(deps RuntimeDependencies, modules []RuntimeModule
 		life = context.Background()
 	}
 	a.lifecycle = pluginlife.NewDeferred(life, &pluginGeneration)
-	configureNativePluginPersistence(a.lifecycle, deps.db, deps.instanceID)
+	configureNativePluginPersistence(a.lifecycle, deps.db, deps.instanceID, a.nativeIDs)
 	if err := a.eventHub.BindLifecycle(a.lifecycle); err != nil {
 		rollbackTools()
 		return fmt.Errorf("bind runtime event hub: %w", err)
 	}
-	intents, err := loadNativePluginIntents(context.Background(), deps.db, deps.instanceID)
+	intents, err := loadNativePluginIntents(context.Background(), deps.db, deps.instanceID, a.nativeIDs)
 	if err != nil {
 		rollbackTools()
 		return fmt.Errorf("load native plugin intents: %w", err)
 	}
 	for _, def := range definitions {
 		enabled := true
-		if nativeBuiltinPluginIDs[def.ID] {
+		if def.Source == pluginlife.Native {
 			enabled = intents[def.ID]
 		}
 		if err := a.lifecycle.Register(life, def, enabled); err != nil {

@@ -31,6 +31,7 @@ func candidateHost(m *Manager, i *managed, config *instanceconfig.Store, enabled
 		instanceID: i.id, enabled: enabled, config: config, global: m.global, logger: i.logger,
 		billingClient: m.billing.Load(), mcpManager: i.mcp, mcpGetenv: m.mcpGetenv, sandboxManager: m.sandbox,
 		securityController: m.security, db: m.db, settingsWriteMu: &m.settingsWriteMu,
+		additionalPlugins: m.additionalPlugins,
 	}
 }
 

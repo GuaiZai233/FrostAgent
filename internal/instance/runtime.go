@@ -56,15 +56,7 @@ type runtimeHost struct {
 	securityController                    *security.Controller
 	db                                    *storage.DB
 	settingsWriteMu                       tools.ConfigWriteLock
-}
-
-func buildRuntime(dir, prefix, wsListenAddr string, config, global *instanceconfig.Store, logger *logs.Store, billingClient *billing.Client, mcpManager *mcp.Manager, mcpGetenv func(string) string, sandboxManager *sandbox.ConfigManager, instanceID string, enabled bool, securityController *security.Controller, db *storage.DB, settingsWriteMu tools.ConfigWriteLock) (*Runtime, error) {
-	return buildRuntimeWithModules(runtimeHost{
-		dir: dir, prefix: prefix, wsListenAddr: wsListenAddr, instanceID: instanceID, enabled: enabled,
-		config: config, global: global, logger: logger, billingClient: billingClient,
-		mcpManager: mcpManager, mcpGetenv: mcpGetenv, sandboxManager: sandboxManager,
-		securityController: securityController, db: db, settingsWriteMu: settingsWriteMu,
-	}, builtinRuntimeModules())
+	additionalPlugins                     pluginDefinitions
 }
 
 func builtinRuntimeModules() []RuntimeModule {
@@ -77,8 +69,6 @@ func builtinRuntimeModules() []RuntimeModule {
 		{"skills", []string{"memory", "tools"}, initSkills},
 		{"awareness", nil, initAwareness},
 		{"agent", []string{"models", "memory", "tools", "skills"}, initAgent},
-		{"balance-query", []string{"agent"}, initBalanceQuery},
-		{"plugin-storage", []string{"agent"}, initPluginStorage},
 		{"history-tools", []string{"agent"}, initHistoryTools},
 		{"agent-tools", []string{"agent"}, initAgentTools},
 		{"management", []string{"agent", "stickers", "actionscat"}, initManagement},
@@ -156,7 +146,7 @@ func (r *Runtime) PluginQuota() *pluginquota.Manager {
 	if r == nil || r.assembly == nil {
 		return nil
 	}
-	return r.assembly.services.quotas
+	return r.assembly.quotas
 }
 
 // publish installs the instance classifier under the Manager's publication

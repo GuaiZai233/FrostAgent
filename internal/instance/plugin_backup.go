@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -31,7 +32,8 @@ func jsonDecodeStrict(r *http.Request, dst any) error {
 	if err := decoder.Decode(dst); err != nil {
 		return err
 	}
-	if decoder.More() {
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
 		return fmt.Errorf("trailing content")
 	}
 	return nil
@@ -56,11 +58,6 @@ func pluginManagementAuthorized(w http.ResponseWriter, r *http.Request, getenv f
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
 	return false
-}
-
-var nativeBuiltinPluginIDs = map[string]bool{
-	"storage": true, "files": true, "assets": true, "cache": true,
-	"balance": true, "balance-query": true,
 }
 
 func (m *Manager) pluginMergeLookup(i *managed, ids []string) pluginbackup.MergeLookup {
@@ -377,7 +374,12 @@ func (m *Manager) PluginDataOverview(ctx context.Context, id string) (PluginData
 	if m.db == nil {
 		return PluginDataOverview{}, fmt.Errorf("plugin data requires SQL storage")
 	}
-	if _, err := m.lookup(id); err != nil {
+	i, err := m.lookup(id)
+	if err != nil {
+		return PluginDataOverview{}, err
+	}
+	nativeIDs, err := m.nativePluginIDs(i)
+	if err != nil {
 		return PluginDataOverview{}, err
 	}
 	quota, err := pluginquota.NewManager(m.db, m.dir(id), id)
@@ -416,7 +418,7 @@ func (m *Manager) PluginDataOverview(ctx context.Context, id string) (PluginData
 		usageByPlugin[plugin.PluginID] = plugin
 	}
 	out := PluginDataOverview{InstanceID: id, Usage: snapshot, Limits: limits, Owners: []PluginOwnerSummary{},
-		NativeIDs: []string{"storage", "files", "assets", "cache", "balance", "balance-query"}}
+		NativeIDs: nativeIDs}
 	for _, owner := range ids {
 		version, err := pluginstorage.OwnerVersion(ctx, m.db, id, owner)
 		if err != nil {
@@ -430,7 +432,7 @@ func (m *Manager) PluginDataOverview(ctx context.Context, id string) (PluginData
 		usage.PluginID = owner
 		out.Owners = append(out.Owners, PluginOwnerSummary{
 			PluginID: owner, StorageVersion: version, Usage: usage,
-			LimitBytes: limits.PluginBytes[owner], Native: nativeBuiltinPluginIDs[owner],
+			LimitBytes: limits.PluginBytes[owner], Native: slices.Contains(nativeIDs, owner),
 			Installed: installed,
 		})
 	}
@@ -478,9 +480,6 @@ func (m *Manager) PurgePluginData(id, pluginID string) error {
 	if !pluginbackup.ValidPluginID(pluginID) {
 		return pluginbackup.ErrInvalid
 	}
-	if nativeBuiltinPluginIDs[pluginID] {
-		return fmt.Errorf("%w: native builtin plugins keep their data", pluginbackup.ErrInvalid)
-	}
 	i, err := m.lookup(id)
 	if err != nil {
 		return err
@@ -497,6 +496,13 @@ func (m *Manager) PurgePluginData(id, pluginID string) error {
 	}
 	if err := m.rejectDeleting(id); err != nil {
 		return err
+	}
+	nativeIDs, err := m.nativePluginIDs(i)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(nativeIDs, pluginID) {
+		return fmt.Errorf("%w: native builtin plugins keep their data", pluginbackup.ErrInvalid)
 	}
 	installed, err := pluginbackup.ManagedPluginInstalled(context.Background(), m.db, id, pluginID)
 	if err != nil {

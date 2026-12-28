@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"slices"
 
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -19,15 +20,13 @@ import (
 // backups in modules.json, and defaults to enabled when absent (old data).
 const nativeIntentModuleID = "frostagent.plugins.native"
 
-var nativeBuiltinOrder = []string{"storage", "files", "assets", "cache", "balance", "balance-query"}
-
 type nativePluginIntent struct {
 	Enabled *bool `json:"enabled"`
 }
 
-func nativeIntentDefaults() map[string]bool {
-	intents := make(map[string]bool, len(nativeBuiltinOrder))
-	for _, id := range nativeBuiltinOrder {
+func nativeIntentDefaults(ids []string) map[string]bool {
+	intents := make(map[string]bool, len(ids))
+	for _, id := range ids {
 		intents[id] = true
 	}
 	return intents
@@ -47,8 +46,8 @@ func decodeNativePluginIntent(data []byte) (bool, error) {
 	return *record.Enabled, nil
 }
 
-func loadNativePluginIntents(ctx context.Context, db *storage.DB, instanceID string) (map[string]bool, error) {
-	intents := nativeIntentDefaults()
+func loadNativePluginIntents(ctx context.Context, db *storage.DB, instanceID string, ids []string) (map[string]bool, error) {
+	intents := nativeIntentDefaults(ids)
 	if db == nil || instanceID == "" {
 		return intents, nil
 	}
@@ -57,7 +56,7 @@ func loadNativePluginIntents(ctx context.Context, db *storage.DB, instanceID str
 		return nil, err
 	}
 	for _, row := range rows {
-		if !nativeBuiltinPluginIDs[row.RecordID] || row.FormatVersion != 1 {
+		if _, known := intents[row.RecordID]; !known || row.FormatVersion != 1 {
 			return nil, fmt.Errorf("unsupported native plugin intent record %q", row.RecordID)
 		}
 		enabled, err := decodeNativePluginIntent(row.Data)
@@ -72,9 +71,6 @@ func loadNativePluginIntents(ctx context.Context, db *storage.DB, instanceID str
 func saveNativePluginIntent(ctx context.Context, db *storage.DB, instanceID, id string, enabled bool) error {
 	if db == nil || instanceID == "" {
 		return fmt.Errorf("native plugin intent requires SQL storage")
-	}
-	if !nativeBuiltinPluginIDs[id] {
-		return fmt.Errorf("unknown native plugin %q", id)
 	}
 	data, err := json.Marshal(struct {
 		Enabled bool `json:"enabled"`
@@ -98,12 +94,12 @@ func saveNativePluginIntent(ctx context.Context, db *storage.DB, instanceID, id 
 	return db.SaveModulePayload(ctx, instanceID, payload, previous)
 }
 
-func configureNativePluginPersistence(graph *pluginlife.Manager, db *storage.DB, instanceID string) {
+func configureNativePluginPersistence(graph *pluginlife.Manager, db *storage.DB, instanceID string, ids []string) {
 	if graph == nil || db == nil || instanceID == "" {
 		return
 	}
 	graph.SetIntentPersister(func(ctx context.Context, id string, enabled bool) error {
-		if !nativeBuiltinPluginIDs[id] {
+		if !slices.Contains(ids, id) {
 			return nil
 		}
 		return saveNativePluginIntent(ctx, db, instanceID, id, enabled)
@@ -121,9 +117,9 @@ type nativePluginStatus struct {
 	Error     string `json:"error,omitempty"`
 }
 
-func nativePluginStatuses(graph *pluginlife.Manager) []nativePluginStatus {
-	statuses := make([]nativePluginStatus, 0, len(nativeBuiltinOrder))
-	for _, id := range nativeBuiltinOrder {
+func nativePluginStatuses(graph *pluginlife.Manager, ids []string) []nativePluginStatus {
+	statuses := make([]nativePluginStatus, 0, len(ids))
+	for _, id := range ids {
 		status, ok := graph.Status(id)
 		item := nativePluginStatus{
 			ID: id, Source: string(pluginlife.Native), Version: status.Version, Installed: ok,
@@ -190,7 +186,7 @@ func (m *Manager) handleNativePlugins(w http.ResponseWriter, r *http.Request, id
 	}
 	if r.Method == http.MethodPost {
 		if err := jsonDecodeStrict(r, &command); err != nil || command.ID == "" ||
-			(command.Action != "enable" && command.Action != "disable") || !nativeBuiltinPluginIDs[command.ID] {
+			(command.Action != "enable" && command.Action != "disable") {
 			writeNativePluginBadRequest(w)
 			return
 		}
@@ -227,11 +223,27 @@ func (m *Manager) handleNativePlugins(w http.ResponseWriter, r *http.Request, id
 	rt := i.runtime
 	i.mu.RUnlock()
 	if rt == nil || rt.assembly == nil || rt.assembly.lifecycle == nil {
+		if r.Method == http.MethodPost {
+			ids, err := m.nativePluginIDs(i)
+			if err != nil {
+				writeNativePluginError(w, err)
+				return
+			}
+			if !slices.Contains(ids, command.ID) {
+				writeNativePluginBadRequest(w)
+				return
+			}
+		}
 		writeNativePluginError(w, ErrBusy)
 		return
 	}
 	graph := rt.assembly.lifecycle
+	ids := rt.assembly.nativeIDs
 	if r.Method == http.MethodPost {
+		if !slices.Contains(ids, command.ID) {
+			writeNativePluginBadRequest(w)
+			return
+		}
 		if command.Action == "disable" {
 			err = graph.Disable(command.ID)
 		} else {
@@ -242,5 +254,5 @@ func (m *Manager) handleNativePlugins(w http.ResponseWriter, r *http.Request, id
 			return
 		}
 	}
-	writeJSON(w, map[string]any{"plugins": nativePluginStatuses(graph)})
+	writeJSON(w, map[string]any{"plugins": nativePluginStatuses(graph, ids)})
 }

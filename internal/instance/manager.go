@@ -75,25 +75,26 @@ type managed struct {
 type runtimeBuilder func(*Manager, *managed, *instanceconfig.Store, bool) (*Runtime, error)
 
 type Manager struct {
-	mu              sync.RWMutex
-	root            string
-	global          *instanceconfig.Store
-	registry        registry
-	instances       map[string]*managed
-	billing         atomic.Pointer[billing.Client]
-	globalApplyMu   sync.Mutex
-	settingsWriteMu settingsWriteLock
-	runtimeGlobal   map[string]string // nil after an incomplete global rebuild
-	globalApplyHook func(func() error) error
-	mcpGetenv       func(string) string
-	sandbox         *sandbox.ConfigManager
-	security        *security.Controller
-	general         http.Handler
-	shutdown        context.Context
-	shutdownCancel  context.CancelFunc
-	closeOnce       sync.Once
-	db              *storage.DB
-	buildRuntime    runtimeBuilder
+	mu                sync.RWMutex
+	root              string
+	global            *instanceconfig.Store
+	registry          registry
+	instances         map[string]*managed
+	billing           atomic.Pointer[billing.Client]
+	globalApplyMu     sync.Mutex
+	settingsWriteMu   settingsWriteLock
+	runtimeGlobal     map[string]string // nil after an incomplete global rebuild
+	globalApplyHook   func(func() error) error
+	mcpGetenv         func(string) string
+	sandbox           *sandbox.ConfigManager
+	security          *security.Controller
+	general           http.Handler
+	shutdown          context.Context
+	shutdownCancel    context.CancelFunc
+	closeOnce         sync.Once
+	db                *storage.DB
+	buildRuntime      runtimeBuilder
+	additionalPlugins pluginDefinitions
 }
 
 // NewDatabase starts the control plane with SQL as its only runtime state
@@ -129,7 +130,13 @@ func buildManagedRuntime(m *Manager, i *managed, config *instanceconfig.Store, e
 	if wsListenAddr == "" {
 		wsListenAddr = instanceconfig.DefaultWSListenAddr
 	}
-	return buildRuntime(m.dir(i.id), "/instances/"+i.id, wsListenAddr, config, m.global, i.logger, m.billing.Load(), i.mcp, m.mcpGetenv, m.sandbox, i.id, enabled, m.security, m.db, &m.settingsWriteMu)
+	return buildRuntimeWithModules(runtimeHost{
+		dir: m.dir(i.id), prefix: "/instances/" + i.id, wsListenAddr: wsListenAddr,
+		instanceID: i.id, enabled: enabled, config: config, global: m.global, logger: i.logger,
+		billingClient: m.billing.Load(), mcpManager: i.mcp, mcpGetenv: m.mcpGetenv,
+		sandboxManager: m.sandbox, securityController: m.security, db: m.db, settingsWriteMu: &m.settingsWriteMu,
+		additionalPlugins: m.additionalPlugins,
+	}, builtinRuntimeModules())
 }
 
 func newManager(root string, global *instanceconfig.Store, db *storage.DB, builder runtimeBuilder) (*Manager, error) {
