@@ -27,7 +27,7 @@ type chat struct {
 	workload Workload
 	request  core.ChatRequest
 	timeout  time.Duration
-	emit     func(string) error
+	sink     *streamSink
 }
 
 type invocation struct {
@@ -61,14 +61,23 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 	}
 	chatOperation := func(stream bool) pluginlife.Handler {
 		return operation(run, func(ctx context.Context, s Session, c chat) (*core.ChatResponse, error) {
-			if stream != (c.emit != nil) || c.workload == "" || c.workload == WorkloadEmbedding {
+			if stream != (c.sink != nil) || c.workload == "" || c.workload == WorkloadEmbedding {
 				return nil, pluginlife.ErrOperation
 			}
-			out, err := s.Chat(ctx, c.workload, c.request, c.timeout, c.emit)
-			if err == nil && out == nil {
+			var emit func(string) error
+			if stream {
+				var closeSink func()
+				emit, closeSink = c.sink.bind(ctx)
+				defer closeSink()
+			}
+			out, err := s.Chat(ctx, c.workload, c.request, c.timeout, emit)
+			if err != nil {
+				return nil, publicError(err)
+			}
+			if out == nil {
 				return nil, pluginlife.ErrOperation
 			}
-			return out, err
+			return out, nil
 		})
 	}
 	return run.ProvideService(Name, map[string]pluginlife.Handler{
@@ -79,7 +88,7 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 			}
 			session, err := capture(ctx)
 			if err != nil {
-				return nil, err
+				return nil, publicError(err)
 			}
 			if session == nil {
 				return nil, pluginlife.ErrOperation
@@ -87,16 +96,23 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 			return &ticket{owner: run, caller: caller, session: session, revision: session.CatalogRevision()}, nil
 		},
 		"resolve": operation(run, func(ctx context.Context, s Session, q selection) (Target, error) {
-			return s.Resolve(ctx, q.workload, q.scope)
+			target, err := s.Resolve(ctx, q.workload, q.scope)
+			if err != nil {
+				return Target{Mode: target.Mode}, publicError(err)
+			}
+			return target, nil
 		}),
 		"chat":   chatOperation(false),
 		"stream": chatOperation(true),
 		"embed": operation(run, func(ctx context.Context, s Session, req core.EmbeddingRequest) (*core.EmbeddingResponse, error) {
 			out, err := s.Embed(ctx, req)
-			if err == nil && (out == nil || len(out.Vectors) == 0 || len(out.Vectors) != len(req.Input)) {
+			if err != nil {
+				return nil, publicError(err)
+			}
+			if out == nil || len(out.Vectors) == 0 || len(out.Vectors) != len(req.Input) {
 				return nil, pluginlife.ErrOperation
 			}
-			return out, err
+			return out, nil
 		}),
 	})
 }

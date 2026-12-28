@@ -87,6 +87,15 @@ type HTTPError struct {
 	Body       string
 }
 
+func (e *HTTPError) HTTPStatus() int {
+	if e == nil {
+		return 0
+	}
+	return e.StatusCode
+}
+
+func (e *HTTPError) InputTooLong() bool { return e != nil && IsInputTooLong(e) }
+
 func (e *HTTPError) Error() string {
 	if e == nil {
 		return ""

@@ -82,9 +82,12 @@ func (s session) Chat(ctx context.Context, workload Workload, req core.ChatReque
 	client.Stream = target.streaming()
 	client.EmitText = emit
 	client.Logger = s.manager.Log()
-	module := string(workload)
-	if req.UsageModule != "" {
-		module = req.UsageModule
+	module := req.UsageModule
+	if module == "" {
+		module = string(workload)
+		if workload == WorkloadMedia {
+			module = "vision"
+		}
 	}
 	client.ObserveUsage = s.manager.usageObserver(module)
 	return client.Chat(ctx, req)

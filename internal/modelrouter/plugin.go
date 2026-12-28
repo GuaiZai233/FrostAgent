@@ -28,20 +28,26 @@ func (p Plugin) Definition(version string) pluginlife.Definition {
 	return pluginlife.Definition{
 		ID: PluginID, Version: version, Source: pluginlife.Native,
 		ProvidesServices: []string{modelservice.Name},
-		Activate: func(_ context.Context, run *pluginlife.Run) error {
+		Activate: func(ctx context.Context, run *pluginlife.Run) error {
 			if p.DB == nil || p.InstanceID == "" {
 				return errors.New("model router requires an instance")
 			}
-			manager := NewSQL(p.DB, p.InstanceID, p.Scope)
-			manager.EnableRuntimeFallback()
+			manager := newSQL(ctx, p.DB, p.InstanceID, p.Scope)
+			manager.enableRuntimeFallback(ctx)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := manager.LoadError(); err != nil {
 				return err
 			}
 			manager.SetUsageStore(p.Usage)
-			return modelservice.Provide(run, func(context.Context) (modelservice.Session, error) {
-				snapshot := manager.Snapshot()
-				if err := snapshot.LoadError(); err != nil {
+			return modelservice.Provide(run, func(ctx context.Context) (modelservice.Session, error) {
+				snapshot := manager.snapshot(ctx)
+				if err := ctx.Err(); err != nil {
 					return nil, err
+				}
+				if snapshot.LoadError() != nil {
+					return nil, modelservice.ErrStorage
 				}
 				return session{manager, snapshot}, nil
 			})

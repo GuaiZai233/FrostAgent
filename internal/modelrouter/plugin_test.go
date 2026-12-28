@@ -144,7 +144,7 @@ func TestModelServiceSnapshotAndWorkloads(t *testing.T) {
 				t.Fatal("catalog publication not visible")
 			}
 			req := core.ChatRequest{Model: "caller-cannot-change-route", Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hello"}}}
-			if _, err := client.Provider(modelservice.WorkloadDialogue, time.Second).Stream(pinned, req, func(string) error {
+			if _, err := client.Provider(modelservice.WorkloadDialogue, time.Second).Stream(pinned, req, func(context.Context, string) error {
 				t.Error("synthesized a stream on a non-streaming route")
 				return nil
 			}); !errors.Is(err, modelservice.ErrNoStream) || calls.Load() != 0 {
@@ -154,13 +154,10 @@ func TestModelServiceSnapshotAndWorkloads(t *testing.T) {
 				if workload == WorkloadEmbedding {
 					continue
 				}
-				// Sticker summaries and media descriptions use the existing accounting buckets.
+				// Default media usage belongs to vision; sticker summaries override it.
 				call := req
-				switch workload {
-				case WorkloadVision:
+				if workload == WorkloadVision {
 					call.UsageModule = "sticker_summary"
-				case WorkloadMedia:
-					call.UsageModule = "vision"
 				}
 				resp, err := client.Provider(workload, time.Second).Chat(pinned, call)
 				if err != nil || resp.Message.Content != "done" || resp.Usage.TotalTokens != 3 {
@@ -187,8 +184,8 @@ func TestModelServiceSnapshotAndWorkloads(t *testing.T) {
 				}
 				requests += row.Requests
 			}
-			if requests != int64(len(Workloads)+1) {
-				t.Fatalf("usage count %d", requests)
+			if stats.Incomplete || requests != int64(len(Workloads)+1) {
+				t.Fatalf("usage count %d, incomplete=%v", requests, stats.Incomplete)
 			}
 			if err := graph.Remove(PluginID); err == nil {
 				t.Fatal("uninstalled native plugin")

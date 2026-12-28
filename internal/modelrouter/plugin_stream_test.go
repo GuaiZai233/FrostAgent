@@ -89,7 +89,7 @@ func TestModelServiceStreamBeforeCompletion(t *testing.T) {
 		}, Tools: []core.Tool{{Name: "lookup", Parameters: map[string]any{"type": "object"}}},
 	}
 	var parts []string
-	response, err := provider.Stream(t.Context(), req, func(text string) error {
+	response, err := provider.Stream(t.Context(), req, func(_ context.Context, text string) error {
 		parts = append(parts, text)
 		if len(parts) == 1 {
 			close(first)
@@ -119,7 +119,7 @@ func TestModelServiceStreamBeforeCompletion(t *testing.T) {
 }
 
 func TestModelServiceStreamCancellation(t *testing.T) {
-	for _, reason := range []string{"caller", "sink", "disable"} {
+	for _, reason := range []string{"caller", "sink", "disable", "consumer"} {
 		t.Run(reason, func(t *testing.T) {
 			closed := make(chan struct{})
 			var calls atomic.Int32
@@ -150,12 +150,18 @@ func TestModelServiceStreamCancellation(t *testing.T) {
 			done := make(chan error, 1)
 			sink := errors.New("stop sink")
 			go func() {
-				out, err := provider.Stream(ctx, core.ChatRequest{}, func(string) error {
+				out, err := provider.Stream(ctx, core.ChatRequest{}, func(call context.Context, _ string) error {
 					close(seen)
 					if reason == "sink" {
 						return sink
 					}
-					return nil
+					select {
+					case <-call.Done():
+						return call.Err()
+					case <-time.After(2 * time.Second):
+						t.Error("blocked sink never received cancellation")
+						return nil
+					}
 				})
 				if out != nil {
 					t.Error("returned incomplete stream")
@@ -172,6 +178,11 @@ func TestModelServiceStreamCancellation(t *testing.T) {
 			case "caller":
 				cancel()
 				want = context.Canceled
+			case "consumer":
+				if err := graph.Disable("reader"); err != nil {
+					t.Fatal(err)
+				}
+				want = pluginlife.ErrRetired
 			case "disable":
 				if err := graph.Disable(PluginID); err != nil {
 					t.Fatal(err)

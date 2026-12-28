@@ -2,6 +2,7 @@ package modelservice
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -16,19 +17,17 @@ func ForRun(run *pluginlife.Run) *Client { return &Client{run: run} }
 type Client struct{ run *pluginlife.Run }
 
 type Snapshot struct {
-	client  *Client
-	service pluginlife.Service
-	ticket  *ticket
-	err     error
+	consumer *pluginlife.Run
+	service  pluginlife.Service
+	ticket   *ticket
+	err      error
 }
 
 func (c *Client) Snapshot(ctx context.Context) *Snapshot {
-	s := &Snapshot{client: c}
 	if c == nil || c.run == nil {
-		s.err = pluginlife.ErrRetired
-		return s
+		return &Snapshot{err: pluginlife.ErrRetired}
 	}
-	s.service = c.run.ServiceByName(Name)
+	s := &Snapshot{consumer: c.run, service: c.run.ServiceByName(Name)}
 	value, err := s.service.CallOperation(ctx, "snapshot", nil)
 	s.err = err
 	if err == nil {
@@ -47,6 +46,15 @@ func (s *Snapshot) CatalogRevision() int64 {
 	return s.ticket.revision
 }
 
+// LoadError distinguishes an inconsistent storage read from an uninstalled or
+// temporarily unavailable provider. Only the former is a storage fault.
+func (s *Snapshot) LoadError() error {
+	if s != nil && errors.Is(s.err, ErrStorage) {
+		return ErrStorage
+	}
+	return nil
+}
+
 type snapshotKey struct{}
 
 func (c *Client) WithSnapshot(ctx context.Context, s *Snapshot) context.Context {
@@ -61,7 +69,7 @@ func (c *Client) snapshot(ctx context.Context) *Snapshot {
 	if s == nil {
 		return c.Snapshot(ctx)
 	}
-	if s.client != c {
+	if c == nil || s.consumer == nil || s.consumer != c.run {
 		return &Snapshot{err: pluginlife.ErrRetired}
 	}
 	return s
@@ -102,37 +110,74 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatRe
 }
 
 // Stream does not publish to an IM adapter or authorize executing a tool.
-// The sink is call-scoped, serialized, and applies backpressure to the producer.
-func (p *Provider) Stream(ctx context.Context, req core.ChatRequest, emit func(string) error) (*core.ChatResponse, error) {
+// The serialized sink must use the supplied context for blocking work: it
+// ends with the call, the consumer or the provider, whichever comes first.
+func (p *Provider) Stream(ctx context.Context, req core.ChatRequest, emit func(context.Context, string) error) (*core.ChatResponse, error) {
 	if emit == nil {
 		return nil, pluginlife.ErrOperation
 	}
 	s := p.client.snapshot(ctx)
+	sink := &streamSink{parent: ctx, service: s.service, emit: emit}
+	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{p.workload, req, p.timeout, sink})
+	if err != nil && (errors.Is(err, pluginlife.ErrRetired) || ctx.Err() != nil) {
+		return nil, err
+	}
+	if sink.err != nil {
+		return nil, sink.err
+	}
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+type streamSink struct {
+	parent  context.Context
+	service pluginlife.Service
+	emit    func(context.Context, string) error
+	err     error
+}
+
+var errSinkStopped = errors.New("model stream sink stopped")
+
+// bind is called inside CallOperation. Only cancellation crosses back into the
+// consumer; its private callback error is never handed to the provider.
+func (s *streamSink) bind(call context.Context) (func(string) error, func()) {
+	ctx, cancel := context.WithCancel(s.parent)
+	stop := context.AfterFunc(call, cancel)
 	var mu sync.Mutex
-	var stopped error
-	yield := func(text string) error {
+	closed := false
+	yield := func(text string) (err error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if stopped != nil {
-			return stopped
+		if closed || !s.service.Available() {
+			return pluginlife.ErrRetired
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !s.service.Available() {
-			return pluginlife.ErrRetired
+		if s.err != nil {
+			return errSinkStopped
 		}
-		stopped = emit(text)
-		return stopped
+		defer func() {
+			if recover() != nil {
+				s.err = errors.New("model stream sink panicked")
+				err = errSinkStopped
+			}
+		}()
+		if s.err = s.emit(ctx, text); s.err != nil {
+			return errSinkStopped
+		}
+		return nil
 	}
-	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{p.workload, req, p.timeout, yield})
-	mu.Lock()
-	defer mu.Unlock()
-	if err == nil && stopped != nil {
-		result, err = nil, stopped
+	closeSink := func() {
+		stop()
+		cancel()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
 	}
-	stopped = pluginlife.ErrRetired
-	return result, err
+	return yield, closeSink
 }
 
 // EmbeddingSession pins the selection and vector space across multiple batches.

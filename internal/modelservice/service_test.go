@@ -80,11 +80,51 @@ func TestNativeModelCallsAreTypedAndInstanceBound(t *testing.T) {
 		t.Fatalf("forged ticket: %v", err)
 	}
 	seen := 0
-	if _, err := a.Provider(WorkloadDialogue, 0).Stream(a.WithSnapshot(ctx, snap), req, func(string) error { seen++; return nil }); err != nil {
+	if _, err := a.Provider(WorkloadDialogue, 0).Stream(a.WithSnapshot(ctx, snap), req, func(context.Context, string) error { seen++; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := late("late"); !errors.Is(err, pluginlife.ErrRetired) || seen != 1 || calls != 1 {
 		t.Fatalf("late stream: %v; seen=%d calls=%d", err, seen, calls)
+	}
+}
+
+func TestNativeModelSameRunAndSinkFailure(t *testing.T) {
+	failure := errors.New("stop sink")
+	graph, a := attach(t, nativeSession{chat: func(_ context.Context, _ core.ChatRequest, emit func(string) error) (*core.ChatResponse, error) {
+		resp := &core.ChatResponse{Message: core.ChatMessage{ToolCalls: []core.ToolCall{{ID: "partial"}}}}
+		if emit != nil {
+			return resp, emit("delta")
+		}
+		return resp, nil
+	}})
+	var second *Client
+	if err := graph.Register(t.Context(), pluginlife.Definition{ID: "sibling", Version: "test", Source: pluginlife.Native,
+		RequiresServices: []string{Name}, Activate: func(_ context.Context, r *pluginlife.Run) error {
+			second = ForRun(r)
+			return nil
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	ctx := a.WithSnapshot(t.Context(), a.Snapshot(t.Context()))
+	if _, err := second.Provider(WorkloadDialogue, 0).Chat(ctx, core.ChatRequest{}); !errors.Is(err, pluginlife.ErrRetired) {
+		t.Errorf("sibling reused consumer snapshot: %v", err)
+	}
+	if _, err := ForRun(a.run).Provider(WorkloadDialogue, 0).Chat(ctx, core.ChatRequest{}); err != nil {
+		t.Errorf("second client of same generation: %v", err)
+	}
+	p := a.Provider(WorkloadDialogue, 0)
+	if out, err := p.Stream(ctx, core.ChatRequest{}, func(context.Context, string) error { return failure }); out != nil || !errors.Is(err, failure) {
+		t.Errorf("partial tool returned or sink error lost: result=%v err=%v", out != nil, err)
+	}
+	if out, err := p.Stream(ctx, core.ChatRequest{}, func(context.Context, string) error { panic("private sink failure") }); out != nil || err == nil {
+		t.Error("accepted panicking sink")
+	}
+	if _, ok := graph.ServiceStatus(Name); !ok {
+		t.Error("consumer panic retired shared service")
+	}
+	if _, err := second.Provider(WorkloadDialogue, 0).Chat(t.Context(), core.ChatRequest{}); err != nil {
+		t.Errorf("service unavailable to sibling after consumer panic: %v", err)
 	}
 }
 
@@ -102,7 +142,7 @@ func TestNativeModelRetirementRejectsLateStreamAndDrains(t *testing.T) {
 	}})
 	result := make(chan error, 1)
 	go func() {
-		resp, err := client.Provider(WorkloadDialogue, 0).Stream(t.Context(), core.ChatRequest{}, func(string) error { t.Error("late delta accepted"); return nil })
+		resp, err := client.Provider(WorkloadDialogue, 0).Stream(t.Context(), core.ChatRequest{}, func(context.Context, string) error { t.Error("late delta accepted"); return nil })
 		if resp != nil {
 			t.Error("late result accepted")
 		}

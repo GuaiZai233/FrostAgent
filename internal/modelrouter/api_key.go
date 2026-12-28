@@ -35,9 +35,13 @@ type SecretBackend struct {
 }
 
 func newSQLSecretBackend(db *storage.DB, instanceID string) (*SecretBackend, error) {
+	return newSQLSecretBackendContext(context.Background(), db, instanceID)
+}
+
+func newSQLSecretBackendContext(ctx context.Context, db *storage.DB, instanceID string) (*SecretBackend, error) {
 	backend := &SecretBackend{db: db, instanceID: instanceID,
 		manual: make(map[string]string), draft: make(map[string]secretMutation)}
-	rows, err := db.SQL.QueryContext(context.Background(), db.Bind(`SELECT ref, secret FROM provider_secrets`))
+	rows, err := db.SQL.QueryContext(ctx, db.Bind(`SELECT ref, secret FROM provider_secrets`))
 	if err != nil {
 		return backend, err
 	}
@@ -114,12 +118,19 @@ func resolveEndpointAPIKey(backend *SecretBackend, endpoint Endpoint) (string, e
 }
 
 func (b *SecretBackend) Resolve(endpoint Endpoint) (string, error) {
+	return b.resolve(context.Background(), endpoint)
+}
+
+func (b *SecretBackend) resolve(ctx context.Context, endpoint Endpoint) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	ref := strings.TrimSpace(endpoint.APIKeyRef)
 	switch endpoint.APIKeySource {
 	case "", APIKeyStorageManual:
 		if b.db != nil {
 			var value string
-			err := b.db.SQL.QueryRowContext(context.Background(), b.db.Bind(`SELECT secret FROM provider_secrets WHERE ref = ?`), ref).Scan(&value)
+			err := b.db.SQL.QueryRowContext(ctx, b.db.Bind(`SELECT secret FROM provider_secrets WHERE ref = ?`), ref).Scan(&value)
 			if errors.Is(err, sql.ErrNoRows) {
 				return "", nil
 			}
