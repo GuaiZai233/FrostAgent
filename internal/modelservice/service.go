@@ -61,7 +61,7 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 	}
 	chatOperation := func(stream bool) pluginlife.Handler {
 		return operation(run, func(ctx context.Context, s Session, c chat) (*core.ChatResponse, error) {
-			if stream != (c.sink != nil) || c.workload == "" || c.workload == WorkloadEmbedding {
+			if stream != (c.sink != nil) || c.workload == "" || c.workload == WorkloadEmbedding || !validChatData(c.request) {
 				return nil, pluginlife.ErrOperation
 			}
 			var emit func(string) error

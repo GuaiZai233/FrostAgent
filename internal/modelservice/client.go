@@ -102,10 +102,15 @@ type Provider struct {
 }
 
 func (c *Client) Provider(w Workload, timeout time.Duration) *Provider {
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
 	return &Provider{client: c, workload: w, timeout: timeout}
 }
 
 func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
 	return invoke[*core.ChatResponse](ctx, p.client.snapshot(ctx), "chat", chat{workload: p.workload, request: req, timeout: p.timeout})
 }
 
@@ -116,17 +121,13 @@ func (p *Provider) Stream(ctx context.Context, req core.ChatRequest, emit func(c
 	if emit == nil {
 		return nil, pluginlife.ErrOperation
 	}
-	s := p.client.snapshot(ctx)
-	// A transport timeout cannot unblock a synchronous callback. Give the
-	// sink and the provider the same deadline before starting the request.
-	timeout := p.timeout
-	if timeout <= 0 {
-		timeout = 120 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// A transport timeout alone cannot unblock an automatic snapshot read
+	// or a synchronous callback. All three share the request deadline.
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
+	s := p.client.snapshot(ctx)
 	sink := &streamSink{parent: ctx, service: s.service, emit: emit}
-	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{p.workload, req, timeout, sink})
+	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{workload: p.workload, request: req, timeout: p.timeout, sink: sink})
 	if err != nil && (errors.Is(err, pluginlife.ErrRetired) || ctx.Err() != nil) {
 		return nil, err
 	}

@@ -187,6 +187,25 @@ func TestModelServiceSnapshotAndWorkloads(t *testing.T) {
 			if stats.Incomplete || requests != int64(len(Workloads)+1) {
 				t.Fatalf("usage count %d, incomplete=%v", requests, stats.Incomplete)
 			}
+			media := client.Provider(modelservice.WorkloadMedia, time.Second)
+			req.UsageModule = string(modelservice.WorkloadMedia)
+			if _, err := media.Chat(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			req.UsageModule = "unknown-module"
+			if _, err := media.Chat(ctx, req); !errors.Is(err, pluginlife.ErrOperation) {
+				t.Errorf("accepted unknown usage module: %v", err)
+			}
+			stats, err = usage.Snapshot(ctx)
+			if err != nil || stats.Incomplete || int(calls.Load()) != len(Workloads)+2 {
+				t.Fatalf("invalid module made a paid request or lost media usage: calls=%d incomplete=%v err=%v", calls.Load(), stats.Incomplete, err)
+			}
+			for _, row := range stats.Modules {
+				if row.Module == "vision" && (row.Requests != 2 || row.Total.Value != 6) {
+					t.Errorf("explicit media attribution: %+v", row)
+				}
+			}
+			req.UsageModule = ""
 			if err := graph.Remove(PluginID); err == nil {
 				t.Fatal("uninstalled native plugin")
 			}
@@ -205,7 +224,7 @@ func TestModelServiceSnapshotAndWorkloads(t *testing.T) {
 			if _, err := client.Provider(modelservice.WorkloadDialogue, time.Second).Chat(pinned, req); !errors.Is(err, pluginlife.ErrRetired) {
 				t.Fatalf("stale chat: %v", err)
 			}
-			if int(calls.Load()) != len(Workloads)+1 {
+			if int(calls.Load()) != len(Workloads)+2 {
 				t.Fatal("retired service invoked HTTP")
 			}
 		})

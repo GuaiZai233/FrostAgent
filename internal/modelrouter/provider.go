@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
+	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 )
 
 type snapshotContextKey struct{}
@@ -85,9 +88,12 @@ func (s session) Chat(ctx context.Context, workload Workload, req core.ChatReque
 	module := req.UsageModule
 	if module == "" {
 		module = string(workload)
-		if workload == WorkloadMedia {
-			module = "vision"
-		}
+	}
+	if module == string(WorkloadMedia) {
+		module = string(WorkloadVision)
+	}
+	if !slices.Contains(tokenusage.Modules, module) {
+		return nil, pluginlife.ErrOperation
 	}
 	client.ObserveUsage = s.manager.usageObserver(module)
 	return client.Chat(ctx, req)

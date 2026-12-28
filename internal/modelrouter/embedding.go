@@ -22,14 +22,15 @@ func limitMemoryChat(req core.ChatRequest, maxInput int) (core.ChatRequest, erro
 	if maxInput <= 0 {
 		return req, nil
 	}
-	budget := maxInput - req.MaxTokens - 128
-	if budget <= 0 {
+	if req.MaxTokens < 0 || req.MaxTokens >= maxInput-128 {
 		return req, ErrInputTooLong
 	}
+	budget := maxInput - req.MaxTokens - 128
 	messages := append([]core.ChatMessage(nil), req.Messages...)
 	for i := range messages {
 		text, ok := messages[i].Content.(string)
-		if !ok {
+		// LimitInput treats a zero limit as unbounded, not exhausted.
+		if !ok || budget <= 0 {
 			return req, ErrInputTooLong
 		}
 		text = core.LimitInput(text, budget)

@@ -80,6 +80,33 @@ func TestModelServicePrivateErrors(t *testing.T) {
 	}
 }
 
+func secondModelReader(t *testing.T, graph *pluginlife.Manager) *modelservice.Client {
+	t.Helper()
+	var other *modelservice.Client
+	if err := graph.Register(t.Context(), pluginlife.Definition{
+		ID: "second-reader", Version: "test", Source: pluginlife.Native,
+		RequiresServices: []string{modelservice.Name},
+		Activate: func(_ context.Context, run *pluginlife.Run) error {
+			other = modelservice.ForRun(run)
+			return nil
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	return other
+}
+
+func awaitSQLWait(t *testing.T, pool *sql.DB, previous int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for pool.Stats().WaitCount == previous {
+		if time.Now().After(deadline) {
+			t.Fatal("request did not enter SQL")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestModelServicePinnedRequestsIndependentOfBlockedSnapshot(t *testing.T) {
 	arrived := make(chan struct{}, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,17 +121,7 @@ func TestModelServicePinnedRequestsIndependentOfBlockedSnapshot(t *testing.T) {
 	defer server.Close()
 	db := seedStreamingModel(t, server)
 	graph, client := registerModel(t, db, nil)
-	var other *modelservice.Client
-	if err := graph.Register(t.Context(), pluginlife.Definition{
-		ID: "sql-reader", Version: "test", Source: pluginlife.Native,
-		RequiresServices: []string{modelservice.Name},
-		Activate: func(_ context.Context, run *pluginlife.Run) error {
-			other = modelservice.ForRun(run)
-			return nil
-		},
-	}, true); err != nil {
-		t.Fatal(err)
-	}
+	other := secondModelReader(t, graph)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	pinned := client.WithSnapshot(ctx, client.Snapshot(ctx))
@@ -122,13 +139,7 @@ func TestModelServicePinnedRequestsIndependentOfBlockedSnapshot(t *testing.T) {
 	waits := pool.Stats().WaitCount
 	blocked := make(chan struct{})
 	go func() { other.Snapshot(ctx); close(blocked) }()
-	deadline := time.Now().Add(3 * time.Second)
-	for pool.Stats().WaitCount == waits {
-		if time.Now().After(deadline) {
-			t.Fatal("other snapshot did not enter SQL")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	awaitSQLWait(t, pool, waits)
 	// None of these calls needs a new snapshot or a paid-response write.
 	done := make(chan error, 3)
 	go func() { _, err := provider.Chat(pinned, core.ChatRequest{}); done <- err }()
@@ -195,13 +206,7 @@ func TestModelServiceSnapshotDrainsBlockedSQL(t *testing.T) {
 				_, err := snapshot.Resolve(t.Context(), WorkloadDialogue, Scope{})
 				result <- err
 			}()
-			deadline := time.Now().Add(3 * time.Second)
-			for pool.Stats().WaitCount == waits {
-				if time.Now().After(deadline) {
-					t.Fatal("snapshot did not enter SQL")
-				}
-				time.Sleep(time.Millisecond)
-			}
+			awaitSQLWait(t, pool, waits)
 			want := context.Canceled
 			drained := make(chan error, 1)
 			if stop == "disable" {

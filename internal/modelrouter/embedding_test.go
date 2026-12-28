@@ -24,6 +24,14 @@ func TestMemoryInputWindow(t *testing.T) {
 	if _, err := limitMemoryChat(req, 128); !errors.Is(err, ErrInputTooLong) {
 		t.Fatalf("impossible window accepted: %v", err)
 	}
+	req.Messages = append([]core.ChatMessage{{Role: core.RoleSystem, Content: "abcdefghijk"}}, req.Messages...)
+	if _, err := limitMemoryChat(req, 155); !errors.Is(err, ErrInputTooLong) {
+		t.Fatalf("exhausted budget became unlimited for second message: %v", err)
+	}
+	limited, err = limitMemoryChat(req, 158)
+	if err != nil || limited.Messages[1].Content != "中" {
+		t.Fatalf("remaining bytes not shared across messages: %v", err)
+	}
 }
 func TestEmbeddingGroupCannotDisableOrFollowDialogue(t *testing.T) {
 	for _, mode := range []BindingMode{BindingDisabled, BindingFollowDialogue} {

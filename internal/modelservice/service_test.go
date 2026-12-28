@@ -128,6 +128,18 @@ func TestNativeModelSameRunAndSinkFailure(t *testing.T) {
 	}
 }
 
+func TestNativeModelProviderPanicStillRetiresService(t *testing.T) {
+	graph, client := attach(t, nativeSession{chat: func(context.Context, core.ChatRequest, func(string) error) (*core.ChatResponse, error) {
+		panic("provider failure")
+	}})
+	if out, err := client.Provider(WorkloadDialogue, 0).Chat(t.Context(), core.ChatRequest{}); out != nil || err == nil {
+		t.Fatal("provider failure not returned")
+	}
+	if _, ok := graph.ServiceStatus(Name); ok {
+		t.Fatal("provider panic treated as a consumer error")
+	}
+}
+
 func TestNativeModelRetirementRejectsLateStreamAndDrains(t *testing.T) {
 	entered, retired, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	g, client := attach(t, nativeSession{chat: func(ctx context.Context, _ core.ChatRequest, emit func(string) error) (*core.ChatResponse, error) {
