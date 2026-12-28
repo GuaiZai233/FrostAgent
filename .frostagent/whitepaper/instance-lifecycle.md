@@ -24,7 +24,9 @@
 
 消费方通过 `ServiceByName(name).CallOperation(ctx, operation, input)` 调用服务操作。未知操作返回操作不可用错误，已退休句柄返回已退休错误，不会因过期调用而 panic。必选服务缺失时插件处于 `waiting`，提供方出现后自动激活。显式停用的插件保持停用。必选依赖成环时拒绝闭环参与者并保留诊断路径，不阻断无关插件。可选依赖不阻塞激活，变化通过 `ChangedService` 通知，`ServiceByName` 为实时视图。必选服务句柄固定在激活时绑定的提供方运行代。
 
-原生 `balance` 通过该机制提供 `configured` 与 `query` 操作。`balance-query` 消费这些稳定服务名并持有 `balance_query` 工具。真实替换验证中，停用原生 `balance` 后 `balance-query` 进入 `waiting`。注册受控 TS provider 后，`balance` 由该 provider 提供，`balance-query` 以新运行代恢复 `active`，真实 `balance_query` 工具返回 provider 结果 `{"balance":777}`。停用该 provider 并重新启用原生 `balance` 后，`balance-query` 恢复原提供方与工具。
+原生 `balance` 通过该机制提供 `configured` 与 `query` 操作。`balance-query` 按公共服务名依赖 `balance`，只在自己的运行代中发布 `balance_query` 工具。管理目录的 `configured` 探测独立于单项工具开关，以便管理员重新启用已配置的工具。模型调用和管理目录中的 Go 引用都必须经过运行代绑定的服务；单项工具关闭或请求明确属于其他实例时不能发起查询。
+
+真实替换验证中，停用原生 `balance` 后 `balance-query` 进入 `waiting`。注册受控 TS provider 后，`balance` 由该 provider 提供，`balance-query` 以新运行代恢复 `active`，真实 `balance_query` 工具返回 provider 结果 `{"balance":777}`。停用该 provider 并重新启用原生 `balance` 后，`balance-query` 恢复原提供方与工具。
 
 ### 历史检索工具的启停（Phase 4A）
 
