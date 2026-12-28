@@ -38,7 +38,7 @@ func stickerSocket(t *testing.T, provider core.LLMProvider, timeout string) (plu
 	}
 	a := enableStickerPlugin(t, m, id)
 	r := m.instances[id].runtime
-	r.Engine.ModelRouter, r.Engine.Provider, r.Engine.VisionProvider = nil, provider, nil
+	r.Engine.Models, r.Engine.Provider, r.Engine.VisionProvider = nil, provider, nil
 	server := httptest.NewServer(m)
 	t.Cleanup(server.Close)
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/instances/"+id+"/ws/onebot", nil)

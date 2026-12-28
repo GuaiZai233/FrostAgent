@@ -13,6 +13,8 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
@@ -89,7 +91,7 @@ func exerciseMemoryToolGroupScopes(t *testing.T, embedding bool) {
 		}
 		runtime := runtimescope.New(nil, nil, nil)
 		defer func() { runtime.Cancel(); runtime.Wait() }()
-		embeddings, err := memory.NewEmbeddings(runtime, store, groups, router, nil)
+		embeddings, err := memory.NewEmbeddings(runtime, store, groups, modeltest.Client(t, router), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +113,7 @@ func exerciseMemoryToolGroupScopes(t *testing.T, embedding bool) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ctx := llm.WithRunContext(context.Background(), llm.RunContext{Owner: "group:synthetic-group", OwnerType: memory.OwnerGroup, ActorUserID: actor, ActorPlatform: "onebot", RouteScope: modelrouter.Scope{Platform: "qq", GroupID: "synthetic-group"}})
+			ctx := llm.WithRunContext(context.Background(), llm.RunContext{Owner: "group:synthetic-group", OwnerType: memory.OwnerGroup, ActorUserID: actor, ActorPlatform: "onebot", RouteScope: modelservice.Scope{Platform: "qq", GroupID: "synthetic-group"}})
 			for _, args := range []string{`{"action":"search","tags":["needle"]}`, `{"action":"search","query":"needle","scope":"user"}`, `{"action":"list"}`} {
 				result, err := tool.ExecuteContext(ctx, args)
 				if err != nil {
@@ -144,7 +146,7 @@ func exerciseMemoryToolGroupScopes(t *testing.T, embedding bool) {
 	}
 	wg.Wait()
 	for _, actor := range []string{"synthetic-a", "synthetic-b"} {
-		ctx := llm.WithRunContext(context.Background(), llm.RunContext{Owner: "group:synthetic-group", ActorUserID: actor, ActorPlatform: "qq", RouteScope: modelrouter.Scope{Platform: "qq", GroupID: "synthetic-group"}})
+		ctx := llm.WithRunContext(context.Background(), llm.RunContext{Owner: "group:synthetic-group", ActorUserID: actor, ActorPlatform: "qq", RouteScope: modelservice.Scope{Platform: "qq", GroupID: "synthetic-group"}})
 		if _, err := tool.ExecuteContext(ctx, `{"action":"write","content":"group-written","tags":["written"],"scope":"user"}`); err != nil {
 			t.Fatal(err)
 		}
@@ -178,9 +180,9 @@ func exerciseMemoryToolGroupScopes(t *testing.T, embedding bool) {
 		}
 	}
 	for _, run := range []llm.RunContext{
-		{Owner: "group:synthetic-group", RouteScope: modelrouter.Scope{Platform: "qq", GroupID: "synthetic-group"}},
-		{Owner: "group:synthetic-group", ActorUserID: "synthetic-a", ActorPlatform: "telegram", RouteScope: modelrouter.Scope{Platform: "qq", GroupID: "synthetic-group"}},
-		{Owner: "group:synthetic-group", ActorUserID: "synthetic-a", ActorPlatform: "qq", Awareness: true, RouteScope: modelrouter.Scope{Platform: "qq", GroupID: "synthetic-group"}},
+		{Owner: "group:synthetic-group", RouteScope: modelservice.Scope{Platform: "qq", GroupID: "synthetic-group"}},
+		{Owner: "group:synthetic-group", ActorUserID: "synthetic-a", ActorPlatform: "telegram", RouteScope: modelservice.Scope{Platform: "qq", GroupID: "synthetic-group"}},
+		{Owner: "group:synthetic-group", ActorUserID: "synthetic-a", ActorPlatform: "qq", Awareness: true, RouteScope: modelservice.Scope{Platform: "qq", GroupID: "synthetic-group"}},
 	} {
 		ctx := llm.WithRunContext(context.Background(), run)
 		result, err := tool.ExecuteContext(ctx, `{"action":"list","scope":"user"}`)

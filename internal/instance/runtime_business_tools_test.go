@@ -45,7 +45,7 @@ func TestNativeBusinessToolsRequestRevocation(t *testing.T) {
 	}
 	defer rt.Stop()
 	e := rt.Engine
-	e.ModelRouter = nil
+	e.Models = nil
 	names := []string{"actionscat", "balance_query", "get_frostagent_info", "read_tool_history", "search_chat_history"}
 	for _, name := range names {
 		if e.ToolRegistry[name] == nil || e.SubagentTools[name] != nil {

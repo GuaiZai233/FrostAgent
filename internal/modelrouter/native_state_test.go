@@ -101,8 +101,9 @@ func TestNativeContinuationStateStaysWithEndpoint(t *testing.T) {
 					}
 				}
 				publish()
-				provider := manager.Provider(WorkloadDialogue, false, 0)
-				pinned := manager.WithSnapshot(context.Background(), manager.Snapshot())
+				client := modelClient(t, manager)
+				provider := client.Provider(WorkloadDialogue, 0)
+				pinned := client.WithSnapshot(context.Background(), client.Snapshot(context.Background()))
 				req := core.ChatRequest{Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hello"}}}
 				first, err := provider.Chat(context.Background(), req)
 				if err != nil {

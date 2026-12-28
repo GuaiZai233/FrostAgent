@@ -8,26 +8,34 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 )
 
-func (s *Service) balanceConfigResponse(cfg balancequery.Config) *connect.Response[v1.BalanceQueryConfigResponse] {
+func (s *Service) balanceConfigResponse(ctx context.Context, cfg balancequery.Config) *connect.Response[v1.BalanceQueryConfigResponse] {
 	response := &v1.BalanceQueryConfigResponse{Curl: cfg.Curl, ApiKeyConfigured: cfg.APIKey != "", ProviderId: cfg.ProviderID, QuotaPerUnit: cfg.QuotaPerUnit, Newapi: cfg.NewAPI, UsdExchangeRate: cfg.USDExchangeRate, QuotaDisplayType: cfg.QuotaDisplayType, CustomCurrencySymbol: cfg.CustomCurrencySymbol, CustomCurrencyExchangeRate: cfg.CustomCurrencyExchangeRate}
-	if s.engine.ModelRouter != nil {
-		if catalog, err := s.engine.ModelRouter.ActiveChecked(); err == nil {
-			for _, endpoint := range catalog.Endpoints {
-				response.Providers = append(response.Providers, &v1.BalanceQueryProvider{
-					Id: endpoint.ID, DisplayName: endpoint.DisplayName,
-					Available: endpoint.Enabled && endpoint.APIKeyConfigured,
-					BaseUrl:   endpoint.BaseURL,
-				})
-			}
+	if s.references != nil {
+		for _, provider := range s.references.BalanceProviders(ctx) {
+			response.Providers = append(response.Providers, &v1.BalanceQueryProvider{Id: provider.ID, DisplayName: provider.DisplayName, Available: provider.Available, BaseUrl: provider.BaseURL})
 		}
 	}
 	if cfg.ProviderID != "" {
-		credential, err := s.engine.ModelRouter.EndpointCredential(cfg.ProviderID)
-		response.ApiKeyConfigured = err == nil && credential.APIKey != ""
+		_, err := s.providerRequest(ctx, cfg, false)
+		response.ApiKeyConfigured = err == nil
 	}
 	return connect.NewResponse(response)
+}
+
+func (s *Service) providerRequest(ctx context.Context, cfg balancequery.Config, execute bool) (string, error) {
+	if s.references == nil {
+		return "", balancequery.ErrProviderUnavailable
+	}
+	body, err := s.references.BalanceRequest(ctx, cfg, execute)
+	if errors.Is(err, pluginlife.ErrRetired) || errors.Is(err, pluginlife.ErrOperation) {
+		// A disabled or missing model provider must read as an unavailable
+		// selection, not leak lifecycle internals into the administrator view.
+		return "", balancequery.ErrProviderUnavailable
+	}
+	return body, err
 }
 
 func (s *Service) balanceConfig() (balancequery.Config, error) {
@@ -46,7 +54,7 @@ func (s *Service) GetBalanceQueryConfig(ctx context.Context, req *connect.Reques
 	if err != nil {
 		return nil, err
 	}
-	return s.balanceConfigResponse(cfg), nil
+	return s.balanceConfigResponse(ctx, cfg), nil
 }
 
 func (s *Service) SaveBalanceQueryConfig(ctx context.Context, req *connect.Request[v1.SaveBalanceQueryConfigRequest]) (*connect.Response[v1.BalanceQueryConfigResponse], error) {
@@ -70,24 +78,16 @@ func (s *Service) SaveBalanceQueryConfig(ctx context.Context, req *connect.Reque
 	cfg.QuotaDisplayType = req.Msg.QuotaDisplayType
 	cfg.CustomCurrencySymbol = req.Msg.CustomCurrencySymbol
 	cfg.CustomCurrencyExchangeRate = req.Msg.CustomCurrencyExchangeRate
-	validated := cfg
 	if req.Msg.ClearApiKey {
 		if req.Msg.ApiKey != "" || req.Msg.ProviderId != "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("清除 API Key 时不能同时填写 API Key 或复用 Provider"))
 		}
 		cfg.APIKey, cfg.ProviderID = "", ""
-		validated = cfg
 	} else if req.Msg.ProviderId != "" {
-		credential, err := s.engine.ModelRouter.EndpointCredential(req.Msg.ProviderId)
-		if err != nil {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("请选择已启用且已配置 API Key 的 Provider"))
-		}
-		if !balancequery.SameOrigin(cfg.Curl, credential.BaseURL) {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("请求地址与所选 Provider 端点不一致，Provider Key 不会发送到该地址"))
-		}
 		cfg.ProviderID, cfg.APIKey = req.Msg.ProviderId, ""
-		validated = cfg
-		validated.APIKey, validated.ProviderID = credential.APIKey, ""
+		if _, err := s.providerRequest(ctx, cfg, false); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
 	} else {
 		if cfg.ProviderID != "" && req.Msg.ApiKey == "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("切换为手动配置时请填写 API Key"))
@@ -101,9 +101,8 @@ func (s *Service) SaveBalanceQueryConfig(ctx context.Context, req *connect.Reque
 		if req.Msg.ApiKey != "" {
 			cfg.APIKey = req.Msg.ApiKey
 		}
-		validated = cfg
 	}
-	if err := validated.Validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	// A blank credential with nothing stored is a keyless template. Clearing a key is not keyless.
@@ -115,7 +114,7 @@ func (s *Service) SaveBalanceQueryConfig(ctx context.Context, req *connect.Reque
 	if err := s.engine.Config.Update(balancequery.ConfigKey, string(raw), false); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("保存额度查询配置失败"))
 	}
-	return s.balanceConfigResponse(cfg), nil
+	return s.balanceConfigResponse(ctx, cfg), nil
 }
 
 // TestBalanceQueryConfig runs a draft balance query once and never persists anything. Credentials
@@ -137,14 +136,7 @@ func (s *Service) TestBalanceQueryConfig(ctx context.Context, req *connect.Reque
 	candidate := balancequery.Config{Curl: req.Msg.Curl, QuotaPerUnit: req.Msg.QuotaPerUnit, NewAPI: req.Msg.Newapi, USDExchangeRate: req.Msg.UsdExchangeRate, QuotaDisplayType: req.Msg.QuotaDisplayType, CustomCurrencySymbol: req.Msg.CustomCurrencySymbol, CustomCurrencyExchangeRate: req.Msg.CustomCurrencyExchangeRate}
 	switch {
 	case req.Msg.ProviderId != "":
-		credential, err := s.engine.ModelRouter.EndpointCredential(req.Msg.ProviderId)
-		if err != nil {
-			return fail("请选择已启用且已配置 API Key 的 Provider")
-		}
-		if !balancequery.SameOrigin(req.Msg.Curl, credential.BaseURL) {
-			return fail("请求地址与所选 Provider 端点不一致，Provider Key 不会发送到该地址")
-		}
-		candidate.APIKey = credential.APIKey
+		candidate.ProviderID = req.Msg.ProviderId
 	case req.Msg.ApiKey != "":
 		candidate.APIKey = req.Msg.ApiKey
 	case cfg.APIKey != "" && cfg.ProviderID == "":
@@ -162,7 +154,12 @@ func (s *Service) TestBalanceQueryConfig(ctx context.Context, req *connect.Reque
 	if err := candidate.Validate(); err != nil {
 		return fail(err.Error())
 	}
-	body, err := balancequery.Execute(ctx, candidate)
+	var body string
+	if candidate.ProviderID != "" {
+		body, err = s.providerRequest(ctx, candidate, true)
+	} else {
+		body, err = balancequery.Execute(ctx, candidate)
+	}
 	if err != nil {
 		return fail(err.Error())
 	}
@@ -187,7 +184,7 @@ func (s *Service) ClearBalanceQueryConfig(ctx context.Context, req *connect.Requ
 	if err := s.engine.Config.Update(balancequery.ConfigKey, "", true); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("清除额度查询配置失败"))
 	}
-	return s.balanceConfigResponse(balancequery.Config{Curl: balancequery.DefaultCurl}), nil
+	return s.balanceConfigResponse(ctx, balancequery.Config{Curl: balancequery.DefaultCurl}), nil
 }
 
 // FetchQuotaConfig reads the conversion settings from the template's New API site (/api/status).

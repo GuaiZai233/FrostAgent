@@ -60,10 +60,10 @@ func TestRuntimeHostOnlyManagementAndRecovery(t *testing.T) {
 		if _, err := m.Engine(id); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("missing engine: %v", err)
 		}
-		if diagnostic := m.instanceDiagnostic(id, "instance"); diagnostic.Status != "ok" {
+		if diagnostic := m.instanceDiagnostic(t.Context(), id, "instance"); diagnostic.Status != "ok" {
 			t.Fatalf("instance failed: %+v", diagnostic)
 		}
-		if diagnostic := m.instanceDiagnostic(id, "model-router"); diagnostic.Status != "unavailable" {
+		if diagnostic := m.instanceDiagnostic(t.Context(), id, "model-router"); diagnostic.Status != "unavailable" {
 			t.Fatalf("absent model router: %+v", diagnostic)
 		}
 		if response := rpc(t, m, id, "LogService/ListLogs", "{}", false); response.Code != http.StatusOK {

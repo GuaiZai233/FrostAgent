@@ -110,7 +110,7 @@ func TestNativeModelSameRunAndSinkFailure(t *testing.T) {
 	if _, err := second.Provider(WorkloadDialogue, 0).Chat(ctx, core.ChatRequest{}); !errors.Is(err, pluginlife.ErrRetired) {
 		t.Errorf("sibling reused consumer snapshot: %v", err)
 	}
-	if _, err := ForRun(a.run).Provider(WorkloadDialogue, 0).Chat(ctx, core.ChatRequest{}); err != nil {
+	if _, err := ForRun(a.run.Load()).Provider(WorkloadDialogue, 0).Chat(ctx, core.ChatRequest{}); err != nil {
 		t.Errorf("second client of same generation: %v", err)
 	}
 	p := a.Provider(WorkloadDialogue, 0)

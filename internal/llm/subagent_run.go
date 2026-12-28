@@ -16,7 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/subagent"
@@ -92,13 +92,14 @@ type SubagentReport struct {
 // SubagentRouteError reports why subagents cannot run for this request, or
 // nil when they can. The main loop hides use_subagent when it is non-nil.
 func (e *Engine) SubagentRouteError(runCtx RunContext) error {
-	if e == nil || e.SubagentProvider == nil {
+	if e == nil {
 		return ErrSubagentUnavailable
 	}
-	if e.ModelRouter == nil {
-		return nil
+	ctx := runCtx.Context
+	if ctx == nil {
+		ctx = e.Context()
 	}
-	_, err := e.subagentRouteSnapshot(runCtx).Resolve(modelrouter.WorkloadSubagent, runCtx.RouteScope)
+	_, err := e.resolveSubagentTarget(ctx, runCtx)
 	return err
 }
 
@@ -109,26 +110,18 @@ func (e *Engine) ReportSubagentFailure(runCtx RunContext, err error) string {
 	return e.Log().ReportError(logs.TOOL, "子Agent内部错误", err, runCtx.SessionID)
 }
 
-func (e *Engine) subagentRouteSnapshot(runCtx RunContext) *modelrouter.Snapshot {
-	if runCtx.RouteSnapshot != nil {
-		return runCtx.RouteSnapshot
-	}
-	return e.ModelRouter.Snapshot()
-}
-
-// subagentModel returns the upstream model name used to price subagent calls.
-func (e *Engine) subagentModel(runCtx RunContext) (string, error) {
+func (e *Engine) resolveSubagentTarget(ctx context.Context, runCtx RunContext) (modelservice.Target, error) {
 	if e.SubagentProvider == nil {
-		return "", ErrSubagentUnavailable
+		return modelservice.Target{}, ErrSubagentUnavailable
 	}
-	if e.ModelRouter == nil {
-		return e.ModelName, nil
+	if e.Models == nil {
+		return modelservice.Target{UpstreamModel: e.ModelName}, nil
 	}
-	target, err := e.subagentRouteSnapshot(runCtx).Resolve(modelrouter.WorkloadSubagent, runCtx.RouteScope)
-	if err != nil {
-		return "", err
+	snapshot := runCtx.RouteSnapshot
+	if snapshot == nil {
+		snapshot = e.Models.Snapshot(ctx)
 	}
-	return target.UpstreamModel, nil
+	return snapshot.Resolve(ctx, modelservice.WorkloadSubagent, runCtx.RouteScope)
 }
 
 func (e *Engine) subagentMaxIterations(def subagent.Definition) int {
@@ -272,21 +265,6 @@ func formatExitCode(code *int) string {
 	return fmt.Sprint(*code)
 }
 
-// subagentToolsSupported reports whether the subagent route accepts tool
-// definitions. A route whose capabilities are known and omit "tools" runs in
-// text-only mode; unknown capabilities are treated like the dialogue loop
-// treats them, which always offers tools.
-func (e *Engine) subagentToolsSupported(runCtx RunContext) bool {
-	if e.ModelRouter == nil {
-		return true
-	}
-	target, err := e.subagentRouteSnapshot(runCtx).Resolve(modelrouter.WorkloadSubagent, runCtx.RouteScope)
-	if err != nil || len(target.Capabilities) == 0 {
-		return true
-	}
-	return target.HasCapability("tools")
-}
-
 func subagentRunFacts(runID, workDir string, sandboxReady bool, maxIterations int) string {
 	var b strings.Builder
 	b.WriteString("\n\n运行信息：\n")
@@ -419,14 +397,25 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	if strings.TrimSpace(task.Task) == "" {
 		return fail("task 不能为空")
 	}
-	model, err := e.subagentModel(runCtx)
+	if e.Models != nil {
+		needsSnapshot := runCtx.RouteSnapshot == nil
+		parent = e.pinModelSnapshot(parent, &runCtx)
+		if needsSnapshot && hasRunCtx {
+			parent = context.WithValue(parent, runContextKey{}, runCtx)
+		}
+	}
+	target, err := e.resolveSubagentTarget(parent, runCtx)
 	if err != nil {
-		if errors.Is(err, modelrouter.ErrDisabled) || errors.Is(err, ErrSubagentUnavailable) {
+		if runCanceled(parent) {
+			return report, context.Canceled
+		}
+		if errors.Is(err, modelservice.ErrDisabled) || errors.Is(err, ErrSubagentUnavailable) {
 			return fail("当前会话未启用子Agent模型，请不要再调用 use_subagent，直接自行完成任务。")
 		}
 		return fail("子Agent模型路由不可用：%v", err)
 	}
 
+	model := target.UpstreamModel
 	storable := hasRunCtx && strings.TrimSpace(runCtx.SessionID) != "" && !runCtx.Mock && runCtx.TempChat == nil
 	// The epoch is read once: a checkpoint is stamped with the epoch the run
 	// started in, so a reset at any later point leaves it unresumable.
@@ -502,8 +491,8 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		}
 	}
 
-	// A text-only route gets neither tools nor a sandbox.
-	toolsAllowed := e.subagentToolsSupported(runCtx)
+	// A text-only route gets neither tools nor a sandbox; unknown capabilities retain tools.
+	toolsAllowed := len(target.Capabilities) == 0 || target.HasCapability("tools")
 	sandboxReady := toolsAllowed && e.probeSubagentSandbox(ctx, runCtx, subagentWorkDir(report.RunID))
 	resolveTools := func() (toolRequest, []core.Tool) {
 		if !toolsAllowed {
@@ -697,7 +686,7 @@ loop:
 			MaxTokens:     e.BillingConfig.MaxOutputTokens,
 			Route:         core.RouteContext{Platform: runCtx.RouteScope.Platform, GroupID: runCtx.RouteScope.GroupID},
 			TraceID:       runCtx.SessionID,
-			UsageModule:   string(modelrouter.WorkloadSubagent),
+			UsageModule:   string(modelservice.WorkloadSubagent),
 		}
 		resp, err, commitErr := e.chatAndSettle(ctx, calledProvider{LLMProvider: e.SubagentProvider, admission: admission}, chatReq, reservationID, callBilling)
 		holdDone()

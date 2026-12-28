@@ -5,14 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
-	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 const reflectPrompt = `你是一个记忆整理助手。请只分析下面属于同一用户的记忆，完成以下任务：
@@ -222,7 +223,7 @@ func (r *Reflector) ReflectOwner(ctx context.Context, owner string) (resultErr e
 		Route:       r.store.RouteForOwner(owner),
 	})
 	if err != nil {
-		if modelrouter.InputTooLong(err) {
+		if modelservice.InputTooLong(err) {
 			r.Log().Warn(logs.SYSTEM, "记忆反思输入超出模型窗口，跳过本次正文处理")
 			return nil
 		}
@@ -354,7 +355,7 @@ func (r *Reflector) ReflectGroup(ctx context.Context, groupStore *GroupStore) (r
 		Route:       groupStore.RouteForOwner(GroupOwnerExplicit),
 	})
 	if err != nil {
-		if modelrouter.InputTooLong(err) {
+		if modelservice.InputTooLong(err) {
 			r.Log().Warn(logs.SYSTEM, "群记忆反思输入超出模型窗口，跳过本次正文处理")
 			return nil
 		}

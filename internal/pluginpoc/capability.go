@@ -84,6 +84,16 @@ type CapabilityHandler interface {
 	Call(ctx context.Context, request CapabilityRequest) (string, error)
 }
 
+// CapabilityReleaser is an optional lifecycle hook for a host handler that
+// owns long-lived resources (for example an open HTTP stream) for one grant.
+// The gate calls it asynchronously after the exact grant transitions to
+// revoked, once in-flight call contexts have been canceled. It must not call
+// back into plugin code or block revocation; separate generations have
+// different identities so a stale release cannot close a successor's state.
+type CapabilityReleaser interface {
+	ReleaseCapability(identity CapabilityIdentity)
+}
+
 // CapabilityHandlerFunc adapts a function to CapabilityHandler.
 type CapabilityHandlerFunc func(context.Context, CapabilityRequest) (string, error)
 
@@ -416,6 +426,7 @@ func (a *CapabilityAccess) revoke() {
 		return
 	}
 	var cancels []context.CancelFunc
+	transitioned := false
 	a.mu.Lock()
 	if !a.revoked {
 		if a.committing {
@@ -424,6 +435,7 @@ func (a *CapabilityAccess) revoke() {
 			return
 		}
 		a.revoked = true
+		transitioned = true
 		if a.done != nil {
 			close(a.done)
 		}
@@ -435,6 +447,15 @@ func (a *CapabilityAccess) revoke() {
 	a.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
+	}
+	if transitioned && a.gate != nil {
+		if releaser, ok := a.gate.handler.(CapabilityReleaser); ok {
+			identity := a.identity
+			go func() {
+				defer func() { _ = recover() }()
+				releaser.ReleaseCapability(identity)
+			}()
+		}
 	}
 }
 

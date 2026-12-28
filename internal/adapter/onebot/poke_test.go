@@ -9,6 +9,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/gorilla/websocket"
 	"net"
@@ -300,7 +301,7 @@ func TestWSPokeIneligibleDoesNotConsumeOrDispatch(t *testing.T) {
 			if reason == "group-disabled" {
 				t.Setenv("GROUP_REPLY_ON_MENTION", "false")
 			} else {
-				engine.ModelRouter = modelrouter.New(filepath.Join(t.TempDir(), "router.json"))
+				engine.Models = modeltest.Client(t, modelrouter.New(filepath.Join(t.TempDir(), "router.json")))
 			}
 			dispatch := &pokeTestDispatcher{}
 			adapter := NewAdapter(engine)
@@ -319,7 +320,7 @@ func TestWSPokeIneligibleDoesNotConsumeOrDispatch(t *testing.T) {
 				t.Fatal("ineligible poke dispatched externally")
 			}
 			// The handler has returned, so changing the route pointer cannot race reads.
-			engine.ModelRouter = nil
+			engine.Models = nil
 			if reason == "group-disabled" {
 				t.Setenv("GROUP_REPLY_ON_MENTION", "true")
 			}

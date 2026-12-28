@@ -66,7 +66,7 @@ func TestRuntimeObservationGenerations(t *testing.T) {
 			r.Stop()
 			t.Fatal("started observer before publication")
 		}
-		r.Engine.ModelRouter = nil
+		r.Engine.Models = nil
 		r.Engine.Provider = &stepSecurityLLMProvider{onCall: func(int, core.ChatRequest) (*core.ChatResponse, error) {
 			return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "fixture-answer"}}, nil
 		}}

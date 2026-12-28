@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 func TestMemoryReadScopesTrustedSender(t *testing.T) {
@@ -30,7 +30,7 @@ func TestMemoryReadScopesTrustedSender(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name != "private" {
 				tc.run.Owner, tc.run.OwnerType = "group:synthetic-group", memory.OwnerGroup
-				tc.run.RouteScope = modelrouter.Scope{Platform: "qq", GroupID: "synthetic-group"}
+				tc.run.RouteScope = modelservice.Scope{Platform: "qq", GroupID: "synthetic-group"}
 			}
 			if got := tc.run.MemoryReadScopes(); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("scopes = %#v, want %#v", got, tc.want)
@@ -66,7 +66,7 @@ func TestGroupPromptRecallsOnlyCurrentSenderScope(t *testing.T) {
 	}
 	engine := &Engine{Provider: provider, MemoryReader: memory.NewReader(store, 20), MemoryGateway: memory.NewGateway(), GroupManager: groups, MemoryCatalog: catalog}
 	for _, actor := range []string{"synthetic-a", "synthetic-b", ""} {
-		run := RunContext{Owner: "group:synthetic-group", OwnerType: memory.OwnerGroup, ActorUserID: actor, ActorPlatform: "qq", RouteScope: modelrouter.Scope{Platform: "qq", GroupID: "synthetic-group"}}
+		run := RunContext{Owner: "group:synthetic-group", OwnerType: memory.OwnerGroup, ActorUserID: actor, ActorPlatform: "qq", RouteScope: modelservice.Scope{Platform: "qq", GroupID: "synthetic-group"}}
 		result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "needle"}}, run)
 		if result.Error != nil {
 			t.Fatal(result.Error)

@@ -7,7 +7,7 @@ import (
 	"net"
 	"net/url"
 
-	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 // llmErrorType intentionally uses only known types and numeric status codes.
@@ -19,10 +19,9 @@ func llmErrorType(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "请求已取消"
 	}
-	var httpErr *openai.HTTPError
-	if errors.As(err, &httpErr) {
-		if httpErr.StatusCode >= 100 && httpErr.StatusCode <= 599 {
-			return fmt.Sprintf("Endpoint HTTP %d", httpErr.StatusCode)
+	if status, ok := modelservice.HTTPStatus(err); ok {
+		if status >= 100 && status <= 599 {
+			return fmt.Sprintf("Endpoint HTTP %d", status)
 		}
 		return "Endpoint 服务错误"
 	}
@@ -31,7 +30,7 @@ func llmErrorType(err error) string {
 		return "请求超时"
 	}
 	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if errors.Is(err, modelservice.ErrNetwork) || errors.As(err, &urlErr) {
 		return "网络请求失败"
 	}
 	return "模型调用错误"

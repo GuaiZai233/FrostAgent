@@ -27,9 +27,8 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/model"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
-	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 
 	"github.com/gorilla/websocket"
@@ -284,7 +283,7 @@ func HandleWS(engine *llm.Engine) http.HandlerFunc {
 }
 
 // processEvent holds its reserved session turn until routing and reply finish.
-func processEvent(conn *wsConnection, event model.OneBotEvent, engine *llm.Engine, turn *llm.SessionTurn, routeSnapshot *modelrouter.Snapshot, args ...any) {
+func processEvent(conn *wsConnection, event model.OneBotEvent, engine *llm.Engine, turn *llm.SessionTurn, routeSnapshot *modelservice.Snapshot, args ...any) {
 	if conn != nil && conn.mock && conn.isClosed() {
 		return
 	}
@@ -423,7 +422,7 @@ func (w *subagentWake) failureNotice(err error) string {
 }
 
 // reply records terminal silence without sending or batching memory.
-func reply(action string, type1 string, id string, echo string, event model.OneBotEvent, engine *llm.Engine, conn *wsConnection, replyContext resolvedReplyContext, responseContext string, routeSnapshot *modelrouter.Snapshot, startEpoch uint64, turn *llm.SessionTurn, wakeSignals GroupWakeSignals, botLoopSoft bool, tempChat *llm.TempChat, wake *subagentWake, notice string) {
+func reply(action string, type1 string, id string, echo string, event model.OneBotEvent, engine *llm.Engine, conn *wsConnection, replyContext resolvedReplyContext, responseContext string, routeSnapshot *modelservice.Snapshot, startEpoch uint64, turn *llm.SessionTurn, wakeSignals GroupWakeSignals, botLoopSoft bool, tempChat *llm.TempChat, wake *subagentWake, notice string) {
 	// Routing settings may have changed since intake, so also protect replies
 	// that did not have a reservation when the adapter read the event.
 	if !conn.mock {
@@ -488,8 +487,25 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		return
 	}
 	routeScope := oneBotRouteScope(event)
-	if routeSnapshot == nil && engine != nil && engine.ModelRouter != nil {
-		routeSnapshot = engine.ModelRouter.Snapshot()
+	routeCtx := conn.Context()
+	if wake != nil {
+		routeCtx = turn.Context()
+	} else if turn != nil {
+		if turn.Interrupted() {
+			return
+		}
+		ctx, cancel := context.WithCancel(routeCtx)
+		defer cancel()
+		stop := context.AfterFunc(turn.Context(), cancel)
+		defer stop()
+		routeCtx = ctx
+	}
+	routeCtx = runtimescope.WithContext(routeCtx, engine.Scope)
+	if engine.Models != nil {
+		if routeSnapshot == nil {
+			routeSnapshot = engine.Models.Snapshot(routeCtx)
+		}
+		routeCtx = engine.Models.WithSnapshot(routeCtx, routeSnapshot)
 	}
 	securityPlatform := "onebot"
 	if conn.mock {
@@ -498,10 +514,6 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	evalCtx := engine.Security.EvaluateContext
 	if conn.mock {
 		evalCtx = engine.Security.EvaluateContextDryRun
-	}
-	routeCtx := runtimescope.WithContext(engine.Context(), engine.Scope)
-	if engine != nil && engine.ModelRouter != nil {
-		routeCtx = engine.ModelRouter.WithSnapshot(routeCtx, routeSnapshot)
 	}
 	// 1. Extract user's visible message
 	segments := ParseMessageSegments(event.Message)
@@ -538,23 +550,23 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			break
 		}
 	}
-	var visionMode, mediaMode modelrouter.BindingMode
-	var visionTarget, mediaTarget modelrouter.Target
+	var visionMode, mediaMode modelservice.BindingMode
+	var visionTarget, mediaTarget modelservice.Target
 	var visionGuidance, mediaGuidance string
 	if (currentHasImage || replyHasImage) && !forceStickerSilence {
-		visionMode, visionTarget, visionGuidance = attachmentRoute(engine, routeSnapshot, routeScope, modelrouter.WorkloadVision,
+		visionMode, visionTarget, visionGuidance = attachmentRoute(routeCtx, engine, routeSnapshot, routeScope, modelservice.WorkloadVision,
 			engine.VisionProvider, parity.NoVisionGuidance, parity.VisionRouteUnavailableGuidance)
-		if visionMode == modelrouter.BindingFollowDialogue && !visionTarget.HasCapability("vision") {
-			reportAttachmentRouteFailure(engine, modelrouter.WorkloadVision, fmt.Errorf("dialogue model %q lacks vision capability", visionTarget.ModelID))
-			visionMode, visionGuidance = modelrouter.BindingDisabled, parity.VisionRouteUnavailableGuidance
+		if visionMode == modelservice.BindingFollowDialogue && !visionTarget.HasCapability("vision") {
+			reportAttachmentRouteFailure(engine, modelservice.WorkloadVision, fmt.Errorf("dialogue model %q lacks vision capability", visionTarget.ModelID))
+			visionMode, visionGuidance = modelservice.BindingDisabled, parity.VisionRouteUnavailableGuidance
 		}
 	}
 	if (currentHasMedia || replyHasMedia) && !forceStickerSilence {
-		mediaMode, mediaTarget, mediaGuidance = attachmentRoute(engine, routeSnapshot, routeScope, modelrouter.WorkloadMedia,
+		mediaMode, mediaTarget, mediaGuidance = attachmentRoute(routeCtx, engine, routeSnapshot, routeScope, modelservice.WorkloadMedia,
 			engine.MediaProvider, parity.NoMediaGuidance, parity.MediaRouteUnavailableGuidance)
 	}
-	visionEnabled := visionMode == modelrouter.BindingModel
-	mediaEnabled := mediaMode == modelrouter.BindingModel
+	visionEnabled := visionMode == modelservice.BindingModel
+	mediaEnabled := mediaMode == modelservice.BindingModel
 	mediaBudget := newInboundMediaBudget()
 
 	if engine != nil && engine.SessionManager != nil {
@@ -566,7 +578,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 
 	// Check balance before downloading or transcribing current or quoted attachments.
-	if (visionEnabled || mediaEnabled || visionMode == modelrouter.BindingFollowDialogue || mediaMode == modelrouter.BindingFollowDialogue) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
+	if (visionEnabled || mediaEnabled || visionMode == modelservice.BindingFollowDialogue || mediaMode == modelservice.BindingFollowDialogue) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
 		bCtx, bCancel := context.WithTimeout(runtimescope.WithContext(engine.Context(), engine.Scope), engine.BillingConfig.Timeout)
 		bal, err := engine.BillingClient.Balance(bCtx, "qq", strconv.FormatInt(event.UserID, 10))
 		bCancel()
@@ -780,8 +792,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 	// Only attach native parts from quotes that passed the quote text review unchanged.
 	var nativeParts []core.ContentPart
-	if visionMode == modelrouter.BindingFollowDialogue || mediaMode == modelrouter.BindingFollowDialogue {
-		supportsInlineMedia := api.Format(mediaTarget.APIFormat).SupportsInlineMedia()
+	if visionMode == modelservice.BindingFollowDialogue || mediaMode == modelservice.BindingFollowDialogue {
 		loadNativeAttachments := func(attachments []content.MessageSegment, subject string) {
 			attachmentIndex := 0
 			for _, seg := range attachments {
@@ -795,16 +806,16 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				var err error
 				var label string
 				switch {
-				case isImage && visionMode == modelrouter.BindingFollowDialogue:
+				case isImage && visionMode == modelservice.BindingFollowDialogue:
 					label = "图片"
 					part, err = content.ImageContentPart(routeCtx, seg)
 					if err != nil {
 						engine.Log().Warn(logs.WEBSOCKET, fmt.Sprintf("读取%s的第 %d 个附件（图片）失败: %v", subject, attachmentIndex, err))
 					}
-				case kind != content.MediaNone && mediaMode == modelrouter.BindingFollowDialogue:
+				case kind != content.MediaNone && mediaMode == modelservice.BindingFollowDialogue:
 					label = mediaKindLabel(kind)
-					if !supportsInlineMedia || !mediaTarget.HasCapability(string(kind)) {
-						reportAttachmentRouteFailure(engine, modelrouter.WorkloadMedia, fmt.Errorf("dialogue model %q or API format %q does not support %s", mediaTarget.ModelID, mediaTarget.APIFormat, kind))
+					if !mediaTarget.InlineMedia || !mediaTarget.HasCapability(string(kind)) {
+						reportAttachmentRouteFailure(engine, modelservice.WorkloadMedia, fmt.Errorf("dialogue model %q cannot accept inline %s", mediaTarget.ModelID, kind))
 						attachmentGuidance = append(attachmentGuidance, fmt.Sprintf("主对话模型或接口不支持%s的第 %d 个附件（%s）。", subject, attachmentIndex, label))
 						continue
 					}
@@ -1097,6 +1108,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		finalSticker bool
 		deliveries   *llm.PublicReplyLog
 	)
+	// Keep the selected model for all archive records produced by this run.
+	archiveModel := dialogueArchiveModel(routeCtx, routeSnapshot, routeScope)
 	commitAssistantHistory := func(string, bool) {}
 	// finalVisible is the rendering (outboundVisible) of the messages the final
 	// reply actually sent, empty when it has no comparable plain form.
@@ -1238,7 +1251,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				},
 				Echo:     echo,
 				TempChat: origin,
-				Model:    dialogueArchiveModel(routeSnapshot, routeScope),
+				Model:    archiveModel,
 			}
 			if turn.Interrupted() || (session != nil && session.Epoch() != startEpoch) {
 				return errors.New("会话已重置，取消发送中间消息")
@@ -1379,7 +1392,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			CheckedSendHook:     sendHook,
 			RefreshPrompt:       refreshPrompt,
 			DialogueAttachments: nativeParts,
-			PlatformActionHook:  conn.qqActionHookSent(origin, dialogueArchiveModel(routeSnapshot, routeScope), event, turn, recordDelivery, engine),
+			PlatformActionHook:  conn.qqActionHookSent(origin, archiveModel, event, turn, recordDelivery, engine),
 			FinalReplyText:      plainFinalReplyText,
 			CanReplyToMessage: func(messageID string) bool {
 				mid, ok := numericMessageID(messageID)
@@ -1602,7 +1615,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	finalReplyModel := ""
 	if !localNotice && runResult.Error == nil && !runResult.LLMFailed && !runResult.OutputBlocked &&
 		(strings.TrimSpace(replyText) != "" || len(finalMessages) > 0) {
-		finalReplyModel = finalReplyArchiveModel(routeSnapshot, routeScope)
+		finalReplyModel = archiveModel
 	}
 	if !conn.mock && !wakeSignals.Proactive && nativeQQFinal(finalMessages) {
 		// The backend-appended receipt is the last message; identify it by that
@@ -1869,36 +1882,31 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	})
 }
 
-// attachmentRoute keeps the configured mode distinct from the resolved target.
-func attachmentRoute(engine *llm.Engine, snapshot *modelrouter.Snapshot, scope modelrouter.Scope,
-	workload modelrouter.Workload, provider core.LLMProvider, disabled, unavailable string,
-) (modelrouter.BindingMode, modelrouter.Target, string) {
+func attachmentRoute(ctx context.Context, engine *llm.Engine, snapshot *modelservice.Snapshot, scope modelservice.Scope,
+	workload modelservice.Workload, provider core.LLMProvider, disabled, unavailable string,
+) (modelservice.BindingMode, modelservice.Target, string) {
 	if snapshot == nil {
 		if provider != nil {
-			return modelrouter.BindingModel, modelrouter.Target{}, ""
+			return modelservice.BindingModel, modelservice.Target{}, ""
 		}
-		return modelrouter.BindingDisabled, modelrouter.Target{}, disabled
+		return modelservice.BindingDisabled, modelservice.Target{}, disabled
 	}
-	mode, err := snapshot.BindingMode(workload, scope)
-	if err == nil && mode == modelrouter.BindingDisabled {
-		return mode, modelrouter.Target{}, disabled
+	target, err := snapshot.Resolve(ctx, workload, scope)
+	if target.Mode == modelservice.BindingDisabled && errors.Is(err, modelservice.ErrDisabled) {
+		return target.Mode, target, disabled
 	}
-	var target modelrouter.Target
-	if err == nil {
-		target, err = snapshot.Resolve(workload, scope)
-		if err == nil && ((mode == modelrouter.BindingModel && provider == nil) ||
-			(mode == modelrouter.BindingFollowDialogue && engine.Provider == nil)) {
-			err = errors.New("model provider is unavailable")
-		}
+	if err == nil && ((target.Mode == modelservice.BindingModel && provider == nil) ||
+		(target.Mode == modelservice.BindingFollowDialogue && engine.Provider == nil)) {
+		err = errors.New("model provider is unavailable")
 	}
 	if err != nil {
 		reportAttachmentRouteFailure(engine, workload, err)
-		return modelrouter.BindingDisabled, modelrouter.Target{}, unavailable
+		return modelservice.BindingDisabled, modelservice.Target{}, unavailable
 	}
-	return mode, target, ""
+	return target.Mode, target, ""
 }
 
-func reportAttachmentRouteFailure(engine *llm.Engine, workload modelrouter.Workload, err error) {
+func reportAttachmentRouteFailure(engine *llm.Engine, workload modelservice.Workload, err error) {
 	engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("%s 模型路由不可用: %v", workload, err))
 }
 
@@ -2107,8 +2115,8 @@ func historyKey(event model.OneBotEvent) string {
 	return fmt.Sprintf("private:%d", event.UserID)
 }
 
-func oneBotRouteScope(event model.OneBotEvent) modelrouter.Scope {
-	scope := modelrouter.Scope{Platform: "onebot"}
+func oneBotRouteScope(event model.OneBotEvent) modelservice.Scope {
+	scope := modelservice.Scope{Platform: "onebot"}
 	if event.MessageType == "group" && event.GroupID != 0 {
 		scope.GroupID = strconv.FormatInt(event.GroupID, 10)
 	}
@@ -2176,7 +2184,7 @@ func validateQuoteMessages(conn *wsConnection, msgs []tools.Msg, sessionID strin
 
 // trimSessionHistory trims shared history after a turn. A temporary conversation
 // never ran against it, so it must not trigger trimming or private compaction.
-func trimSessionHistory(tempChat *llm.TempChat, engine *llm.Engine, session *llm.SessionContext, routes ...modelrouter.Scope) {
+func trimSessionHistory(tempChat *llm.TempChat, engine *llm.Engine, session *llm.SessionContext, routes ...modelservice.Scope) {
 	if tempChat != nil {
 		return
 	}

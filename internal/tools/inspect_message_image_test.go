@@ -17,6 +17,8 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
@@ -77,7 +79,7 @@ func TestInspectMessageImageToolUsesVisionProviderAndSelectedIndex(t *testing.T)
 		SessionID:     "group:42",
 		ActorUserID:   "10001",
 		ActorPlatform: "onebot",
-		RouteScope:    modelrouter.Scope{Platform: "onebot", GroupID: "42"},
+		RouteScope:    modelservice.Scope{Platform: "onebot", GroupID: "42"},
 		LoadObservedImage: func(_ context.Context, messageID string, imageIndex int) ([]byte, error) {
 			gotMessageID, gotIndex = messageID, imageIndex
 			return testPNGImage, nil
@@ -121,7 +123,7 @@ func TestInspectMessageImageToolDefaultsToFirstImage(t *testing.T) {
 
 	var gotIndex = -1
 	runContext := llm.RunContext{
-		RouteScope: modelrouter.Scope{Platform: "onebot", GroupID: "42"},
+		RouteScope: modelservice.Scope{Platform: "onebot", GroupID: "42"},
 		LoadObservedImage: func(_ context.Context, _ string, imageIndex int) ([]byte, error) {
 			gotIndex = imageIndex
 			return testJPEGImage, nil
@@ -242,7 +244,7 @@ func TestInspectMessageImageToolVetsVisionOutput(t *testing.T) {
 		SessionID:     "group:42",
 		ActorUserID:   "10001",
 		ActorPlatform: "onebot",
-		RouteScope:    modelrouter.Scope{Platform: "onebot", GroupID: "42"},
+		RouteScope:    modelservice.Scope{Platform: "onebot", GroupID: "42"},
 		LoadObservedImage: func(context.Context, string, int) ([]byte, error) {
 			return testPNGImage, nil
 		},
@@ -260,7 +262,7 @@ func TestInspectMessageImageToolVetsVisionOutput(t *testing.T) {
 	}
 }
 
-func inspectImageRouterSnapshot(t *testing.T, disabledGroup string) *modelrouter.Snapshot {
+func inspectImageModels(t *testing.T, disabledGroup string) *modelservice.Client {
 	t.Helper()
 	manager := modelrouter.New(filepath.Join(t.TempDir(), "model_router.json"))
 	cfg := manager.Draft()
@@ -286,16 +288,17 @@ func inspectImageRouterSnapshot(t *testing.T, disabledGroup string) *modelrouter
 	if _, err := manager.Publish(); err != nil {
 		t.Fatalf("publish model router draft: %v", err)
 	}
-	return manager.Snapshot()
+	return modeltest.Client(t, manager)
 }
 
 func TestInspectMessageImageToolDisabledByGroupOverride(t *testing.T) {
-	snapshot := inspectImageRouterSnapshot(t, "42")
+	models := inspectImageModels(t, "42")
+	snapshot := models.Snapshot(t.Context())
 	vision := &inspectImageProviderStub{reply: "视觉模型结果"}
 	dialogue := &inspectImageProviderStub{reply: "对话模型结果"}
-	engine := &llm.Engine{VisionProvider: vision, Provider: dialogue}
+	engine := &llm.Engine{Models: models, VisionProvider: vision, Provider: dialogue}
 	runContext := llm.RunContext{
-		RouteScope:    modelrouter.Scope{Platform: "onebot", GroupID: "42"},
+		RouteScope:    modelservice.Scope{Platform: "onebot", GroupID: "42"},
 		RouteSnapshot: snapshot,
 		LoadObservedImage: func(context.Context, string, int) ([]byte, error) {
 			return testPNGImage, nil
@@ -321,6 +324,22 @@ func TestInspectMessageImageToolDisabledByGroupOverride(t *testing.T) {
 	}
 	if !strings.Contains(content, "视觉模型结果") || vision.count() != 1 || dialogue.count() != 0 {
 		t.Fatalf("enabled vision route was not used: content=%q vision=%d dialogue=%d", content, vision.count(), dialogue.count())
+	}
+
+	runContext.LoadObservedImage = func(context.Context, string, int) ([]byte, error) {
+		t.Error("a canceled inspection attempted to read the image")
+		return testPNGImage, nil
+	}
+	ctx, cancel := context.WithCancel(llm.WithRunContext(t.Context(), runContext))
+	cancel()
+	if tool.IsEnabledForContext(ctx) {
+		t.Fatal("canceled request exposed image inspection")
+	}
+	if _, err := tool.ExecuteContext(ctx, `{"message_id":"synthetic-message"}`); err != nil {
+		t.Fatal(err)
+	}
+	if vision.count() != 1 || dialogue.count() != 0 {
+		t.Fatalf("canceled inspection called a model: vision=%d dialogue=%d", vision.count(), dialogue.count())
 	}
 }
 
@@ -412,7 +431,8 @@ func TestInspectMessageImageToolUsesScopedRouteSnapshot(t *testing.T) {
 			if _, err := manager.Publish(); err != nil {
 				t.Fatal(err)
 			}
-			snapshot := manager.Snapshot()
+			client := modeltest.Client(t, manager)
+			snapshot := client.Snapshot(t.Context())
 			// A later publish must not change the model selected for this turn.
 			cfg.GlobalBindings[modelrouter.WorkloadVision] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "global-dialogue"}
 			cfg.GroupOverrides = nil
@@ -423,13 +443,13 @@ func TestInspectMessageImageToolUsesScopedRouteSnapshot(t *testing.T) {
 				t.Fatal(err)
 			}
 			engine := &llm.Engine{
-				ModelRouter:    manager,
-				Provider:       manager.Provider(modelrouter.WorkloadDialogue, false, time.Second),
-				VisionProvider: manager.Provider(modelrouter.WorkloadVision, false, time.Second),
+				Models:         client,
+				Provider:       client.Provider(modelservice.WorkloadDialogue, time.Second),
+				VisionProvider: client.Provider(modelservice.WorkloadVision, time.Second),
 			}
 			loads := 0
 			runContext := llm.RunContext{
-				RouteScope: modelrouter.Scope{Platform: "onebot", GroupID: "7"}, RouteSnapshot: snapshot,
+				RouteScope: modelservice.Scope{Platform: "onebot", GroupID: "7"}, RouteSnapshot: snapshot,
 				LoadObservedImage: func(context.Context, string, int) ([]byte, error) {
 					loads++
 					return testPNGImage, nil

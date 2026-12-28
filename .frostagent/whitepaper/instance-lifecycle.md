@@ -30,7 +30,11 @@
 
 ### 公共模型服务（Phase 4B）
 
-业务契约在 `internal/modelservice`，不在 `pluginlife`。Go 消费者声明依赖 `model`，在运行代内用 `modelservice.ForRun(run)` 取得客户端；提供方以 `modelservice.Provide` 一次发布 `snapshot`、`resolve`、`chat`、`stream`、`embed`。官方 `model-router` 定义只在激活时打开实例的 SQL 路由器。协议、凭据、目录发布、群组覆盖和记忆输入窗口限制仍由提供方处理。这个单元提供原生定义和契约，实例装配切换与受控 TS 桥接另行接入。
+业务契约在 `internal/modelservice`，不在 `pluginlife`。Go 消费者声明依赖 `model`，在运行代内用 `modelservice.ForRun(run)` 取得客户端；提供方以 `modelservice.Provide` 一次发布 `snapshot`、`resolve`、`chat`、`stream`、`embed`。官方 `model-router` 以原生内置插件随二进制编译，默认启用、可停用且不可卸载，只在激活时打开实例的 SQL 路由器并提供 `model` 与可选 `balance-reference`。协议、凭据、目录发布、群组覆盖和记忆输入窗口限制仍由提供方处理；宿主只装配公共客户端，不决定供应商、协议、模型或 Endpoint/凭据。
+
+实例装配已切换到公共 `model`：LLM 引擎、Agent、子代理、记忆、视觉、分类器、表情、状态与额度查询均按公共名称依赖，不再绑定官方插件 ID 或直接注入官方管理器。停用官方插件后依赖方进入 `waiting` 或按契约失败关闭，不偷偷回退官方通道；重新启用后以新运行代恢复。实例管理 API 与配置保持可读写，草稿与 API Key 在停用期间保留；管理网络操作固定官方插件运行代，停用取消在途 List/Test 并拒收迟到结果。诊断与路由只读投影不返回 Endpoint URL 或密钥。
+
+Phase 4B 受控 TypeScript 桥接与真实替换已接入：`extension-model` 只声明并实现公共 `model` 的 `snapshot`、`resolve`、`chat`、`stream`、`embed`，模型适配器经宿主 `BindService` 把公共客户端绑定到该 guest 服务，并通过 `CallService` 只调用已声明的操作。它仅用宿主单独授权的 `model.config` 读取自身配置，用通用 `network.http` 向自己的同源 Endpoint 发真实 HTTP（校验方法、请求头、同源与禁止重定向，限制请求/响应字节），以 `open`/`read`/`close` 与限额 `model.emit` 处理 SSE 流式增量，不继承官方凭据。撤销运行代授权会取消在途调用并异步回收该运行代持有的流与令牌。真实替换测试验证本地 Mock HTTP 的普通请求、流式增量、工具调用、向量、取消、凭据隔离、官方 Go→受控 TS→官方 Go 切换、依赖恢复、旧代迟到结果拒收与在途流回收。
 
 `snapshot` 捕获一次路由及凭据版本。业务轮次用 `WithSnapshot` 固定它；跨服务时不复制调用者的上下文，而是通过原生不透明引用回到同一运行代。每次解析、聊天和每批向量请求都重新经过 `CallOperation`。换代使旧引用失效，不把旧请求重放给新提供方。`resolve` 只投影有效模型、能力、窗口、跟随模式和向量空间标识，不含 Endpoint、密钥引用和供应商协议。官方向量指纹算法不变，目录版本独立用于凭据修复后的重试。
 
@@ -86,7 +90,7 @@ SQL 快照、目录版本和凭据读取都使用调用上下文；取消不是�
 
 Go 入口使用正式构建可用的生命周期与工具接缝。插件 `Definition`/`Activate` 获得 `Run`，用 `ProvideService`、`Own`、`Go`、`Every` 等登记服务与资源。宿主适配器通过 `toolruntime.Registry.PrepareExtension` 或 `llm.Engine` 的扩展宿主准备普通工具组，并交给 `Run.Stage` / `StagePrepared` 在提交期发布。Go 到 Go 的服务调用保持原生值传递，不要求经过 JavaScript 引擎或 JSON 序列化。
 
-TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider`、`extension-consumer`、`extension-storage`、`extension-storage-fail` 和 `extension-resources` 这几份仓库内固定摘要的 fixture。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对引擎、事件 Hub 和运行代是否属于同一个运行时。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
+TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider`、`extension-consumer`、`extension-storage`、`extension-storage-fail`、`extension-resources` 与 `extension-model` 这几份仓库内固定摘要的 fixture。模型 fixture 使用单独的 `NewControlledModelDefinition` 适配器，在 `CapabilityGate` 与公共 `model` 契约之间显式绑定，只允许 guest 声明并实现宿主核验的操作子集。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对引擎、事件 Hub 和运行代是否属于同一个运行时。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
 
 宿主能力使用 `CapabilityGate` 的 `Stage` 与 `Commit`。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只拿到宿主签发的 `CapabilityScope`，其中包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。服务调用、事件 `next`、能力调用和工具执行每次桥接都重新核验身份、运行代、授权与撤销。该入口的内部线路是本阶段私有实验协议，不是长期跨语言契约。它不改变旧 P7 制品信任，也不允许任意目录、任意脚本或未经固定摘要校验的源码安装。普通第三方安装、稳定 SDK/API 兼容承诺和正式跨语言协议均未开放。
 
@@ -154,10 +158,10 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 - `go test ./internal/pluginquota`
 - `go test -tags plugins,purego ./internal/pluginresources`
 - `go test ./internal/pluginbackup`（设置 `FROSTAGENT_TEST_POSTGRES_DSN` 时同时覆盖 PostgreSQL，串行 `-p 1`）
-- `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltin.*PluginRuntimeLifecycle|TestPluginFullBackup|TestPluginManagementAPI|TestPluginBackupRoundTripPostgresInstance'`
+- `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltin.*PluginRuntimeLifecycle|TestPluginFullBackup|TestPluginManagementAPI|TestPluginBackupRoundTripPostgresInstance|TestModelManagementReleasesOperationLockForPluginDisable|TestModelExtensionCapabilityScopeAndOriginBoundaries|TestControlledModelExtensionReplacesOfficialRuntimeLifecycle'`
 - `go test ./internal/toolruntime ./internal/llm -run '^TestExtension'`
 
-`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle（包含 Phase 3B 的 `extension-resources`）。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。真实 VM 资源回归通过公共 `files`/`assets` 服务覆盖 1 KiB、3 KiB、8 KiB、2 MiB 与 2 MiB+1 非平凡二进制字节精确往返（大体积数据在 VM 内生成与校验，经 Go 公共客户端互读确认，且包含非零偏移 `Uint8Array` 视图），并验证旧 3/8 KiB Base64 fixture 动作、字节桥接守卫/预算拒绝、配额拒绝与引用隔离；受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
+`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle（包含 Phase 3B 的 `extension-resources` 与 Phase 4B 的 `extension-model`）。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。真实 VM 资源回归通过公共 `files`/`assets` 服务覆盖 1 KiB、3 KiB、8 KiB、2 MiB 与 2 MiB+1 非平凡二进制字节精确往返（大体积数据在 VM 内生成与校验，经 Go 公共客户端互读确认，且包含非零偏移 `Uint8Array` 视图），并验证旧 3/8 KiB Base64 fixture 动作、字节桥接守卫/预算拒绝、配额拒绝与引用隔离；受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
 
 ### 兼容性与尚未完成的架构目标
 

@@ -3,11 +3,13 @@ package modelrouter
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
-	"time"
+	"sync"
 
 	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
+	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	"github.com/GuaiZai233/FrostAgent/internal/modelcatalog"
 	router "github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 
@@ -16,6 +18,7 @@ import (
 
 type Service struct {
 	manager *router.Manager
+	admin   *router.Administration
 }
 
 const draftOwnerHeader = "X-FrostAgent-Catalog-Draft"
@@ -25,8 +28,39 @@ func (s *Service) missingDraftOwner(owner string) bool {
 	return s.manager.IsSharedCatalog() && owner == ""
 }
 
-func New(manager *router.Manager) *Service {
-	return &Service{manager: manager}
+type managementHandler struct {
+	prefix  string
+	handler http.Handler
+}
+
+func (h managementHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.handler.ServeHTTP(w, r)
+}
+
+// ReleasesOperationLock identifies management calls that may wait on an
+// upstream HTTP request. The provider run gate cancels them when retired.
+func (m managementHandler) ReleasesOperationLock(method, path string) bool {
+	if method != http.MethodPost || !strings.HasPrefix(path, m.prefix) {
+		return false
+	}
+	switch strings.TrimPrefix(path, m.prefix) {
+	case "ListUpstreamModels", "TestModel":
+		return true
+	}
+	return false
+}
+
+// Handler owns one editor per management scope. Creating the registration
+// never opens SQL. The draft survives plugin disable/enable and cannot issue
+// network requests without a currently published operator binding.
+func Handler(plugin router.Plugin) (string, http.Handler) {
+	prefix := "/" + pbconnect.ModelRouterServiceName + "/"
+	load := sync.OnceValue(func() http.Handler {
+		catalog := router.NewSQL(plugin.DB, plugin.InstanceID, plugin.Scope)
+		_, handler := pbconnect.NewModelRouterServiceHandler(&Service{manager: catalog, admin: plugin.Administration})
+		return handler
+	})
+	return prefix, managementHandler{prefix: prefix, handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { load().ServeHTTP(w, r) })}
 }
 
 func (s *Service) GetState(
@@ -165,14 +199,14 @@ func (s *Service) Publish(
 }
 
 func (s *Service) ListUpstreamModels(
-	_ context.Context,
+	ctx context.Context,
 	req *connect.Request[v1.ListUpstreamModelsRequest],
 ) (*connect.Response[v1.ListUpstreamModelsResponse], error) {
 	owner := strings.TrimSpace(req.Header().Get(draftOwnerHeader))
 	if req.Msg.ActiveOnly {
 		owner = router.ActiveConfigurationOwner
 	}
-	models, err := s.manager.ListUpstreamModelsForOwner(strings.TrimSpace(req.Msg.GetEndpointId()), owner)
+	models, err := s.admin.List(ctx, s.manager, strings.TrimSpace(req.Msg.GetEndpointId()), owner)
 	if err != nil {
 		message := err.Error()
 		if req.Msg.ActiveOnly {
@@ -205,14 +239,13 @@ func (s *Service) InferModelCapabilities(
 }
 
 func (s *Service) TestModel(ctx context.Context, req *connect.Request[v1.TestModelRequest]) (*connect.Response[v1.TestModelResponse], error) {
-	var content string
-	var duration time.Duration
-	var err error
+	owner := strings.TrimSpace(req.Header().Get(draftOwnerHeader))
+	endpointID := ""
 	if req.Msg.ActiveOnly {
-		content, duration, err = s.manager.TestActiveModel(ctx, strings.TrimSpace(req.Msg.ModelId), strings.TrimSpace(req.Msg.EndpointId))
-	} else {
-		content, duration, err = s.manager.TestModelForOwner(strings.TrimSpace(req.Msg.ModelId), strings.TrimSpace(req.Header().Get(draftOwnerHeader)))
+		owner = router.ActiveConfigurationOwner
+		endpointID = strings.TrimSpace(req.Msg.EndpointId)
 	}
+	content, duration, err := s.admin.Test(ctx, s.manager, strings.TrimSpace(req.Msg.ModelId), endpointID, owner)
 	if err != nil {
 		message := err.Error()
 		if req.Msg.ActiveOnly {

@@ -228,7 +228,7 @@ func handleAdminCommand(conn *wsConnection, event model.OneBotEvent, engine *llm
 				return err
 			},
 		}
-		if err := exec.Execute(context.Background(), cmdCtx, cmd); err != nil {
+		if err := exec.Execute(conn.Context(), cmdCtx, cmd); err != nil {
 			if !errors.Is(err, security.ErrLocked) {
 				sendOneBotReply(event, conn, engine.Log().ReportError(logs.SYSTEM, "管理员指令执行失败", err, sessionID))
 			}

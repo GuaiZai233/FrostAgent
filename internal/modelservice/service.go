@@ -24,10 +24,11 @@ type selection struct {
 }
 
 type chat struct {
-	workload Workload
-	request  core.ChatRequest
-	timeout  time.Duration
-	sink     *streamSink
+	workload   Workload
+	request    core.ChatRequest
+	timeout    time.Duration
+	sink       *streamSink
+	settlement *Settlement
 }
 
 type invocation struct {
@@ -77,6 +78,8 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 			if out == nil {
 				return nil, pluginlife.ErrOperation
 			}
+			// Record only a completed request, before CallOperation rejects late data.
+			c.settlement.record(out.Usage)
 			return out, nil
 		})
 	}

@@ -114,16 +114,33 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 			return fmt.Errorf("nil runtime closer for %q", closer.name)
 		}
 	}
+	registry, err := builtinPlugins(b.runtimeHost, quota, b.Engine)
+	if err != nil {
+		return err
+	}
+	b.handlers = append(b.handlers, registry.handlers...)
 	b.hostManagement()
 	mux := http.NewServeMux()
+	var lockPolicies []func(method, path string) bool
 	for _, h := range b.handlers {
 		if err := stageHandler(mux, h); err != nil {
 			return err
 		}
+		if policy, ok := h.handler.(interface {
+			ReleasesOperationLock(method, path string) bool
+		}); ok {
+			lockPolicies = append(lockPolicies, policy.ReleasesOperationLock)
+		}
 	}
-	registry, err := builtinPlugins(b.runtimeHost, quota, b.Engine)
-	if err != nil {
-		return err
+	if len(lockPolicies) > 0 {
+		b.releaseOperationLock = func(method, path string) bool {
+			for _, policy := range lockPolicies {
+				if policy(method, path) {
+					return true
+				}
+			}
+			return false
+		}
 	}
 	a.protectedIDs, err = nativeDefinitionIDs(registry.all)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 func (b *BillingRunState) NextCall() uint64 {
@@ -121,24 +122,30 @@ func (e *Engine) chatAndSettle(ctx context.Context, provider core.LLMProvider, r
 		if runCanceled(ctx) {
 			err = context.Canceled
 		}
+		var settlement modelservice.Settlement
 		if err == nil {
-			resp, err = chatRecovered(ctx, provider, request)
+			call := ctx
+			if state != nil {
+				call = settlement.WithContext(call)
+			}
+			resp, err = chatRecovered(call, provider, request)
 		}
 		if err == nil && resp == nil {
 			err = errors.New("provider returned no response")
 		}
 		var commitErr error
 		if state != nil {
-			if err == nil && resp.Usage != nil {
+			usage, completed := settlement.Completed(resp, err)
+			if completed {
 				state.mu.Lock()
-				state.usage.PromptTokens += resp.Usage.PromptTokens
-				state.usage.CompletionTokens += resp.Usage.CompletionTokens
-				state.usage.TotalTokens += resp.Usage.TotalTokens
+				state.usage.PromptTokens += usage.PromptTokens
+				state.usage.CompletionTokens += usage.CompletionTokens
+				state.usage.TotalTokens += usage.TotalTokens
 				state.mu.Unlock()
 			}
 			if reservation != "" {
 				bctx, cancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout)
-				if err != nil {
+				if !completed {
 					reason := billing.ReasonModelFailed
 					if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 						reason = billing.ReasonRequestCancelled
@@ -149,11 +156,7 @@ func (e *Engine) chatAndSettle(ctx context.Context, provider core.LLMProvider, r
 						state.setBalance(released.BalanceMinor, false)
 					}
 				} else {
-					var prompt, completion int
-					if resp.Usage != nil {
-						prompt, completion = resp.Usage.PromptTokens, resp.Usage.CompletionTokens
-					}
-					amount := billing.CalculateMinorUnits(prompt, completion, e.BillingConfig.Price(request.Model))
+					amount := billing.CalculateMinorUnits(usage.PromptTokens, usage.CompletionTokens, e.BillingConfig.Price(request.Model))
 					var committed *billing.LLMReservationResult
 					committed, commitErr = e.BillingClient.CommitLLM(bctx, reservation, amount)
 					if commitErr != nil {

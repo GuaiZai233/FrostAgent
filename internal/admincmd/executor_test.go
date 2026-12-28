@@ -8,7 +8,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -84,7 +84,7 @@ func TestExecutor_Reset(t *testing.T) {
 		Owner:        "group:1001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test", GroupID: "1001"},
+		RouteScope:   modelservice.Scope{Platform: "test", GroupID: "1001"},
 		Reply:        replyFunc,
 	}
 
@@ -578,7 +578,7 @@ func TestExecutor_Compact_Group(t *testing.T) {
 		Owner:        "group:1001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test", GroupID: "1001"},
+		RouteScope:   modelservice.Scope{Platform: "test", GroupID: "1001"},
 		Reply:        replyFunc,
 	}
 
@@ -650,7 +650,7 @@ func TestExecutor_Compact_Private(t *testing.T) {
 		Owner:        "private:2001",
 		IsGroup:      false,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test"},
+		RouteScope:   modelservice.Scope{Platform: "test"},
 		Reply:        replyFunc,
 	}
 
@@ -722,7 +722,7 @@ func TestExecutor_BanAndUnban_NonQQPlatform(t *testing.T) {
 		Owner:        "group:1001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "telegram", GroupID: "1001"},
+		RouteScope:   modelservice.Scope{Platform: "telegram", GroupID: "1001"},
 		Reply:        replyFunc,
 	}
 
@@ -802,7 +802,7 @@ func TestExecutor_Reset_GroupSummaryStoreDeleteError(t *testing.T) {
 		Owner:        "group:2001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test", GroupID: "2001"},
+		RouteScope:   modelservice.Scope{Platform: "test", GroupID: "2001"},
 		Reply:        replyFunc,
 	}
 
@@ -860,7 +860,7 @@ func TestExecutor_Compact_Private_WorkloadRouting(t *testing.T) {
 		Owner:        "private:3001",
 		IsGroup:      false,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test"},
+		RouteScope:   modelservice.Scope{Platform: "test"},
 		Reply:        replyFunc,
 	}
 
@@ -931,7 +931,7 @@ func TestExecutor_ReceiptOrderingGate(t *testing.T) {
 		Owner:        "group:4001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test", GroupID: "4001"},
+		RouteScope:   modelservice.Scope{Platform: "test", GroupID: "4001"},
 		Reply:        replyFunc,
 	}
 
@@ -1001,7 +1001,7 @@ func TestExecutor_LockedAdminRejected(t *testing.T) {
 		Owner:        "group:1001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "qq"},
+		RouteScope:   modelservice.Scope{Platform: "qq"},
 		Reply:        replyFunc,
 	}
 

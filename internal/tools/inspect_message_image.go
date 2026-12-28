@@ -14,7 +14,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
@@ -62,13 +62,13 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 		},
 		configuredForContext: func(ctx context.Context) bool {
 			runContext, _ := llm.RunContextFromContext(ctx)
-			_, err := inspectImageProvider(engine, &runContext)
+			_, err := inspectImageProvider(ctx, engine, &runContext)
 			return err == nil
 		},
 		unavailableReason: func(ctx context.Context) error {
 			run, _ := llm.RunContextFromContext(ctx)
-			_, err := inspectImageProvider(engine, &run)
-			if errors.Is(err, modelrouter.ErrDisabled) {
+			_, err := inspectImageProvider(ctx, engine, &run)
+			if errors.Is(err, modelservice.ErrDisabled) {
 				return core.NewToolFailure(core.ToolUnavailable, "视觉能力已禁用，无法识别图片。", err)
 			}
 			return core.NewToolFailure(core.ToolUnavailable, "图片识别模型不可用", err)
@@ -76,8 +76,8 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 		proactiveAllowed: true,
 		executeResult: func(ctx context.Context, args string) (core.ToolExecutionResult, error) {
 			runContext, _ := llm.RunContextFromContext(ctx)
-			provider, err := inspectImageProvider(engine, &runContext)
-			if errors.Is(err, modelrouter.ErrDisabled) {
+			provider, err := inspectImageProvider(ctx, engine, &runContext)
+			if errors.Is(err, modelservice.ErrDisabled) {
 				return textResult("视觉能力已禁用，无法识别图片。"), nil
 			}
 			if err != nil {
@@ -106,8 +106,8 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 				return textResult("当前会话无法回溯消息图片。"), nil
 			}
 
-			if engine.ModelRouter != nil {
-				ctx = engine.ModelRouter.WithSnapshot(ctx, runContext.RouteSnapshot)
+			if engine.Models != nil {
+				ctx = engine.Models.WithSnapshot(ctx, runContext.RouteSnapshot)
 			}
 			if inspectImageQuotaExceeded(engine, runContext) {
 				return textResult(fmt.Sprintf("本轮图片识别次数已达上限（%d 次）。", inspectImageQuotaLimit(engine))), nil
@@ -188,24 +188,20 @@ func InspectMessageImageTool(engine *llm.Engine) Tool {
 
 // inspectImageProvider checks the scoped vision route and pins the snapshot
 // used to select the provider for the inspection call.
-func inspectImageProvider(engine *llm.Engine, runContext *llm.RunContext) (core.LLMProvider, error) {
+func inspectImageProvider(ctx context.Context, engine *llm.Engine, runContext *llm.RunContext) (core.LLMProvider, error) {
 	if engine == nil {
-		return nil, modelrouter.ErrDisabled
+		return nil, modelservice.ErrDisabled
 	}
-	if runContext.RouteSnapshot == nil && engine.ModelRouter != nil {
-		runContext.RouteSnapshot = engine.ModelRouter.Snapshot()
+	if runContext.RouteSnapshot == nil && engine.Models != nil {
+		runContext.RouteSnapshot = engine.Models.Snapshot(ctx)
 	}
 	snapshot := runContext.RouteSnapshot
 	if snapshot != nil {
-		mode, err := snapshot.BindingMode(modelrouter.WorkloadVision, runContext.RouteScope)
+		target, err := snapshot.Resolve(ctx, modelservice.WorkloadVision, runContext.RouteScope)
 		if err != nil {
 			return nil, err
 		}
-		target, err := snapshot.Resolve(modelrouter.WorkloadVision, runContext.RouteScope)
-		if err != nil {
-			return nil, err
-		}
-		if mode == modelrouter.BindingFollowDialogue && !target.HasCapability("vision") {
+		if target.Mode == modelservice.BindingFollowDialogue && !target.HasCapability("vision") {
 			return nil, fmt.Errorf("dialogue model %q lacks vision capability", target.ModelID)
 		}
 	}
@@ -213,7 +209,7 @@ func inspectImageProvider(engine *llm.Engine, runContext *llm.RunContext) (core.
 		return engine.VisionProvider, nil
 	}
 	if snapshot == nil {
-		return nil, modelrouter.ErrDisabled
+		return nil, modelservice.ErrDisabled
 	}
 	return nil, errors.New("vision provider is unavailable")
 }

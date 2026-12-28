@@ -88,6 +88,7 @@ var controlledFixtureDigests = map[string]string{
 	"extension-storage":      "0a9852fbad0ed43170cb38e4f4655b7b64dbd9b7b51986523de0f9a6a779d814",
 	"extension-storage-fail": "20bc8d42d1b4cb25d1c1b8a04502c0127711f1c47d365cecf0bb63cd3028c9b1",
 	"extension-resources":    "d009def51349a09f15165b61f45f25f12ac638329e9d4bf6285243c593b0c5fe",
+	"extension-model":        "7cee794a356180ad4ca96925c6e06dadcd307e39af5e011246c5ef6550414899",
 }
 
 // LoadControlledExtension returns a ControlledScript only for bytes matching
@@ -165,6 +166,13 @@ type ExtensionConfig struct {
 	// Run.Stage publication before the staged capability grant is committed;
 	// it must be short, non-blocking and failure-safe.
 	PrepareHost func(ctx context.Context, run *pluginlife.Run, ext *Extension) (func(context.Context, *pluginlife.Run) error, error)
+	// BindService optionally lets a controlled host adapter publish one declared
+	// provided service with a typed host binding instead of the generic JSON
+	// guest handler. It runs only for a service declared in Spec, during
+	// activation, before the staged service becomes callable. Returning true
+	// means the binder called Run.ProvideService itself; false falls through to
+	// the generic binding. The callback is never guest visible.
+	BindService func(ctx context.Context, run *pluginlife.Run, ext *Extension, service ExtensionServiceSpec) (bool, error)
 	// AuthorizeCall is an optional host-only guard for controlled adapters. It
 	// runs with the host call context before guest code enters the VM, after
 	// acquiring the VM gate, before every bridge side effect and before a result
@@ -470,6 +478,27 @@ func (e *Extension) CallTool(ctx context.Context, name, args string) (string, er
 	return e.callWithBridge(ctx, "tool", payload, &extensionBridge{ext: e}, "tool:"+name)
 }
 
+// CallService invokes one operation declared in the Host specification of a
+// provided service. It is a host-only controlled adapter seam, not guest
+// authority: the live Run, capability grant and session gate still authorize
+// every call, and undeclared services or operations fail closed.
+func (e *Extension) CallService(ctx context.Context, service, operation string, input any) (any, error) {
+	if e == nil || e.session == nil || e.spec.ProvidesServices == nil {
+		return nil, ErrDenied
+	}
+	declared := false
+	for _, provided := range e.spec.ProvidesServices {
+		if provided.Name == service && slices.Contains(provided.Operations, operation) {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		return nil, ErrDenied
+	}
+	return e.callProvided(ctx, service, operation, input)
+}
+
 func (e *Extension) Close() error {
 	if e == nil {
 		return nil
@@ -553,6 +582,16 @@ func activateExtension(ctx context.Context, run *pluginlife.Run, cfg ExtensionCo
 		ext.access = access
 	}
 	for _, service := range cfg.Spec.ProvidesServices {
+		if cfg.BindService != nil {
+			bound, err := cfg.BindService(ctx, run, ext, service)
+			if err != nil {
+				_ = ext.Close()
+				return err
+			}
+			if bound {
+				continue
+			}
+		}
 		serviceName := service.Name
 		operations := make(map[string]pluginlife.Handler, len(service.Operations))
 		for _, operation := range service.Operations {

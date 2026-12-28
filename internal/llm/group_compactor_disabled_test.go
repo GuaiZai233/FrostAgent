@@ -12,6 +12,9 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
@@ -26,7 +29,7 @@ func TestGroupCompactor_DisabledRouteStopsRetryAndResumes(t *testing.T) {
 			}))
 			defer server.Close()
 
-			route := modelrouter.Scope{Platform: "onebot", GroupID: "synthetic_disabled_group"}
+			route := modelservice.Scope{Platform: "onebot", GroupID: "synthetic_disabled_group"}
 			owner := "group:" + route.GroupID
 			enabled := modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "global"}
 			disabled := modelrouter.Binding{Mode: modelrouter.BindingDisabled}
@@ -44,7 +47,8 @@ func TestGroupCompactor_DisabledRouteStopsRetryAndResumes(t *testing.T) {
 				}
 			})
 			logger := logs.New("", "Test", 20)
-			compactor := NewGroupCompactor(router.Provider(modelrouter.WorkloadGroupCompact, false, 2*time.Second), nil, "routed-compact", 1, time.Nanosecond)
+			models := modeltest.Client(t, router)
+			compactor := NewGroupCompactor(models.Provider(modelservice.WorkloadGroupCompact, 2*time.Second), nil, "routed-compact", 1, time.Nanosecond)
 			compactor.Scope = runtimescope.New(nil, nil, logger)
 			compactor.SetRetryDelay(time.Hour)
 			defer compactor.Close()
@@ -97,8 +101,9 @@ func TestGroupCompactor_ForcedRouteErrorPreservesCallback(t *testing.T) {
 		err       error
 		wantRetry bool
 	}{
-		{name: "wrapped disabled", err: fmt.Errorf("compact route: %w", modelrouter.ErrDisabled)},
-		{name: "ordinary error with same text", err: errors.New(modelrouter.ErrDisabled.Error()), wantRetry: true},
+		{name: "wrapped disabled", err: fmt.Errorf("compact route: %w", modelservice.ErrDisabled)},
+		{name: "retired generation", err: pluginlife.ErrRetired},
+		{name: "ordinary error with same text", err: errors.New(modelservice.ErrDisabled.Error()), wantRetry: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provider := &mockCompactorLLM{customReply: func(core.ChatRequest) (string, error) { return "", tc.err }}
@@ -111,7 +116,7 @@ func TestGroupCompactor_ForcedRouteErrorPreservesCallback(t *testing.T) {
 			session := &SessionContext{ConversationID: owner}
 			session.AppendGroupCompactMessage("buffered message", compactor.MaxBufferSize())
 			completed := make(chan error, 1)
-			if err := compactor.ForceCompact(session, owner, modelrouter.Scope{}, func(err error) { completed <- err }); err != nil {
+			if err := compactor.ForceCompact(session, owner, modelservice.Scope{}, func(err error) { completed <- err }); err != nil {
 				t.Fatalf("force compact: %v", err)
 			}
 			compactor.Wait()
@@ -135,7 +140,7 @@ func TestGroupCompactor_ForcedRouteErrorPreservesCallback(t *testing.T) {
 					t.Errorf("ordinary failure did not emit expected error and warning: %+v", entries)
 				}
 			} else if len(entries) != 0 {
-				t.Errorf("disabled route emitted logs: %+v", entries)
+				t.Errorf("unavailable route emitted logs: %+v", entries)
 			}
 		})
 	}

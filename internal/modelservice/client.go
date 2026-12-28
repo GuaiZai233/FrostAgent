@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -12,9 +13,22 @@ import (
 
 // ForRun never selects a concrete plugin. The run must declare a dependency
 // on model. A new turn may see a new provider; an old one must not switch.
-func ForRun(run *pluginlife.Run) *Client { return &Client{run: run} }
+func ForRun(run *pluginlife.Run) *Client {
+	client := &Client{}
+	client.run.Store(run)
+	return client
+}
 
-type Client struct{ run *pluginlife.Run }
+type Client struct {
+	run atomic.Pointer[pluginlife.Run]
+}
+
+func (c *Client) consumer() *pluginlife.Run {
+	if c == nil {
+		return nil
+	}
+	return c.run.Load()
+}
 
 type Snapshot struct {
 	consumer *pluginlife.Run
@@ -24,10 +38,11 @@ type Snapshot struct {
 }
 
 func (c *Client) Snapshot(ctx context.Context) *Snapshot {
-	if c == nil || c.run == nil {
+	run := c.consumer()
+	if run == nil {
 		return &Snapshot{err: pluginlife.ErrRetired}
 	}
-	s := &Snapshot{consumer: c.run, service: c.run.ServiceByName(Name)}
+	s := &Snapshot{consumer: run, service: run.ServiceByName(Name)}
 	value, err := s.service.CallOperation(ctx, "snapshot", nil)
 	s.err = err
 	if err == nil {
@@ -37,6 +52,15 @@ func (c *Client) Snapshot(ctx context.Context) *Snapshot {
 		}
 	}
 	return s
+}
+
+// ProviderGeneration distinguishes repairs by replacement from catalog edits.
+// It is local to the runtime and must not be persisted as model identity.
+func (s *Snapshot) ProviderGeneration() uint64 {
+	if s == nil || s.ticket == nil {
+		return 0
+	}
+	return s.ticket.caller.ProviderGeneration
 }
 
 func (s *Snapshot) CatalogRevision() int64 {
@@ -69,7 +93,7 @@ func (c *Client) snapshot(ctx context.Context) *Snapshot {
 	if s == nil {
 		return c.Snapshot(ctx)
 	}
-	if c == nil || s.consumer == nil || s.consumer != c.run {
+	if s.consumer == nil || s.consumer != c.consumer() {
 		return &Snapshot{err: pluginlife.ErrRetired}
 	}
 	return s
@@ -111,7 +135,10 @@ func (c *Client) Provider(w Workload, timeout time.Duration) *Provider {
 func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	return invoke[*core.ChatResponse](ctx, p.client.snapshot(ctx), "chat", chat{workload: p.workload, request: req, timeout: p.timeout})
+	settlement, _ := ctx.Value(settlementKey{}).(*Settlement)
+	return invoke[*core.ChatResponse](ctx, p.client.snapshot(ctx), "chat", chat{
+		workload: p.workload, request: req, timeout: p.timeout, settlement: settlement,
+	})
 }
 
 // Stream does not publish to an IM adapter or authorize executing a tool.

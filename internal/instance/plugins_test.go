@@ -88,7 +88,7 @@ func (a pluginAdmin) grant(names ...string) plugins.Status {
 func (a pluginAdmin) checkDialogue(session, want string, between func()) {
 	a.t.Helper()
 	e := a.m.instances[a.instance].runtime.Engine
-	e.ModelRouter = nil
+	e.Models = nil
 	name := "plugin__" + a.id + "__echo"
 	calls := 0
 	e.Provider = &stepSecurityLLMProvider{onCall: func(n int, req core.ChatRequest) (*core.ChatResponse, error) {
@@ -504,7 +504,7 @@ func TestPluginMockCannotIncrement(t *testing.T) {
 	a.do(map[string]any{"action": "grant", "grants": []string{plugins.Echo, plugins.Count}, "sessions": []string{}, "allSessions": true, "confirm": true}, 200)
 	before := a.action("enable")
 	e := m.instances[id].runtime.Engine
-	e.ModelRouter = nil
+	e.Models = nil
 	var exposed bool
 	e.Provider = &stepSecurityLLMProvider{onCall: func(n int, req core.ChatRequest) (*core.ChatResponse, error) {
 		if n == 1 {

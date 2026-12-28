@@ -177,7 +177,7 @@ func TestNativeHistoryRequestGeneration(t *testing.T) {
 	}
 	defer rt.Stop()
 	e, graph := rt.Engine, rt.assembly.lifecycle
-	e.ModelRouter = nil
+	e.Models = nil
 	run := llm.RunContext{ActorUserID: "fixture-actor", ActorPlatform: "qq", SessionID: "fixture-session", InstanceID: id}
 	readArgs := saveHistoryFixture(t, e, run)
 	initial, _ := graph.Status(historyPluginID)

@@ -18,48 +18,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 )
 
-type snapshotContextKey struct{}
-
-type routedProvider struct {
-	manager    *Manager
-	workload   Workload
-	globalOnly bool
-	timeout    time.Duration
-}
-
-func (m *Manager) Provider(workload Workload, globalOnly bool, timeout time.Duration) core.LLMProvider {
-	return &routedProvider{manager: m, workload: workload, globalOnly: globalOnly, timeout: timeout}
-}
-
-func (m *Manager) WithSnapshot(ctx context.Context, snapshot *Snapshot) context.Context {
-	if snapshot == nil {
-		snapshot = m.Snapshot()
-	}
-	return context.WithValue(ctx, snapshotContextKey{}, snapshot)
-}
-
-func snapshotFromContext(ctx context.Context) *Snapshot {
-	if ctx == nil {
-		return nil
-	}
-	snapshot, _ := ctx.Value(snapshotContextKey{}).(*Snapshot)
-	return snapshot
-}
-
-func (p *routedProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
-	if p == nil || p.manager == nil {
-		return nil, fmt.Errorf("model router is unavailable")
-	}
-	snapshot := snapshotFromContext(ctx)
-	if snapshot == nil {
-		snapshot = p.manager.Snapshot()
-	}
-	if p.globalOnly {
-		req.Route = core.RouteContext{}
-	}
-	return session{p.manager, snapshot}.Chat(ctx, p.workload, req, p.timeout, nil)
-}
-
 func (s session) Chat(ctx context.Context, workload Workload, req core.ChatRequest, timeout time.Duration, emit func(string) error) (*core.ChatResponse, error) {
 	target, err := s.snapshot.Resolve(workload, Scope(req.Route))
 	if err != nil {
@@ -104,12 +62,8 @@ type UpstreamModelInfo struct {
 	DisplayName string
 }
 
-func (m *Manager) ListUpstreamModels(endpointID string) ([]UpstreamModelInfo, error) {
-	return m.ListUpstreamModelsForOwner(endpointID, "")
-}
-
-func (m *Manager) ListUpstreamModelsForOwner(endpointID, owner string) ([]UpstreamModelInfo, error) {
-	endpoint, _, apiKey, err := m.previewEndpointForOwner(endpointID, "", owner)
+func (m *Manager) listUpstreamModels(ctx context.Context, endpointID, owner string) ([]UpstreamModelInfo, error) {
+	endpoint, _, apiKey, err := m.previewEndpointForOwner(ctx, endpointID, "", owner)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +71,7 @@ func (m *Manager) ListUpstreamModelsForOwner(endpointID, owner string) ([]Upstre
 	if err != nil {
 		return nil, err
 	}
-	request, err := http.NewRequest(http.MethodGet, fullURL, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -185,23 +139,11 @@ func upstreamDisplayName(id string, candidates ...any) string {
 	return fallback
 }
 
-func (m *Manager) TestModel(modelID string) (string, time.Duration, error) {
-	return m.TestModelForOwner(modelID, "")
-}
-
-func (m *Manager) TestModelForOwner(modelID, owner string) (string, time.Duration, error) {
-	endpoint, model, apiKey, err := m.previewEndpointForOwner("", modelID, owner)
-	if err != nil {
-		return "", 0, err
-	}
-	return m.testEndpoint(context.Background(), endpoint, model, apiKey)
-}
-
-func (m *Manager) TestActiveModel(ctx context.Context, modelID, endpointID string) (string, time.Duration, error) {
-	if endpointID == "" {
+func (m *Manager) testModel(ctx context.Context, modelID, endpointID, owner string) (string, time.Duration, error) {
+	if owner == ActiveConfigurationOwner && endpointID == "" {
 		return "", 0, fmt.Errorf("endpoint is required")
 	}
-	endpoint, model, key, err := m.previewEndpointForOwner(endpointID, modelID, ActiveConfigurationOwner)
+	endpoint, model, key, err := m.previewEndpointForOwner(ctx, endpointID, modelID, owner)
 	if err != nil {
 		return "", 0, err
 	}
@@ -246,15 +188,19 @@ func (m *Manager) testEndpoint(ctx context.Context, endpoint Endpoint, model Mod
 
 const ActiveConfigurationOwner = "\x00active"
 
-func (m *Manager) previewEndpointForOwner(endpointID, modelID, owner string) (Endpoint, Model, string, error) {
+func (m *Manager) previewEndpointForOwner(ctx context.Context, endpointID, modelID, owner string) (Endpoint, Model, string, error) {
 	if m.db != nil {
-		m.db.ModelRouterMu.RLock()
+		if err := lockSnapshot(ctx, m.db.ModelRouterMu.RLock, m.db.ModelRouterMu.TryRLock); err != nil {
+			return Endpoint{}, Model{}, "", err
+		}
 		defer m.db.ModelRouterMu.RUnlock()
 	}
-	m.mu.Lock()
+	if err := lockSnapshot(ctx, m.mu.Lock, m.mu.TryLock); err != nil {
+		return Endpoint{}, Model{}, "", err
+	}
 	defer m.mu.Unlock()
 	if m.db != nil {
-		if err := m.loadSQL(); err != nil {
+		if err := m.loadSQLContext(ctx); err != nil {
 			return Endpoint{}, Model{}, "", err
 		}
 		if m.instanceID != "" {
@@ -288,9 +234,9 @@ func (m *Manager) previewEndpointForOwner(endpointID, modelID, owner string) (En
 	}
 	var apiKey string
 	if owner == ActiveConfigurationOwner {
-		apiKey, err = m.secrets.Resolve(endpoint)
+		apiKey, err = m.secrets.resolve(ctx, endpoint)
 	} else {
-		apiKey, err = m.secrets.ResolveDraft(endpoint)
+		apiKey, err = m.secrets.resolveDraft(ctx, endpoint)
 	}
 	if err != nil {
 		return Endpoint{}, Model{}, "", fmt.Errorf("读取 Endpoint %q 的 API Key 失败: %w", endpoint.DisplayName, err)

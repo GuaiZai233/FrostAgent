@@ -39,7 +39,7 @@ func TestPluginLegacyEchoArtifactsCoexist(t *testing.T) {
 	checkBoth := func(t *testing.T) {
 		t.Helper()
 		e := m.instances[id].runtime.Engine
-		e.ModelRouter = nil
+		e.Models = nil
 		rounds := 0
 		e.Provider = &stepSecurityLLMProvider{onCall: func(n int, req core.ChatRequest) (*core.ChatResponse, error) {
 			rounds = n

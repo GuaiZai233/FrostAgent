@@ -7,6 +7,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox/codeinterpreter"
 	skillservice "github.com/GuaiZai233/FrostAgent/internal/service/skills"
@@ -65,7 +66,7 @@ func newRuntimeStickers(d *runtimeBuild, provider core.LLMProvider) (*runtimeSti
 	if err != nil {
 		return nil, err
 	}
-	vision := &sticker.LLMVisionCaller{Scope: d.Scope, Provider: provider, ModelName: "model-router-vision"}
+	vision := &sticker.LLMVisionCaller{Scope: d.Scope, Provider: provider, ModelName: modelservice.Name}
 	summarizer := sticker.NewInactiveSummarizer(store, vision, d.Scope)
 	stealer := sticker.NewStealer(store, summarizer)
 	d.Scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 表情包摘取子系统已初始化", "✓ 表情包摘取子系统已初始化")

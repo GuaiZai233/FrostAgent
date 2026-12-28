@@ -9,7 +9,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 // BillingRunState tracks request-level billing context and accumulates consumption across tool loop iterations.
@@ -74,8 +74,8 @@ type RunContext struct {
 	ImageInspectionQuota *atomic.Int32 // Per-request image inspection budget shared by tool calls.
 	ObservationScope     string        // Connection-scoped generation/identity to prevent cross-connection stale message handle lookups
 	Billing              *BillingRunState
-	RouteScope           modelrouter.Scope
-	RouteSnapshot        *modelrouter.Snapshot
+	RouteScope           modelservice.Scope
+	RouteSnapshot        *modelservice.Snapshot
 	SecurityNotice       string // Temporary security notice injected into main LLM prompt for current turn; does not pollute session history.
 	Mock                 bool   // Mock / ephemeral session: do not write to persistent memory or group summary
 	Proactive            bool   // Trusted unaddressed turn: only narrow current-session text replies may send; unsolicited errors remain suppressed.

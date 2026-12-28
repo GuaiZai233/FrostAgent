@@ -39,6 +39,7 @@ test('controlled fixture bundles rebuild deterministically from TypeScript', () 
     'extension-storage',
     'extension-storage-fail',
     'extension-resources',
+    'extension-model',
   ]);
   for (const pkg of Object.values(packages)) {
     assert.equal(typeof pkg.script, 'string');
@@ -465,6 +466,83 @@ test('storage fixture declares storage and routes declarative db/kv calls', asyn
   );
   assert.equal(kvDelete.result.data, '1');
 
+  assert.deepEqual((await run('stop')).result, success('disposed'));
+});
+
+test('model fixture routes the public model service through host capabilities', async () => {
+  const run = load('extension-model');
+  const started = await run('start');
+  assert.equal(started.result.ok, true);
+  assert.deepEqual(JSON.parse(started.result.data), {
+    services: [
+      {
+        name: 'model',
+        operations: ['snapshot', 'resolve', 'chat', 'stream', 'embed'],
+      },
+    ],
+    requires: [],
+    events: [],
+    tools: [],
+    capabilities: ['model.config', 'network.http', 'model.emit'],
+  });
+  const snapshot = await run(
+    'service',
+    JSON.stringify({ service: 'model', operation: 'snapshot', input: '{}' }),
+  );
+  assert.equal(snapshot.result.ok, true);
+  assert.deepEqual(JSON.parse(snapshot.result.data), { revision: 1 });
+  assert.equal(snapshot.calls.length, 0);
+  assert.deepEqual(
+    (
+      await run(
+        'service',
+        JSON.stringify({ service: 'model', operation: 'missing', input: '{}' }),
+      )
+    ).result,
+    failure,
+  );
+  const resolve = await run(
+    'service',
+    JSON.stringify({
+      service: 'model',
+      operation: 'resolve',
+      input: JSON.stringify({ workload: 'dialogue' }),
+    }),
+    () =>
+      success(
+        JSON.stringify({
+          endpoint: 'http://127.0.0.1:12345',
+          api_key: 'synthetic-model-key',
+          model: 'wn',
+        }),
+      ),
+  );
+  assert.equal(resolve.calls.length, 1);
+  assert.equal(resolve.calls[0].method, 'host.call');
+  const call = JSON.parse(resolve.calls[0].payload);
+  assert.equal(call.capability, 'model.config');
+  assert.equal(call.operation, 'get');
+  assert.equal(call.input, '{}');
+  assert.equal(resolve.result.ok, true);
+  assert.deepEqual(JSON.parse(resolve.result.data), {
+    mode: 'model',
+    model_id: 'ts-extension-model',
+    model_display_name: 'TS Extension Model',
+    upstream_model: 'wn',
+    max_input_tokens: 8192,
+    capabilities: [
+      'text',
+      'vision',
+      'audio',
+      'video',
+      'stream',
+      'tools',
+      'embedding',
+    ],
+    inline_media: true,
+    streaming: true,
+    embedding_fingerprint: 'ts-extension-embedding-v1',
+  });
   assert.deepEqual((await run('stop')).result, success('disposed'));
 });
 

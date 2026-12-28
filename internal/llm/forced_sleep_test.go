@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 )
@@ -123,7 +123,7 @@ func TestForcedMentionSleepTimeoutStillContinuesTurn(t *testing.T) {
 	messages, _, _ := session.PrepareTurnMessages(turn, "durable-input", "original-background", nil)
 	run := mustRun(ctx)
 	run.SessionID, run.Turn, run.Epoch = session.ID(), turn, turn.Epoch()
-	run.RouteScope = modelrouter.Scope{Platform: run.ActorPlatform, GroupID: "fixture-room"}
+	run.RouteScope = modelservice.Scope{Platform: run.ActorPlatform, GroupID: "fixture-room"}
 	run.ReplyToBotMentionOnly = true
 	prior := saveActivityRun(t, e, ctx, run, "fixture-earlier", []string{"fixture-tool"}, 0)[0]
 	openingTag, closingTag := "<"+toolActivityTag+">", "</"+toolActivityTag+">"

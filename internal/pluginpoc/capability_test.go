@@ -1064,3 +1064,68 @@ func TestCapabilityHandlerIgnoringCancellationCannotDeliverLateResult(t *testing
 		})
 	}
 }
+
+type releaseAwareHandler struct {
+	released chan CapabilityIdentity
+}
+
+func (h *releaseAwareHandler) Call(context.Context, CapabilityRequest) (string, error) {
+	return `{}`, nil
+}
+
+func (h *releaseAwareHandler) ReleaseCapability(identity CapabilityIdentity) {
+	h.released <- identity
+}
+
+func TestCapabilityReleaserRunsOncePerRevokedIdentity(t *testing.T) {
+	handler := &releaseAwareHandler{released: make(chan CapabilityIdentity, 4)}
+	gate := NewCapabilityGate(handler)
+	first := CapabilityIdentity{
+		Instance: "instance", PluginID: "plugin", ArtifactID: "artifact",
+		ArtifactDigest: "digest", Generation: 1,
+	}
+	access, err := gate.Issue(first, []string{"fixture.notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := access.CallRaw(t.Context(), "fixture.notes", "append", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	access.Revoke()
+	access.Revoke()
+	select {
+	case got := <-handler.released:
+		if got != first {
+			t.Fatalf("released identity = %+v, want %+v", got, first)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("capability release not called")
+	}
+	select {
+	case extra := <-handler.released:
+		t.Fatalf("duplicate capability release: %+v", extra)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	second := first
+	second.Generation = 2
+	next, err := gate.Issue(second, []string{"fixture.notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gate.Revoke(second) {
+		t.Fatal("revoke second identity failed")
+	}
+	select {
+	case got := <-handler.released:
+		if got != second {
+			t.Fatalf("second released identity = %+v, want %+v", got, second)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second capability release not called")
+	}
+	// A stale engine still cannot invoke the released generation.
+	if _, err := next.CallRaw(t.Context(), "fixture.notes", "append", "{}"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("revoked call error = %v", err)
+	}
+}

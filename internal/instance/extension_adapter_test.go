@@ -276,7 +276,7 @@ func adapterDialogue(t *testing.T, engine *llm.Engine, run llm.RunContext, onCal
 	if run.ActorUserID == "" {
 		run.ActorUserID = "fixture-actor"
 	}
-	engine.ModelRouter = nil
+	engine.Models = nil
 	engine.Provider = &stepSecurityLLMProvider{onCall: onCall}
 	return engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "fixture"}}, run)
 }
@@ -678,7 +678,7 @@ func TestPluginExtensionAdapterSessionAuthorizationFailsClosed(t *testing.T) {
 			testRun.InstanceID = engine.InstanceID
 			// Invoke the engine directly so missing session/actor fields are not
 			// filled by the test dialogue helper.
-			engine.ModelRouter = nil
+			engine.Models = nil
 			engine.Provider = &stepSecurityLLMProvider{onCall: func(round int, req core.ChatRequest) (*core.ChatResponse, error) {
 				switch round {
 				case 1:

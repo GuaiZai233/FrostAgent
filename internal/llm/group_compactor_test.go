@@ -8,7 +8,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"path/filepath"
@@ -54,7 +54,7 @@ func TestGroupCompactorBindsPlatformScopedSQLStore(t *testing.T) {
 	session := &SessionContext{ConversationID: "telegram:group:shared-group"}
 	session.SetGroupStore(qq)
 	compactor.distillGroupMemories(session, "group:shared-group",
-		modelrouter.Scope{Platform: "telegram", GroupID: "shared-group"},
+		modelservice.Scope{Platform: "telegram", GroupID: "shared-group"},
 		GroupCompactSnapshot{Messages: []GroupCompactMessage{{Role: "user", Content: "test"}}})
 	if session.GroupStore() != telegram {
 		t.Fatal("non-QQ group compaction bound the QQ memory store")
@@ -85,7 +85,7 @@ func TestSQLGroupCompactPersistsBeforePublishing(t *testing.T) {
 	compactor.Scope = runtimescope.New(nil, nil, nil)
 	store.SetSaveHook(func(map[string]groupsummary.Record) error { return errors.New("database unavailable") })
 	completed := make(chan error, 1)
-	if err := compactor.ForceCompact(session, owner, modelrouter.Scope{}, func(err error) { completed <- err }); err != nil {
+	if err := compactor.ForceCompact(session, owner, modelservice.Scope{}, func(err error) { completed <- err }); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -108,7 +108,7 @@ func TestSQLGroupCompactPersistsBeforePublishing(t *testing.T) {
 	compactor.Scope = runtimescope.New(nil, nil, nil)
 	defer compactor.Scope.Wait()
 	store.SetSaveHook(nil)
-	if err := compactor.ForceCompact(session, owner, modelrouter.Scope{}, func(err error) { completed <- err }); err != nil {
+	if err := compactor.ForceCompact(session, owner, modelservice.Scope{}, func(err error) { completed <- err }); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -153,7 +153,7 @@ func TestSQLGroupDistillationReadFailurePausesRuntime(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	compactor.distillGroupMemories(nil, "group:test-group", modelrouter.Scope{Platform: "qq", GroupID: "test-group"},
+	compactor.distillGroupMemories(nil, "group:test-group", modelservice.Scope{Platform: "qq", GroupID: "test-group"},
 		GroupCompactSnapshot{Messages: []GroupCompactMessage{{Role: "user", MessageID: "message-1", Content: "hello"}}})
 	if _, admitted := compactor.Scope.Enter(); admitted {
 		t.Fatal("SQL memory read failure did not pause the runtime")
@@ -980,7 +980,7 @@ func TestGroupCompactor_ScheduledTimerStaleCallbackRace(t *testing.T) {
 
 	compactor.mu.Lock()
 	// 模拟调度了 Generation 1 的 timer
-	compactor.scheduleTriggerLocked(s, owner, modelrouter.Scope{}, 1*time.Hour)
+	compactor.scheduleTriggerLocked(s, owner, modelservice.Scope{}, 1*time.Hour)
 	token1 := compactor.scheduledToken[key]
 	timer1 := compactor.scheduled[key]
 	compactor.mu.Unlock()
@@ -992,7 +992,7 @@ func TestGroupCompactor_ScheduledTimerStaleCallbackRace(t *testing.T) {
 	// 模拟外部事件取消并创建了 Generation 2 的 timer
 	compactor.mu.Lock()
 	compactor.cancelScheduledLocked(key)
-	compactor.scheduleTriggerLocked(s, owner, modelrouter.Scope{}, 2*time.Hour)
+	compactor.scheduleTriggerLocked(s, owner, modelservice.Scope{}, 2*time.Hour)
 	token2 := compactor.scheduledToken[key]
 	timer2 := compactor.scheduled[key]
 	compactor.mu.Unlock()
@@ -1192,7 +1192,7 @@ func TestGroupCompactor_Race_SnapshotInFlightThenBan(t *testing.T) {
 	}
 
 	compactorDone := make(chan error, 1)
-	err = compactor.ForceCompact(s, owner, modelrouter.Scope{}, func(err error) {
+	err = compactor.ForceCompact(s, owner, modelservice.Scope{}, func(err error) {
 		compactorDone <- err
 	})
 	if err != nil {
@@ -1278,7 +1278,7 @@ func TestGroupCompactor_Race_CommitFirstThenBanRollback(t *testing.T) {
 
 	// Compactor 先完成并提交
 	compactorDone := make(chan error, 1)
-	err = compactor.ForceCompact(s, owner, modelrouter.Scope{}, func(err error) {
+	err = compactor.ForceCompact(s, owner, modelservice.Scope{}, func(err error) {
 		compactorDone <- err
 	})
 	if err != nil {
@@ -1372,7 +1372,7 @@ func TestGroupCompactor_Race_CommitFirstThenBanRollback_EmptyInitialSummary(t *t
 	}
 
 	compactorDone := make(chan error, 1)
-	err = compactor.ForceCompact(s, owner, modelrouter.Scope{}, func(err error) {
+	err = compactor.ForceCompact(s, owner, modelservice.Scope{}, func(err error) {
 		compactorDone <- err
 	})
 	if err != nil {
@@ -1477,7 +1477,7 @@ func TestGroupCompactor_DistillationInvalidationOnBanOrReset(t *testing.T) {
 		}
 
 		compactorDone := make(chan error, 1)
-		err = compactor.ForceCompact(s, owner, modelrouter.Scope{GroupID: groupID}, func(err error) {
+		err = compactor.ForceCompact(s, owner, modelservice.Scope{GroupID: groupID}, func(err error) {
 			compactorDone <- err
 		})
 		if err != nil {
@@ -1590,7 +1590,7 @@ func TestGroupCompactor_DistillationInvalidationOnBanOrReset(t *testing.T) {
 		}
 
 		compactorDone := make(chan error, 1)
-		err = compactor.ForceCompact(s, owner, modelrouter.Scope{GroupID: groupID}, func(err error) {
+		err = compactor.ForceCompact(s, owner, modelservice.Scope{GroupID: groupID}, func(err error) {
 			compactorDone <- err
 		})
 		if err != nil {
@@ -1686,7 +1686,7 @@ func TestGroupCompactor_MixedSender_DropMessageDoesNotRollbackHistoricalMixedBat
 	}
 
 	compactorDone := make(chan error, 1)
-	err = compactor.ForceCompact(s, owner, modelrouter.Scope{}, func(err error) {
+	err = compactor.ForceCompact(s, owner, modelservice.Scope{}, func(err error) {
 		compactorDone <- err
 	})
 	if err != nil {
@@ -2100,7 +2100,7 @@ func TestDistillGroupMemories_SpeakerAttributionEvidenceVerification(t *testing.
 		return string(rawJSON), nil
 	}
 
-	compactor.distillGroupMemories(nil, owner, modelrouter.Scope{GroupID: groupID}, snapshot)
+	compactor.distillGroupMemories(nil, owner, modelservice.Scope{GroupID: groupID}, snapshot)
 
 	entries, err := gStore.ListAll()
 	if err != nil {
@@ -2232,7 +2232,7 @@ func TestDistillGroupMemories_EvidencePlusFabricatedSuffix(t *testing.T) {
 		return string(rawJSON), nil
 	}
 
-	compactor.distillGroupMemories(nil, owner, modelrouter.Scope{GroupID: groupID}, snapshot)
+	compactor.distillGroupMemories(nil, owner, modelservice.Scope{GroupID: groupID}, snapshot)
 
 	entries, err := gStore.ListAll()
 	if err != nil {
@@ -2381,7 +2381,7 @@ func TestDistillGroupMemories_PolarityAndClauseScopedAttributionRegressions(t *t
 		return string(rawJSON), nil
 	}
 
-	compactor.distillGroupMemories(nil, owner, modelrouter.Scope{GroupID: groupID}, snapshot)
+	compactor.distillGroupMemories(nil, owner, modelservice.Scope{GroupID: groupID}, snapshot)
 
 	entries, err := gStore.ListAll()
 	if err != nil {
@@ -2513,7 +2513,7 @@ func TestGroupDistillation_RevocationRaceBetweenValidatorCheckAndDiskCommit(t *t
 		time.Sleep(50 * time.Millisecond)
 	})
 
-	compactor.distillGroupMemories(session, owner, modelrouter.Scope{GroupID: groupID}, snapshot)
+	compactor.distillGroupMemories(session, owner, modelservice.Scope{GroupID: groupID}, snapshot)
 
 	select {
 	case <-hookCalled:
@@ -2608,7 +2608,7 @@ func TestGroupDistillation_DropStagedUnrelatedMessageDoesNotCancelInflightCommit
 		return string(rawJSON), nil
 	}
 
-	compactor.distillGroupMemories(session, owner, modelrouter.Scope{GroupID: groupID}, snapshot)
+	compactor.distillGroupMemories(session, owner, modelservice.Scope{GroupID: groupID}, snapshot)
 
 	entries, err := gStore.ListAll()
 	if err != nil {
@@ -2703,7 +2703,7 @@ func TestGroupDistillation_RevocationBetweenSummaryCommitAndBarrierRegistration(
 		t.Fatalf("expected SnapshotGroupCompact to be ready")
 	}
 
-	compactor.compact(session, owner, modelrouter.Scope{GroupID: groupID}, snapshot, 0, func(err error) {
+	compactor.compact(session, owner, modelservice.Scope{GroupID: groupID}, snapshot, 0, func(err error) {
 		close(doneCh)
 	})
 
@@ -2787,7 +2787,7 @@ func TestGroupDistillation_ReserveResetBetweenSummaryCommitAndBarrierRegistratio
 	if !ready {
 		t.Fatal("expected SnapshotGroupCompact to be ready")
 	}
-	compactor.compact(session, owner, modelrouter.Scope{GroupID: groupID}, snapshot, 0, func(error) {
+	compactor.compact(session, owner, modelservice.Scope{GroupID: groupID}, snapshot, 0, func(error) {
 		close(doneCh)
 	})
 	select {
@@ -2918,7 +2918,7 @@ func TestGroupDistillation_WindowA_UnrelatedSnapshotRemainsValidAndCommits(t *te
 	}
 
 	// Distill snapshot B: must proceed and succeed because B was not revoked
-	compactor.distillGroupMemories(session, owner, modelrouter.Scope{GroupID: groupID}, snapshotB)
+	compactor.distillGroupMemories(session, owner, modelservice.Scope{GroupID: groupID}, snapshotB)
 
 	entries, err := gStore.ListAll()
 	if err != nil {
@@ -2954,7 +2954,7 @@ func TestGroupDistillation_WindowA_UnrelatedSnapshotRemainsValidAndCommits(t *te
 		return string(rawJSON_A), nil
 	}
 
-	compactor.distillGroupMemories(session, owner, modelrouter.Scope{GroupID: groupID}, snapshotA)
+	compactor.distillGroupMemories(session, owner, modelservice.Scope{GroupID: groupID}, snapshotA)
 
 	entriesAfterA, err := gStore.ListAll()
 	if err != nil {
@@ -3048,7 +3048,7 @@ func TestGroupDistillation_SameSenderDistinctMessages_RevocationOfTurnBDoesNotIn
 		return string(rawJSON_A), nil
 	}
 
-	compactor.distillGroupMemories(session, owner, modelrouter.Scope{GroupID: groupID}, snapshotA)
+	compactor.distillGroupMemories(session, owner, modelservice.Scope{GroupID: groupID}, snapshotA)
 
 	entries, err := gStore.ListAll()
 	if err != nil {
@@ -3102,7 +3102,7 @@ func TestGroupDistillation_SameSenderDistinctMessages_RevocationOfTurnBDoesNotIn
 		return string(rawJSON_C), nil
 	}
 
-	compactor.distillGroupMemories(session, owner, modelrouter.Scope{GroupID: groupID}, snapshotC)
+	compactor.distillGroupMemories(session, owner, modelservice.Scope{GroupID: groupID}, snapshotC)
 
 	entriesAfterC, err := gStore.ListAll()
 	if err != nil {
@@ -3356,7 +3356,7 @@ func TestStagedGroupCompact_TwoSimultaneousIDLessWakeTurns_PromoteADoesNotCommit
 		return string(rawJSON_A), nil
 	}
 
-	compactor.distillGroupMemories(session, owner, modelrouter.Scope{GroupID: groupID}, snapshotA)
+	compactor.distillGroupMemories(session, owner, modelservice.Scope{GroupID: groupID}, snapshotA)
 
 	entries, err := gStore.ListAll()
 	if err != nil {

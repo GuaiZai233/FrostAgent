@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
 )
 
@@ -68,7 +68,7 @@ func TestGroupCompactor_RequestSeparatesInstructionsFromConversation(t *testing.
 				for _, msg := range messages {
 					session.AppendGroupCompactMessage(msg, compactor.MaxBufferSize())
 				}
-				scope := modelrouter.Scope{Platform: "onebot", GroupID: "synthetic_compact_group"}
+				scope := modelservice.Scope{Platform: "onebot", GroupID: "synthetic_compact_group"}
 				if mode == "manual" {
 					if err := compactor.ForceCompact(session, "group:synthetic_compact_group", scope); err != nil {
 						t.Fatalf("force compact: %v", err)

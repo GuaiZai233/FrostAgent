@@ -13,6 +13,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
@@ -26,7 +27,11 @@ func TestDialogueErrorsExposeOnlyTypeAndLookupUUID(t *testing.T) {
 	}{
 		{&url.Error{Op: "Post", URL: "https://endpoint.invalid/secret", Err: errors.New("synthetic-secret")}, "网络请求失败"},
 		{&openai.HTTPError{StatusCode: 401, Body: "https://endpoint.invalid/secret synthetic-secret"}, "Endpoint HTTP 401"},
-		{&openai.HTTPError{StatusCode: 400, Body: "https://endpoint.invalid/secret synthetic-secret"}, "Endpoint HTTP 400"},
+		{fmt.Errorf("wrapped: %w", &openai.HTTPError{StatusCode: 400, Body: "https://endpoint.invalid/secret synthetic-secret"}), "Endpoint HTTP 400"},
+		{&openai.HTTPError{StatusCode: 999, Body: "https://endpoint.invalid/secret synthetic-secret"}, "Endpoint 服务错误"},
+		{modelservice.ErrNetwork, "网络请求失败"},
+		{modelservice.ErrTemporary, "网络请求失败"},
+		{modelservice.HTTPError{StatusCode: 429}, "Endpoint HTTP 429"},
 		{context.DeadlineExceeded, "请求超时"},
 		{context.Canceled, "请求已取消"},
 		{errors.New("synthetic-secret"), "模型调用错误"},

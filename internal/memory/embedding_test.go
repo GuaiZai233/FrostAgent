@@ -21,6 +21,8 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -30,6 +32,7 @@ type embeddingFixture struct {
 	manager *Embeddings
 	store   *Store
 	router  *modelrouter.Manager
+	models  *modelservice.Client
 }
 
 func newEmbeddingFixture(t *testing.T, handler http.HandlerFunc) embeddingFixture {
@@ -49,15 +52,16 @@ func newEmbeddingFixture(t *testing.T, handler http.HandlerFunc) embeddingFixtur
 	if _, err := router.Publish(); err != nil {
 		t.Fatal(err)
 	}
+	models := modeltest.Client(t, router)
 	scope := runtimescope.New(nil, nil, nil)
 	t.Cleanup(func() { scope.Cancel(); scope.Wait() })
 	store := NewStore(filepath.Join(root, "brain.json"))
 	groups := NewGroupManager(root, scope)
-	manager, err := NewEmbeddings(scope, store, groups, router, nil)
+	manager, err := NewEmbeddings(scope, store, groups, models, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return embeddingFixture{manager, store, router}
+	return embeddingFixture{manager: manager, store: store, router: router, models: models}
 }
 func embeddingHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -102,7 +106,7 @@ func newSQLEmbeddingFixture(t *testing.T, db *storage.DB, handler http.HandlerFu
 	f := newEmbeddingFixture(t, handler)
 	f.store = NewSQLStore(db, instanceID)
 	var err error
-	f.manager, err = NewEmbeddings(f.manager.Scope, f.store, NewSQLGroupManager(db, instanceID, f.manager.Scope), f.router, nil)
+	f.manager, err = NewEmbeddings(f.manager.Scope, f.store, NewSQLGroupManager(db, instanceID, f.manager.Scope), f.models, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +206,7 @@ func exerciseEmbeddingTransientRecovery(t *testing.T, makeFixture func(http.Hand
 		embeddingHandler(w, r)
 	})
 	f.manager.reflector = NewReflector(f.store, NewCatalogStore(filepath.Join(t.TempDir(), "catalog.json")),
-		f.router.Provider(modelrouter.WorkloadReflection, false, time.Second), "embed", DefaultConfig())
+		f.models.Provider(modelservice.WorkloadReflection, time.Second), "embed", DefaultConfig())
 	f.manager.reflector.Scope = f.manager.Scope
 	s := SearchScope{Type: ScopePrivate, Owner: "synthetic-owner"}
 	seedEmbeddingMemory(t, f.store, "only", s.Owner, "warm tea")
@@ -292,7 +296,7 @@ func exerciseEmbeddingDimensionRecovery(t *testing.T, makeFixture func(http.Hand
 	}
 	if f.manager.vectorType != "" {
 		// Reload only persisted hashes, as on PostgreSQL cold startup.
-		fresh, err := NewEmbeddings(f.manager.Scope, f.store, f.manager.groups, f.router, nil)
+		fresh, err := NewEmbeddings(f.manager.Scope, f.store, f.manager.groups, f.models, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -430,7 +434,7 @@ func TestEmbeddingHotReloadRestartsCancelledFirstBuild(t *testing.T) {
 	close(release)
 	nextScope := runtimescope.New(nil, nil, nil)
 	t.Cleanup(func() { nextScope.Cancel(); nextScope.Wait() })
-	next, err := NewEmbeddings(nextScope, f.store, f.manager.groups, f.router, nil)
+	next, err := NewEmbeddings(nextScope, f.store, f.manager.groups, f.models, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,6 +553,8 @@ func TestEmbeddingWrappedNetworkFailureClassification(t *testing.T) {
 		{"connection failure", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, true},
 		{"timeout", context.DeadlineExceeded, true},
 		{"closed connection", io.EOF, true},
+		{"projected temporary error", modelservice.ErrTemporary, true},
+		{"projected permanent network error", modelservice.ErrNetwork, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			wrapped := &url.Error{Op: "Post", URL: "https://example.invalid/embeddings", Err: test.err}

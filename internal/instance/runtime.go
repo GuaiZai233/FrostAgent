@@ -40,6 +40,10 @@ type Runtime struct {
 	assembly       *runtimeAssembly
 	plugins        pluginSet
 	stopping       *atomic.Bool
+	// Management handlers may opt into releasing the transient instance
+	// operation lock while waiting on upstream requests; their provider run
+	// gate owns cancellation and late-result rejection.
+	releaseOperationLock func(method, path string) bool
 }
 
 // Manager-owned dependencies are borrowed for a single build. Neither a

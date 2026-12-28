@@ -9,7 +9,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
@@ -29,6 +29,8 @@ type Service struct {
 	version      string
 	wsListenAddr string
 	settingsMu   sync.Mutex
+	labels       func(context.Context) func(string) string
+	references   balancequery.References
 }
 
 // New creates a new BotStatusService.
@@ -110,7 +112,7 @@ func (s *Service) GetOverview(
 		return toolInfos[i].Name < toolInfos[j].Name
 	})
 
-	currentModel, currentModelDisplayName := s.currentModelNames()
+	currentModel, currentModelDisplayName := s.currentModelNames(ctx)
 	resp := &v1.GetOverviewResponse{
 		BotName:                 envOrDefault(s.engine, "BOT_NAME", "助手"),
 		Version:                 s.version,
@@ -143,21 +145,25 @@ func defaultString(value, fallback string) string {
 	return fallback
 }
 
-func (s *Service) publishedModelDisplayNames(ctx context.Context) modelrouter.ModelDisplayNames {
-	if s.engine == nil || s.engine.ModelRouter == nil {
-		return nil
-	}
-	// Labels are optional: preserve the recorded model on catalog failures and
-	// don't expose database or credential diagnostics in inspection responses.
-	names, _ := s.engine.ModelRouter.PublishedModelDisplayNames(ctx)
-	return names
+// WithCatalog connects the two existing, administrator-only catalog views.
+// Current inference always follows the public model dependency instead.
+func (s *Service) WithCatalog(labels func(context.Context) func(string) string, references balancequery.References) *Service {
+	s.labels, s.references = labels, references
+	return s
 }
 
-func (s *Service) currentModelNames() (upstreamModel, displayName string) {
-	if s.engine == nil || s.engine.ModelRouter == nil {
+func (s *Service) publishedModelDisplayNames(ctx context.Context) func(string) string {
+	if s.labels != nil {
+		return s.labels(ctx)
+	}
+	return func(upstream string) string { return upstream }
+}
+
+func (s *Service) currentModelNames(ctx context.Context) (upstreamModel, displayName string) {
+	if s.engine == nil || s.engine.Models == nil {
 		return "未配置", ""
 	}
-	target, err := s.engine.ModelRouter.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{})
+	target, err := s.engine.Models.Snapshot(ctx).Resolve(ctx, modelservice.WorkloadDialogue, modelservice.Scope{})
 	if err != nil {
 		return "已禁用", ""
 	}
@@ -506,7 +512,7 @@ func (s *Service) GetSessionContext(
 		resp.RecentStructuredMessages = append(resp.RecentStructuredMessages, groupMessageToProto(message))
 	}
 	if resp.Model != "" {
-		resp.ModelDisplayName = s.publishedModelDisplayNames(ctx).Resolve(resp.Model)
+		resp.ModelDisplayName = s.publishedModelDisplayNames(ctx)(resp.Model)
 	}
 
 	if isPrivateSession(sessionID) {

@@ -29,7 +29,7 @@ func TestNativeSkillsGenerationAndIsolation(t *testing.T) {
 		if !ok || policy == nil || policy.Store == nil || rt.Engine.Skills != nil {
 			t.Fatal("engine did not bind the runtime's native policy")
 		}
-		rt.Engine.ModelRouter = nil
+		rt.Engine.Models = nil
 		return rt
 	}
 	a, b := create(t, m, "skills-a"), create(t, m, "skills-b")
@@ -139,7 +139,7 @@ func TestNativeSkillsSpecialTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Stop()
-	rt.Engine.ModelRouter = nil
+	rt.Engine.Models = nil
 	pkg, err := skills.ParsePackage(map[string][]byte{"SKILL.md": []byte("---\nname: probe\ndescription: fixture\n---\nPROBE-BODY $ARGUMENTS")}, "")
 	if err != nil {
 		t.Fatal(err)

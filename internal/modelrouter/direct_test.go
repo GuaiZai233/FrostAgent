@@ -63,7 +63,7 @@ func TestDirectPublicationPreservesDraftAndTurnSnapshot(t *testing.T) {
 	if err != nil || oldTarget.ModelID != "model-a" {
 		t.Fatal("old snapshot changed")
 	}
-	if _, _, err := catalog.TestActiveModel(context.Background(), "model-a", "unrelated"); err == nil {
+	if _, _, err := catalog.testModel(context.Background(), "model-a", "unrelated", ActiveConfigurationOwner); err == nil {
 		t.Fatal("mismatched model was tested")
 	}
 }

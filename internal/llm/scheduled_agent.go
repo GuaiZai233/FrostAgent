@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
@@ -30,7 +30,7 @@ type ScheduledAgentInput struct {
 	Instruction string
 	LocalTime   string
 	Timezone    string
-	Scope       modelrouter.Scope
+	Scope       modelservice.Scope
 	Preview     bool
 	Tools       []ScheduledAgentTool
 }
@@ -50,14 +50,17 @@ func (e *Engine) RunScheduledAgent(ctx context.Context, input ScheduledAgentInpu
 		return result, errors.New("未配置定时任务可用的模型")
 	}
 	result.Model = e.ModelName
-	if e.ModelRouter != nil {
-		snapshot := e.ModelRouter.Snapshot()
-		target, resolveErr := snapshot.Resolve(modelrouter.WorkloadDialogue, input.Scope)
+	if e.Models != nil {
+		snapshot := e.Models.Snapshot(ctx)
+		target, resolveErr := snapshot.Resolve(ctx, modelservice.WorkloadDialogue, input.Scope)
 		if resolveErr != nil {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			return result, errors.New("定时任务的模型路由不可用")
 		}
 		result.Model = target.UpstreamModel
-		ctx = e.ModelRouter.WithSnapshot(ctx, snapshot)
+		ctx = e.Models.WithSnapshot(ctx, snapshot)
 	}
 
 	// A ZIP restore preserves task IDs, but the watchdog's access store is
@@ -104,7 +107,7 @@ func (e *Engine) RunScheduledAgent(ctx context.Context, input ScheduledAgentInpu
 			Model: result.Model, Messages: withSecurityNotice(messages, warning), Tools: definitions,
 			// Attribute to the existing dialogue route in global usage; the
 			// scheduler stores per-run accounting separately.
-			BoundedOutput: true, MaxTokens: scheduledOutputTokens, UsageModule: string(modelrouter.WorkloadDialogue),
+			BoundedOutput: true, MaxTokens: scheduledOutputTokens, UsageModule: string(modelservice.WorkloadDialogue),
 			Route: core.RouteContext{Platform: input.Scope.Platform, GroupID: input.Scope.GroupID},
 		})
 		if err := ctx.Err(); err != nil {

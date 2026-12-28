@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 func (m *Embeddings) withEntriesLocked(s SearchScope, fn func([]MemoryEntry) error) error {
@@ -211,11 +211,11 @@ func (m *Embeddings) searchAllPrivate(ctx context.Context, query string, limit i
 		}
 		ready = append(ready, s)
 	}
-	target, provider, err := m.router.EmbeddingSession(ctx, modelrouter.Scope{})
+	target, provider, err := m.models.EmbeddingSession(ctx, modelservice.Scope{})
 	if err != nil {
 		return nil, err
 	}
-	fp := modelrouter.EmbeddingFingerprint(target)
+	fp := target.EmbeddingFingerprint
 	generations := make(map[SearchScope]uint64, len(ready))
 	for _, s := range ready {
 		generation, err := m.indexGeneration(s, fp)

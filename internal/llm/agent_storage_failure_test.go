@@ -3,7 +3,7 @@ package llm
 import (
 	"context"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -32,7 +32,7 @@ func TestMemoryDatabaseFailureStopsAgentBeforeProvider(t *testing.T) {
 		ctx  RunContext
 	}{
 		{name: "private", ctx: RunContext{Owner: "test-user"}},
-		{name: "group", ctx: RunContext{Owner: "group:test-group", RouteScope: modelrouter.Scope{Platform: "telegram", GroupID: "test-group"}}},
+		{name: "group", ctx: RunContext{Owner: "group:test-group", RouteScope: modelservice.Scope{Platform: "telegram", GroupID: "test-group"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provider := &mockTraceProvider{}
@@ -102,7 +102,7 @@ func TestPersistentSessionsContinueAfterMemoryDatabaseFailure(t *testing.T) {
 		if group {
 			run.Owner = "group:synthetic-group"
 			run.SessionID = run.Owner
-			run.RouteScope = modelrouter.Scope{Platform: "telegram", GroupID: "synthetic-group"}
+			run.RouteScope = modelservice.Scope{Platform: "telegram", GroupID: "synthetic-group"}
 		}
 		sm.GetOrCreate(run.SessionID)
 		result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "continue"}}, run)

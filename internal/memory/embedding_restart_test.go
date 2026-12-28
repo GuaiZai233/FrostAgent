@@ -218,7 +218,7 @@ func exercisePostgresEmbeddingStorageLoss(t *testing.T, lossStatement, base stri
 	scope := runtimescope.New(nil, nil, nil)
 	defer func() { scope.Cancel(); scope.Wait() }()
 	store := NewSQLStore(db, "synthetic-recovery-instance")
-	restored, err := NewEmbeddings(scope, store, NewSQLGroupManager(db, "synthetic-recovery-instance", scope), f.router, nil)
+	restored, err := NewEmbeddings(scope, store, NewSQLGroupManager(db, "synthetic-recovery-instance", scope), f.models, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -215,7 +215,7 @@ func newManager(root string, global *instanceconfig.Store, db *storage.DB, build
 	}
 	m.billing.Store(billing.NewClient(base, cfg.ServiceToken, cfg.Timeout))
 	mux := http.NewServeMux()
-	path, handler := pbconnect.NewModelRouterServiceHandler(routersvc.New(modelrouter.NewSQL(db, "")))
+	path, handler := routersvc.Handler(modelrouter.Plugin{DB: db})
 	mux.Handle(path, handler)
 	p, h := pbconnect.NewLogServiceHandler(logsvc.New(logs.General))
 	mux.Handle(p, h)
@@ -851,10 +851,14 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 	urlCopy := *r.URL
 	urlCopy.Path = path
 	req.URL = &urlCopy
-	if scheduledExecution {
-		// Preview and resend are admitted against the selected runtime by
-		// its handler. They must not hold the instance operation lock while
-		// waiting for a model, connector, or platform acknowledgement.
+	detachedExecution := scheduledExecution
+	if !detachedExecution && readOnly && rt.releaseOperationLock != nil {
+		detachedExecution = rt.releaseOperationLock(r.Method, path)
+	}
+	if detachedExecution {
+		// Execution is now admitted against the selected runtime by a handler
+		// that owns its lifecycle gate. It must not hold the instance operation
+		// lock while waiting for a model, connector, or platform acknowledgement.
 		opUnlock()
 		opUnlock = nil
 		rt.Handler.ServeHTTP(w, req)

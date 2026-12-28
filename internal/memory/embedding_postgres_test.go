@@ -139,7 +139,7 @@ func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
 	// Exercise the real index/query lifecycle, not only SQL helpers.
 	f := newEmbeddingFixture(t, embeddingHandler)
 	f.store = NewSQLStore(db, "instance-a")
-	f.manager, err = NewEmbeddings(f.manager.Scope, f.store, NewSQLGroupManager(db, "instance-a", f.manager.Scope), f.router, nil)
+	f.manager, err = NewEmbeddings(f.manager.Scope, f.store, NewSQLGroupManager(db, "instance-a", f.manager.Scope), f.models, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
 	}
 	scope := runtimescope.New(nil, nil, nil)
 	defer func() { scope.Cancel(); scope.Wait() }()
-	fresh, err := NewEmbeddings(scope, f.store, NewSQLGroupManager(db, "instance-a", scope), f.router, nil)
+	fresh, err := NewEmbeddings(scope, f.store, NewSQLGroupManager(db, "instance-a", scope), f.models, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
