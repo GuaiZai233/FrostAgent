@@ -117,8 +117,16 @@ func (p *Provider) Stream(ctx context.Context, req core.ChatRequest, emit func(c
 		return nil, pluginlife.ErrOperation
 	}
 	s := p.client.snapshot(ctx)
+	// A transport timeout cannot unblock a synchronous callback. Give the
+	// sink and the provider the same deadline before starting the request.
+	timeout := p.timeout
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	sink := &streamSink{parent: ctx, service: s.service, emit: emit}
-	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{p.workload, req, p.timeout, sink})
+	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{p.workload, req, timeout, sink})
 	if err != nil && (errors.Is(err, pluginlife.ErrRetired) || ctx.Err() != nil) {
 		return nil, err
 	}
@@ -143,8 +151,14 @@ var errSinkStopped = errors.New("model stream sink stopped")
 // bind is called inside CallOperation. Only cancellation crosses back into the
 // consumer; its private callback error is never handed to the provider.
 func (s *streamSink) bind(call context.Context) (func(string) error, func()) {
-	ctx, cancel := context.WithCancel(s.parent)
-	stop := context.AfterFunc(call, cancel)
+	deadline, _ := call.Deadline() // Stream always supplies a request deadline.
+	ctx, cancel := context.WithDeadline(s.parent, deadline)
+	stop := context.AfterFunc(call, func() {
+		// Let the shared deadline expire as DeadlineExceeded, not Canceled.
+		if call.Err() != context.DeadlineExceeded {
+			cancel()
+		}
+	})
 	var mu sync.Mutex
 	closed := false
 	yield := func(text string) (err error) {

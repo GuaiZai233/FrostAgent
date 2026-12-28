@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -76,6 +77,99 @@ func TestModelServicePrivateErrors(t *testing.T) {
 	check(err)
 	if !errors.Is(err, modelservice.ErrNetwork) || !modelservice.Retryable(err) {
 		t.Error("connection refusal lost its retry classification")
+	}
+}
+
+func TestModelServicePinnedRequestsIndependentOfBlockedSnapshot(t *testing.T) {
+	arrived := make(chan struct{}, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		arrived <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			t.Error("request was not canceled")
+		}
+	}))
+	defer server.Close()
+	db := seedStreamingModel(t, server)
+	graph, client := registerModel(t, db, nil)
+	var other *modelservice.Client
+	if err := graph.Register(t.Context(), pluginlife.Definition{
+		ID: "sql-reader", Version: "test", Source: pluginlife.Native,
+		RequiresServices: []string{modelservice.Name},
+		Activate: func(_ context.Context, run *pluginlife.Run) error {
+			other = modelservice.ForRun(run)
+			return nil
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pinned := client.WithSnapshot(ctx, client.Snapshot(ctx))
+	_, embed, err := client.EmbeddingSession(pinned, Scope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := client.Provider(WorkloadDialogue, 5*time.Second)
+	pool := db.SQL.(*sql.DB)
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	waits := pool.Stats().WaitCount
+	blocked := make(chan struct{})
+	go func() { other.Snapshot(ctx); close(blocked) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for pool.Stats().WaitCount == waits {
+		if time.Now().After(deadline) {
+			t.Fatal("other snapshot did not enter SQL")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// None of these calls needs a new snapshot or a paid-response write.
+	done := make(chan error, 3)
+	go func() { _, err := provider.Chat(pinned, core.ChatRequest{}); done <- err }()
+	go func() {
+		_, err := provider.Stream(pinned, core.ChatRequest{}, func(context.Context, string) error { return nil })
+		done <- err
+	}()
+	go func() { _, err := embed.Embed(pinned, core.EmbeddingRequest{Input: []string{"test"}}); done <- err }()
+	for range 3 {
+		select {
+		case <-arrived:
+		case err := <-done:
+			t.Fatalf("pinned call failed before reaching HTTP: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("pinned request blocked behind another consumer's SQL read")
+		}
+	}
+	drained := make(chan error, 1)
+	go func() { drained <- graph.Disable("reader") }()
+	select {
+	case err := <-drained:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("consumer disable blocked behind SQL")
+	}
+	for range 3 {
+		select {
+		case err := <-done:
+			if !errors.Is(err, pluginlife.ErrRetired) {
+				t.Errorf("pinned request: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("pinned call did not drain")
+		}
+	}
+	select {
+	case <-blocked:
+		t.Fatal("disabling one consumer interrupted an unrelated SQL read")
+	default:
 	}
 }
 

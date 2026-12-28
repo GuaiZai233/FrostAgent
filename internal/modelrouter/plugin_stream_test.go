@@ -19,7 +19,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 )
 
-func streamingModel(t *testing.T, server *httptest.Server) (*pluginlife.Manager, *modelservice.Provider, *tokenusage.Store) {
+func seedStreamingModel(t *testing.T, server *httptest.Server) *storage.DB {
 	t.Helper()
 	db := catalogTestDB(t, storage.SQLite)
 	catalog := seedCatalog(t, db, server.URL)
@@ -31,7 +31,23 @@ func streamingModel(t *testing.T, server *httptest.Server) (*pluginlife.Manager,
 	if _, err := catalog.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	bindInstance(t, NewSQL(db, "instance-a"), "model-a")
+	routes := NewSQL(db, "instance-a")
+	cfg = routes.Draft()
+	for _, workload := range []Workload{WorkloadDialogue, WorkloadEmbedding} {
+		cfg.GlobalBindings[workload] = Binding{Mode: BindingModel, ModelID: "model-a"}
+	}
+	if err := routes.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routes.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func streamingModel(t *testing.T, server *httptest.Server, timeout time.Duration) (*pluginlife.Manager, *modelservice.Provider, *tokenusage.Store) {
+	t.Helper()
+	db := seedStreamingModel(t, server)
 	usage, err := tokenusage.New(db, "instance-a", "")
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +58,7 @@ func streamingModel(t *testing.T, server *httptest.Server) (*pluginlife.Manager,
 	if err != nil || !target.Streaming || !target.HasCapability("TOOLS") {
 		t.Fatalf("capabilities: %+v %v", target, err)
 	}
-	return graph, client.Provider(modelservice.WorkloadDialogue, 5*time.Second), usage
+	return graph, client.Provider(modelservice.WorkloadDialogue, timeout), usage
 }
 
 func TestModelServiceStreamBeforeCompletion(t *testing.T) {
@@ -80,7 +96,7 @@ func TestModelServiceStreamBeforeCompletion(t *testing.T) {
 		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"二","tool_calls":[{"index":0,"function":{"name":"up","arguments":"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n"+`data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3,"prompt_tokens_details":{"cached_tokens":0}}}`+"\n\ndata: [DONE]\n\n")
 	}))
 	defer server.Close()
-	_, provider, usage := streamingModel(t, server)
+	_, provider, usage := streamingModel(t, server, 0)
 	req := core.ChatRequest{
 		Messages: []core.ChatMessage{
 			{Role: core.RoleUser, Content: []core.ContentPart{{Type: "text", Text: "input"}, {Type: "image_url", ImageURL: &core.ImageURL{URL: "data:image/png;base64,eA=="}}}},
@@ -89,7 +105,10 @@ func TestModelServiceStreamBeforeCompletion(t *testing.T) {
 		}, Tools: []core.Tool{{Name: "lookup", Parameters: map[string]any{"type": "object"}}},
 	}
 	var parts []string
-	response, err := provider.Stream(t.Context(), req, func(_ context.Context, text string) error {
+	response, err := provider.Stream(t.Context(), req, func(call context.Context, text string) error {
+		if deadline, ok := call.Deadline(); !ok || time.Until(deadline) > 120*time.Second {
+			t.Error("default request timeout missing from sink")
+		}
 		parts = append(parts, text)
 		if len(parts) == 1 {
 			close(first)
@@ -119,7 +138,7 @@ func TestModelServiceStreamBeforeCompletion(t *testing.T) {
 }
 
 func TestModelServiceStreamCancellation(t *testing.T) {
-	for _, reason := range []string{"caller", "sink", "disable", "consumer"} {
+	for _, reason := range []string{"caller", "sink", "disable", "consumer", "timeout"} {
 		t.Run(reason, func(t *testing.T) {
 			closed := make(chan struct{})
 			var calls atomic.Int32
@@ -143,7 +162,11 @@ func TestModelServiceStreamCancellation(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			graph, provider, _ := streamingModel(t, server)
+			timeout := 5 * time.Second
+			if reason == "timeout" {
+				timeout = 400 * time.Millisecond
+			}
+			graph, provider, _ := streamingModel(t, server, timeout)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			seen := make(chan struct{})
@@ -157,6 +180,9 @@ func TestModelServiceStreamCancellation(t *testing.T) {
 					}
 					select {
 					case <-call.Done():
+						if reason == "timeout" && call.Err() != context.DeadlineExceeded {
+							t.Errorf("sink timeout: %v", call.Err())
+						}
 						return call.Err()
 					case <-time.After(2 * time.Second):
 						t.Error("blocked sink never received cancellation")
@@ -175,6 +201,8 @@ func TestModelServiceStreamCancellation(t *testing.T) {
 			}
 			want := sink
 			switch reason {
+			case "timeout":
+				want = context.DeadlineExceeded
 			case "caller":
 				cancel()
 				want = context.Canceled
@@ -202,6 +230,9 @@ func TestModelServiceStreamCancellation(t *testing.T) {
 			}
 			select {
 			case <-closed:
+				if reason == "timeout" && ctx.Err() != nil {
+					t.Fatal("request timeout canceled the parent")
+				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("server did not observe cancellation")
 			}

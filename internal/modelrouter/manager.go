@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const configurationVersion = 1
@@ -44,7 +45,7 @@ type Manager struct {
 	draft               Configuration
 	secrets             *SecretBackend
 	loadErr             error
-	usage               *tokenusage.Store
+	usage               atomic.Pointer[tokenusage.Store]
 	ReserveEndpoints    func([]Endpoint) error
 	db                  *storage.DB
 	instanceID          string
