@@ -101,6 +101,9 @@ func TestModuleAuthorizationAndRecovery(t *testing.T) {
 	file, upgrade := load("local"), load("local-upgrade")
 	instance := "source"
 	e := read(instance)
+	if permissions := e.Status().Permissions; permissions == nil || len(permissions) != 0 {
+		t.Fatalf("uninstalled permissions must be an empty array, got %#v", permissions)
+	}
 	change := func(cmd Command) {
 		t.Helper()
 		cmd.ID = Local

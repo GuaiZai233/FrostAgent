@@ -11,12 +11,13 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/GuaiZai233/FrostAgent/internal/plugins/artifacts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 )
 
 const (
 	FormatVersion   = 1
-	MiddlewareID    = "frostagent.plugins"
+	MiddlewareID    = artifacts.ModuleID
 	PluginsMember   = "plugins.json"
 	AssetMemberRoot = "plugins/assets/"
 	FileMemberRoot  = "plugins/files/"

@@ -185,7 +185,8 @@ pnpm --filter frostagent_core build
 pnpm --filter frostagent_core test
 pnpm exec eslint libs/frostagent-core
 pnpm exec prettier --check libs/frostagent-core
-go test -tags plugins,purego ./internal/plugins
+go test ./internal/plugins/artifacts
+go test -tags plugins,purego ./internal/plugins/...
 go test ./internal/pluginquota
 go test -tags plugins,purego ./internal/pluginresources
 go test ./internal/pluginbackup
@@ -193,6 +194,8 @@ go test -tags plugins,purego ./internal/instance -run 'TestPluginFullBackup|Test
 ```
 
 `build` 用固定版本 Cordis `4.0.0-rc.15` 和 esbuild `0.25.12` 把 SDK、适配器、示例一起打包。输出到 [internal/plugins/artifacts](../../internal/plugins/artifacts)，不提交五个生成包。先核对该目录已提交的 `trust.json` 中的整包 SHA-256，再写入制品；普通构建不更新信任列表。实验 Host 构建前先执行此步。随附包由 Host 嵌入，本地包通过同一实验管理流程安装，不要复制散装 JS 或自行改写 JSON（包括换行）。
+
+默认 Host 只使用 `internal/plugins/artifacts` 校验制品和净化旧备份，只嵌入 `trust.json`。`plugins` 构建才包含随附制品、脚本调度和社区插件管理。两种构建共享身份及摘要校验，离线恢复不会带回审批摘要、会话授权或执行权限。
 
 只有在主动变更并审查示例、SDK 或构建依赖后，才由维护者执行 `pnpm --filter frostagent_core update-trust`，复跑上述验证，并将源码和 `trust.json` 的变更一并审核。摘要不符时先排查输入和工具版本，不要在 CI 中自动刷新。更新本地摘要不能让已构建的 Host 信任新包。
 

@@ -1,6 +1,6 @@
-// Package plugins implements the Host's trusted repository package contract.
+// Package artifacts validates pinned packages and P7 backup records.
 // It has no JS dependency and never resolves URLs, paths or package names.
-package plugins
+package artifacts
 
 import (
 	"crypto/sha256"
@@ -51,6 +51,13 @@ func (v Verified) ID() string            { return v.metadata.Name }
 func (v Verified) Version() string       { return v.metadata.Version }
 func (v Verified) Permissions() []string { return slices.Clone(v.permissions) }
 func (v Verified) Script() string        { return v.script }
+
+// MatchesPermissions checks the full declaration in order without copying
+// the permission list on every session admission.
+func (v Verified) MatchesPermissions(grants []string) bool {
+	return slices.Equal(v.permissions, grants)
+}
+
 func (v Verified) NewerThan(version string) bool {
 	return fullVersion(version) && semver.Compare("v"+v.Version(), "v"+version) > 0
 }

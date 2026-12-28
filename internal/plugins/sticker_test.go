@@ -66,7 +66,8 @@ func TestStickerProviderAuthorityAndRestore(t *testing.T) {
 	change(Command{Action: "install", Version: "1.2.0"}, false)
 	change(Command{Action: "install", Version: "1.0.0", Artifact: stickerDefault}, false)
 	s := change(Command{Action: "install", Version: "1.0.0"}, true)
-	if s.StickerMode != GoMode || !s.Installed || s.Enabled || !slices.Equal(s.Permissions, stickerPermissions) {
+	wantPermissions := []string{"agent.tools.register", "agent.plugin_context.modify", "stickers.read", "stickers.collect", "stickers.summarize", "messages.send"}
+	if s.StickerMode != GoMode || !s.Installed || s.Enabled || !slices.Equal(s.Permissions, wantPermissions) {
 		t.Fatal(s)
 	}
 	change(Command{Action: "enable", Confirm: true}, false)

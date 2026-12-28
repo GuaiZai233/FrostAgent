@@ -1,4 +1,4 @@
-package plugins
+package artifacts
 
 import (
 	_ "embed"
@@ -11,7 +11,7 @@ import (
 // themselves are verified from caller/archive input and are never embedded
 // unless the plugins build tag links the bundled envelopes.
 //
-//go:embed artifacts/trust.json
+//go:embed trust.json
 var trust []byte
 
 // Verify rechecks an artifact envelope and its trust pin without executing or

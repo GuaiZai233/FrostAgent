@@ -19,7 +19,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
-	"github.com/GuaiZai233/FrostAgent/internal/plugins"
+	"github.com/GuaiZai233/FrostAgent/internal/plugins/artifacts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
@@ -64,13 +64,13 @@ func TestDefaultBuildPluginBackupFailsClosedOnUntrustedRecord(t *testing.T) {
 	id := create(t, m, "phase3c-default-untrusted").ID
 	rawRecord, err := json.Marshal(map[string]any{
 		"revision": "legacy-untrusted", "artifact": `{"metadata":{"name":"localdemo"}}`,
-		"approvedDigest": "", "enabled": false, "grants": []string{plugins.Echo},
+		"approvedDigest": "", "enabled": false, "grants": []string{artifacts.Echo},
 		"sessions": []string{}, "allSessions": false, "count": 1, "audit": []string{},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := storage.ModulePayload{ModuleID: pluginbackup.MiddlewareID, RecordID: plugins.Local,
+	payload := storage.ModulePayload{ModuleID: pluginbackup.MiddlewareID, RecordID: artifacts.Local,
 		FormatVersion: 1, Data: rawRecord, SHA256: storage.ModulePayloadDigest(rawRecord)}
 	if err := m.db.RestoreModulePayloads(t.Context(), id, []storage.ModulePayload{payload}); err != nil {
 		t.Fatal(err)
@@ -91,7 +91,7 @@ func TestDefaultBuildPluginBackupSanitizesLegacyRecord(t *testing.T) {
 	rawRecord, err := json.Marshal(map[string]any{
 		"revision": "legacy-default-r1", "artifact": rawArtifact,
 		"approvedDigest": storage.ModulePayloadDigest(artifact),
-		"enabled":        true, "grants": []string{plugins.Echo, plugins.Count},
+		"enabled":        true, "grants": []string{artifacts.Echo, artifacts.Count},
 		"sessions": []string{"synthetic-default-session"}, "allSessions": false,
 		"count": 4, "audit": []string{"install 1.1.0", "enable"},
 	})
@@ -100,13 +100,13 @@ func TestDefaultBuildPluginBackupSanitizesLegacyRecord(t *testing.T) {
 	}
 	opaque := []byte(`{"opaque":"keep-unrelated-module"}`)
 	payloads := []storage.ModulePayload{
-		{ModuleID: pluginbackup.MiddlewareID, RecordID: plugins.Local, FormatVersion: 1, Data: rawRecord, SHA256: storage.ModulePayloadDigest(rawRecord)},
+		{ModuleID: pluginbackup.MiddlewareID, RecordID: artifacts.Local, FormatVersion: 1, Data: rawRecord, SHA256: storage.ModulePayloadDigest(rawRecord)},
 		{ModuleID: "future.other", RecordID: "opaque/one", FormatVersion: 1, Data: opaque, SHA256: storage.ModulePayloadDigest(opaque)},
 	}
 	if err := m.db.RestoreModulePayloads(t.Context(), id, payloads); err != nil {
 		t.Fatal(err)
 	}
-	for _, owner := range []string{plugins.Local, "owner-b"} {
+	for _, owner := range []string{artifacts.Local, "owner-b"} {
 		dir := filepath.Join(m.dir(id), "plugin-files", hex.EncodeToString([]byte(owner)), "data")
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -129,7 +129,7 @@ func TestDefaultBuildPluginBackupSanitizesLegacyRecord(t *testing.T) {
 	}
 	var record *pluginbackup.Record
 	for _, plugin := range decoded.Plugins.Plugins {
-		if plugin.ID == plugins.Local {
+		if plugin.ID == artifacts.Local {
 			record = plugin.Record
 		}
 	}
@@ -185,7 +185,7 @@ func TestDefaultBuildPluginBackupSanitizesLegacyRecord(t *testing.T) {
 	}
 	foundPlugin, foundOpaque := false, false
 	for _, payload := range restoredPayloads {
-		if payload.ModuleID == pluginbackup.MiddlewareID && payload.RecordID == plugins.Local {
+		if payload.ModuleID == pluginbackup.MiddlewareID && payload.RecordID == artifacts.Local {
 			foundPlugin = true
 			text := string(payload.Data)
 			if strings.Contains(text, `"grants"`) || strings.Contains(text, "synthetic-default-session") ||
@@ -200,7 +200,7 @@ func TestDefaultBuildPluginBackupSanitizesLegacyRecord(t *testing.T) {
 	if !foundPlugin || !foundOpaque {
 		t.Fatalf("restored payloads plugin=%t opaque=%t", foundPlugin, foundOpaque)
 	}
-	if data, err := os.ReadFile(filepath.Join(m.dir(restored.ID), "plugin-files", hex.EncodeToString([]byte(plugins.Local)), "data", "localdemo.txt")); err != nil || string(data) != "file-localdemo" {
+	if data, err := os.ReadFile(filepath.Join(m.dir(restored.ID), "plugin-files", hex.EncodeToString([]byte(artifacts.Local)), "data", "localdemo.txt")); err != nil || string(data) != "file-localdemo" {
 		t.Fatalf("restored default build plugin file = %q %v", data, err)
 	}
 
@@ -326,18 +326,18 @@ func TestDefaultBuildResidualPurgeClearsP7CountAndPreservesAudit(t *testing.T) {
 	id := create(t, m, "phase3c-default-purge").ID
 	rawRecord, err := json.Marshal(map[string]any{
 		"revision": "legacy-purge-r1", "artifact": "", "approvedDigest": "",
-		"enabled": true, "grants": []string{plugins.Echo}, "sessions": []string{"synthetic-purge-session"},
+		"enabled": true, "grants": []string{artifacts.Echo}, "sessions": []string{"synthetic-purge-session"},
 		"allSessions": false, "count": 3, "audit": []string{"install legacy", "old audit"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := storage.ModulePayload{ModuleID: pluginbackup.MiddlewareID, RecordID: plugins.Local,
+	payload := storage.ModulePayload{ModuleID: pluginbackup.MiddlewareID, RecordID: artifacts.Local,
 		FormatVersion: 1, Data: rawRecord, SHA256: storage.ModulePayloadDigest(rawRecord)}
 	if err := m.db.RestoreModulePayloads(t.Context(), id, []storage.ModulePayload{payload}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.PurgePluginData(id, plugins.Local); err != nil {
+	if err := m.PurgePluginData(id, artifacts.Local); err != nil {
 		t.Fatalf("default build residual purge failed: %v", err)
 	}
 	payloads, err := m.db.ModulePayloads(t.Context(), id)
@@ -346,7 +346,7 @@ func TestDefaultBuildResidualPurgeClearsP7CountAndPreservesAudit(t *testing.T) {
 	}
 	found := false
 	for _, payload := range payloads {
-		if payload.ModuleID != pluginbackup.MiddlewareID || payload.RecordID != plugins.Local {
+		if payload.ModuleID != pluginbackup.MiddlewareID || payload.RecordID != artifacts.Local {
 			continue
 		}
 		found = true

@@ -1,4 +1,4 @@
-package plugins
+package artifacts
 
 import (
 	"crypto/sha256"
@@ -58,14 +58,28 @@ const sample = `{"metadata":{"name":"localdemo","version":"1.0.0","api_version":
 func pin(data string) map[string]string {
 	return map[string]string{"local.json": fmt.Sprintf("%x", sha256.Sum256([]byte(data)))}
 }
+
+func TestVerifiedPermissionsRequireExactDeclaration(t *testing.T) {
+	raw := strings.Replace(sample, `"demo.echo"`, `"demo.echo","demo.count"`, 1)
+	v, err := verify(Local, raw, "unknown", pin(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.MatchesPermissions([]string{Echo, Count}) {
+		t.Fatal("rejected exact declaration")
+	}
+	for _, grants := range [][]string{nil, {Echo}, {Count, Echo}, {Echo, Echo}, {Echo, Count, Count}} {
+		if v.MatchesPermissions(grants) {
+			t.Errorf("matched different grants: %v", grants)
+		}
+	}
+}
+
 func TestManifestAndSource(t *testing.T) {
 	pins := pin(sample)
 	v, err := verify(Local, sample, "unknown", pins)
 	if err != nil || v.ID() != Local || v.Script() != "fixture" || !v.NewerThan("0.9.0") || v.NewerThan("1.0.0") {
 		t.Fatal(v, err)
-	}
-	if got := v.DispatchScript(); got != v.Script()+"\nP7.dispatch;" || (Verified{}).DispatchScript() != "" {
-		t.Fatalf("unexpected dispatch script: %q", got)
 	}
 	v.Permissions()[0] = "other"
 	if v.Permissions()[0] != Echo {
