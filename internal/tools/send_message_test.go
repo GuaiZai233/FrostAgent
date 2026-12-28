@@ -59,6 +59,22 @@ func TestSendMsgToolAdvertisesNativeMentionContract(t *testing.T) {
 	messages := properties["messages"].(map[string]any)
 	items := messages["items"].(map[string]any)
 	branches := messageComponentBranches(t, items)
+	seen := map[string]struct{}{}
+	for _, branch := range branches {
+		properties := branch["properties"].(map[string]any)
+		typeSchema := properties["type"].(map[string]any)
+		for _, kind := range typeSchema["enum"].([]string) {
+			seen[kind] = struct{}{}
+		}
+	}
+	kinds := make([]string, 0, len(seen))
+	for kind := range seen {
+		kinds = append(kinds, kind)
+	}
+	slices.Sort(kinds)
+	if want := []string{"file", "image", "mention_specific", "mention_user", "plain", "quote", "record", "video"}; !slices.Equal(kinds, want) {
+		t.Fatalf("send_message component types = %v, want %v", kinds, want)
+	}
 	mentionUser := findMessageComponentBranch(t, branches, "mention_user")
 	if mentionUser == nil {
 		t.Fatalf("send_message component union does not include mention_user: %v", branches)
@@ -183,7 +199,6 @@ func TestSendMsgToolSchemaAcceptsBasicTypesAndChains(t *testing.T) {
 		{"plain", `{"messages":[{"type":"plain","text":"fixture"}]}`},
 		{"mention_user", `{"messages":[{"type":"mention_user","mention_user_id":"10001"}]}`},
 		{"quote", `{"messages":[{"type":"quote","message_id":"101"}]}`},
-		{"mention_specific", `{"messages":[{"type":"mention_specific","message_id":"101"}]}`},
 	} {
 		if err := validateSendMessageJSON(t, schema, tc.raw); err != nil {
 			t.Errorf("%s should be valid: %v", tc.name, err)
@@ -286,6 +301,13 @@ func TestSendMsgToolSchemaRejectsWrongFieldsForPlainAndMentionSpecific(t *testin
 		{"plain path", `{"messages":[{"type":"plain","path":"/sandbox/fixture.png"}]}`},
 		{"mention_specific URL", `{"messages":[{"type":"mention_specific","url":"https://example.invalid/fixture.png"}]}`},
 		{"mention_specific path", `{"messages":[{"type":"mention_specific","path":"/sandbox/fixture.png"}]}`},
+		{"plain URL with text", `{"messages":[{"type":"plain","text":"fixture","url":"https://example.invalid/fixture.png"}]}`},
+		{"plain path with text", `{"messages":[{"type":"plain","text":"fixture","path":"/sandbox/fixture.png"}]}`},
+		{"mention_specific URL with message_id and plain", `{"messages":[{"type":"mention_specific","message_id":"101","url":"https://example.invalid/fixture.png"},{"type":"plain","text":"fixture reply"}]}`},
+		{"mention_specific path with message_id and plain", `{"messages":[{"type":"mention_specific","message_id":"101","path":"/sandbox/fixture.png"},{"type":"plain","text":"fixture reply"}]}`},
+		{"plain missing text", `{"messages":[{"type":"plain"}]}`},
+		{"mention_specific missing message_id", `{"messages":[{"type":"mention_specific"}]}`},
+		{"quote missing message_id", `{"messages":[{"type":"quote"}]}`},
 	} {
 		if err := validateSendMessageJSON(t, schema, tc.raw); err == nil {
 			t.Errorf("%s was accepted by the schema", tc.name)
