@@ -82,10 +82,12 @@ func (s session) Resolve(_ context.Context, workload Workload, scope Scope) (mod
 	result := modelservice.Target{
 		Mode: mode, ModelID: t.ModelID, ModelDisplayName: t.ModelDisplayName, UpstreamModel: t.UpstreamModel,
 		MaxInputTokens: t.MaxInputTokens, Capabilities: t.Capabilities,
-		InlineMedia: api.Format(t.APIFormat).SupportsInlineMedia(), Streaming: t.streaming(),
 	}
 	if workload == WorkloadEmbedding {
 		result.EmbeddingFingerprint = EmbeddingFingerprint(t)
+	} else {
+		result.InlineMedia = api.Format(t.APIFormat).SupportsInlineMedia()
+		result.Streaming = t.streaming()
 	}
 	return result, nil
 }

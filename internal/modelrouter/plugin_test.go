@@ -15,11 +15,12 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 )
 
-func registerModel(t *testing.T, db *storage.DB, usage *tokenusage.Store) (*pluginlife.Manager, *modelservice.Client) {
+func registerModel(t *testing.T, db *storage.DB, usage *tokenusage.Store, scopes ...*runtimescope.Scope) (*pluginlife.Manager, *modelservice.Client) {
 	t.Helper()
 	graph := pluginlife.New(t.Context(), nil)
 	t.Cleanup(func() {
@@ -41,7 +42,7 @@ func registerModel(t *testing.T, db *storage.DB, usage *tokenusage.Store) (*plug
 	if status, _ := graph.Status(consumer.ID); status.State != pluginlife.Waiting {
 		t.Fatal("model consumer started without a provider")
 	}
-	plugin := Plugin{DB: db, InstanceID: "instance-a", Usage: usage}
+	plugin := Plugin{DB: db, InstanceID: "instance-a", Usage: usage, Scope: runtimescope.First(scopes)}
 	if err := graph.Register(t.Context(), plugin.Definition("test"), true); err != nil {
 		t.Fatal(err)
 	}

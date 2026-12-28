@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
+
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
 const manualSecretStoreVersion = 1
@@ -154,11 +157,38 @@ func (b *SecretBackend) resolve(ctx context.Context, endpoint Endpoint) (string,
 		if ref == "" {
 			return "", fmt.Errorf("Secret 文件路径为空")
 		}
-		data, err := os.ReadFile(ref)
+		// Open nonblocking so a FIFO cannot stall even before Stat. Check
+		// the opened handle itself to catch pipes and path replacements.
+		file, err := os.OpenFile(ref, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
+			return "", errors.New("无法打开 Secret 文件")
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			return "", errors.New("Secret 文件必须为普通文件")
+		}
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		apiKey := strings.TrimSpace(string(data))
+		// Read in chunks so cancellation and size changes are observed even
+		// when a misconfigured file is large or still being written.
+		var key strings.Builder
+		var buf [4096]byte
+		for {
+			n, err := file.Read(buf[:])
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			key.Write(buf[:n])
+			if err == io.EOF && int64(key.Len()) == info.Size() {
+				break
+			}
+			if err != nil || int64(key.Len()) > info.Size() {
+				return "", errors.New("无法读取 Secret 文件")
+			}
+		}
+		apiKey := strings.TrimSpace(key.String())
 		if apiKey == "" {
 			return "", fmt.Errorf("Secret 文件为空")
 		}

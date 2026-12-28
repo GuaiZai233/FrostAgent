@@ -1,24 +1,63 @@
 package modelservice
 
 import (
+	"bytes"
 	"encoding/json"
+	"slices"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
 
-// Only the two open-ended fields can carry consumer code (e.g. MarshalJSON).
-// Reject it before a provider can execute it, including in a log or state hash.
-// The request remains native; no JSON round trip or recovery of provider panics.
-func validChatData(req core.ChatRequest) bool {
-	for _, msg := range req.Messages {
+// Check both open-ended fields before any provider can execute consumer code
+// through a custom marshaler. Only legacy JSON content needs conversion. All
+// providers must see typed media for protocol checks and request log redaction.
+func prepareChatData(req *core.ChatRequest) bool {
+	copied := false
+	for i, msg := range req.Messages {
 		switch msg.Content.(type) {
 		case nil, string, []core.ContentPart:
-		default:
-			// Messages restored from older checkpoints may contain JSON data.
-			if !plainData(msg.Content, 0) {
+			continue
+		}
+		if !plainData(msg.Content, 0) {
+			return false
+		}
+		body, err := json.Marshal(msg.Content)
+		if err != nil {
+			return false
+		}
+		var content any
+		switch body[0] {
+		case '"':
+			var text string
+			if json.Unmarshal(body, &text) != nil {
 				return false
 			}
+			content = text
+		case '[':
+			var parts []core.ContentPart
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.DisallowUnknownFields()
+			if dec.Decode(&parts) != nil {
+				return false
+			}
+			for _, part := range parts {
+				switch {
+				case part.Type == "text", part.Type == "image_url" && part.ImageURL != nil,
+					part.Type == "input_audio" && part.InputAudio != nil, part.Type == "video_url" && part.VideoURL != nil:
+				default:
+					return false
+				}
+			}
+			content = parts
+		case 'n': // JSON null
+		default:
+			return false
 		}
+		if !copied {
+			req.Messages = slices.Clone(req.Messages)
+			copied = true
+		}
+		req.Messages[i].Content = content
 	}
 	for _, tool := range req.Tools {
 		if !plainData(tool.Parameters, 0) {

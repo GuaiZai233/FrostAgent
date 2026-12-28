@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +51,7 @@ type Store struct {
 	db         *storage.DB
 	instanceID string
 	path       string
+	once       sync.Once
 	mu         *semaphore.Weighted
 	modules    map[string]Module
 	incomplete atomic.Bool
@@ -59,7 +61,7 @@ type Store struct {
 // usage outside editable/exported configuration without a schema migration.
 // The file fallback supports legacy runtimes that have not selected SQL.
 func New(db *storage.DB, instanceID, path string) (*Store, error) {
-	s := &Store{db: db, instanceID: instanceID, path: path, mu: semaphore.NewWeighted(1), modules: map[string]Module{}}
+	s := &Store{db: db, instanceID: instanceID, path: path, modules: map[string]Module{}}
 	if db == nil && path != "" {
 		data, err := os.ReadFile(path)
 		if err == nil {
@@ -79,6 +81,17 @@ func New(db *storage.DB, instanceID, path string) (*Store, error) {
 		}
 	}
 	return s, nil
+}
+
+// The zero value remains usable as an empty in-memory store.
+func (s *Store) lock(ctx context.Context) error {
+	s.once.Do(func() {
+		s.mu = semaphore.NewWeighted(1)
+		if s.modules == nil {
+			s.modules = make(map[string]Module)
+		}
+	})
+	return s.mu.Acquire(ctx, 1)
 }
 
 func knownModule(module string) bool {
@@ -149,7 +162,7 @@ func (s *Store) Record(module string, usage *core.Usage) (err error) {
 	// other writers, snapshots and restores, not just time in the transaction.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.mu.Acquire(ctx, 1); err != nil {
+	if err := s.lock(ctx); err != nil {
 		return err
 	}
 	defer s.mu.Release(1)
@@ -221,7 +234,7 @@ func (s *Store) Record(module string, usage *core.Usage) (err error) {
 func (s *Store) persistIncomplete() error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := s.mu.Acquire(ctx, 1); err != nil {
+	if err := s.lock(ctx); err != nil {
 		return err
 	}
 	defer s.mu.Release(1)
@@ -255,7 +268,7 @@ func (s *Store) Snapshot(ctx context.Context) (Snapshot, error) {
 	if s == nil {
 		return Snapshot{Version: 1}, nil
 	}
-	if err := s.mu.Acquire(ctx, 1); err != nil {
+	if err := s.lock(ctx); err != nil {
 		return Snapshot{}, err
 	}
 	defer s.mu.Release(1)
@@ -333,7 +346,7 @@ func (s *Store) Restore(ctx context.Context, snap Snapshot) error {
 	if err := Validate(snap); err != nil {
 		return err
 	}
-	if err := s.mu.Acquire(ctx, 1); err != nil {
+	if err := s.lock(ctx); err != nil {
 		return err
 	}
 	defer s.mu.Release(1)
