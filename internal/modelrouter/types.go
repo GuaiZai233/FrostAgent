@@ -2,23 +2,23 @@ package modelrouter
 
 import (
 	"encoding/json"
-	"errors"
 	"maps"
 	"slices"
-	"strings"
+
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
-type Workload string
+type Workload = modelservice.Workload
 
 const (
-	WorkloadDialogue      Workload = "dialogue"
-	WorkloadSubagent      Workload = "subagent"
-	WorkloadVision        Workload = "vision"
-	WorkloadMedia         Workload = "media"
-	WorkloadReflection    Workload = "reflection"
-	WorkloadMemoryExtract Workload = "memory_extract"
-	WorkloadGroupCompact  Workload = "group_compact"
-	WorkloadEmbedding     Workload = "embedding"
+	WorkloadDialogue      = modelservice.WorkloadDialogue
+	WorkloadSubagent      = modelservice.WorkloadSubagent
+	WorkloadVision        = modelservice.WorkloadVision
+	WorkloadMedia         = modelservice.WorkloadMedia
+	WorkloadReflection    = modelservice.WorkloadReflection
+	WorkloadMemoryExtract = modelservice.WorkloadMemoryExtract
+	WorkloadGroupCompact  = modelservice.WorkloadGroupCompact
+	WorkloadEmbedding     = modelservice.WorkloadEmbedding
 )
 
 var Workloads = []Workload{
@@ -32,16 +32,16 @@ var Workloads = []Workload{
 	WorkloadEmbedding,
 }
 
-type BindingMode string
+type BindingMode = modelservice.BindingMode
 
 const (
 	BindingInherit        BindingMode = "inherit"
-	BindingModel          BindingMode = "model"
-	BindingDisabled       BindingMode = "disabled"
-	BindingFollowDialogue BindingMode = "follow_dialogue"
+	BindingModel                      = modelservice.BindingModel
+	BindingDisabled                   = modelservice.BindingDisabled
+	BindingFollowDialogue             = modelservice.BindingFollowDialogue
 )
 
-var ErrDisabled = errors.New("model workload is disabled")
+var ErrDisabled = modelservice.ErrDisabled
 
 type APIKeyStorage string
 
@@ -121,17 +121,7 @@ func (c Configuration) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-type Scope struct {
-	Platform string
-	GroupID  string
-}
-
-func (s Scope) Normalized() Scope {
-	return Scope{
-		Platform: strings.ToLower(strings.TrimSpace(s.Platform)),
-		GroupID:  strings.TrimSpace(s.GroupID),
-	}
-}
+type Scope = modelservice.Scope
 
 type Target struct {
 	EndpointID          string
@@ -164,16 +154,7 @@ func (t Target) HasCapability(capability string) bool {
 }
 
 func hasCapability(capabilities []string, capability string) bool {
-	want := strings.ToLower(strings.TrimSpace(capability))
-	if want == "" {
-		return false
-	}
-	for _, value := range capabilities {
-		if strings.ToLower(strings.TrimSpace(value)) == want {
-			return true
-		}
-	}
-	return false
+	return modelservice.Target{Capabilities: capabilities}.HasCapability(capability)
 }
 
 type EffectiveBinding struct {

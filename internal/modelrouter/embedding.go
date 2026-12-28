@@ -11,11 +11,12 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
 )
 
-var ErrInputTooLong = errors.New("memory input exceeds model window")
+var ErrInputTooLong = modelservice.ErrInputTooLong
 
 func limitMemoryChat(req core.ChatRequest, maxInput int) (core.ChatRequest, error) {
 	if maxInput <= 0 {

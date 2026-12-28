@@ -69,6 +69,9 @@ type Client struct {
 	APIKey       string
 	HTTPClient   *http.Client
 	Stream       bool
+	// EmitText receives visible text only, never reasoning or partial tools.
+	// Returning an error stops reading and closes the upstream response.
+	EmitText func(string) error
 	// LegacyTokenLimit is kept for compatibility with callers that configure
 	// the client directly; Chat Completions uses max_tokens for all routes.
 	LegacyTokenLimit bool
@@ -255,7 +258,19 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 
 	var openAIResp chatResponse
 	if c.Stream {
-		openAIResp, err = decodeChatStream(resp.Body)
+		emit := c.EmitText
+		var sinkErr error
+		if emit != nil {
+			emit = func(text string) error {
+				sinkErr = c.EmitText(text)
+				return sinkErr
+			}
+		}
+		openAIResp, err = decodeChatStream(resp.Body, emit)
+		if sinkErr != nil {
+			// The sink belongs to the consumer. Never log arbitrary callback errors.
+			return nil, sinkErr
+		}
 		if err != nil {
 			c.log().Error(logs.LLM_RESPONSE, err.Error(), req.TraceID)
 			return nil, err

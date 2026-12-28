@@ -28,6 +28,16 @@
 
 真实替换验证中，停用原生 `balance` 后 `balance-query` 进入 `waiting`。注册受控 TS provider 后，`balance` 由该 provider 提供，`balance-query` 以新运行代恢复 `active`，真实 `balance_query` 工具返回 provider 结果 `{"balance":777}`。停用该 provider 并重新启用原生 `balance` 后，`balance-query` 恢复原提供方与工具。
 
+### 公共模型服务（Phase 4B）
+
+业务契约在 `internal/modelservice`，不在 `pluginlife`。Go 消费者声明依赖 `model`，在运行代内用 `modelservice.ForRun(run)` 取得客户端；提供方以 `modelservice.Provide` 一次发布 `snapshot`、`resolve`、`chat`、`stream`、`embed`。官方 `model-router` 定义只在激活时打开实例的 SQL 路由器。协议、凭据、目录发布、群组覆盖和记忆输入窗口限制仍由提供方处理。这个单元提供原生定义和契约，实例装配切换与受控 TS 桥接另行接入。
+
+`snapshot` 捕获一次路由及凭据版本。业务轮次用 `WithSnapshot` 固定它；跨服务时不复制调用者的上下文，而是通过原生不透明引用回到同一运行代。每次解析、聊天和每批向量请求都重新经过 `CallOperation`。换代使旧引用失效，不把旧请求重放给新提供方。`resolve` 只投影有效模型、能力、窗口、跟随模式和向量空间标识，不含 Endpoint、密钥引用和供应商协议。官方向量指纹算法不变，目录版本独立用于凭据修复后的重试。
+
+`Provider.Stream` 在上游事件抵达时同步交付可见文本增量，接收方返回错误即中止。该通道不是用户投递口；原有安全检查不变。只有终态响应携带可处理的工具调用、截断标记与用量，不把思考内容、工具片段当作文本，不按片段累计请求。请求显式要求流式但路由不支持时返回 `ErrNoStream`，普通 `Chat` 仍按原协议聚合。
+
+验证：`go test -race ./internal/modelservice ./internal/modelrouter ./internal/provider/llm/openai`。设置独立的 `FROSTAGENT_TEST_POSTGRES_DSN` 后，`TestModelServiceSnapshotAndWorkloads` 同时覆盖 SQLite 和 PostgreSQL。
+
 ### 历史检索工具的启停（Phase 4A）
 
 `history-tools` 使用同一个 `pluginlife.Run` 发布 `search_chat_history` 和 `read_tool_history`。原生工具按所有者和运行代成组校验、发布、替换与撤销。名称冲突或候选中止时保留原工具组。模型请求只持有本次目录中的注册，重新启用后旧请求也不能借用新一代。管理页保留两个工具的独立开关，插件停用时两项均不可用。

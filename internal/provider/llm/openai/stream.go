@@ -39,7 +39,7 @@ type streamedToolCall struct {
 	arguments strings.Builder
 }
 
-func decodeChatStream(body io.Reader) (chatResponse, error) {
+func decodeChatStream(body io.Reader, emit func(string) error) (chatResponse, error) {
 	reader := chatEventReader{reader: bufio.NewReader(body)}
 	var usage *apiUsage
 	var content, reasoning strings.Builder
@@ -85,6 +85,11 @@ func decodeChatStream(body io.Reader) (chatResponse, error) {
 			if delta.Content != nil {
 				hasContent = true
 				content.WriteString(*delta.Content)
+				if emit != nil && *delta.Content != "" {
+					if err := emit(*delta.Content); err != nil {
+						return chatResponse{}, err
+					}
+				}
 			}
 			if delta.ReasoningContent != nil {
 				hasReasoning = true
