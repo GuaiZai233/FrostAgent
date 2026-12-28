@@ -88,16 +88,23 @@ func sendMessageComponentSchema(kind string, properties map[string]any, required
 	}
 }
 
-func sendMessageMediaComponentSchema(kind string, properties map[string]any) map[string]any {
-	schema := sendMessageComponentSchema(kind, properties)
-	// A media component accepts either a local path or a web URL, but never
-	// neither. Requiring one of them keeps the branch from becoming a catch-all
-	// that models pick for unrelated components.
-	schema["anyOf"] = []any{
-		map[string]any{"required": []string{"path"}},
-		map[string]any{"required": []string{"url"}},
+// sendMessageMediaComponentSchemas declares complete, closed object alternatives
+// for each media source. Keeping path and URL in separate branches makes them
+// mutually exclusive and avoids anyOf alongside sibling keywords, which some
+// providers reject.
+func sendMessageMediaComponentSchemas(kind string, properties map[string]any) []any {
+	schemas := make([]any, 0, 2)
+	for _, source := range []string{"path", "url"} {
+		branchProperties := make(map[string]any, len(properties))
+		for key, value := range properties {
+			if (key == "path" || key == "url") && key != source {
+				continue
+			}
+			branchProperties[key] = value
+		}
+		schemas = append(schemas, sendMessageComponentSchema(kind, branchProperties, source))
 	}
-	return schema
+	return schemas
 }
 
 func SendMsgTool() Tool {
@@ -128,6 +135,19 @@ func SendMsgTool() Tool {
 	imageFields := mediaFields()
 	imageFields["is_sticker"] = isStickerField
 
+	components := []any{
+		sendMessageComponentSchema("plain", map[string]any{"text": textField}, "text"),
+	}
+	components = append(components, sendMessageMediaComponentSchemas("image", imageFields)...)
+	components = append(components, sendMessageMediaComponentSchemas("record", mediaFields())...)
+	components = append(components, sendMessageMediaComponentSchemas("video", mediaFields())...)
+	components = append(components, sendMessageMediaComponentSchemas("file", mediaFields())...)
+	components = append(components,
+		sendMessageComponentSchema("mention_user", map[string]any{"mention_user_id": mentionUserIDField}, "mention_user_id"),
+		sendMessageComponentSchema("quote", map[string]any{"message_id": messageIDField}, "message_id"),
+		sendMessageComponentSchema("mention_specific", map[string]any{"message_id": messageIDField}, "message_id"),
+	)
+
 	return Tool{
 		name:             "send_message",
 		description:      sendMessageDescription(stickerDeliveryGuidance),
@@ -151,16 +171,7 @@ func SendMsgTool() Tool {
 					"description": "The ordered sequence of message components.",
 					"minItems":    1,
 					"items": map[string]any{
-						"anyOf": []any{
-							sendMessageComponentSchema("plain", map[string]any{"text": textField}, "text"),
-							sendMessageMediaComponentSchema("image", imageFields),
-							sendMessageMediaComponentSchema("record", mediaFields()),
-							sendMessageMediaComponentSchema("video", mediaFields()),
-							sendMessageMediaComponentSchema("file", mediaFields()),
-							sendMessageComponentSchema("mention_user", map[string]any{"mention_user_id": mentionUserIDField}, "mention_user_id"),
-							sendMessageComponentSchema("quote", map[string]any{"message_id": messageIDField}, "message_id"),
-							sendMessageComponentSchema("mention_specific", map[string]any{"message_id": messageIDField}, "message_id"),
-						},
+						"anyOf": components,
 					},
 				},
 			},

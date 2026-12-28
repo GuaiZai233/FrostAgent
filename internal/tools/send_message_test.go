@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
+	"github.com/google/jsonschema-go/jsonschema"
 	"os"
 	"path/filepath"
 	"slices"
@@ -96,82 +99,11 @@ func findMessageComponentBranch(t *testing.T, branches []map[string]any, kind st
 	return nil
 }
 
-func TestSendMsgToolKeepsBasicSchemaAndCurrentSession(t *testing.T) {
+func TestSendMsgToolKeepsCurrentSessionBoundary(t *testing.T) {
 	tool := SendMsgTool()
 	properties := tool.Parameters()["properties"].(map[string]any)
 	if _, exists := properties["session"]; exists {
 		t.Fatal("basic schema must not advertise a session override")
-	}
-	items := properties["messages"].(map[string]any)["items"].(map[string]any)
-	branches := messageComponentBranches(t, items)
-	var gotTypes []string
-	for _, branch := range branches {
-		branchProperties := branch["properties"].(map[string]any)
-		typeEnum := branchProperties["type"].(map[string]any)["enum"].([]string)
-		if len(typeEnum) != 1 {
-			t.Fatalf("each component branch must declare exactly one type, got %v", typeEnum)
-		}
-		gotTypes = append(gotTypes, typeEnum[0])
-		for _, field := range []string{"name", "folder_id", "thumb", "summary", "transfer", "data", "sticker_index", "target_group_id"} {
-			if _, exists := branchProperties[field]; exists {
-				t.Fatalf("QQ field %q leaked into the %s schema", field, typeEnum[0])
-			}
-		}
-	}
-	wantTypes := []string{"plain", "image", "record", "video", "file", "mention_user", "quote", "mention_specific"}
-	if !slices.Equal(gotTypes, wantTypes) {
-		t.Fatalf("basic types = %v, want %v", gotTypes, wantTypes)
-	}
-	for kind, wantFields := range map[string][]string{
-		"plain":            {"type", "text"},
-		"image":            {"type", "path", "url", "is_sticker"},
-		"record":           {"type", "path", "url"},
-		"video":            {"type", "path", "url"},
-		"file":             {"type", "path", "url"},
-		"mention_user":     {"type", "mention_user_id"},
-		"quote":            {"type", "message_id"},
-		"mention_specific": {"type", "message_id"},
-	} {
-		branch := findMessageComponentBranch(t, branches, kind)
-		if branch == nil {
-			t.Fatalf("component branch %q is missing", kind)
-		}
-		var gotFields []string
-		for field := range branch["properties"].(map[string]any) {
-			gotFields = append(gotFields, field)
-		}
-		slices.Sort(gotFields)
-		slices.Sort(wantFields)
-		if !slices.Equal(gotFields, wantFields) {
-			t.Fatalf("%s component fields = %v, want %v", kind, gotFields, wantFields)
-		}
-		if branch["additionalProperties"] != false {
-			t.Fatalf("%s component must reject unknown fields", kind)
-		}
-	}
-	for kind, required := range map[string]string{
-		"plain":            "text",
-		"mention_user":     "mention_user_id",
-		"quote":            "message_id",
-		"mention_specific": "message_id",
-	} {
-		branch := findMessageComponentBranch(t, branches, kind)
-		if !slices.Contains(branch["required"].([]string), required) {
-			t.Fatalf("%s component must require %s", kind, required)
-		}
-	}
-	for _, kind := range []string{"image", "record", "video", "file"} {
-		branch := findMessageComponentBranch(t, branches, kind)
-		alternatives, ok := branch["anyOf"].([]any)
-		if !ok || len(alternatives) != 2 {
-			t.Fatalf("%s component must require either path or url, got %v", kind, branch["anyOf"])
-		}
-		for i, field := range []string{"path", "url"} {
-			branchRequirement := alternatives[i].(map[string]any)["required"].([]string)
-			if !slices.Equal(branchRequirement, []string{field}) {
-				t.Fatalf("%s component anyOf[%d] must require %s, got %v", kind, i, field, branchRequirement)
-			}
-		}
 	}
 	for _, args := range []string{
 		`{"session":"group:42","messages":[{"type":"plain","text":"fixture"}]}`,
@@ -183,6 +115,230 @@ func TestSendMsgToolKeepsBasicSchemaAndCurrentSession(t *testing.T) {
 		result, err := tool.ExecuteResult(context.Background(), args)
 		if err == nil || !strings.Contains(err.Error(), "qq_extend_messages") || result.MessagePayload != "" || result.PlatformActionPayload != "" {
 			t.Fatalf("target override accepted: %+v %v", result, err)
+		}
+	}
+}
+
+func resolvedSendMessageSchema(t *testing.T) *jsonschema.Resolved {
+	t.Helper()
+	raw, err := json.Marshal(SendMsgTool().Parameters())
+	if err != nil {
+		t.Fatalf("marshal send_message schema: %v", err)
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatalf("decode send_message schema: %v", err)
+	}
+	resolved, err := schema.Resolve(nil)
+	if err != nil {
+		t.Fatalf("resolve send_message schema: %v", err)
+	}
+	return resolved
+}
+
+func validateSendMessageJSON(t *testing.T, schema *jsonschema.Resolved, raw string) error {
+	t.Helper()
+	var instance any
+	if err := json.Unmarshal([]byte(raw), &instance); err != nil {
+		t.Fatalf("decode test payload %q: %v", raw, err)
+	}
+	return schema.Validate(instance)
+}
+
+func validateSendMessageValue(t *testing.T, schema *jsonschema.Resolved, value any) error {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("encode test payload: %v", err)
+	}
+	return validateSendMessageJSON(t, schema, string(raw))
+}
+
+func sendMessageValidComponents() []map[string]any {
+	return []map[string]any{
+		{"type": "plain", "text": "fixture"},
+		{"type": "mention_user", "mention_user_id": "10001"},
+		{"type": "quote", "message_id": "101"},
+		{"type": "mention_specific", "message_id": "101"},
+		{"type": "image", "path": "/sandbox/fixture.png"},
+		{"type": "image", "url": "https://example.invalid/fixture.png", "is_sticker": true},
+		{"type": "record", "path": "/sandbox/fixture.amr"},
+		{"type": "record", "url": "https://example.invalid/fixture.amr"},
+		{"type": "video", "path": "/sandbox/fixture.mp4"},
+		{"type": "video", "url": "https://example.invalid/fixture.mp4"},
+		{"type": "file", "path": "/sandbox/fixture.pdf"},
+		{"type": "file", "url": "https://example.invalid/fixture.pdf"},
+	}
+}
+
+func TestSendMsgToolSchemaAcceptsBasicTypesAndChains(t *testing.T) {
+	schema := resolvedSendMessageSchema(t)
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"native mention chain", nativeMentionExample},
+		{"specific reply chain", `{"messages":[{"type":"mention_specific","message_id":"101"},{"type":"plain","text":"fixture reply"}]}`},
+		{"media chain", `{"messages":[{"type":"plain","text":"fixture"},{"type":"image","path":"/sandbox/fixture.png","is_sticker":true},{"type":"record","url":"https://example.invalid/fixture.amr"},{"type":"video","path":"/sandbox/fixture.mp4"},{"type":"file","url":"https://example.invalid/fixture.pdf"}]}`},
+		{"plain", `{"messages":[{"type":"plain","text":"fixture"}]}`},
+		{"mention_user", `{"messages":[{"type":"mention_user","mention_user_id":"10001"}]}`},
+		{"quote", `{"messages":[{"type":"quote","message_id":"101"}]}`},
+		{"mention_specific", `{"messages":[{"type":"mention_specific","message_id":"101"}]}`},
+	} {
+		if err := validateSendMessageJSON(t, schema, tc.raw); err != nil {
+			t.Errorf("%s should be valid: %v", tc.name, err)
+		}
+	}
+}
+
+func TestSendMsgToolSchemaMediaSourceRules(t *testing.T) {
+	schema := resolvedSendMessageSchema(t)
+	mediaTypes := []string{"image", "record", "video", "file"}
+	for _, kind := range mediaTypes {
+		for _, source := range []struct {
+			field string
+			value string
+		}{
+			{"path", "/sandbox/fixture.bin"},
+			{"url", "https://example.invalid/fixture.bin"},
+		} {
+			payload := map[string]any{"messages": []any{map[string]any{"type": kind, source.field: source.value}}}
+			if err := validateSendMessageValue(t, schema, payload); err != nil {
+				t.Errorf("%s with %s should be valid: %v", kind, source.field, err)
+			}
+		}
+		missing := map[string]any{"messages": []any{map[string]any{"type": kind}}}
+		if err := validateSendMessageValue(t, schema, missing); err == nil {
+			t.Errorf("%s without path or url was accepted", kind)
+		}
+		both := map[string]any{"messages": []any{map[string]any{
+			"type": kind,
+			"path": "/sandbox/fixture.bin",
+			"url":  "https://example.invalid/fixture.bin",
+		}}}
+		if err := validateSendMessageValue(t, schema, both); err == nil {
+			t.Errorf("%s with both path and url was accepted", kind)
+		}
+	}
+	imageStickerOnly := map[string]any{"messages": []any{map[string]any{"type": "image", "is_sticker": true}}}
+	if err := validateSendMessageValue(t, schema, imageStickerOnly); err == nil {
+		t.Error("image with only is_sticker and no source was accepted")
+	}
+}
+
+func TestSendMsgToolSchemaRequiresComponentType(t *testing.T) {
+	schema := resolvedSendMessageSchema(t)
+	for _, component := range sendMessageValidComponents() {
+		withoutType := make(map[string]any, len(component)-1)
+		for key, value := range component {
+			if key != "type" {
+				withoutType[key] = value
+			}
+		}
+		payload := map[string]any{"messages": []any{withoutType}}
+		if err := validateSendMessageValue(t, schema, payload); err == nil {
+			t.Errorf("%v component without type was accepted", withoutType)
+		}
+	}
+}
+
+func TestSendMsgToolSchemaStickerScope(t *testing.T) {
+	schema := resolvedSendMessageSchema(t)
+	for _, source := range []struct {
+		field string
+		value string
+	}{
+		{"path", "/sandbox/fixture.png"},
+		{"url", "https://example.invalid/fixture.png"},
+	} {
+		payload := map[string]any{"messages": []any{map[string]any{
+			"type":       "image",
+			source.field: source.value,
+			"is_sticker": true,
+		}}}
+		if err := validateSendMessageValue(t, schema, payload); err != nil {
+			t.Errorf("image with %s and is_sticker should be valid: %v", source.field, err)
+		}
+	}
+	for _, component := range sendMessageValidComponents() {
+		if component["type"] == "image" {
+			continue
+		}
+		withSticker := make(map[string]any, len(component)+1)
+		for key, value := range component {
+			withSticker[key] = value
+		}
+		withSticker["is_sticker"] = true
+		payload := map[string]any{"messages": []any{withSticker}}
+		if err := validateSendMessageValue(t, schema, payload); err == nil {
+			t.Errorf("%v component accepted image-only field is_sticker", component)
+		}
+	}
+}
+
+func TestSendMsgToolSchemaRejectsWrongFieldsForPlainAndMentionSpecific(t *testing.T) {
+	schema := resolvedSendMessageSchema(t)
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"plain URL", `{"messages":[{"type":"plain","url":"https://example.invalid/fixture.png"}]}`},
+		{"plain path", `{"messages":[{"type":"plain","path":"/sandbox/fixture.png"}]}`},
+		{"mention_specific URL", `{"messages":[{"type":"mention_specific","url":"https://example.invalid/fixture.png"}]}`},
+		{"mention_specific path", `{"messages":[{"type":"mention_specific","path":"/sandbox/fixture.png"}]}`},
+	} {
+		if err := validateSendMessageJSON(t, schema, tc.raw); err == nil {
+			t.Errorf("%s was accepted by the schema", tc.name)
+		}
+	}
+}
+
+func TestSendMsgToolSchemaRejectsForbiddenFields(t *testing.T) {
+	schema := resolvedSendMessageSchema(t)
+	forbidden := map[string]any{
+		"unknown_field":   true,
+		"name":            "fixture.bin",
+		"folder_id":       "fixture-folder",
+		"thumb":           "/sandbox/fixture.jpg",
+		"summary":         "fixture summary",
+		"transfer":        "inline",
+		"data":            map[string]any{"id": "10001"},
+		"sticker_index":   0,
+		"target_group_id": "42",
+		"target_user_id":  "42",
+	}
+	for _, component := range sendMessageValidComponents() {
+		for field, value := range forbidden {
+			withExtra := make(map[string]any, len(component)+1)
+			for key, existing := range component {
+				withExtra[key] = existing
+			}
+			withExtra[field] = value
+			payload := map[string]any{"messages": []any{withExtra}}
+			if err := validateSendMessageValue(t, schema, payload); err == nil {
+				t.Errorf("%v component accepted forbidden field %q", component, field)
+			}
+		}
+	}
+}
+
+func TestSendMsgToolSanitizedSchemaHasNoAnyOfSiblings(t *testing.T) {
+	assertNoAnyOfSiblings(t, core.SanitizeToolSchema(SendMsgTool().Parameters()), "parameters")
+}
+
+func assertNoAnyOfSiblings(t *testing.T, value any, path string) {
+	t.Helper()
+	switch node := value.(type) {
+	case map[string]any:
+		if _, hasAnyOf := node["anyOf"]; hasAnyOf && len(node) != 1 {
+			t.Errorf("%s has anyOf alongside sibling keys: %v", path, node)
+		}
+		for key, child := range node {
+			assertNoAnyOfSiblings(t, child, path+"."+key)
+		}
+	case []any:
+		for index, child := range node {
+			assertNoAnyOfSiblings(t, child, fmt.Sprintf("%s[%d]", path, index))
 		}
 	}
 }
@@ -215,6 +371,8 @@ func TestSendMsgToolExecuteRejectsInvalidPayload(t *testing.T) {
 		`{"messages":[{"type":"unknown"}]}`,
 		`{"messages":[{"type":"mention_user"}]}`,
 		`{"messages":[{"type":"mention_user","mention_user_id":"  "}]}`,
+		`{"messages":[{"type":"plain","url":"https://example.invalid/fixture.png"}]}`,
+		`{"messages":[{"type":"mention_specific","url":"https://example.invalid/fixture.png"},{"type":"plain","text":"fixture"}]}`,
 	}
 	for _, tc := range cases {
 		if got, err := tool.Execute(tc); err == nil || strings.TrimSpace(got) != "" {
