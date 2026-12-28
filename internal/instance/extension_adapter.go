@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/events"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice/modelts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
@@ -125,6 +126,7 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 		GrantedCapabilities: slices.Clone(cfg.GrantedCapabilities),
 		OnStart:             cfg.OnStart,
 		AuthorizeCall:       state.authorizeCall,
+		BindDependency:      modelts.BindDependency,
 		PrepareHost: func(_ context.Context, run *pluginlife.Run, ext *pluginpoc.Extension) (func(context.Context, *pluginlife.Run) error, error) {
 			return state.prepareHost(run, ext, modelVisible)
 		},

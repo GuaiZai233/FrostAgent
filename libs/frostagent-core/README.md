@@ -4,7 +4,7 @@
 
 ## 受控扩展实验入口（非稳定第三方 SDK）
 
-仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，访问 Phase 3B 资源服务的 `extension-resources`，以及 Phase 4B 的受控模型提供方 `extension-model`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
+仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，访问 Phase 3B 资源服务的 `extension-resources`，以及 Phase 4B 的模型提供方 `extension-model` 与消费者 `extension-model-consumer`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
 
 宿主能力由 `CapabilityGate` 的 `Stage` 与 `Commit` 管理。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只收到宿主签发的 `CapabilityScope`，包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。
 
@@ -14,7 +14,35 @@
 
 真实 `balance_query` 替换已有集成测试覆盖。停用内置 `balance` 后，`balance-query` 进入等待。启动受控 TS provider 后，`balance` 由其提供，`balance-query` 以新运行代恢复，`balance_query` 返回 provider 结果。停用该 provider 并重新启用内置 `balance` 后，原提供方与工具恢复。原生 `balance` 仍活跃时，新 provider 声明 `balance` 返回冲突且不扰动原提供方。显式停用后旧句柄失效，不能调用新 provider。
 
-Phase 4B 的 `extension-model` 通过公共 `model` 服务提供 `snapshot`、`resolve`、`chat`、`stream` 与 `embed`。它只读取自身配置（`model.config`），经通用网络能力 `network.http` 向自己的同源 Endpoint 发送真实 HTTP 请求；流式响应使用 `open`/`read`/`close` 与限额 `model.emit`，不接触官方插件配置、SQL 或凭据。宿主模型适配器核验绑定运行代，并按公共模型契约映射消息、工具调用、用量、HTTP 状态、取消与流式增量。授权撤销会取消在途能力调用并异步回收该运行代打开的流与令牌，迟到结果不能交给后继代。`TestModelExtensionCapabilityScopeAndOriginBoundaries` 与 `TestControlledModelExtensionReplacesOfficialRuntimeLifecycle` 验证跨源与跨代拒绝、真实 Mock HTTP 请求/流式/工具/取消、官方 Go→受控 TS→官方 Go 切换、依赖恢复及旧代回收。
+### 在受控扩展中调用模型
+
+受控消费者 [extension-model-consumer](examples/extension-fixture/model-consumer.ts) 用 [requireModel](src/model.ts) 声明对 `model` 的必选依赖。相同的调用可交给官方 Go 或受控 TS 提供方。消费方不需要 `network.http`、供应商配置或 API Key。
+
+```ts
+export const consumer = defineExtension((core) => {
+  const models = requireModel(core);
+  return core.service('modelprobe', {
+    stream() {
+      const parts: string[] = [];
+      const target = models.resolve('dialogue');
+      const request = { Messages: [{ Role: 'user', Content: 'hello' }] };
+      const reply = models.stream('dialogue', request, (text) => parts.push(text));
+      return { target, parts, reply };
+    },
+  });
+});
+```
+
+在激活时执行 `requireModel(core)`，在当前工具、事件或服务回调内使用其余方法。每次回调首次调用时绑定一个原生快照。`snapshot()` 只返回目录版本，`resolve` 返回有效目标，`chat` 与 `stream` 只在成功结束时返回最终消息、工具调用、用量和截断状态。`stream` 同步交付文本，回调退出会取消未读完的请求。`embed` 返回向量与用量。错误只携带公开分类和 HTTP 状态。失效的运行代不能切到另一提供方重放旧请求。
+
+### 在受控扩展中提供模型
+
+[extension-model](examples/extension-fixture/model.ts) 提供 `snapshot`、`resolve`、`chat`、`stream` 和 `embed`。启用 `plugins` 构建后，受信 Go 调用方可以将固定摘要脚本、独立的 `modelts.NewCapabilities` 配置和明确批准的能力传给 `Manager.RegisterControlledModel`。这次注册仅对当前实例运行时有效。实例重建需要重新注入并授权。该入口不会读取官方配置，也不提供第三方安装接口。
+
+- `model.config` 只允许读取本次操作所属快照。密钥轮换只影响后续快照。更换模型会改变向量指纹，单独换密钥不改变指纹。
+- `network.http` 只请求授权的同源地址和路径前缀，禁止跟随重定向。更换地址需要新授权。长请求通过 `write` 分块，最后一段由 `request` 或 `open` 发出。普通响应通过 `receive` 取后续分块。流式响应使用 `read` 和 `close`，单行最多 2048 字节。示例要求流式选择带结束原因且收到 `[DONE]`，断流或上游报错会使调用失败，达到长度限制的响应会标记截断并丢弃工具调用。
+- 每条能力调用的有效载荷最多 4096 字节。HTTP 请求正文累计最多 96 KiB，普通响应正文最多 32 KiB。VM 调度输入和返回值另有 96 KiB 和 32 KiB 的限制，包含序列化开销。单次 VM 调用时限为 3 秒。TS 消费者的 `service.call` 请求仍须适配 4096 字节的桥接限制。超限不会自动重试或改用官方插件。
+- `model.emit` 通过本次操作令牌交付增量。令牌绑定实例、插件、制品及运行代。请求结束或授权撤销会中止请求并回收流。缺少任何必需授权时不会发布服务。
 
 `ModelVisible` 是可选目录策略。未提供时沿用原注册检查决定目录可见性，默认行为不变。显式提供时，前台限制与会话授权仍然生效，目录发现按该策略独立决定。显式可见工具即使实例工具开关停用仍可进入模型目录，但执行会重新通过完整检查并因停用被拒绝。隐藏工具既不进入模型目录，也不能凭名称直接绑定。
 
@@ -28,11 +56,12 @@ pnpm --filter frostagent_core build
 pnpm --filter frostagent_core test
 go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'
 go test -tags plugins,purego ./internal/pluginstorage
-go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtensionCapabilityScopeAndOriginBoundaries|TestControlledModelExtensionReplacesOfficialRuntimeLifecycle'
+go test -tags plugins,purego ./internal/modelservice/modelts
+go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension'
 go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 ```
 
-`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle)、[fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle)、[fixtures/extension-resources.bundle](fixtures/extension-resources.bundle) 和 [fixtures/extension-model.bundle](fixtures/extension-model.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`（包括 `model.ts`）、`src/extension.ts`、`src/storage.ts` 或 `src/resources.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
+`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle)、[fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle)、[fixtures/extension-resources.bundle](fixtures/extension-resources.bundle)、[fixtures/extension-model.bundle](fixtures/extension-model.bundle) 和 [fixtures/extension-model-consumer.bundle](fixtures/extension-model-consumer.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`（包括 `model.ts`）、`src/extension.ts`、`src/model.ts`、`src/storage.ts` 或 `src/resources.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
 
 受控 TypeScript 通道不提供任意目录或第三方脚本加载、在线安装或通用制品加载器。内部线路属于本阶段私有实验协议，可能调整，不能当作长期跨语言契约。普通第三方安装、稳定 SDK/API 兼容承诺和正式第三方信任边界尚未开放。在后续阶段确定稳定 SDK、跨语言契约和第三方信任边界之前，不要基于这个实验入口编写可分发插件。
 
@@ -194,6 +223,7 @@ go test -tags plugins,purego ./internal/plugins/...
 go test ./internal/pluginquota
 go test -tags plugins,purego ./internal/pluginresources
 go test ./internal/pluginbackup
+go test -tags plugins,purego ./internal/modelservice/modelts
 go test -tags plugins,purego ./internal/instance -run 'TestPluginFullBackup|TestPluginManagementAPI|TestPluginBackupRoundTripPostgresInstance'
 ```
 

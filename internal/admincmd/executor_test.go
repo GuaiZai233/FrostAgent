@@ -550,6 +550,7 @@ func TestExecutor_Compact_Group(t *testing.T) {
 
 	mockProvider := &mockLLM{response: "新的群聊总结"}
 	compactor := llm.NewGroupCompactor(mockProvider, summaryStore, "mock-model", 10, 30*time.Second)
+	t.Cleanup(compactor.Close)
 
 	sessionMgr := llm.NewSessionManager()
 	engine := &llm.Engine{
@@ -600,9 +601,11 @@ func TestExecutor_Compact_Group(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compact failed: %v", err)
 	}
+	mu.Lock()
 	if len(replies) == 0 || replies[0] != "已开始群聊上下文压缩总结..." {
 		t.Errorf("expected start receipt, got: %v", replies)
 	}
+	mu.Unlock()
 
 	// Wait for background completion
 	deadline := time.Now().Add(2 * time.Second)
@@ -672,9 +675,11 @@ func TestExecutor_Compact_Private(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compact failed: %v", err)
 	}
+	mu.Lock()
 	if len(replies) == 0 || replies[0] != "已开始私聊上下文压缩总结..." {
 		t.Errorf("expected start receipt, got: %v", replies)
 	}
+	mu.Unlock()
 
 	// Wait for background private compact to complete
 	deadline := time.Now().Add(2 * time.Second)
@@ -892,6 +897,7 @@ func TestExecutor_ReceiptOrderingGate(t *testing.T) {
 	mockProvider := &mockLLM{response: "即刻完成总结"}
 	summaryStore, _ := groupsummary.NewStore(filepath.Join(t.TempDir(), "summaries.json"))
 	compactor := llm.NewGroupCompactor(mockProvider, summaryStore, "mock-model", 10, 30*time.Second)
+	t.Cleanup(compactor.Close)
 
 	sessionMgr := llm.NewSessionManager()
 	sessionID := "test:group:4001"

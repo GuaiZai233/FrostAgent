@@ -83,12 +83,13 @@ func (s ControlledScript) valid() bool {
 // trust list and grants no production authority; callers cannot supply an
 // arbitrary source paired with a self-computed digest.
 var controlledFixtureDigests = map[string]string{
-	"extension-provider":     "f91cf99e6b3cfecb6b4bbce2ce4db4b501bd764351a78e7009952103c2c85ecf",
-	"extension-consumer":     "542cb0e53c4af7a1ed75209c7d6454fcbb9a1fc9e9207fa9f2b383d55e1c8410",
-	"extension-storage":      "0a9852fbad0ed43170cb38e4f4655b7b64dbd9b7b51986523de0f9a6a779d814",
-	"extension-storage-fail": "20bc8d42d1b4cb25d1c1b8a04502c0127711f1c47d365cecf0bb63cd3028c9b1",
-	"extension-resources":    "d009def51349a09f15165b61f45f25f12ac638329e9d4bf6285243c593b0c5fe",
-	"extension-model":        "7cee794a356180ad4ca96925c6e06dadcd307e39af5e011246c5ef6550414899",
+	"extension-provider":       "f91cf99e6b3cfecb6b4bbce2ce4db4b501bd764351a78e7009952103c2c85ecf",
+	"extension-consumer":       "542cb0e53c4af7a1ed75209c7d6454fcbb9a1fc9e9207fa9f2b383d55e1c8410",
+	"extension-storage":        "0a9852fbad0ed43170cb38e4f4655b7b64dbd9b7b51986523de0f9a6a779d814",
+	"extension-storage-fail":   "20bc8d42d1b4cb25d1c1b8a04502c0127711f1c47d365cecf0bb63cd3028c9b1",
+	"extension-resources":      "d009def51349a09f15165b61f45f25f12ac638329e9d4bf6285243c593b0c5fe",
+	"extension-model-consumer": "aa3024ef3694c692596e23fb238be04511dc59756031a634e15ec21b3a259fd8",
+	"extension-model":          "7b2915cba4424db76ff033e7b3f2b7c21ba619b0e17c5e5f8091df8a7065862e",
 }
 
 // LoadControlledExtension returns a ControlledScript only for bytes matching
@@ -146,6 +147,10 @@ type ExtensionSpec struct {
 	Storage *pluginstorage.DeclareRequest
 }
 
+// ExtensionClient translates a declared dependency's wire values for a single
+// guest dispatch. Its context is canceled when that dispatch leaves the VM.
+type ExtensionClient func(context.Context, string, any) (any, error)
+
 // ExtensionConfig supplies the Host-owned identity, spec, controlled script and
 // explicit capability grants. OnStart is a host insertion seam (for example to
 // hand Tools/CallTool to an ordinary tool adapter); it is not guest visible.
@@ -173,6 +178,9 @@ type ExtensionConfig struct {
 	// means the binder called Run.ProvideService itself; false falls through to
 	// the generic binding. The callback is never guest visible.
 	BindService func(ctx context.Context, run *pluginlife.Run, ext *Extension, service ExtensionServiceSpec) (bool, error)
+	// BindDependency is consulted only for declared, available services. Its
+	// result lives on this dispatch's bridge. A nil result uses plain JSON.
+	BindDependency func(*pluginlife.Run, string) ExtensionClient
 	// AuthorizeCall is an optional host-only guard for controlled adapters. It
 	// runs with the host call context before guest code enters the VM, after
 	// acquiring the VM gate, before every bridge side effect and before a result
@@ -371,15 +379,16 @@ func NewExtensionDefinition(cfg ExtensionConfig) (pluginlife.Definition, error) 
 // by the host adapter and are safe for concurrent calls (the session gate
 // serializes VM admission).
 type Extension struct {
-	identity      ExtensionIdentity
-	spec          ExtensionSpec
-	script        ControlledScript
-	session       *extensionSession
-	run           *pluginlife.Run
-	access        *CapabilityAccess
-	authorizeCall func(context.Context, string) error
-	tools         map[string]core.Tool
-	toolList      []core.Tool
+	identity       ExtensionIdentity
+	spec           ExtensionSpec
+	script         ControlledScript
+	session        *extensionSession
+	run            *pluginlife.Run
+	access         *CapabilityAccess
+	bindDependency func(*pluginlife.Run, string) ExtensionClient
+	authorizeCall  func(context.Context, string) error
+	tools          map[string]core.Tool
+	toolList       []core.Tool
 	// callMarker is an opaque non-authorizing token carried on the call path
 	// through detached event/service boundaries. Reaching this VM with the
 	// same marker is a reentrant callback and is rejected instead of waiting
@@ -542,8 +551,9 @@ func activateExtension(ctx context.Context, run *pluginlife.Run, cfg ExtensionCo
 	ext := &Extension{
 		identity: identity, spec: cfg.Spec, script: cfg.Script,
 		session: session, run: run, tools: make(map[string]core.Tool),
-		authorizeCall: cfg.AuthorizeCall,
-		callMarker:    pluginlife.CallPathMarker(extensionCallMarkerSeq.Add(1)),
+		authorizeCall:  cfg.AuthorizeCall,
+		bindDependency: cfg.BindDependency,
+		callMarker:     pluginlife.CallPathMarker(extensionCallMarkerSeq.Add(1)),
 	}
 	session.check = ext.recheck
 	if err := run.Own(func() error { return ext.Close() }); err != nil {
@@ -1046,6 +1056,7 @@ func linkedExtensionContext(parent, run context.Context) (context.Context, func(
 }
 
 type extensionBridge struct {
+	clients   map[string]ExtensionClient
 	ext       *Extension
 	event     *events.Call
 	allowNext bool
@@ -1155,7 +1166,21 @@ func (b *extensionBridge) serveService(ctx context.Context, payload string) (str
 	if err != nil {
 		return b.fail(err)
 	}
-	value, err := call.service.CallOperation(ctx, call.operation, call.input)
+	invoke := call.service.CallOperation
+	if bind := b.ext.bindDependency; bind != nil {
+		client, ok := b.clients[call.name]
+		if !ok {
+			client = bind(b.ext.run, call.name)
+			if b.clients == nil {
+				b.clients = make(map[string]ExtensionClient)
+			}
+			b.clients[call.name] = client
+		}
+		if client != nil {
+			invoke = client
+		}
+	}
+	value, err := invoke(ctx, call.operation, call.input)
 	if err != nil {
 		return b.fail(extensionServiceError(err))
 	}

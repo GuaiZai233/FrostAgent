@@ -3,30 +3,24 @@
 package instance
 
 import (
-	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice/modelts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
-	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 const (
@@ -43,493 +37,6 @@ var (
 	modelFixtureCapabilities = []string{"model.config", "network.http", "model.emit"}
 	modelFixtureOperations   = []string{"snapshot", "resolve", "chat", "stream", "embed"}
 )
-
-type modelPrivateContextKey struct{}
-
-type modelHTTPConfig struct {
-	endpoint string
-	apiKey   string
-	model    string
-}
-
-type modelHTTPStream struct {
-	owner  pluginpoc.CapabilityIdentity
-	token  string
-	cancel context.CancelFunc
-	body   io.ReadCloser
-	reader *bufio.Reader
-}
-
-type modelEmitEntry struct {
-	identity pluginpoc.CapabilityIdentity
-	emit     func(context.Context, string) error
-}
-
-// modelCapabilityHandler is the test host for the controlled TypeScript model
-// fixture. It grants only a plugin's own configuration, same-origin HTTP to
-// that configured endpoint, and stream tokens bound to the live generation.
-type modelCapabilityHandler struct {
-	expected pluginpoc.CapabilityIdentity
-
-	mu       sync.Mutex
-	config   modelHTTPConfig
-	streams  map[string]*modelHTTPStream
-	emits    map[string]modelEmitEntry
-	released map[pluginpoc.CapabilityIdentity]bool
-	emitted  []string
-	foreign  atomic.Bool
-}
-
-func newModelCapabilityHandler(t *testing.T, expected pluginpoc.CapabilityIdentity, endpoint, apiKey, model string) *modelCapabilityHandler {
-	t.Helper()
-	h := &modelCapabilityHandler{
-		expected: expected,
-		config:   modelHTTPConfig{endpoint: strings.TrimRight(endpoint, "/"), apiKey: apiKey, model: model},
-		streams:  make(map[string]*modelHTTPStream),
-		emits:    make(map[string]modelEmitEntry),
-		released: make(map[pluginpoc.CapabilityIdentity]bool),
-	}
-	return h
-}
-
-func (h *modelCapabilityHandler) setConfig(endpoint, apiKey, model string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.config = modelHTTPConfig{endpoint: strings.TrimRight(endpoint, "/"), apiKey: apiKey, model: model}
-}
-
-func (h *modelCapabilityHandler) ownsIdentity(identity pluginpoc.CapabilityIdentity) bool {
-	if h == nil || identity.Generation == 0 {
-		return false
-	}
-	return identity.Instance == h.expected.Instance &&
-		identity.PluginID == h.expected.PluginID &&
-		identity.ArtifactID == h.expected.ArtifactID &&
-		identity.ArtifactDigest == h.expected.ArtifactDigest
-}
-
-func (h *modelCapabilityHandler) checkPrivateContext(ctx context.Context) {
-	if _, ok := llm.RunContextFromContext(ctx); ok {
-		h.foreign.Store(true)
-	}
-	if runtimescope.FromContext(ctx) != nil {
-		h.foreign.Store(true)
-	}
-	if ctx.Value(modelPrivateContextKey{}) != nil {
-		h.foreign.Store(true)
-	}
-}
-
-func modelRandomID() (string, error) {
-	var raw [12]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(raw[:]), nil
-}
-
-func modelDecodeStrict(raw string, output any) bool {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(output); err != nil {
-		return false
-	}
-	var extra any
-	return decoder.Decode(&extra) == io.EOF
-}
-
-func modelEncode(input any) (string, error) {
-	raw, err := json.Marshal(input)
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
-}
-
-func (h *modelCapabilityHandler) Call(ctx context.Context, request pluginpoc.CapabilityRequest) (string, error) {
-	scope, ok := pluginpoc.CapabilityScopeFromContext(ctx)
-	if !ok || !h.ownsIdentity(scope.Identity) {
-		return "", pluginpoc.ErrDenied
-	}
-	h.checkPrivateContext(ctx)
-	switch request.Capability {
-	case "model.config":
-		if request.Operation != "get" {
-			return "", pluginpoc.ErrDenied
-		}
-		var empty struct{}
-		if !modelDecodeStrict(request.Input, &empty) {
-			return "", pluginpoc.ErrInvalid
-		}
-		h.mu.Lock()
-		cfg := h.config
-		h.mu.Unlock()
-		output, err := modelEncode(map[string]string{
-			"endpoint": cfg.endpoint, "api_key": cfg.apiKey, "model": cfg.model,
-		})
-		if err != nil {
-			return "", pluginpoc.ErrRuntime
-		}
-		return output, nil
-	case "network.http":
-		return h.callHTTP(ctx, scope, request)
-	case "model.emit":
-		if request.Operation != "emit" {
-			return "", pluginpoc.ErrDenied
-		}
-		return h.callEmit(ctx, scope, request)
-	default:
-		return "", pluginpoc.ErrDenied
-	}
-}
-
-func (h *modelCapabilityHandler) callHTTP(ctx context.Context, scope pluginpoc.CapabilityScope, request pluginpoc.CapabilityRequest) (string, error) {
-	switch request.Operation {
-	case "request", "open":
-		var input struct {
-			Method      string            `json:"method"`
-			URL         string            `json:"url"`
-			Headers     map[string]string `json:"headers"`
-			Body        string            `json:"body"`
-			StreamToken string            `json:"stream_token,omitempty"`
-		}
-		if !modelDecodeStrict(request.Input, &input) || !modelValidMethod(input.Method) || len(input.Body) > 4096 {
-			return "", pluginpoc.ErrInvalid
-		}
-		target, err := h.allowedURL(input.URL)
-		if err != nil {
-			return "", pluginpoc.ErrDenied
-		}
-		headers, err := modelValidHeaders(input.Headers)
-		if err != nil {
-			return "", pluginpoc.ErrDenied
-		}
-		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}}
-		if request.Operation == "request" {
-			req, err := http.NewRequestWithContext(ctx, input.Method, target, strings.NewReader(input.Body))
-			if err != nil {
-				return "", pluginpoc.ErrInvalid
-			}
-			req.Header = headers
-			response, err := client.Do(req)
-			if err != nil {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				return "", pluginpoc.ErrRuntime
-			}
-			defer response.Body.Close()
-			raw, err := io.ReadAll(io.LimitReader(response.Body, 3001))
-			if err != nil || len(raw) > 3000 {
-				return "", pluginpoc.ErrQuota
-			}
-			output, err := modelEncode(map[string]any{"status": response.StatusCode, "body": string(raw)})
-			if err != nil || len(output) > 4096 {
-				return "", pluginpoc.ErrQuota
-			}
-			return output, nil
-		}
-		streamCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		req, err := http.NewRequestWithContext(streamCtx, input.Method, target, strings.NewReader(input.Body))
-		if err != nil {
-			cancel()
-			return "", pluginpoc.ErrInvalid
-		}
-		req.Header = headers
-		response, err := client.Do(req)
-		if err != nil {
-			cancel()
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
-			return "", pluginpoc.ErrRuntime
-		}
-		if ctx.Err() != nil {
-			_ = response.Body.Close()
-			cancel()
-			return "", ctx.Err()
-		}
-		if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 3000))
-			_ = response.Body.Close()
-			cancel()
-			output, _ := modelEncode(map[string]any{"id": "", "status": response.StatusCode})
-			return output, nil
-		}
-		id, err := modelRandomID()
-		if err != nil {
-			_ = response.Body.Close()
-			cancel()
-			return "", pluginpoc.ErrRuntime
-		}
-		h.mu.Lock()
-		if h.released[scope.Identity] {
-			h.mu.Unlock()
-			_ = response.Body.Close()
-			cancel()
-			return "", pluginpoc.ErrDenied
-		}
-		if input.StreamToken != "" {
-			entry, ok := h.emits[input.StreamToken]
-			if !ok || entry.identity != scope.Identity {
-				h.mu.Unlock()
-				_ = response.Body.Close()
-				cancel()
-				return "", pluginpoc.ErrDenied
-			}
-		}
-		if len(h.streams) >= 8 {
-			h.mu.Unlock()
-			_ = response.Body.Close()
-			cancel()
-			return "", pluginpoc.ErrQuota
-		}
-		h.streams[id] = &modelHTTPStream{
-			owner: scope.Identity, token: input.StreamToken, cancel: cancel, body: response.Body, reader: bufio.NewReader(response.Body),
-		}
-		h.mu.Unlock()
-		output, err := modelEncode(map[string]any{"id": id, "status": response.StatusCode})
-		if err != nil {
-			h.removeStream(id, scope.Identity)
-			return "", pluginpoc.ErrRuntime
-		}
-		return output, nil
-	case "read":
-		var input struct {
-			ID string `json:"id"`
-		}
-		if !modelDecodeStrict(request.Input, &input) || input.ID == "" {
-			return "", pluginpoc.ErrInvalid
-		}
-		h.mu.Lock()
-		stream := h.streams[input.ID]
-		if stream != nil && stream.owner != scope.Identity {
-			h.mu.Unlock()
-			return "", pluginpoc.ErrDenied
-		}
-		h.mu.Unlock()
-		if stream == nil {
-			return "", pluginpoc.ErrDenied
-		}
-		stop := context.AfterFunc(ctx, stream.cancel)
-		line, readErr := stream.reader.ReadString('\n')
-		stop()
-		if ctx.Err() != nil {
-			h.removeStream(input.ID, scope.Identity)
-			return "", ctx.Err()
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				if line != "" {
-					if len(line) > 2048 {
-						h.removeStream(input.ID, scope.Identity)
-						return "", pluginpoc.ErrQuota
-					}
-					output, _ := modelEncode(map[string]any{"line": line, "done": false})
-					return output, nil
-				}
-				h.removeStream(input.ID, scope.Identity)
-				output, _ := modelEncode(map[string]any{"line": "", "done": true})
-				return output, nil
-			}
-			h.removeStream(input.ID, scope.Identity)
-			return "", pluginpoc.ErrRuntime
-		}
-		if len(line) > 2048 {
-			h.removeStream(input.ID, scope.Identity)
-			return "", pluginpoc.ErrQuota
-		}
-		output, err := modelEncode(map[string]any{"line": line, "done": false})
-		if err != nil || len(output) > 4096 {
-			h.removeStream(input.ID, scope.Identity)
-			return "", pluginpoc.ErrQuota
-		}
-		return output, nil
-	case "close":
-		var input struct {
-			ID string `json:"id"`
-		}
-		if !modelDecodeStrict(request.Input, &input) {
-			return "", pluginpoc.ErrInvalid
-		}
-		closed := false
-		if input.ID != "" {
-			h.mu.Lock()
-			stream := h.streams[input.ID]
-			if stream != nil && stream.owner != scope.Identity {
-				h.mu.Unlock()
-				return "", pluginpoc.ErrDenied
-			}
-			h.mu.Unlock()
-			if stream != nil {
-				closed = h.removeStream(input.ID, scope.Identity)
-			}
-		}
-		output, _ := modelEncode(map[string]any{"closed": closed})
-		return output, nil
-	default:
-		return "", pluginpoc.ErrDenied
-	}
-}
-
-func (h *modelCapabilityHandler) allowedURL(raw string) (string, error) {
-	h.mu.Lock()
-	endpoint := h.config.endpoint
-	h.mu.Unlock()
-	base, err := url.Parse(endpoint)
-	if err != nil || base.Scheme == "" || base.Host == "" {
-		return "", pluginpoc.ErrDenied
-	}
-	target, err := url.Parse(raw)
-	if err != nil || target.Scheme != base.Scheme || target.Host != base.Host ||
-		target.User != nil || target.Opaque != "" {
-		return "", pluginpoc.ErrDenied
-	}
-	basePath := strings.TrimSuffix(base.Path, "/")
-	if basePath != "" && target.Path != basePath && !strings.HasPrefix(target.Path, basePath+"/") {
-		return "", pluginpoc.ErrDenied
-	}
-	if target.Path == "" || !strings.HasPrefix(target.Path, "/") {
-		return "", pluginpoc.ErrDenied
-	}
-	return target.String(), nil
-}
-
-func modelValidMethod(method string) bool {
-	switch method {
-	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodHead:
-		return true
-	default:
-		return false
-	}
-}
-
-func modelValidHeaders(input map[string]string) (http.Header, error) {
-	headers := make(http.Header, len(input))
-	for name, value := range input {
-		if name == "" || strings.TrimSpace(name) != name || strings.ContainsAny(name, "\r\n:") {
-			return nil, errors.New("invalid header name")
-		}
-		switch strings.ToLower(name) {
-		case "host", "connection", "content-length", "transfer-encoding", "upgrade", "trailer", "te", "proxy-connection":
-			return nil, errors.New("forbidden header")
-		}
-		if strings.ContainsAny(value, "\r\n") || len(value) > 1024 {
-			return nil, errors.New("invalid header value")
-		}
-		headers.Set(name, value)
-	}
-	return headers, nil
-}
-
-func (h *modelCapabilityHandler) removeStream(id string, owner pluginpoc.CapabilityIdentity) bool {
-	h.mu.Lock()
-	stream := h.streams[id]
-	if stream == nil || stream.owner != owner {
-		h.mu.Unlock()
-		return false
-	}
-	delete(h.streams, id)
-	h.mu.Unlock()
-	stream.cancel()
-	_ = stream.body.Close()
-	return true
-}
-
-func (h *modelCapabilityHandler) IssueEmit(identity pluginpoc.CapabilityIdentity, emit func(context.Context, string) error) (string, func(), error) {
-	if !h.ownsIdentity(identity) || emit == nil {
-		return "", nil, pluginpoc.ErrDenied
-	}
-	token, err := modelRandomID()
-	if err != nil {
-		return "", nil, pluginpoc.ErrRuntime
-	}
-	h.mu.Lock()
-	if h.released[identity] {
-		h.mu.Unlock()
-		return "", nil, pluginpoc.ErrDenied
-	}
-	h.emits[token] = modelEmitEntry{identity: identity, emit: emit}
-	h.mu.Unlock()
-	var once sync.Once
-	return token, func() {
-		once.Do(func() {
-			var streams []*modelHTTPStream
-			h.mu.Lock()
-			delete(h.emits, token)
-			for id, stream := range h.streams {
-				if stream.owner == identity && stream.token == token {
-					delete(h.streams, id)
-					streams = append(streams, stream)
-				}
-			}
-			h.mu.Unlock()
-			for _, stream := range streams {
-				stream.cancel()
-				_ = stream.body.Close()
-			}
-		})
-	}, nil
-}
-
-func (h *modelCapabilityHandler) callEmit(ctx context.Context, scope pluginpoc.CapabilityScope, request pluginpoc.CapabilityRequest) (string, error) {
-	var input struct {
-		Token string `json:"token"`
-		Text  string `json:"text"`
-	}
-	if !modelDecodeStrict(request.Input, &input) || input.Token == "" {
-		return "", pluginpoc.ErrInvalid
-	}
-	h.mu.Lock()
-	entry, ok := h.emits[input.Token]
-	h.mu.Unlock()
-	if !ok || entry.identity != scope.Identity {
-		return "", pluginpoc.ErrDenied
-	}
-	if err := entry.emit(ctx, input.Text); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return "", err
-		}
-		return "", pluginpoc.ErrDenied
-	}
-	h.mu.Lock()
-	h.emitted = append(h.emitted, input.Text)
-	h.mu.Unlock()
-	return "{}", nil
-}
-
-// ReleaseCapability closes every open HTTP stream and emit token owned by the
-// revoked generation. Successor generations have different identities and
-// remain untouched.
-func (h *modelCapabilityHandler) ReleaseCapability(identity pluginpoc.CapabilityIdentity) {
-	h.mu.Lock()
-	h.released[identity] = true
-	var streams []*modelHTTPStream
-	for id, stream := range h.streams {
-		if stream.owner == identity {
-			delete(h.streams, id)
-			streams = append(streams, stream)
-		}
-	}
-	for token, entry := range h.emits {
-		if entry.identity == identity {
-			delete(h.emits, token)
-		}
-	}
-	h.mu.Unlock()
-	for _, stream := range streams {
-		stream.cancel()
-		_ = stream.body.Close()
-	}
-}
-
-func (h *modelCapabilityHandler) emittedTexts() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return append([]string(nil), h.emitted...)
-}
 
 func modelExtensionSpec() pluginpoc.ExtensionSpec {
 	return pluginpoc.ExtensionSpec{
@@ -613,7 +120,6 @@ type tsModelMock struct {
 	calls       atomic.Int32
 	embedCalls  atomic.Int32
 	streamStart chan struct{}
-	streamDone  chan struct{}
 	cancelDone  chan struct{}
 	disableDone chan struct{}
 	lateArrived chan struct{}
@@ -626,7 +132,6 @@ func newTSModelMock(t *testing.T) *tsModelMock {
 	mock := &tsModelMock{
 		t:           t,
 		streamStart: make(chan struct{}),
-		streamDone:  make(chan struct{}),
 		cancelDone:  make(chan struct{}),
 		disableDone: make(chan struct{}),
 		lateArrived: make(chan struct{}),
@@ -678,7 +183,18 @@ func newTSModelMock(t *testing.T) *tsModelMock {
 			if len(request.Messages) > 0 {
 				last := request.Messages[len(request.Messages)-1]
 				mode, _ = modelRawString(last.Content)
+				if len(last.Content) > 0 && last.Content[0] == '[' {
+					var media []core.ContentPart
+					if json.Unmarshal(last.Content, &media) != nil || len(media) != 4 || media[0].Text != "look" || media[1].ImageURL == nil || media[1].ImageURL.URL != "data:image/png;base64,YQ==" || media[2].InputAudio == nil || media[2].InputAudio.Data != "Yg==" || media[3].VideoURL == nil || media[3].VideoURL.URL != "data:video/mp4;base64,Yw==" {
+						http.Error(w, "bad media", http.StatusBadRequest)
+						return
+					}
+					mode = "ts-media"
+				}
 				if last.Role == "tool" && last.ToolCallID == "ts-call-1" && mode == "ts-tool-result" {
+					mode = "ts-tool-done"
+				}
+				if last.Role == "tool" && last.ToolCallID == "agent-model" && strings.Contains(mode, `"upstream_model":"ts-model"`) {
 					mode = "ts-tool-done"
 				}
 			}
@@ -688,9 +204,33 @@ func newTSModelMock(t *testing.T) *tsModelMock {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			switch mode {
+			case "ts-agent-truncated", "ts-agent-tool":
+				available := false
+				for _, tool := range request.Tools {
+					if tool.Function.Name == "get_frostagent_info" {
+						available = true
+					}
+				}
+				if !available {
+					http.Error(w, "agent tool missing", http.StatusBadRequest)
+					return
+				}
+				finish := "tool_calls"
+				if mode == "ts-agent-truncated" {
+					finish = "length"
+				}
+				fmt.Fprintf(w, `{"choices":[{"finish_reason":%q,"message":{"role":"assistant","content":"agent-text","tool_calls":[{"id":"agent-model","type":"function","function":{"name":"get_frostagent_info","arguments":"{\"section\":\"model\"}"}}]}}]}`, finish)
+			case "ts-error":
+				http.Error(w, "private upstream body "+key, http.StatusTooManyRequests)
+			case "ts-media":
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"media-ok"},"finish_reason":"length"}]}`)
 			case "ts-late":
 				close(mock.lateArrived)
-				<-mock.lateRelease
+				select {
+				case <-mock.lateRelease:
+				case <-time.After(5 * time.Second):
+					return
+				}
 				_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ts-late-reply"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 			case "ts-tool":
 				_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"ts-call-1","type":"function","function":{"name":"ts_echo","arguments":"{\"value\":\"ok\"}"}}]}}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`)
@@ -733,6 +273,9 @@ func (m *tsModelMock) serveStream(w http.ResponseWriter, r *http.Request, mode s
 		}
 	}
 	switch mode {
+	case "ts-cut":
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"partial","tool_calls":[{"index":0,"function":{"name":"must_not_run"}}]}}]}`+"\n\n")
+		flush()
 	case "ts-stream":
 		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"一","tool_calls":[{"index":0,"id":"s-call","type":"function","function":{"name":"stream_","arguments":"{\"a\":"}}]}}]}`+"\n\n")
 		flush()
@@ -762,115 +305,38 @@ func (m *tsModelMock) serveStream(w http.ResponseWriter, r *http.Request, mode s
 			m.t.Errorf("upstream HTTP stream not canceled")
 		}
 	default:
-		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"stream-default"}}]}`+"\n\ndata: [DONE]\n\n")
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"stream-default"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 		flush()
 	}
 }
 
-func modelFixtureDefinition(t *testing.T, rt *Runtime, graph *pluginlife.Manager, handler *modelCapabilityHandler, pluginID string) pluginpoc.ControlledScript {
+func modelFixtureDefinition(t *testing.T, m *Manager, rt *Runtime, graph *pluginlife.Manager, endpoint, pluginID string) *modelts.Capabilities {
 	t.Helper()
 	script := adapterLoadFixture(t, modelFixtureArtifact)
 	identity := pluginpoc.ExtensionIdentity{
 		Instance: rt.Engine.InstanceID, PluginID: pluginID,
 		ArtifactID: script.Fixture(), ArtifactDigest: script.Digest(),
 	}
-	handler.expected = pluginpoc.CapabilityIdentity{
-		Instance: identity.Instance, PluginID: identity.PluginID,
-		ArtifactID: identity.ArtifactID, ArtifactDigest: identity.ArtifactDigest,
-	}
-	gate := pluginpoc.NewCapabilityGate(handler)
-	def, err := NewControlledModelDefinition(ModelExtensionAdapterConfig{
-		Runtime:             rt,
-		Gate:                gate,
-		Emits:               handler,
-		Identity:            identity,
-		Spec:                modelExtensionSpec(),
-		Script:              script,
-		GrantedCapabilities: append([]string(nil), modelFixtureCapabilities...),
-	})
+	handler, err := modelts.NewCapabilities(identity, modelts.Config{Endpoint: endpoint, APIKey: modelFixtureTSKey, Model: modelFixtureTSModel})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.Register(t.Context(), def, true); err != nil {
+	cfg := ModelExtensionAdapterConfig{
+		Capabilities: handler, Identity: identity, Spec: modelExtensionSpec(), Script: script,
+		GrantedCapabilities: []string{"model.config", "model.emit"},
+	}
+	if err := m.RegisterControlledModel(t.Context(), cfg); !errors.Is(err, pluginpoc.ErrDenied) {
+		t.Fatalf("accepted missing network grant: %v", err)
+	}
+	if _, ok := graph.ServiceStatus(modelservice.Name); ok {
+		t.Fatal("partially authorized model service was published")
+	}
+	cfg.GrantedCapabilities = append([]string(nil), modelFixtureCapabilities...)
+	if err := m.RegisterControlledModel(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
 	adapterWaitState(t, graph, pluginID, pluginlife.Active)
-	return script
-}
-
-func TestModelExtensionCapabilityScopeAndOriginBoundaries(t *testing.T) {
-	tsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+modelFixtureTSKey {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
-	}))
-	defer tsServer.Close()
-	officialCalls := atomic.Int32{}
-	officialServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		officialCalls.Add(1)
-		http.Error(w, "must not be reached", http.StatusInternalServerError)
-	}))
-	defer officialServer.Close()
-
-	expected := pluginpoc.CapabilityIdentity{
-		Instance: "synthetic-instance", PluginID: modelFixturePluginID,
-		ArtifactID: modelFixtureArtifact, ArtifactDigest: "digest-fixture",
-	}
-	handler := newModelCapabilityHandler(t, expected, tsServer.URL, modelFixtureTSKey, modelFixtureTSModel)
-	gate := pluginpoc.NewCapabilityGate(handler)
-	identity := expected
-	identity.Generation = 1
-	access, err := gate.Issue(identity, modelFixtureCapabilities)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.WithValue(context.Background(), modelPrivateContextKey{}, "private")
-	ctx = llm.WithRunContext(ctx, llm.RunContext{SessionID: "private-session"})
-	configOut, err := access.CallRaw(ctx, "model.config", "get", "{}")
-	if err != nil || !strings.Contains(configOut, modelFixtureTSKey) || handler.foreign.Load() {
-		t.Fatalf("own config capability: %q err=%v foreign=%v", configOut, err, handler.foreign.Load())
-	}
-	allowed, err := access.CallRaw(context.Background(), "network.http", "request", `{"method":"POST","url":"`+tsServer.URL+`/v1/chat/completions","headers":{"Authorization":"Bearer `+modelFixtureTSKey+`"},"body":"{}"}`)
-	if err != nil || !strings.Contains(allowed, `"status":200`) {
-		t.Fatalf("same-origin network request: %q err=%v", allowed, err)
-	}
-	blocked, err := access.CallRaw(context.Background(), "network.http", "request", `{"method":"POST","url":"`+officialServer.URL+`/v1/chat/completions","headers":{"Authorization":"Bearer `+modelFixtureOfficialKey+`"},"body":"{}"}`)
-	if !errors.Is(err, pluginpoc.ErrDenied) || blocked != "" || officialCalls.Load() != 0 {
-		t.Fatalf("cross-origin request: %q err=%v calls=%d", blocked, err, officialCalls.Load())
-	}
-	foreign := identity
-	foreign.PluginID = "foreign-plugin"
-	foreignAccess, err := gate.Issue(foreign, modelFixtureCapabilities)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out, err := foreignAccess.CallRaw(context.Background(), "model.config", "get", "{}"); !errors.Is(err, pluginpoc.ErrDenied) || out != "" {
-		t.Fatalf("foreign identity config: %q err=%v", out, err)
-	}
-	token, release, err := handler.IssueEmit(identity, func(_ context.Context, text string) error {
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	if out, err := access.CallRaw(context.Background(), "model.emit", "emit", `{"token":"`+token+`","text":"ok"}`); err != nil || out != "{}" {
-		t.Fatalf("own emit: %q err=%v", out, err)
-	}
-	before := len(handler.emittedTexts())
-	if out, err := foreignAccess.CallRaw(context.Background(), "model.emit", "emit", `{"token":"`+token+`","text":"cross"}`); !errors.Is(err, pluginpoc.ErrDenied) || out != "" || len(handler.emittedTexts()) != before {
-		t.Fatalf("foreign emit: %q err=%v emitted=%v", out, err, handler.emittedTexts())
-	}
-	release()
-	if out, err := access.CallRaw(context.Background(), "model.emit", "emit", `{"token":"`+token+`","text":"late"}`); !errors.Is(err, pluginpoc.ErrDenied) || out != "" {
-		t.Fatalf("released emit token: %q err=%v", out, err)
-	}
-	access.Revoke()
-	if out, err := access.CallRaw(context.Background(), "model.config", "get", "{}"); !errors.Is(err, pluginpoc.ErrDenied) || out != "" {
-		t.Fatalf("revoked grant: %q err=%v", out, err)
-	}
+	return handler
 }
 
 func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) {
@@ -902,7 +368,6 @@ func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) 
 	}
 
 	ts := newTSModelMock(t)
-	handler := newModelCapabilityHandler(t, pluginpoc.CapabilityIdentity{}, ts.server.URL, modelFixtureTSKey, modelFixtureTSModel)
 	if err := graph.Disable(modelrouter.PluginID); err != nil {
 		t.Fatal(err)
 	}
@@ -911,7 +376,7 @@ func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) 
 		t.Fatalf("missing model provider call: result=%v err=%v", out != nil, callErr)
 	}
 	officialBefore := official.calls.Load()
-	modelFixtureDefinition(t, rt, graph, handler, modelFixturePluginID)
+	handler := modelFixtureDefinition(t, m, rt, graph, ts.server.URL, modelFixturePluginID)
 	tsStatus := adapterWaitState(t, graph, modelFixturePluginID, pluginlife.Active)
 	recovered := adapterWaitState(t, graph, "model-consumers", pluginlife.Active)
 	if recovered.Generation == consumerStatus.Generation {
@@ -925,14 +390,26 @@ func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) 
 	if err != nil || reply == nil || reply.Message.Content != "ts-reply" || official.calls.Load() != officialBefore || ts.calls.Load() != 1 {
 		t.Fatalf("TS replacement call: reply=%+v err=%v official=%d ts=%d", reply, err, official.calls.Load()-officialBefore, ts.calls.Load())
 	}
-	if handler.foreign.Load() {
-		t.Fatal("host private context crossed into the model fixture capability")
-	}
 
 	// The TypeScript plugin's own credential can rotate without touching the
 	// official catalog or its independently stored secret.
+	pinned := engine.Models.Snapshot(t.Context())
+	original, err := pinned.Resolve(t.Context(), modelservice.WorkloadEmbedding, modelservice.Scope{})
+	if err != nil || original.EmbeddingFingerprint == "" || original.Streaming || original.InlineMedia {
+		t.Fatalf("original embedding target: %+v err=%v", original, err)
+	}
 	rotated := "synthetic-ts-rotated-key"
-	handler.setConfig(ts.server.URL, rotated, modelFixtureTSModel)
+	config := modelts.Config{Endpoint: ts.server.URL, APIKey: rotated, Model: modelFixtureTSModel}
+	if err := handler.Update(config); err != nil {
+		t.Fatal(err)
+	}
+	// A new credential must not leak into an already pinned turn.
+	if _, err := engine.Models.Dialogue(time.Second).Chat(engine.Models.WithSnapshot(t.Context(), pinned), req); err != nil {
+		t.Fatalf("pinned credential: %v", err)
+	}
+	if next := engine.Models.Snapshot(t.Context()); next.CatalogRevision() <= pinned.CatalogRevision() {
+		t.Fatal("credential change did not advance revision")
+	}
 	ts.key.Store(rotated)
 	if _, err := engine.Models.Provider(modelservice.WorkloadDialogue, time.Second).Chat(t.Context(), req); err != nil {
 		t.Fatalf("rotated plugin credential: %v", err)
@@ -968,7 +445,7 @@ func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) 
 
 	// Embedding through the same public client shape used by memory workers.
 	target, embeddings, err := engine.Models.EmbeddingSession(t.Context(), modelservice.Scope{})
-	if err != nil || target.EmbeddingFingerprint != "ts-extension-embedding-v1" || target.UpstreamModel != modelFixtureTSModel {
+	if err != nil || target.EmbeddingFingerprint != original.EmbeddingFingerprint || target.UpstreamModel != modelFixtureTSModel {
 		t.Fatalf("TS embedding target: %+v err=%v", target, err)
 	}
 	vectors, err := embeddings.Embed(t.Context(), core.EmbeddingRequest{Input: []string{"a", "b"}})
@@ -998,6 +475,35 @@ func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) 
 		streamed.Message.ToolCalls[0].Function.Name != "stream_tool" || streamed.Message.ToolCalls[0].Function.Arguments != `{"a":"ok"}` ||
 		streamed.Usage == nil || streamed.Usage.TotalTokens != 7 || streamed.Usage.CachedPromptTokens == nil || *streamed.Usage.CachedPromptTokens != 0 {
 		t.Fatalf("TS streamed tool/usage: %+v", streamed)
+	}
+
+	// Count only successful responses once, including both providers.
+	assertUsage := func(officialRestored bool) {
+		t.Helper()
+		snapshot, err := engine.TokenUsage.Snapshot(t.Context())
+		if err != nil || snapshot.Incomplete {
+			t.Fatalf("incomplete usage: %v", err)
+		}
+		want := map[string][2]int64{"dialogue": {5, 25}, "subagent": {2, 12}, "embedding": {1, 4}}
+		if officialRestored {
+			want["dialogue"] = [2]int64{6, 28}
+		}
+		for _, row := range snapshot.Modules {
+			if pair, ok := want[row.Module]; ok {
+				if row.Requests != pair[0] || row.Total.Value != pair[1] {
+					t.Errorf("usage row %+v, want %v", row, pair)
+				}
+				delete(want, row.Module)
+			}
+		}
+		if len(want) != 0 {
+			t.Fatalf("missing usage: %v", want)
+		}
+	}
+	assertUsage(false)
+	beforeInvalid := ts.calls.Load()
+	if out, err := engine.Models.Dialogue(time.Second).Chat(t.Context(), core.ChatRequest{UsageModule: "invalid"}); out != nil || !errors.Is(err, pluginlife.ErrOperation) || ts.calls.Load() != beforeInvalid {
+		t.Fatalf("invalid usage reached upstream: %v", err)
 	}
 
 	// Caller cancellation closes the real upstream request and rejects output.
@@ -1114,6 +620,7 @@ func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) 
 		t.Fatalf("late-response successor call: result=%v err=%v", out != nil, callErr)
 	}
 
+	assertUsage(false)
 	// Restore the official provider: existing consumers recover without code
 	// changes and the original official credential/configuration is intact.
 	if err := graph.Enable(t.Context(), modelrouter.PluginID); err != nil {
@@ -1128,6 +635,7 @@ func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) 
 	if err != nil || reply == nil || reply.Message.Content != "official-reply" || official.calls.Load() != officialBefore+1 {
 		t.Fatalf("official recovery call: reply=%+v err=%v calls=%d", reply, err, official.calls.Load()-officialBefore)
 	}
+	assertUsage(true)
 	select {
 	case <-ts.disableDone:
 	case <-time.After(3 * time.Second):

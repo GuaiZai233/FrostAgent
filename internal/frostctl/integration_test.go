@@ -25,6 +25,52 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/testutil/sqlfault"
 )
 
+func TestModelPreviewsUseExplicitInstanceAndPublishedCatalog(t *testing.T) {
+	for _, selection := range [][]string{nil, {"--scope", "instance"}, {"--scope", "global", "--instance", "aabbccdd"}} {
+		if _, err := Parse(append([]string{"model", "list", "--endpoint", "shared"}, selection...)); err == nil {
+			t.Fatalf("accepted ambiguous or missing selection %v", selection)
+		}
+	}
+	for _, tc := range []struct {
+		args  []string
+		path  string
+		model string
+	}{
+		{[]string{"model", "list", "--instance", "aabbccdd"}, "/instances/aabbccdd" + pbconnect.ModelRouterServiceListUpstreamModelsProcedure, ""},
+		{[]string{"model", "test", "fixture-model", "--instance", "aabbccdd"}, "/instances/aabbccdd" + pbconnect.ModelRouterServiceTestModelProcedure, "fixture-model"},
+		{[]string{"model", "list", "--scope", "global"}, pbconnect.ModelRouterServiceListUpstreamModelsProcedure, ""},
+		{[]string{"model", "test", "fixture-model"}, pbconnect.ModelRouterServiceTestModelProcedure, "fixture-model"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			inv, err := Parse(append(tc.args, "--endpoint", "shared"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.args[1] == "list" && inv.Command.Scope != "global" {
+				t.Fatalf("model list changed catalog scope to %q", inv.Command.Scope)
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				var body struct {
+					EndpointID string `json:"endpointId"`
+					ModelID    string `json:"modelId"`
+					ActiveOnly bool   `json:"activeOnly"`
+				}
+				if req.URL.Path != tc.path || req.Method != http.MethodPost || json.NewDecoder(req.Body).Decode(&body) != nil || !body.ActiveOnly || body.EndpointID != "shared" || body.ModelID != tc.model {
+					t.Errorf("unexpected preview request: %s %s %+v", req.Method, req.URL.Path, body)
+				}
+				_, _ = io.WriteString(w, `{"error":"unavailable"}`)
+			}))
+			defer server.Close()
+			c := &client{base: server.URL, http: server.Client()}
+			if _, err := execute(context.Background(), c, inv, nil, io.Discard); err == nil || calls.Load() != 1 {
+				t.Fatalf("rejected preview fell back or returned success: %v calls=%d", err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestConfigCommitAcknowledgementLoss(t *testing.T) {
 	for _, unavailable := range []bool{false, true} {
 		name := "readback"

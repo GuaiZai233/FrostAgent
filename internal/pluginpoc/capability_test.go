@@ -1077,6 +1077,40 @@ func (h *releaseAwareHandler) ReleaseCapability(identity CapabilityIdentity) {
 	h.released <- identity
 }
 
+func TestCapabilityReleaserIgnoresDuplicateUnpublishedGrants(t *testing.T) {
+	h := &releaseAwareHandler{released: make(chan CapabilityIdentity, 3)}
+	gate := NewCapabilityGate(h)
+	id := CapabilityIdentity{Instance: "test", PluginID: "plugin", ArtifactID: "fixture", ArtifactDigest: "digest", Generation: 1}
+	stage := func() *CapabilityAccess {
+		a, err := gate.Stage(id, []string{"fixture.notes"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	live, aborted, stale := stage(), stage(), stage()
+	gate.Commit(live)
+	aborted.Revoke()
+	gate.Commit(stale)
+	if !live.usable() || stale.usable() || aborted.usable() {
+		t.Fatal("duplicate staging changed active access")
+	}
+	select {
+	case <-h.released:
+		t.Fatal("uncommitted grant released resources of live grant")
+	case <-time.After(50 * time.Millisecond):
+	}
+	live.Revoke()
+	select {
+	case got := <-h.released:
+		if got != id {
+			t.Fatal("released foreign identity")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("active grant did not release resources")
+	}
+}
+
 func TestCapabilityReleaserRunsOncePerRevokedIdentity(t *testing.T) {
 	handler := &releaseAwareHandler{released: make(chan CapabilityIdentity, 4)}
 	gate := NewCapabilityGate(handler)

@@ -94,6 +94,58 @@ func TestManagementViewsProjectPublishedRoutesWithoutSecrets(t *testing.T) {
 	}
 }
 
+func TestManagementViewsSeparateRouteReadsFromCredentialPresence(t *testing.T) {
+	for _, backend := range []storage.Backend{storage.SQLite, storage.Postgres} {
+		t.Run(string(backend), func(t *testing.T) {
+			db := catalogTestDB(t, backend)
+			seedCatalog(t, db, "https://shared.invalid/v1")
+			routes := NewSQL(db, "instance-a")
+			publish := func(model string) {
+				t.Helper()
+				cfg := routes.Draft()
+				cfg.GlobalBindings[WorkloadDialogue] = Binding{Mode: BindingModel, ModelID: model}
+				if err := routes.SaveDraft(cfg); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := routes.Publish(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			publish("model-a")
+			publish("model-b")
+			if _, err := db.SQL.Exec(`UPDATE provider_secrets SET secret = ''`); err != nil {
+				t.Fatal(err)
+			}
+			diag := DiagnoseRouter(t.Context(), db, "instance-a")
+			if diag.Status != "failed" {
+				t.Fatalf("empty key: %+v", diag)
+			}
+			for _, row := range diag.Evidence.([]map[string]any) {
+				if row["model_id"] == "model-b" && row["credential_configured"] != false {
+					t.Fatalf("inaccurate credential flag: %+v", row)
+				}
+			}
+			// A route inspection must work even if credential storage cannot be queried.
+			if _, err := db.SQL.Exec(`ALTER TABLE provider_secrets RENAME TO unavailable_secrets`); err != nil {
+				t.Fatal(err)
+			}
+			view, err := InspectRoutes(t.Context(), db, "instance-a", "dialogue")
+			if err != nil || view.Revision != 2 || len(view.Routes) != 1 || view.Routes[0].ModelID != "model-b" {
+				t.Fatalf("route inspection touched secrets or mixed revisions: %+v %v", view, err)
+			}
+			if diag := DiagnoseRouter(t.Context(), db, "instance-a"); diag.Status != "unavailable" {
+				t.Fatalf("credential metadata failure: %+v", diag)
+			}
+			if _, err := db.SQL.Exec(`ALTER TABLE model_bindings RENAME TO unavailable_bindings`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := InspectRoutes(t.Context(), db, "instance-a", "dialogue"); err == nil || errors.Is(err, ErrUnknownWorkload) {
+				t.Fatalf("lost published configuration error: %v", err)
+			}
+		})
+	}
+}
+
 func TestManagementViewsReportUnavailableWithoutPublishedCatalog(t *testing.T) {
 	if diagnostic := DiagnoseRouter(nil, nil, ""); diagnostic.Status != "unavailable" || diagnostic.Reason != "model configuration unavailable" {
 		t.Fatalf("absent storage diagnostic: %+v", diagnostic)

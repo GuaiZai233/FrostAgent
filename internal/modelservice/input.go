@@ -99,3 +99,30 @@ func plainData(value any, depth int) bool {
 	}
 	return true
 }
+
+// LimitMemoryChat preserves the input budget for extraction and reflection.
+func LimitMemoryChat(req core.ChatRequest, maxInput int) (core.ChatRequest, error) {
+	if maxInput <= 0 {
+		return req, nil
+	}
+	if req.MaxTokens < 0 || req.MaxTokens >= maxInput-128 {
+		return req, ErrInputTooLong
+	}
+	budget := maxInput - req.MaxTokens - 128
+	messages := append([]core.ChatMessage(nil), req.Messages...)
+	for i := range messages {
+		text, ok := messages[i].Content.(string)
+		// LimitInput treats a zero limit as unbounded, not exhausted.
+		if !ok || budget <= 0 {
+			return req, ErrInputTooLong
+		}
+		text = core.LimitInput(text, budget)
+		if text == "" {
+			return req, ErrInputTooLong
+		}
+		messages[i].Content = text
+		budget -= len(text)
+	}
+	req.Messages = messages
+	return req, nil
+}

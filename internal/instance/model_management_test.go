@@ -1,0 +1,226 @@
+package instance
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
+	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+)
+
+func TestModelManagementBackupRetainsPluginIntent(t *testing.T) {
+	m := testManager(t)
+	for _, id := range []string{modelrouter.PluginID, "model-consumers"} {
+		t.Run(id, func(t *testing.T) {
+			source := create(t, m, "backup-"+id)
+			if err := m.Enable(source.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			graph := nativeInstanceGraph(t, m, source.ID)
+			if err := graph.Disable(id); err != nil {
+				t.Fatal(err)
+			}
+			archive, err := m.InstanceZIP(source.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored, err := m.RestoreInstanceZIP("restored-"+id, archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Enable(restored.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			graph = nativeInstanceGraph(t, m, restored.ID)
+			if s, ok := graph.Status(id); !ok || s.State != pluginlife.Disabled || s.Enabled {
+				t.Fatalf("disabled intent lost on restore: %+v", s)
+			}
+			if _, available := graph.ServiceStatus("model"); available != (id != modelrouter.PluginID) {
+				t.Fatal("restored service availability does not match provider intent")
+			}
+			if s, ok := graph.Status("model-consumers"); !ok || s.State == pluginlife.Active {
+				t.Fatalf("restored consumer active without authorization or dependency: %+v", s)
+			}
+			if err := graph.Enable(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			if s, ok := graph.Status("model-consumers"); !ok || s.State != pluginlife.Active {
+				t.Fatalf("consumer did not recover: %+v", s)
+			}
+		})
+	}
+}
+
+func TestModelManagementSelectedCatalogAndBalanceRetireWithProvider(t *testing.T) {
+	const token = "synthetic-control-token"
+	const owner = "synthetic-editor"
+	const publishedKey = "synthetic-published-key"
+	const previewKey = "synthetic-preview-key"
+	m := testManagerWithGlobal(t, map[string]string{"CONTROL_TOKEN": token})
+	selected := create(t, m, "selected")
+	other := create(t, m, "other")
+	for _, id := range []string{selected.ID, other.ID} {
+		if err := m.Enable(id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var block atomic.Bool
+	var calls atomic.Int32
+	arrived, canceled := make(chan struct{}, 1), make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		want := previewKey
+		if r.URL.Path == "/balance" || strings.HasPrefix(r.URL.Path, "/published/") {
+			want = publishedKey
+		}
+		if r.Header.Get("Authorization") != "Bearer "+want {
+			t.Error("wrong credential scope")
+			http.Error(w, "wrong credential", http.StatusForbidden)
+			return
+		}
+		if block.Load() {
+			arrived <- struct{}{}
+			select {
+			case <-r.Context().Done():
+				canceled <- struct{}{}
+			case <-time.After(4 * time.Second):
+				t.Error("upstream did not observe cancellation")
+			}
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/models"):
+			fmt.Fprint(w, `{"data":[{"id":"fixture-model"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"fixture reply"}}]}`)
+		case r.URL.Path == "/balance":
+			fmt.Fprint(w, `{"balance":42}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	catalog := modelrouter.NewSQL(m.db, "")
+	cfg := catalog.Draft()
+	cfg.Endpoints = []modelrouter.Endpoint{{ID: "shared", DisplayName: "Shared", BaseURL: upstream.URL + "/published", Enabled: true}}
+	cfg.Models = []modelrouter.Model{{ID: "model-a", DisplayName: "A", EndpointID: "shared", UpstreamModel: "fixture-model", Enabled: true}}
+	if err := catalog.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.SetDraftEndpointSecret("shared", publishedKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(m)
+	defer server.Close()
+	global := pbconnect.NewModelRouterServiceClient(server.Client(), server.URL)
+	bot := pbconnect.NewBotStatusServiceClient(server.Client(), server.URL+"/instances/"+selected.ID)
+	state, err := global.GetState(ctx, connect.NewRequest(&v1.GetStateRequest{}))
+	if err != nil || state.Msg.LoadError != "" {
+		t.Fatalf("load: %v", err)
+	}
+	draft := state.Msg.Active
+	draft.Endpoints[0].BaseUrl = upstream.URL + "/preview"
+	save := connect.NewRequest(&v1.SaveDraftRequest{Configuration: draft})
+	save.Header().Set("X-FrostAgent-Catalog-Draft", owner)
+	if res, err := global.SaveDraft(ctx, save); err != nil || !res.Msg.Success {
+		t.Fatalf("save: %v %v", res, err)
+	}
+	key := connect.NewRequest(&v1.SetDraftEndpointSecretRequest{EndpointId: "shared", ApiKey: previewKey})
+	key.Header().Set("X-FrostAgent-Catalog-Draft", owner)
+	if res, err := global.SetDraftEndpointSecret(ctx, key); err != nil || !res.Msg.Success {
+		t.Fatalf("set key: %v", err)
+	}
+	list := func(id, page string, active bool) bool {
+		req := connect.NewRequest(&v1.ListUpstreamModelsRequest{EndpointId: "shared", ActiveOnly: active})
+		req.Header().Set("X-Instance-ID", id)
+		req.Header().Set("X-FrostAgent-Catalog-Draft", page)
+		res, err := global.ListUpstreamModels(ctx, req)
+		return err == nil && res.Msg.Error == "" && strings.Join(res.Msg.Models, ",") == "fixture-model"
+	}
+	if list(selected.ID, "foreign", false) || list("invalid", owner, false) || calls.Load() != 0 {
+		t.Fatal("unowned draft or invalid selection reached upstream")
+	}
+	if !list(selected.ID, "foreign", true) {
+		t.Fatal("active-only discovery failed with a pending draft")
+	}
+	for _, test := range []struct {
+		name string
+		call func() bool
+	}{
+		{"list", func() bool { return list(selected.ID, owner, false) }},
+		{"test", func() bool {
+			req := connect.NewRequest(&v1.TestModelRequest{ModelId: "model-a"})
+			req.Header().Set("X-Instance-ID", selected.ID)
+			req.Header().Set("X-FrostAgent-Catalog-Draft", owner)
+			res, err := global.TestModel(ctx, req)
+			return err == nil && res.Msg.Success && res.Msg.Content == "fixture reply"
+		}},
+		{"balance", func() bool {
+			res, err := bot.TestBalanceQueryConfig(ctx, connect.NewRequest(&v1.TestBalanceQueryConfigRequest{
+				ProviderId: "shared", Curl: "curl " + upstream.URL + "/balance -H 'Authorization: Bearer {{API_KEY}}'",
+			}))
+			return err == nil && res.Msg.Ok && strings.Contains(res.Msg.Message, `"balance":42`)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			block.Store(true)
+			done := make(chan bool, 1)
+			go func() { done <- test.call() }()
+			select {
+			case <-arrived:
+			case <-done:
+				t.Fatal("request ended before reaching upstream")
+			case <-time.After(3 * time.Second):
+				t.Fatal("request did not reach upstream")
+			}
+			toggle := func(action string) {
+				t.Helper()
+				rec, _ := nativeStatusHTTP(t, m, selected.ID, token, http.MethodPost, `{"id":"model-router","action":"`+action+`"}`)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s blocked: %d", action, rec.Code)
+				}
+			}
+			toggle("disable")
+			select {
+			case <-canceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("provider retirement left upstream open")
+			}
+			select {
+			case ok := <-done:
+				if ok {
+					t.Fatal("accepted a late response")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("retired call did not return")
+			}
+			block.Store(false)
+			before := calls.Load()
+			if test.call() || calls.Load() != before {
+				t.Fatal("disabled provider fell back to another instance")
+			}
+			if !list(other.ID, owner, false) {
+				t.Fatal("other provider unavailable")
+			}
+			toggle("enable")
+			if !test.call() {
+				t.Fatal("request did not recover")
+			}
+		})
+	}
+}

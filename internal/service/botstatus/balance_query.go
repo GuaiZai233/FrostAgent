@@ -4,12 +4,27 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 
 	"connectrpc.com/connect"
 	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
+	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 )
+
+type managementHandler struct{ http.Handler }
+
+// Only a provider-backed test transfers admission to the provider run.
+// Manual and keyless requests retain the instance read lock until return.
+func (managementHandler) ReleasesOperationLock(method, path string) bool {
+	return method == http.MethodPost && path == pbconnect.BotStatusServiceTestBalanceQueryConfigProcedure
+}
+
+func (s *Service) Handler() (string, http.Handler) {
+	path, handler := pbconnect.NewBotStatusServiceHandler(s)
+	return path, managementHandler{handler}
+}
 
 func (s *Service) balanceConfigResponse(ctx context.Context, cfg balancequery.Config) *connect.Response[v1.BalanceQueryConfigResponse] {
 	response := &v1.BalanceQueryConfigResponse{Curl: cfg.Curl, ApiKeyConfigured: cfg.APIKey != "", ProviderId: cfg.ProviderID, QuotaPerUnit: cfg.QuotaPerUnit, Newapi: cfg.NewAPI, UsdExchangeRate: cfg.USDExchangeRate, QuotaDisplayType: cfg.QuotaDisplayType, CustomCurrencySymbol: cfg.CustomCurrencySymbol, CustomCurrencyExchangeRate: cfg.CustomCurrencyExchangeRate}

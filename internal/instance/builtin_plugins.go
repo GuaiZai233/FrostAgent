@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 
-	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
@@ -71,7 +70,7 @@ func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.En
 			registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
 		}
 		bot := botstatus.New(engine, engine.Version, host.wsListenAddr).WithCatalog(official.HistoryLabels, official.Administration)
-		path, handler := pbconnect.NewBotStatusServiceHandler(bot)
+		path, handler := bot.Handler()
 		registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
 		registry.catalog = append([]llm.ToolExecutor{tool}, readers...)
 	}

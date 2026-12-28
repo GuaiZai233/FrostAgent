@@ -435,7 +435,9 @@ func (a *CapabilityAccess) revoke() {
 			return
 		}
 		a.revoked = true
-		transitioned = true
+		// An unpublished candidate never owned resources. Two staged grants
+		// can share an identity, but only the committed one can release it.
+		transitioned = a.installed
 		if a.done != nil {
 			close(a.done)
 		}

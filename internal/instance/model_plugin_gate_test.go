@@ -81,6 +81,7 @@ func TestModelManagementReleasesOperationLockForPluginDisable(t *testing.T) {
 					http.NotFound(w, r)
 				}
 			}))
+			defer upstream.Close()
 			defer func() {
 				select {
 				case <-release:
@@ -88,7 +89,6 @@ func TestModelManagementReleasesOperationLockForPluginDisable(t *testing.T) {
 					close(release)
 				}
 			}()
-			defer upstream.Close()
 
 			m := testManagerWithGlobal(t, map[string]string{"CONTROL_TOKEN": token})
 			info := create(t, m, "model-management-gate")

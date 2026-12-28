@@ -6,16 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
-	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
-	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 )
 
 func (s session) Chat(ctx context.Context, workload Workload, req core.ChatRequest, timeout time.Duration, emit func(string) error) (*core.ChatResponse, error) {
@@ -32,7 +29,7 @@ func (s session) Chat(ctx context.Context, workload Workload, req core.ChatReque
 	}
 	if workload == WorkloadMemoryExtract || workload == WorkloadReflection {
 		var limitErr error
-		req, limitErr = limitMemoryChat(req, target.MaxInputTokens)
+		req, limitErr = modelservice.LimitMemoryChat(req, target.MaxInputTokens)
 		if limitErr != nil {
 			return nil, limitErr
 		}
@@ -43,15 +40,9 @@ func (s session) Chat(ctx context.Context, workload Workload, req core.ChatReque
 	client.Stream = target.streaming()
 	client.EmitText = emit
 	client.Logger = s.manager.Log()
-	module := req.UsageModule
-	if module == "" {
-		module = string(workload)
-	}
-	if module == string(WorkloadMedia) {
-		module = string(WorkloadVision)
-	}
-	if !slices.Contains(tokenusage.Modules, module) {
-		return nil, pluginlife.ErrOperation
+	module, err := modelservice.UsageModule(workload, req.UsageModule)
+	if err != nil {
+		return nil, err
 	}
 	client.ObserveUsage = s.manager.usageObserver(module)
 	return client.Chat(ctx, req)

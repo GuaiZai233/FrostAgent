@@ -12,6 +12,7 @@ import (
 	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	"github.com/GuaiZai233/FrostAgent/internal/modelcatalog"
 	router "github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 
 	"connectrpc.com/connect"
 )
@@ -28,31 +29,38 @@ func (s *Service) missingDraftOwner(owner string) bool {
 	return s.manager.IsSharedCatalog() && owner == ""
 }
 
-type managementHandler struct {
-	prefix  string
-	handler http.Handler
+type managementHandler struct{ http.Handler }
+
+// The provider run gate takes over admission for network calls only.
+func (managementHandler) ReleasesOperationLock(method, path string) bool {
+	return method == http.MethodPost && (path == pbconnect.ModelRouterServiceListUpstreamModelsProcedure ||
+		path == pbconnect.ModelRouterServiceTestModelProcedure)
 }
 
-func (h managementHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h.handler.ServeHTTP(w, r)
+type sharedPreviewKey struct{}
+
+// SharedHandler keeps one control-plane editor. For a preview the explicitly
+// selected instance supplies the live operator binding, while the endpoint and
+// draft owner are still resolved by the original editor. Never pick a default.
+func SharedHandler(db *storage.DB, serveInstance func(http.ResponseWriter, *http.Request, string, string)) (string, http.Handler) {
+	catalog := sync.OnceValue(func() *router.Manager { return router.NewSQL(db, "") })
+	load := sync.OnceValue(func() http.Handler {
+		_, handler := pbconnect.NewModelRouterServiceHandler(&Service{manager: catalog()})
+		return handler
+	})
+	return "/" + pbconnect.ModelRouterServiceName + "/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.Header.Get("X-Instance-ID"))
+		if id != "" && (managementHandler{}).ReleasesOperationLock(r.Method, r.URL.Path) {
+			ctx := context.WithValue(r.Context(), sharedPreviewKey{}, catalog)
+			serveInstance(w, r.WithContext(ctx), id, r.URL.Path)
+			return
+		}
+		load().ServeHTTP(w, r)
+	})
 }
 
-// ReleasesOperationLock identifies management calls that may wait on an
-// upstream HTTP request. The provider run gate cancels them when retired.
-func (m managementHandler) ReleasesOperationLock(method, path string) bool {
-	if method != http.MethodPost || !strings.HasPrefix(path, m.prefix) {
-		return false
-	}
-	switch strings.TrimPrefix(path, m.prefix) {
-	case "ListUpstreamModels", "TestModel":
-		return true
-	}
-	return false
-}
-
-// Handler owns one editor per management scope. Creating the registration
-// never opens SQL. The draft survives plugin disable/enable and cannot issue
-// network requests without a currently published operator binding.
+// Handler owns one editor per instance. A forwarded shared preview cannot
+// replace this editor or change the instance used for subsequent requests.
 func Handler(plugin router.Plugin) (string, http.Handler) {
 	prefix := "/" + pbconnect.ModelRouterServiceName + "/"
 	load := sync.OnceValue(func() http.Handler {
@@ -60,7 +68,14 @@ func Handler(plugin router.Plugin) (string, http.Handler) {
 		_, handler := pbconnect.NewModelRouterServiceHandler(&Service{manager: catalog, admin: plugin.Administration})
 		return handler
 	})
-	return prefix, managementHandler{prefix: prefix, handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { load().ServeHTTP(w, r) })}
+	return prefix, managementHandler{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { load().ServeHTTP(w, r) })}
+}
+
+func (s *Service) previewCatalog(ctx context.Context) *router.Manager {
+	if shared, ok := ctx.Value(sharedPreviewKey{}).(func() *router.Manager); ok {
+		return shared()
+	}
+	return s.manager
 }
 
 func (s *Service) GetState(
@@ -206,7 +221,7 @@ func (s *Service) ListUpstreamModels(
 	if req.Msg.ActiveOnly {
 		owner = router.ActiveConfigurationOwner
 	}
-	models, err := s.admin.List(ctx, s.manager, strings.TrimSpace(req.Msg.GetEndpointId()), owner)
+	models, err := s.admin.List(ctx, s.previewCatalog(ctx), strings.TrimSpace(req.Msg.GetEndpointId()), owner)
 	if err != nil {
 		message := err.Error()
 		if req.Msg.ActiveOnly {
@@ -245,7 +260,7 @@ func (s *Service) TestModel(ctx context.Context, req *connect.Request[v1.TestMod
 		owner = router.ActiveConfigurationOwner
 		endpointID = strings.TrimSpace(req.Msg.EndpointId)
 	}
-	content, duration, err := s.admin.Test(ctx, s.manager, strings.TrimSpace(req.Msg.ModelId), endpointID, owner)
+	content, duration, err := s.admin.Test(ctx, s.previewCatalog(ctx), strings.TrimSpace(req.Msg.ModelId), endpointID, owner)
 	if err != nil {
 		message := err.Error()
 		if req.Msg.ActiveOnly {

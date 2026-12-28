@@ -211,8 +211,8 @@ frostctl session tool show SESSION_ID CALL_ID --instance INSTANCE_ID
 frostctl model endpoint list --scope global
 frostctl model endpoint add --scope global --file endpoint.json
 frostctl model endpoint secret set ENDPOINT_ID --scope global --stdin
-frostctl model list --scope global --endpoint ENDPOINT_ID
-frostctl model test MODEL_ID --endpoint ENDPOINT_ID
+frostctl model list --instance INSTANCE_ID --endpoint ENDPOINT_ID
+frostctl model test MODEL_ID --instance INSTANCE_ID --endpoint ENDPOINT_ID
 frostctl model route set dialogue --instance INSTANCE_ID --file route.json
 frostctl mcp server list --instance INSTANCE_ID
 frostctl mcp server sync SERVER_ID --instance INSTANCE_ID
@@ -234,9 +234,13 @@ route.json 引用目录中已注册的模型 ID：
 
 端点和凭据共享，路由属于实例。CLI 提交一次操作立即生效；保留 Web 草稿 RPC，
 旧草稿发布时检测版本冲突，维护者须刷新后再编辑。
-进行中的模型轮次继续使用自己的快照。model list 只发现上游模型名，
-不登记模型条目；当前模型登记仍使用 Web 目录编辑器。
+进行中的模型轮次继续使用自己的快照。
 端点 update 是完整端点定义替换，ID 不可更改。实例 route unset 恢复任务默认规则。
+
+使用 `model list` 和 `model test` 时，通过 `--instance` 选择已启用官方模型插件的实例。
+这两条命令只使用已发布的共享目录和凭据。停用所选插件会取消在途请求，CLI 不会改用其他实例。
+原有 `model list --scope global` 和不带 `--instance` 的 `model test` 仍发往根接口，
+当前因缺少实例授权而无法访问上游。`model list` 只发现上游模型名，登记模型仍使用 Web 目录编辑器。
 
 Trace 基于已有 TraceID 和审计证据，可能对应整个会话。未记录的阶段、结果或耗时
 明确标为 unavailable，不推测单次处理关系。会话上下文、聊天原文与工具档案分别查询；

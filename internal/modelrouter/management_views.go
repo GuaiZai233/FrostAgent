@@ -2,6 +2,7 @@ package modelrouter
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 
@@ -31,37 +32,82 @@ type RouteInspection struct {
 	GroupOverrides []GroupOverride `json:"group_overrides"`
 }
 
+// readPublishedView never constructs a runtime manager or a secret backend.
+// All rows used by this projection come from a single publication.
+func readPublishedView(ctx context.Context, db *storage.DB, instanceID string, diagnostics bool) (Configuration, error) {
+	if db == nil {
+		return Configuration{}, errors.New("model configuration unavailable")
+	}
+	if err := lockSnapshot(ctx, db.ModelRouterMu.RLock, db.ModelRouterMu.TryRLock); err != nil {
+		return Configuration{}, err
+	}
+	defer db.ModelRouterMu.RUnlock()
+	opts := &sql.TxOptions{ReadOnly: true}
+	if db.Backend == storage.Postgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := db.SQL.BeginTx(ctx, opts)
+	if err != nil {
+		return Configuration{}, err
+	}
+	defer tx.Rollback()
+	cfg, err := readCatalogTx(ctx, tx)
+	if err != nil {
+		return Configuration{}, err
+	}
+	if instanceID != "" {
+		cfg.Revision = 0
+		err = tx.QueryRowContext(ctx, db.Bind(`SELECT revision FROM model_revisions WHERE instance_id = ?`), instanceID).Scan(&cfg.Revision)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Configuration{}, err
+		}
+	}
+	if err := readPublishedBindings(ctx, db, tx, instanceID, &cfg); err != nil {
+		return Configuration{}, err
+	}
+	if diagnostics {
+		for i := range cfg.Endpoints {
+			ep := &cfg.Endpoints[i]
+			switch ep.APIKeySource {
+			case APIKeyStorageManual:
+				if err := tx.QueryRowContext(ctx, db.Bind(`SELECT EXISTS(SELECT 1 FROM provider_secrets WHERE ref = ? AND secret <> '')`), ep.APIKeyRef).Scan(&ep.APIKeyConfigured); err != nil {
+					return Configuration{}, err
+				}
+			case APIKeyStorageWindowsCredentialManager:
+				ep.APIKeyConfigured = windowsCredentialConfigured(ep.APIKeyRef)
+			}
+		}
+	}
+	return cfg, ctx.Err()
+}
+
 // InspectRoutes reads published bindings for the management inspection view.
 // It opens the catalog read-only and never consults drafts or credentials.
 func InspectRoutes(ctx context.Context, db *storage.DB, instanceID, filter string) (RouteInspection, error) {
-	catalog := newSQL(ctx, db, instanceID, nil)
-	config, err := catalog.published(ctx)
+	config, err := readPublishedView(ctx, db, instanceID, false)
 	if err != nil {
 		return RouteInspection{}, err
 	}
 	selected := strings.ReplaceAll(filter, "-", "_")
 	routes := []RouteView{}
-	snapshot := catalog.snapshot(ctx)
-	if snapshot.LoadError() == nil {
-		for _, workload := range Workloads {
-			if selected != "" && selected != string(workload) {
-				continue
-			}
-			binding, inherited := effectiveBinding(snapshot.config, workload, Scope{})
-			route := RouteView{
-				Name: workload, Binding: binding, Inherited: inherited,
-				RuntimeApplied: RuntimeApplied(workload), Status: "unavailable",
-			}
-			if target, err := snapshot.Resolve(workload, Scope{}); err != nil {
-				route.Reason = err.Error()
-			} else {
-				route.Status = "available"
-				route.ModelID = target.ModelID
-				route.EndpointID = target.EndpointID
-				route.UpstreamModel = target.UpstreamModel
-			}
-			routes = append(routes, route)
+	for _, workload := range Workloads {
+		if selected != "" && selected != string(workload) {
+			continue
 		}
+		binding, inherited := effectiveBinding(config, workload, Scope{})
+		route := RouteView{
+			Name: workload, Binding: binding, Inherited: inherited,
+			RuntimeApplied: RuntimeApplied(workload), Status: "unavailable",
+		}
+		if target, err := resolveConfiguration(config, workload, Scope{}); err != nil {
+			route.Reason = err.Error()
+		} else {
+			route.Status = "available"
+			route.ModelID = target.ModelID
+			route.EndpointID = target.EndpointID
+			route.UpstreamModel = target.UpstreamModel
+		}
+		routes = append(routes, route)
 	}
 	if selected != "" && len(routes) == 0 {
 		return RouteInspection{}, ErrUnknownWorkload
@@ -80,19 +126,14 @@ type RouterDiagnostic struct {
 // operator observation and performs no model request.
 func DiagnoseRouter(ctx context.Context, db *storage.DB, instanceID string) RouterDiagnostic {
 	unavailable := RouterDiagnostic{Status: "unavailable", Reason: "model configuration unavailable"}
-	if db == nil {
-		return unavailable
-	}
-	catalog := newSQL(ctx, db, instanceID, nil)
-	active, err := catalog.published(ctx)
+	active, err := readPublishedView(ctx, db, instanceID, true)
 	if err != nil {
 		return unavailable
 	}
-	snapshot := catalog.snapshot(ctx)
 	status := "ok"
 	routes := []map[string]any{}
 	for _, workload := range Workloads {
-		target, err := snapshot.Resolve(workload, Scope{})
+		target, err := resolveConfiguration(active, workload, Scope{})
 		route := map[string]any{"name": string(workload), "status": "ok"}
 		switch {
 		case errors.Is(err, ErrDisabled):

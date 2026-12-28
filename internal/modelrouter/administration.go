@@ -7,6 +7,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 // Administration publishes only the operator actions of this instance's
@@ -51,6 +52,8 @@ func withRouter[T any](ctx context.Context, a *Administration, fn func(context.C
 	if !active.run.Active() {
 		return zero, pluginlife.ErrRetired
 	}
+	// Keep the read lock until this exact run owns cancellation and cleanup.
+	runtimescope.ReleaseOperation(ctx)
 	out, err := fn(call, active.manager)
 	if !active.run.Active() {
 		return zero, pluginlife.ErrRetired
@@ -62,7 +65,10 @@ func withRouter[T any](ctx context.Context, a *Administration, fn func(context.C
 }
 
 func (m *Manager) ownsCatalog(other *Manager) bool {
-	return m == other || (m.db != nil && other != nil && m.db == other.db && m.instanceID == other.instanceID)
+	// The shared catalog owns the control-plane draft. A selected instance
+	// may preview it, but never another instance's routes or another database.
+	return m == other || (m.db != nil && other != nil && m.db == other.db &&
+		(m.instanceID == other.instanceID || other.IsSharedCatalog()))
 }
 
 func (a *Administration) List(ctx context.Context, catalog *Manager, endpointID, owner string) ([]UpstreamModelInfo, error) {
