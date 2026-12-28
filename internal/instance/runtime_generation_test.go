@@ -13,18 +13,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 	"github.com/gorilla/websocket"
 )
 
-// Inject into one candidate without changing the module list for other builds.
+// Construct a candidate for one instance with the Manager's borrowed resources.
 func candidateHost(m *Manager, i *managed, config *instanceconfig.Store, enabled bool) runtimeHost {
 	return runtimeHost{
 		dir: m.dir(i.id), prefix: "/instances/" + i.id, wsListenAddr: instanceconfig.DefaultWSListenAddr,
@@ -35,7 +36,7 @@ func candidateHost(m *Manager, i *managed, config *instanceconfig.Store, enabled
 	}
 }
 
-func TestRuntimeModuleRealCandidateRollback(t *testing.T) {
+func TestRuntimeRealCandidateRollback(t *testing.T) {
 	m := testManager(t)
 	id := create(t, m, "rollback").ID
 	if err := m.Enable(id, true); err != nil {
@@ -47,52 +48,75 @@ func TestRuntimeModuleRealCandidateRollback(t *testing.T) {
 		t.Fatal("missing active classifier")
 	}
 	injected := errors.New("candidate fault")
-	var boundaries []string
-	for _, module := range builtinRuntimeModules() {
-		boundaries = append(boundaries, module.Name)
-	}
-	for _, boundary := range append(boundaries, "duplicate tool", "missing service", "missing ActionsCat client") {
+	for _, boundary := range []string{"configure", "duplicate handler", "duplicate tool", "native activation"} {
 		t.Run(boundary, func(t *testing.T) {
-			var initialized, closed []string
-			var candidate *runtimescope.Scope
-			modules := builtinRuntimeModules()
-			for n, module := range modules {
-				modules[n].Init = func(d RuntimeDependencies) (RuntimeContribution, error) {
-					candidate = d.scope
-					c, err := module.Init(d)
-					if err != nil {
-						t.Fatalf("real %s: %v", module.Name, err)
+			var closed []string
+			var candidate *Runtime
+			var staged *pluginlife.Run
+			var workerStarted atomic.Bool
+			host := candidateHost(m, i, i.config, true)
+			if boundary == "native activation" {
+				host.additionalPlugins = func() []pluginlife.Definition {
+					return []pluginlife.Definition{
+						{ID: "fixture-staged", Version: "1", Source: pluginlife.Native, Activate: func(_ context.Context, run *pluginlife.Run) error {
+							staged = run
+							if err := run.Own(func() error { closed = append(closed, "staged"); return nil }); err != nil {
+								return err
+							}
+							return run.Go(func(context.Context) error { workerStarted.Store(true); return nil })
+						}},
+						{ID: "fixture-failing", Version: "1", Source: pluginlife.Native, Activate: func(_ context.Context, run *pluginlife.Run) error {
+							if err := run.Own(func() error { closed = append(closed, "failing"); return nil }); err != nil {
+								return err
+							}
+							return injected
+						}},
 					}
-					initialized = append(initialized, module.Name)
-					c.onClose(func() { closed = append(closed, module.Name) })
-					if module.Name == boundary {
-						return c, injected
-					}
-					if boundary == "duplicate tool" && module.Name == "storage-usage" {
-						c.childTools = []llm.ToolExecutor{tools.StaySilentTool()}
-					}
-					if boundary == "missing service" && module.Name == "models" {
-						c.services.models = nil
-					}
-					if boundary == "missing ActionsCat client" && module.Name == "actionscat" {
-						c.services.actions = nil
-					}
-					return c, nil
 				}
 			}
-			r, err := buildRuntimeWithModules(candidateHost(m, i, i.config, true), modules)
-			if err == nil || r != nil || candidate == nil || candidate.Context().Err() == nil {
+			r, err := buildRuntime(host, func(b *runtimeBuild) error {
+				if err := configureLegacy(b); err != nil {
+					return err
+				}
+				candidate = b.Runtime
+				b.assembly.own("fixture-first", func() error { closed = append(closed, "first"); return nil })
+				b.onClose("fixture-last", func() { closed = append(closed, "last") })
+				switch boundary {
+				case "configure":
+					return injected
+				case "duplicate handler":
+					b.handle("/api/skills", http.NotFoundHandler())
+				case "duplicate tool":
+					b.childTools = append(b.childTools, tools.StaySilentTool())
+				}
+				return nil
+			})
+			if err == nil || r != nil || candidate == nil || candidate.Scope.Context().Err() == nil {
 				t.Fatalf("candidate escaped: runtime=%p err=%v", r, err)
 			}
-			if boundary == "missing ActionsCat client" && !strings.Contains(err.Error(), "runtime module actionscat") {
-				t.Fatalf("missing client escaped the producer: %v", err)
+			wantClosed := []string{"last", "first"}
+			switch boundary {
+			case "configure", "native activation":
+				if !errors.Is(err, injected) {
+					t.Fatalf("wrong fault: %v", err)
+				}
+			case "duplicate handler":
+				if !strings.Contains(err.Error(), `register runtime handler "/api/skills"`) {
+					t.Fatalf("wrong handler fault: %v", err)
+				}
+			case "duplicate tool":
+				if !strings.Contains(err.Error(), "register instance tools") {
+					t.Fatalf("wrong tool fault: %v", err)
+				}
 			}
-			if slices.Contains(boundaries, boundary) && !errors.Is(err, injected) {
-				t.Fatalf("wrong fault: %v", err)
+			if boundary == "native activation" {
+				wantClosed = append([]string{"failing", "staged"}, wantClosed...)
+				if staged == nil || staged.Active() || staged.Context().Err() == nil || workerStarted.Load() {
+					t.Fatal("rollback retained a staged plugin or started its worker")
+				}
 			}
-			slices.Reverse(initialized)
-			if !slices.Equal(closed, initialized) {
-				t.Fatalf("closed %v, expected %v", closed, initialized)
+			if !slices.Equal(closed, wantClosed) {
+				t.Fatalf("closed %v, expected %v", closed, wantClosed)
 			}
 			if i.runtime != active || active.Scope.Context().Err() != nil || m.security.Watchdog.ClassifierForInstance(id) != classifier {
 				t.Fatal("candidate affected active generation")
@@ -104,7 +128,7 @@ func TestRuntimeModuleRealCandidateRollback(t *testing.T) {
 	}
 }
 
-func TestRuntimeModuleLateStopPreservesReplacement(t *testing.T) {
+func TestRuntimeLateStopPreservesReplacement(t *testing.T) {
 	m := testManager(t)
 	id := create(t, m, "generation").ID
 	if err := m.Enable(id, true); err != nil {
@@ -153,7 +177,7 @@ func TestRuntimeModuleLateStopPreservesReplacement(t *testing.T) {
 	i.mu.Unlock()
 	release()
 	stops.Wait()
-	if got := m.security.Watchdog.ClassifierForInstance(id); got == classifier || got != next.assembly.services.models.classifier {
+	if got := m.security.Watchdog.ClassifierForInstance(id); got == classifier || got != next.classifier {
 		t.Fatal("old cleanup erased replacement classifier")
 	}
 	if err := m.Enable(id, false); err != nil {
@@ -178,7 +202,7 @@ func waitForGeneration(t *testing.T, condition func() bool) {
 	}
 }
 
-func TestRuntimeModuleConcurrentActivationAndStop(t *testing.T) {
+func TestRuntimeConcurrentActivationAndStop(t *testing.T) {
 	m := testManager(t)
 	id := create(t, m, "activation").ID
 	i := m.instances[id]
@@ -202,7 +226,7 @@ func TestRuntimeModuleConcurrentActivationAndStop(t *testing.T) {
 	}
 }
 
-func TestRuntimeModuleStickerStartsOnlyAfterPublication(t *testing.T) {
+func TestRuntimeStickerStartsOnlyAfterPublication(t *testing.T) {
 	for _, failActivation := range []bool{false, true} {
 		name := "published"
 		if failActivation {
@@ -218,7 +242,7 @@ func exerciseRuntimePublication(t *testing.T, failActivation bool) {
 	i := m.instances[id]
 	data := []byte("synthetic sticker")
 	key := sticker.HashBytes(data)
-	if err := i.runtime.assembly.services.stickers.store.Add(key, key+".png", data); err != nil {
+	if err := i.runtime.stickers.store.Add(key, key+".png", data); err != nil {
 		t.Fatal(err)
 	}
 	var dials atomic.Int32
@@ -240,28 +264,26 @@ func exerciseRuntimePublication(t *testing.T, failActivation bool) {
 	}
 	vision := &spySecurityLLMProvider{response: `{"description":"fixture","keywords":["test"],"suspected_inappropriate":false}`}
 	m.buildRuntime = func(m *Manager, item *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
-		modules := builtinRuntimeModules()
-		for n, module := range modules {
-			if failActivation && module.Name == "storage-usage" {
-				modules[n].Init = func(d RuntimeDependencies) (RuntimeContribution, error) {
-					c, err := module.Init(d)
-					c.onClose(func() {
-						publishedAtClose = m.security.Watchdog.ClassifierForInstance(id) == d.models.classifier
-					})
-					return c, err
-				}
+		candidate, err := buildRuntime(candidateHost(m, item, config, enabled), func(b *runtimeBuild) error {
+			connection, err := wsclient.Load(b.config.Get, "ONEBOT")
+			if b.enabled && err != nil {
+				return err
 			}
-			if module.Name == "models" {
-				modules[n].Init = func(d RuntimeDependencies) (RuntimeContribution, error) {
-					c, err := module.Init(d)
-					if err == nil {
-						c.services.models.vision = vision
-					}
-					return c, err
-				}
+			models, err := newRuntimeModels(b)
+			if err != nil {
+				return err
 			}
-		}
-		candidate, err := buildRuntimeWithModules(candidateHost(m, item, config, enabled), modules)
+			models.vision = vision
+			if err := configureLegacyAgent(b, connection, models, newRuntimeSandbox(b)); err != nil {
+				return err
+			}
+			if failActivation {
+				b.onClose("fixture-classifier", func() {
+					publishedAtClose = b.classifier != nil && m.security.Watchdog.ClassifierForInstance(id) == b.classifier
+				})
+			}
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -274,7 +296,7 @@ func exerciseRuntimePublication(t *testing.T, failActivation bool) {
 			candidate.Stop()
 			t.Fatal("candidate already started workers")
 		}
-		if vision.CallCount() != 0 || len(candidate.assembly.services.stickers.store.Unsummarized()) != 1 {
+		if vision.CallCount() != 0 || len(candidate.stickers.store.Unsummarized()) != 1 {
 			t.Fatal("candidate consumed pending sticker")
 		}
 		return candidate, nil
@@ -285,7 +307,7 @@ func exerciseRuntimePublication(t *testing.T, failActivation bool) {
 			t.Fatalf("failed activation did not withdraw published classifier: published=%t err=%v", publishedAtClose, err)
 		}
 		i.runtime.StartBackground()
-		if i.runtime.Scope.Context().Err() == nil || dials.Load() != 0 || vision.CallCount() != 0 || len(i.runtime.assembly.services.stickers.store.Unsummarized()) != 1 {
+		if i.runtime.Scope.Context().Err() == nil || dials.Load() != 0 || vision.CallCount() != 0 || len(i.runtime.stickers.store.Unsummarized()) != 1 {
 			t.Fatal("failed activation started a forward client or consumed a sticker")
 		}
 		return
@@ -295,7 +317,7 @@ func exerciseRuntimePublication(t *testing.T, failActivation bool) {
 	}
 	i.runtime.StartBackground()
 	waitForGeneration(t, func() bool {
-		entry, ok := i.runtime.assembly.services.stickers.store.Get(key)
+		entry, ok := i.runtime.stickers.store.Get(key)
 		return ok && entry.Status == sticker.StatusReady
 	})
 	if vision.CallCount() != 1 {
@@ -303,7 +325,7 @@ func exerciseRuntimePublication(t *testing.T, failActivation bool) {
 	}
 }
 
-func TestRuntimeModuleDraftRollbackRestoresForwardDelivery(t *testing.T) {
+func TestRuntimeDraftRollbackRestoresForwardDelivery(t *testing.T) {
 	var liveA, liveB, dialsA, dialsB atomic.Int32
 	pending := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -385,19 +407,20 @@ func TestRuntimeModuleDraftRollbackRestoresForwardDelivery(t *testing.T) {
 		if value != "42" {
 			return builder(m, i, config, enabled)
 		}
-		modules := append(builtinRuntimeModules(), RuntimeModule{Name: "failure", Dependencies: []string{"storage-usage"}, Init: func(d RuntimeDependencies) (RuntimeContribution, error) {
-			failedScope = d.scope
-			if old.Scope.Context().Err() == nil || d.engine.MaxIterations != 42 || d.platform.adapter.ConnectionCount() != 0 {
+		return buildRuntime(candidateHost(m, i, config, enabled), func(b *runtimeBuild) error {
+			if err := configureLegacy(b); err != nil {
+				return err
+			}
+			failedScope = b.Scope
+			if old.Scope.Context().Err() == nil || b.Engine.MaxIterations != 42 || b.Onebot.ConnectionCount() != 0 {
 				t.Error("candidate does not reflect staged configuration or old generation still running")
 			}
 			if err := send(other, "/b unaffected"); err != nil {
 				t.Errorf("unrelated delivery failed: %v", err)
 			}
-			var c RuntimeContribution
-			c.onClose(func() { releases++ })
-			return c, errors.New("late module failure")
-		}})
-		return buildRuntimeWithModules(candidateHost(m, i, config, enabled), modules)
+			b.onClose("fixture-draft", func() { releases++ })
+			return errors.New("late candidate failure")
+		})
 	}
 	response := applySettingsDraft(m, a.id, `{"updates":[{"key":"AGENT_MAX_ITERATIONS","value":"42"},{"key":"CONTROL_TOKEN","value":"synthetic-token"}]}`)
 	if response.Code == http.StatusOK || a.config.Get("AGENT_MAX_ITERATIONS") != before || m.global.Get("CONTROL_TOKEN") != "" {

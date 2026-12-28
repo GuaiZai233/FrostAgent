@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,17 +13,14 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
-	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
-	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
-	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -33,9 +31,11 @@ type Runtime struct {
 	Engine         *llm.Engine
 	Handler        http.Handler
 	Onebot         *onebot.Adapter
-	scheduledTasks *scheduledtasks.Service
+	stickers       *runtimeStickers // P7 compatibility until the sticker migration
+	classifier     *security.LLMClassifier
+	security       *security.Controller
+	startLegacy    func()
 	backgroundOnce sync.Once
-	onebotClient   bool
 	publishOnce    sync.Once
 	assembly       *runtimeAssembly
 	plugins        pluginSet
@@ -59,34 +59,9 @@ type runtimeHost struct {
 	additionalPlugins                     pluginDefinitions
 }
 
-func builtinRuntimeModules() []RuntimeModule {
-	return []RuntimeModule{
-		{"models", nil, initModels},
-		{"memory", []string{"models"}, initMemory},
-		{"tools", nil, initTools},
-		{"actionscat", nil, initActionsCat},
-		{"stickers", []string{"models"}, initStickers},
-		{"skills", []string{"memory", "tools"}, initSkills},
-		{"awareness", nil, initAwareness},
-		{"agent", []string{"models", "memory", "tools", "skills"}, initAgent},
-		{"history-tools", []string{"agent"}, initHistoryTools},
-		{"agent-tools", []string{"agent"}, initAgentTools},
-		{"management", []string{"agent", "stickers", "actionscat"}, initManagement},
-		{"platform", []string{"agent", "stickers", "actionscat"}, initPlatform},
-		{"runtime-info", []string{"platform"}, initRuntimeInfo},
-		// Stop the independent usage collector before closing connections,
-		// then stop compactor timers before waiting for the canceled scope.
-		{"storage-usage", []string{"platform"}, initStorageUsage},
-	}
-}
-
-func initAwareness(d RuntimeDependencies) (RuntimeContribution, error) {
-	var c RuntimeContribution
-	c.services.awareness = proactive.NewAwarenessModule(d.scope.Getenv)
-	return c, nil
-}
-
-func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtime, error) {
+// The default distribution still supplies a compatibility constructor for
+// unported business features. Host resources and management stand on their own.
+func buildRuntime(host runtimeHost, configure func(*runtimeBuild) error) (_ *Runtime, err error) {
 	if host.config == nil || host.logger == nil || host.db == nil {
 		return nil, fmt.Errorf("runtime requires configuration, logger and database")
 	}
@@ -103,41 +78,33 @@ func buildRuntimeWithModules(host runtimeHost, modules []RuntimeModule) (*Runtim
 	if enabled && config.Error() != nil {
 		return nil, config.Error()
 	}
-	onebotConnection, onebotError := wsclient.Load(config.Get, "ONEBOT")
-	if enabled && onebotError != nil {
-		return nil, fmt.Errorf("OneBot connection: %w", onebotError)
-	}
 	scope := runtimescope.New(config, host.global, logger)
 	logger.SetSessionImageBackend(sqlSessionImages{db: host.db, instanceID: host.instanceID, quota: SessionImageQuotaBytes})
 	scope.SetInstanceID(host.instanceID)
 	if !enabled {
 		scope.Cancel()
 	}
-	stopping := new(atomic.Bool)
-	a := new(runtimeAssembly)
-	deps := RuntimeDependencies{runtimeHost: host, scope: scope, connection: onebotConnection, stopping: stopping}
-	if err := a.init(deps, modules); err != nil {
+	r := &Runtime{
+		Scope: scope, assembly: newAssembly(scope), plugins: newPluginSet(host), stopping: new(atomic.Bool),
+		security: host.securityController,
+	}
+	complete := false
+	defer func() {
+		if !complete {
+			if closeErr := r.assembly.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
+	}()
+	b := &runtimeBuild{runtimeHost: host, Runtime: r}
+	if err := b.prepare(configure); err != nil {
 		return nil, err
 	}
-	s := a.services
-	if s.models == nil || s.memory == nil || s.features == nil || s.actions == nil || s.stickers == nil || s.skills == nil || s.awareness == nil || s.dispatcher == nil || s.platform == nil || s.usage == nil {
-		_ = a.Close()
-		return nil, fmt.Errorf("incomplete runtime services")
+	if r.Engine != nil {
+		r.plugins.initialize(r)
 	}
-	// Final host wiring: modules only contribute services. Nothing is visible
-	// to a caller until all constructors, routes and tool schemas succeeded.
-	s.engine.StorageUsage = s.usage
-	s.engine.Awareness = &llm.AwarenessService{Engine: s.engine, Module: s.awareness, Resolve: s.platform.resolveAwareness}
-	s.dispatcher.RegisterAdapter(s.platform.adapter)
-	rt := &Runtime{
-		Scope: scope, Engine: s.engine, Handler: a.mux, Onebot: s.platform.adapter,
-		scheduledTasks: s.platform.scheduled, assembly: a,
-		plugins:      newPluginSet(host),
-		stopping:     stopping,
-		onebotClient: !onebotConnection.Disabled && onebotConnection.Mode == wsclient.Forward,
-	}
-	rt.plugins.initialize(rt)
-	return rt, nil
+	complete = true
+	return r, nil
 }
 
 // PluginQuota returns the trusted host quota configuration/usage seam for this
@@ -158,8 +125,8 @@ func (r *Runtime) publish() {
 			return
 		}
 		defer done()
-		if classifier := r.assembly.services.models.classifier; classifier != nil {
-			r.Engine.Security.SetInstanceClassifier(r.Engine.InstanceID, classifier)
+		if r.classifier != nil {
+			r.security.SetInstanceClassifier(r.Scope.InstanceID(), r.classifier)
 		}
 	})
 }
@@ -179,34 +146,14 @@ func (r *Runtime) StartBackground() {
 		r.publish()
 		r.assembly.eventHub.Start()
 		r.assembly.lifecycle.Start()
-		r.plugins.start(r)
+		if r.Engine != nil {
+			r.plugins.start(r)
+		}
 		r.assembly.events.Start()
-		summarizer := r.assembly.services.stickers.summarizer
-		r.Scope.Go(r.Engine.SessionManager.RunCleanup)
-		summarizer.Start()
-		summarizer.EnqueueUnsummarized()
-		if r.Engine.SessionManager.Checkpoints != nil {
-			r.Scope.Go(func() { r.Engine.SessionManager.Checkpoints.Run(r.Scope.Context()) })
-		}
-		if r.Engine.ChatHistory != nil {
-			r.Scope.Go(func() { r.Engine.ChatHistory.Run(r.Scope.Context()) })
-		}
-		r.StartEmbeddings()
-		if r.Engine.Awareness != nil {
-			r.Scope.Go(func() { r.Engine.Awareness.Run(r.Scope.Context()) })
-		}
-		if r.scheduledTasks != nil {
-			r.Scope.Go(func() { r.scheduledTasks.Run(r.Scope.Context()) })
-		}
-		if r.onebotClient {
-			r.Scope.Go(func() { r.Onebot.RunClient(r.Scope.Context()) })
+		if r.startLegacy != nil {
+			r.startLegacy()
 		}
 	})
-}
-func (r *Runtime) StartEmbeddings() {
-	if r != nil && r.Engine != nil && r.Engine.MemoryEmbeddings != nil && r.Scope.Context().Err() == nil {
-		r.Engine.MemoryEmbeddings.Start()
-	}
 }
 
 func (r *Runtime) beginStop() {
@@ -225,8 +172,8 @@ func (r *Runtime) Stop() {
 	_ = r.assembly.Close()
 	// Keep security available through drain. A failed or unpublished candidate
 	// cannot remove a provider installed by another generation.
-	if security := r.Engine.Security; security != nil {
-		security.Watchdog.ReleaseInstanceClassifier(r.Engine.InstanceID, r.assembly.services.models.classifier)
+	if r.security != nil && r.classifier != nil {
+		r.security.Watchdog.ReleaseInstanceClassifier(r.Scope.InstanceID(), r.classifier)
 	}
 }
 

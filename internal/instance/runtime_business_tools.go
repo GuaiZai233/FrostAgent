@@ -12,6 +12,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
@@ -104,24 +105,14 @@ func balancePlugins(version string, get func(string) string, router *modelrouter
 	return provider, consumer, bind(current.Load)
 }
 
-func initActionsCat(d RuntimeDependencies) (RuntimeContribution, error) {
-	// Management and inbound dispatch borrow the same client as the router.
-	client := actionscat.New(d.scope.Getenv)
-	return RuntimeContribution{
-		services: runtimeServices{actions: client},
-		tools:    []llm.ToolExecutor{tools.ActionsCatTool(client, d.scope)},
-	}, nil
+func initHistoryTools(d *runtimeBuild) {
+	chat, calls := tools.NativeHistoryTools(d.Engine.ChatHistory, d.Engine.ToolHistory)
+	d.tools = append(d.tools, chat, calls)
 }
 
-func initHistoryTools(d RuntimeDependencies) (RuntimeContribution, error) {
-	chat, calls := tools.NativeHistoryTools(d.engine.ChatHistory, d.engine.ToolHistory)
-	return RuntimeContribution{tools: []llm.ToolExecutor{chat, calls}}, nil
-}
-
-func initRuntimeInfo(d RuntimeDependencies) (RuntimeContribution, error) {
-	engine, mcpManager, sandboxManager := d.engine, d.mcpManager, d.sandboxManager
-	actionsCatClient, ob := d.actions, d.platform.adapter
-	features, stickers := d.features, d.stickers
+func initRuntimeInfo(d *runtimeBuild, actionsCatClient *actionscat.Client, backend sandbox.Backend) {
+	engine, mcpManager, sandboxManager := d.Engine, d.mcpManager, d.sandboxManager
+	ob, stickers := d.Onebot, d.stickers
 	// Read-only self-description. Registered after the adapters so it can report
 	// live platform connections; every value is read at call time.
 	source := tools.FrostAgentInfoSource{
@@ -148,7 +139,7 @@ func initRuntimeInfo(d RuntimeDependencies) (RuntimeContribution, error) {
 			return llm.DialogueModelForRun(ctx, engine.ModelRouter)
 		},
 		Features: func() map[string]bool {
-			sandboxEnabled := features.sandbox != nil && sandboxManager != nil && sandboxManager.Get().Enabled
+			sandboxEnabled := backend != nil && sandboxManager != nil && sandboxManager.Get().Enabled
 			mcpConnected := false
 			if mcpManager != nil {
 				for _, server := range mcpManager.ListServers() {
@@ -168,5 +159,5 @@ func initRuntimeInfo(d RuntimeDependencies) (RuntimeContribution, error) {
 			}
 		},
 	}
-	return RuntimeContribution{tools: []llm.ToolExecutor{tools.FrostAgentInfoTool(source)}}, nil
+	d.tools = append(d.tools, tools.FrostAgentInfoTool(source))
 }

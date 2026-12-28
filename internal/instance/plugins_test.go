@@ -163,6 +163,34 @@ func TestPluginInstanceDialogue(t *testing.T) {
 	}
 }
 
+func TestRuntimeHostOnlyCanRevokeLegacyPlugins(t *testing.T) {
+	seed := testManager(t)
+	id := create(t, seed, "host-only-legacy").ID
+	admin := pluginAdmin{t, seed, id, plugins.Local}
+	admin.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local")}, http.StatusOK)
+	admin.grant(plugins.Echo)
+	admin.action("enable")
+	if err := seed.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	if !admin.do(nil, http.StatusOK).Active {
+		t.Fatal("legacy plugin did not activate on the full distribution")
+	}
+	seed.Close()
+
+	admin.m = openHostOnly(t, seed.root)
+	if s := admin.do(nil, http.StatusOK); !s.Enabled || s.Active {
+		t.Fatalf("expected persisted intent without a live VM: %+v", s)
+	}
+	admin.do(map[string]any{"action": "reload", "confirm": true}, http.StatusBadRequest)
+	if s := admin.action("disable"); s.Enabled || s.Active {
+		t.Fatalf("disable without an engine: %+v", s)
+	}
+	if s := admin.action("uninstall"); s.Installed {
+		t.Fatalf("uninstall without an engine: %+v", s)
+	}
+}
+
 func TestPluginInstanceRestoreAndUpgrade(t *testing.T) {
 	root := t.TempDir()
 	m, err := NewDatabase(root)

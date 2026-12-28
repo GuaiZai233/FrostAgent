@@ -41,7 +41,9 @@ func (p *pluginSet) initialize(r *Runtime) {
 
 func disableStickers(r *Runtime) {
 	r.Engine.DisableStickerProvider()
-	r.assembly.services.stickers.stealer.SetPolicy(&sticker.CollectionPolicy{})
+	if r.stickers != nil {
+		r.stickers.stealer.SetPolicy(&sticker.CollectionPolicy{})
+	}
 }
 
 // The opt-in is already durable when the Go provider is disabled. A failed
@@ -49,11 +51,14 @@ func disableStickers(r *Runtime) {
 func (p *pluginSet) applyStickerMode(ctx context.Context, r *Runtime, next *plugins.Entry, action string) error {
 	switch action {
 	case "rollback":
+		if r.stickers == nil {
+			return nil // The saved mode will apply when the backend returns.
+		}
 		if err := r.Engine.RestoreGoStickerProvider(); err != nil {
 			p.failures[plugins.Sticker] = "Go sticker registration failed"
 			return err
 		}
-		r.assembly.services.stickers.stealer.SetPolicy(nil)
+		r.stickers.stealer.SetPolicy(nil)
 	}
 	return nil
 }
@@ -128,7 +133,7 @@ type stickerCandidate struct {
 
 func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugins.Entry, pkg plugins.Verified, run *pluginlife.Run) (*stickerCandidate, error) {
 	s := entry.Status()
-	if pkg.ID() != plugins.Sticker || !s.AllSessions || s.StickerMode != plugins.PluginMode || !slices.Equal(s.Grants, pkg.Permissions()) {
+	if r.stickers == nil || pkg.ID() != plugins.Sticker || !s.AllSessions || s.StickerMode != plugins.PluginMode || !slices.Equal(s.Grants, pkg.Permissions()) {
 		return nil, errors.New("sticker activation unavailable")
 	}
 	session, declaration, err := pluginpoc.OpenVerified(ctx, pkg, s.Grants)
@@ -214,7 +219,7 @@ func (c *stickerCandidate) preparePublish(ctx context.Context, prior pluginRunti
 		}
 	}
 	commit := func(ctx context.Context) (pluginRuntime, error) {
-		stealer := h.runtime.assembly.services.stickers.stealer
+		stealer := h.runtime.stickers.stealer
 		err := stealer.PublishPolicy(collection, h.collection, func() error {
 			return h.runtime.Engine.PublishStickerPlugin(ctx, c.group, previous, c.guidance, h.policy, func() {
 				if old != nil {

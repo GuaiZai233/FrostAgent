@@ -50,8 +50,8 @@ func TestNativeMemoryGenerationAndIsolation(t *testing.T) {
 	check := func(id string) *Runtime {
 		t.Helper()
 		rt := manager.instances[id].runtime
-		module := rt.assembly.services.memory.Module
-		if rt.Engine.MemoryPolicy != module || module.Scope != rt.Scope || module.Reflections != rt.Engine.MemoryReflections || module.Writer != rt.Engine.GroupCompactor.MemoryWriter() {
+		module, ok := rt.Engine.MemoryPolicy.(*memory.Module)
+		if !ok || module == nil || module.Scope != rt.Scope || module.Reflections != rt.Engine.MemoryReflections || module.Writer != rt.Engine.GroupCompactor.MemoryWriter() {
 			t.Fatal("mixed runtime generations")
 		}
 		count := 0

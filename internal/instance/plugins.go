@@ -938,10 +938,11 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 	rt := i.runtime
 	i.mu.RUnlock()
 	var p *pluginSet
-	if rt != nil {
+	if rt != nil && rt.Engine != nil {
 		p = &rt.plugins
 	} else {
-		// A failed instance build must not prevent revocation or removal.
+		// P7 needs the legacy tool host. Revocation and removal work offline.
+		rt = nil
 		offline := newPluginSet(runtimeHost{dir: m.dir(id), instanceID: id, db: m.db})
 		p = &offline
 	}
@@ -1069,7 +1070,7 @@ func (m *Manager) checkReload(r *http.Request, i *managed, rt *Runtime) error {
 			if info.Deleting {
 				return ErrDeleting
 			}
-			if !info.Enabled || rt == nil || rt.Engine.InstanceID != i.id || rt.plugins.db != m.db {
+			if !info.Enabled || rt == nil || rt.Engine == nil || rt.Engine.InstanceID != i.id || rt.plugins.db != m.db {
 				return plugins.ErrCommand
 			}
 			return nil

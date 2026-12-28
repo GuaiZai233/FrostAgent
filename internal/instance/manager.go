@@ -126,17 +126,26 @@ func NewDatabaseWithDB(root string, db *storage.DB) (*Manager, error) {
 }
 
 func buildManagedRuntime(m *Manager, i *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
-	wsListenAddr := strings.TrimSpace(m.global.Get("WS_LISTEN_ADDR"))
-	if wsListenAddr == "" {
-		wsListenAddr = instanceconfig.DefaultWSListenAddr
+	return managedRuntimeBuilder(configureLegacy)(m, i, config, enabled)
+}
+
+func managedRuntimeBuilder(configure func(*runtimeBuild) error) runtimeBuilder {
+	return func(m *Manager, i *managed, config *instanceconfig.Store, enabled bool) (*Runtime, error) {
+		wsListenAddr := strings.TrimSpace(m.global.Get("WS_LISTEN_ADDR"))
+		if wsListenAddr == "" {
+			wsListenAddr = instanceconfig.DefaultWSListenAddr
+		}
+		if configure != nil {
+			m.ensureInstanceMCP(i)
+		}
+		return buildRuntime(runtimeHost{
+			dir: m.dir(i.id), prefix: "/instances/" + i.id, wsListenAddr: wsListenAddr,
+			instanceID: i.id, enabled: enabled, config: config, global: m.global, logger: i.logger,
+			billingClient: m.billing.Load(), mcpManager: i.mcp, mcpGetenv: m.mcpGetenv,
+			sandboxManager: m.sandbox, securityController: m.security, db: m.db, settingsWriteMu: &m.settingsWriteMu,
+			additionalPlugins: m.additionalPlugins,
+		}, configure)
 	}
-	return buildRuntimeWithModules(runtimeHost{
-		dir: m.dir(i.id), prefix: "/instances/" + i.id, wsListenAddr: wsListenAddr,
-		instanceID: i.id, enabled: enabled, config: config, global: m.global, logger: i.logger,
-		billingClient: m.billing.Load(), mcpManager: i.mcp, mcpGetenv: m.mcpGetenv,
-		sandboxManager: m.sandbox, securityController: m.security, db: m.db, settingsWriteMu: &m.settingsWriteMu,
-		additionalPlugins: m.additionalPlugins,
-	}, builtinRuntimeModules())
 }
 
 func newManager(root string, global *instanceconfig.Store, db *storage.DB, builder runtimeBuilder) (*Manager, error) {
@@ -317,7 +326,6 @@ func (m *Manager) buildFresh(id string, i *managed, enabled bool) (*Runtime, *in
 	if openErr != nil && c.AccessError() != nil {
 		return nil, c, openErr
 	}
-	m.ensureInstanceMCP(i)
 	r, err := m.buildRuntime(m, i, c, enabled)
 	return r, c, errors.Join(openErr, err)
 }
@@ -371,7 +379,7 @@ func (m *Manager) Engine(id string) (*llm.Engine, error) {
 	}
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	if i.runtime == nil {
+	if i.runtime == nil || i.runtime.Engine == nil {
 		return nil, fs.ErrNotExist
 	}
 	return i.runtime.Engine, nil

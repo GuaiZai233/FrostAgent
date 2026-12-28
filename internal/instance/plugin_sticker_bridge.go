@@ -217,7 +217,7 @@ func (c *stickerCall) read(raw string) (string, error) {
 		return c.readPart()
 	}
 	if c.entries == nil {
-		entries := c.runtime.assembly.services.stickers.store.List()
+		entries := c.runtime.stickers.store.List()
 		c.entries = make([]stickerMetadata, 0, len(entries))
 		for _, e := range entries {
 			if usableSticker(e) {
@@ -316,7 +316,7 @@ func (c *stickerCall) readPart() (string, error) {
 }
 
 func (c *stickerCall) stage(ctx context.Context, id string) (string, error) {
-	store := c.runtime.assembly.services.stickers.store
+	store := c.runtime.stickers.store
 	e, ok := store.Get(id)
 	if !ok || !usableSticker(e) {
 		return `{"error":"指定表情包不存在或不可用"}`, nil
@@ -386,7 +386,7 @@ func (c *stickerCall) collectObserved(ctx context.Context) (string, error) {
 		defer context.AfterFunc(epoch, cancel)()
 	}
 	decision := sticker.CollectionDecision{Collect: true, IncrementWeight: req.Increment, Summarize: req.Summarize}
-	result, message, err := c.runtime.assembly.services.stickers.stealer.CollectObservedScoped(ctx,
+	result, message, err := c.runtime.stickers.stealer.CollectObservedScoped(ctx,
 		run.SessionID, req.MessageID, req.Index, run.ObservationScope, run.LoadObservedSticker, c.collection, decision,
 		func(fn func() error) error {
 			return c.commit(func() error {

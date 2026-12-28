@@ -7,7 +7,10 @@ import (
 	"net/http"
 
 	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
+	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
+	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
@@ -26,31 +29,35 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
-func initManagement(d RuntimeDependencies) (RuntimeContribution, error) {
-	var c RuntimeContribution
-	engine, scope, logger, db, instanceID := d.engine, d.scope, d.logger, d.db, d.instanceID
-	mcpGetenv := d.mcpGetenv
-	sessionManager, routerManager := d.memory.sessions, d.models.router
-	stickerStore, summarizer := d.stickers.store, d.stickers.summarizer
-	// ConnectRPC 服务注册
-	botPath, botHandler := pbconnect.NewBotStatusServiceHandler(botstatus.New(engine, engine.Version, d.wsListenAddr))
-	c.handle(botPath, botHandler)
-
+func (d *runtimeBuild) hostManagement() {
+	db := d.db
 	settingsService := settings.NewScoped(d.config, d.global, d.sandboxManager)
 	backend := string(db.Backend)
+	logger := d.logger
+	var sessionManager *llm.SessionManager
+	var routerManager *modelrouter.Manager
+	if d.Engine != nil {
+		sessionManager, routerManager = d.Engine.SessionManager, d.Engine.ModelRouter
+	}
 	settingsService.SetEmbeddingStorage(backend, func(ctx context.Context) error {
+		if routerManager == nil {
+			return fmt.Errorf("embedding route is unavailable")
+		}
 		if _, err := routerManager.Snapshot().Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{}); err != nil {
 			return fmt.Errorf("请先配置可用的 Embedding 模型路由: %w", err)
 		}
 		_, err := db.EnsureEmbeddingStorage(ctx)
 		return err
 	}, func(ctx context.Context) error {
+		if routerManager == nil {
+			return fmt.Errorf("embedding route is unavailable")
+		}
 		if _, err := routerManager.Snapshot().Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{}); err != nil {
 			return fmt.Errorf("embedding route is unavailable: %w", err)
 		}
 		return db.CheckEmbeddingPrerequisites(ctx)
 	})
-	c.handle("/api/persistence", http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+	d.handle("/api/persistence", http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -58,76 +65,79 @@ func initManagement(d RuntimeDependencies) (RuntimeContribution, error) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		var checkpointStatus sessionstate.Status
-		if sessionManager.Checkpoints != nil {
+		if sessionManager != nil && sessionManager.Checkpoints != nil {
 			checkpointStatus = sessionManager.Checkpoints.Status()
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"logs": logger.PersistenceStatus(), "sessions": checkpointStatus})
 	}))
 	settingsPath, settingsHandler := pbconnect.NewSettingsServiceHandler(settingsService)
-	c.handle(settingsPath, settingsHandler)
-
-	routerPath, routerHandler := pbconnect.NewModelRouterServiceHandler(routersvc.New(engine.ModelRouter))
-	c.handle(routerPath, routerHandler)
+	d.handle(settingsPath, settingsHandler)
 
 	logsPath, logsHandler := pbconnect.NewLogServiceHandler(logsvc.New(logger))
-	c.handle(logsPath, logsHandler)
-	c.handle(logs.LogImagePathPrefix, http.HandlerFunc(logger.ImageHandler))
+	d.handle(logsPath, logsHandler)
+	d.handle(logs.LogImagePathPrefix, http.HandlerFunc(logger.ImageHandler))
+}
+
+func initManagement(d *runtimeBuild, actions *actionscat.Client, dispatcher *core.DefaultDispatcher) {
+	engine, scope, logger, db, instanceID := d.Engine, d.Scope, d.logger, d.db, d.instanceID
+	mcpGetenv := d.mcpGetenv
+	stickerStore, summarizer := d.stickers.store, d.stickers.summarizer
+	// ConnectRPC 服务注册
+	botPath, botHandler := pbconnect.NewBotStatusServiceHandler(botstatus.New(engine, engine.Version, d.wsListenAddr))
+	d.handle(botPath, botHandler)
+
+	routerPath, routerHandler := pbconnect.NewModelRouterServiceHandler(routersvc.New(engine.ModelRouter))
+	d.handle(routerPath, routerHandler)
 
 	mcpPath, mcpHandler := pbconnect.NewMCPServiceHandler(mcpsvc.NewScoped(d.mcpManager, mcpGetenv))
-	c.handle(mcpPath, mcpHandler)
+	d.handle(mcpPath, mcpHandler)
 
 	dialogueSvc := dialogue.NewSQL(db, instanceID, engine, dialogue.WithLogger(logger))
 	dialogueServicePath, dialogueHandler := pbconnect.NewDialogueServiceHandler(
 		dialogueSvc,
 	)
-	c.handle(dialogueServicePath, dialogueHandler)
+	d.handle(dialogueServicePath, dialogueHandler)
 
 	if stickerStore != nil {
 		stickerSvc := stickersvc.New(stickerStore, summarizer)
 		stickerPath, stickerHandler := pbconnect.NewStickerServiceHandler(stickerSvc)
-		c.handle(stickerPath, stickerHandler)
-		c.handle("/api/sticker/", http.HandlerFunc(stickerSvc.ImageHandler()))
+		d.handle(stickerPath, stickerHandler)
+		d.handle("/api/sticker/", http.HandlerFunc(stickerSvc.ImageHandler()))
 	}
 
-	msgSvc := messages.New(d.dispatcher, instanceID, scope.Getenv)
-	c.handle("/api/v1/messages/send", msgSvc)
+	msgSvc := messages.New(dispatcher, instanceID, scope.Getenv)
+	d.handle("/api/v1/messages/send", msgSvc)
 
-	actionsCatSvc := actionscatsvc.NewScoped(d.actions, instanceID, mcpGetenv)
-	c.handle("/api/actionscat/", actionsCatSvc)
-	c.handle("/api/actionscat", actionsCatSvc)
-	c.handle("/api/v1/actionscat/", actionsCatSvc)
-	c.handle("/api/v1/actionscat", actionsCatSvc)
-	return c, nil
+	actionsCatSvc := actionscatsvc.NewScoped(actions, instanceID, mcpGetenv)
+	d.handle("/api/actionscat/", actionsCatSvc)
+	d.handle("/api/actionscat", actionsCatSvc)
+	d.handle("/api/v1/actionscat/", actionsCatSvc)
+	d.handle("/api/v1/actionscat", actionsCatSvc)
 }
 
-type runtimePlatform struct {
-	adapter   *onebot.Adapter
-	scheduled *scheduledtasks.Service
-}
-
-func initPlatform(d RuntimeDependencies) (RuntimeContribution, error) {
-	var c RuntimeContribution
-	engine, scope := d.engine, d.scope
+func initPlatform(d *runtimeBuild, connection wsclient.Config, actions *actionscat.Client, dispatcher *core.DefaultDispatcher) *scheduledtasks.Service {
+	engine, scope := d.Engine, d.Scope
 	ob := onebot.NewAdapter(engine)
-	c.onClose(ob.CloseConnections)
-	ob.ConfigureConnection(d.connection)
-	ob.SetIncomingDispatcher(d.actions)
+	d.onClose("platform", ob.CloseConnections)
+	ob.ConfigureConnection(connection)
+	ob.SetIncomingDispatcher(actions)
 	ob.SetStealer(d.stickers.stealer)
-	scheduled := newScheduledTasks(d.db, d.instanceID, engine, d.mcpManager, d.dispatcher, scope)
+	scheduled := newScheduledTasks(d.db, d.instanceID, engine, d.mcpManager, dispatcher, scope)
 	scheduledHandler := scheduledTasksHandler(scheduled, scope, d.mcpGetenv, d.stopping)
-	c.handle(scheduledtasks.Path, scheduledHandler)
-	c.handle(scheduledtasks.Path+"/", scheduledHandler)
+	d.handle(scheduledtasks.Path, scheduledHandler)
+	d.handle(scheduledtasks.Path+"/", scheduledHandler)
 	// Keep reverse connections and browser mock sessions available. The adapter
 	// rejects real inbound connections in forward mode.
-	c.handle("/ws/onebot", http.HandlerFunc(ob.Handler()))
-	c.services.platform = &runtimePlatform{adapter: ob, scheduled: scheduled}
-	c.tools = []llm.ToolExecutor{tools.ScheduleTaskTool(scheduled, scope)}
-	return c, nil
+	d.handle("/ws/onebot", http.HandlerFunc(ob.Handler()))
+	d.tools = append(d.tools, tools.ScheduleTaskTool(scheduled, scope))
+	d.Onebot = ob
+	dispatcher.RegisterAdapter(ob)
+	return scheduled
 }
 
-func (p *runtimePlatform) resolveAwareness(target llm.AwarenessTarget) (llm.AwarenessSender, bool) {
-	if (target.AdapterID != "" && target.AdapterID != "onebot") || !memory.IsQQPlatform(target.Platform) {
+func (r *Runtime) resolveAwareness(target llm.AwarenessTarget) (llm.AwarenessSender, bool) {
+	if r.Onebot == nil || (target.AdapterID != "" && target.AdapterID != "onebot") || !memory.IsQQPlatform(target.Platform) {
 		return nil, false
 	}
-	return p.adapter.SendAwareness, p.adapter.AwarenessReady()
+	return r.Onebot.SendAwareness, r.Onebot.AwarenessReady()
 }

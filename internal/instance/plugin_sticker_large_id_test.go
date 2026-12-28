@@ -61,7 +61,7 @@ func TestPluginStickerConfirmLongID(t *testing.T) {
 		t.Run(version, func(t *testing.T) {
 			m, e, run, _ := stickerHistoryFixture(t)
 			r := m.instances[run.InstanceID].runtime
-			store := r.assembly.services.stickers.store
+			store := r.stickers.store
 			id := strings.Repeat("m", 5000)
 			if err := store.Add(id, "medium.png", []byte("fixture")); err != nil {
 				t.Fatal(err)
@@ -157,7 +157,7 @@ func TestPluginStickerOversizedImportedIDs(t *testing.T) {
 	if err := item.config.Update(sticker.ActivityEnvKey, "1", false); err != nil {
 		t.Fatal(err)
 	}
-	store := item.runtime.assembly.services.stickers.store
+	store := item.runtime.stickers.store
 	medium := strings.Repeat("m", 5000)
 	for _, e := range []struct{ id, file, description string }{
 		{strings.Repeat("<", 22000), "a.png", "escaped shared"},

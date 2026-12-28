@@ -139,7 +139,7 @@ func TestPluginStickerOneBotDelivery(t *testing.T) {
 				timeout = "250ms"
 			}
 			a, r, conn := stickerSocket(t, provider, timeout)
-			store := r.assembly.services.stickers.store
+			store := r.stickers.store
 			if err := store.Add(id, id+".gif", data); err != nil {
 				t.Fatal(err)
 			}
@@ -315,7 +315,7 @@ func TestPluginStickerOneBotRevokedDuringReview(t *testing.T) {
 		return &core.ChatResponse{Message: message}, nil
 	}}
 	a, r, conn := stickerSocket(t, provider, "3s")
-	store := r.assembly.services.stickers.store
+	store := r.stickers.store
 	if err := store.Add(id, id+".gif", data); err != nil {
 		t.Fatal(err)
 	}

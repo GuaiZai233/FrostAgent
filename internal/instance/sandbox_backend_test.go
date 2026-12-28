@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -47,20 +48,22 @@ func TestRuntimeSandboxAdapterAndArchiveIsolation(t *testing.T) {
 		item := m.instances[id]
 		host := candidateHost(m, item, item.config, true)
 		host.sandboxManager = manager
-		modules := builtinRuntimeModules()
-		for i, module := range modules {
-			if module.Name == "tools" {
-				modules[i].Init = func(d RuntimeDependencies) (RuntimeContribution, error) {
-					return initToolsWithSandbox(d, func(config sandbox.Config) sandbox.Backend {
-						if config.Owner() != "fixture" {
-							t.Errorf("policy owner changed: %s", config.Owner())
-						}
-						return instanceSandbox{config, releases}
-					})
-				}
+		rt, err := buildRuntime(host, func(b *runtimeBuild) error {
+			connection, err := wsclient.Load(b.config.Get, "ONEBOT")
+			if err != nil {
+				return err
 			}
-		}
-		rt, err := buildRuntimeWithModules(host, modules)
+			models, err := newRuntimeModels(b)
+			if err != nil {
+				return err
+			}
+			return configureLegacyAgent(b, connection, models, func(config sandbox.Config) sandbox.Backend {
+				if config.Owner() != "fixture" {
+					t.Errorf("policy owner changed: %s", config.Owner())
+				}
+				return instanceSandbox{config, releases}
+			})
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

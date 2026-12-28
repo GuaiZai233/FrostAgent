@@ -19,38 +19,56 @@ import (
 // when there is no runtime. Only pluginlife may activate their handlers.
 type pluginDefinitions func() []pluginlife.Definition
 
-// Construct definitions only. Offline data management must be able to identify
-// protected owners without starting a runtime or activating any plugin.
-func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.Engine) ([]pluginlife.Definition, []llm.ToolExecutor, error) {
+type builtinPluginRegistry struct {
+	all, registered []pluginlife.Definition
+	catalog         []llm.ToolExecutor
+}
+
+// The registry includes business owners even when the distribution omits the
+// legacy engine. Offline data management uses the same factory without activation.
+func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.Engine) (builtinPluginRegistry, error) {
 	version := buildinfo.DisplayVersion()
 	store, err := pluginstorage.DefinitionWithQuota(host.db, host.instanceID, version, quota)
 	if err != nil {
-		return nil, nil, err
+		return builtinPluginRegistry{}, err
 	}
 	resources, err := pluginresources.Definitions(host.db, host.dir, host.instanceID, version, quota)
 	if err != nil {
-		return nil, nil, err
+		return builtinPluginRegistry{}, err
 	}
+	resources = append([]pluginlife.Definition{store}, resources...)
+
 	var router *modelrouter.Manager
 	if engine != nil {
 		router = engine.ModelRouter
 	}
 	balance, query, tool := balancePlugins(version, host.config.Get, router, engine)
-	defs := append([]pluginlife.Definition{store}, resources...)
-	defs = append(defs, balance, query)
+	var additional []pluginlife.Definition
 	if host.additionalPlugins != nil {
-		defs = append(defs, host.additionalPlugins()...)
+		additional = host.additionalPlugins()
 	}
-	return defs, []llm.ToolExecutor{tool}, nil
+	registry := builtinPluginRegistry{all: slices.Concat(resources, []pluginlife.Definition{balance, query}, additional)}
+	if engine == nil {
+		registry.registered = slices.Concat(resources, additional)
+	} else {
+		registry.registered = registry.all
+		registry.catalog = []llm.ToolExecutor{tool}
+	}
+	return registry, nil
 }
 
 func nativeDefinitionIDs(defs []pluginlife.Definition) ([]string, error) {
+	// A definition from any source must not claim a native owner's identity.
+	occurrences := make(map[string]int, len(defs))
+	for _, def := range defs {
+		occurrences[def.ID]++
+	}
 	ids := make([]string, 0, len(defs))
 	for _, def := range defs {
 		if def.Source != pluginlife.Native {
 			continue
 		}
-		if plugins.BackupRecordID(def.ID) || !storage.ValidModuleRecordID(def.ID) || slices.Contains(ids, def.ID) {
+		if plugins.BackupRecordID(def.ID) || !storage.ValidModuleRecordID(def.ID) || occurrences[def.ID] > 1 {
 			return nil, fmt.Errorf("invalid or reserved native plugin ID %q", def.ID)
 		}
 		ids = append(ids, def.ID)
@@ -63,12 +81,12 @@ func (m *Manager) nativePluginIDs(i *managed) ([]string, error) {
 	rt := i.runtime
 	i.mu.RUnlock()
 	if rt != nil && rt.assembly != nil {
-		return slices.Clone(rt.assembly.nativeIDs), nil
+		return slices.Clone(rt.assembly.protectedIDs), nil
 	}
 	host := runtimeHost{db: m.db, dir: m.dir(i.id), instanceID: i.id, additionalPlugins: m.additionalPlugins}
-	defs, _, err := builtinPlugins(host, nil, nil)
+	registry, err := builtinPlugins(host, nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	return nativeDefinitionIDs(defs)
+	return nativeDefinitionIDs(registry.all)
 }
