@@ -6,13 +6,13 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginresources"
 	"github.com/GuaiZai233/FrostAgent/internal/plugins"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
+	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
 // Definition factories must be side-effect free and return the same IDs even
@@ -38,21 +38,18 @@ func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.En
 	}
 	resources = append([]pluginlife.Definition{store}, resources...)
 
-	var router *modelrouter.Manager
-	if engine != nil {
-		router = engine.ModelRouter
-	}
-	balance, query, tool := balancePlugins(version, host.config.Get, router, engine)
+	balance, query, tool := tools.BalancePlugins(version, host.config.Get, engine)
+	history, readers := tools.HistoryPlugin(version, engine)
 	var additional []pluginlife.Definition
 	if host.additionalPlugins != nil {
 		additional = host.additionalPlugins()
 	}
-	registry := builtinPluginRegistry{all: slices.Concat(resources, []pluginlife.Definition{balance, query}, additional)}
+	registry := builtinPluginRegistry{all: slices.Concat(resources, []pluginlife.Definition{balance, query, history}, additional)}
 	if engine == nil {
 		registry.registered = slices.Concat(resources, additional)
 	} else {
 		registry.registered = registry.all
-		registry.catalog = []llm.ToolExecutor{tool}
+		registry.catalog = append([]llm.ToolExecutor{tool}, readers...)
 	}
 	return registry, nil
 }

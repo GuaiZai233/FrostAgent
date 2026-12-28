@@ -37,7 +37,7 @@ func TestChatHistoryToolTrustedScope(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tool := NewChatHistoryTool(&llm.Engine{ChatHistory: chathistory.NewRecorder(store, nil, nil)})
+	tool, _ := installHistoryReaders(t, &llm.Engine{ChatHistory: chathistory.NewRecorder(store, nil, nil)})
 	for _, tc := range []struct {
 		name string
 		run  llm.RunContext

@@ -52,6 +52,99 @@ func TestPreparePluginRejectsInvalidGroup(t *testing.T) {
 	}
 }
 
+func TestBuiltinGroupAdmissionAndRetirement(t *testing.T) {
+	var registry Registry
+	a, b := fixture("lookup"), fixture("read")
+	a.Owner = Owner{Builtin, "fixture", 1}
+	b.Owner = a.Owner
+	foreign, later, invalid, reserved := b, b, b, b
+	foreign.Owner.ID = "another"
+	later.Owner.Generation++
+	invalid.Tool.Definition.Parameters = map[string]any{"type": "number"}
+	reserved.Tool.Definition.Name = "plugin__fixture__read"
+	guest := fixture("plugin__fixture__read")
+	guest.Owner = Owner{Plugin, "fixture", 1}
+	for _, regs := range [][]Registration{nil, {fixture("host_tool")}, {a, foreign}, {a, later}, {a, invalid}, {a, reserved}, {guest}, {a, guest}} {
+		if g, err := registry.PrepareBuiltin(regs...); g != nil || !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid native group: %v %v", g, err)
+		}
+	}
+	if _, err := registry.PrepareBuiltin(a, a); !errors.Is(err, ErrConflict) || registry.nextID != 0 {
+		t.Fatalf("invalid group reserved identities: %v", err)
+	}
+	first, err := registry.PrepareBuiltin(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflict, err := registry.Register(fixture("read"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Publish(t.Context(), nil, nil); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if _, s := registry.Snapshot(t.Context(), nil); s.Has("lookup") || !s.Owns(conflict, "read") {
+		t.Fatal("partial publication on conflict")
+	}
+	conflict.Dispose()
+	if err := first.Publish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	oldCtx, old := registry.Snapshot(t.Context(), nil)
+	partial, err := registry.PrepareBuiltin(later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := partial.Publish(t.Context(), []Handle{first.Handle("read")}, nil); !errors.Is(err, ErrConflict) {
+		t.Fatal("allowed replacement of only one member", err)
+	}
+	partial.Dispose()
+	a.Owner.Generation++
+	second, err := registry.PrepareBuiltin(a, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Publish(t.Context(), first.Handles(), nil); err != nil {
+		t.Fatal(err)
+	}
+	first.Dispose()
+	ctx, current := registry.Snapshot(t.Context(), nil)
+	for _, name := range []string{"lookup", "read"} {
+		if old.Available(oldCtx, name) || !current.Available(ctx, name) || !current.Owns(second.Handle(name), name) {
+			t.Fatal("wrong live generation", name)
+		}
+	}
+	checks := 0
+	_, view := registry.Snapshot(t.Context(), func(context.Context, string) bool {
+		checks++
+		if checks == 2 {
+			second.Dispose()
+		}
+		return true
+	})
+	second.Dispose()
+	if len(view.Tools()) != 0 || current.Available(ctx, "read") || current.Available(ctx, "lookup") {
+		t.Fatal("retired group survived filtering or dispatch")
+	}
+}
+
+func TestBuiltinNamesDoNotGrantStickerPolicy(t *testing.T) {
+	var registry Registry
+	send, steal := fixture("send_sticker"), fixture("steal_sticker")
+	send.Owner, steal.Owner = Owner{Builtin, "fixture", 1}, Owner{Builtin, "fixture", 1}
+	group, err := registry.PrepareBuiltin(send, steal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group.IsStickerGroup(&registry) {
+		t.Fatal("matching tool names granted the trusted sticker alias policy")
+	}
+	trusted, err := registry.PrepareSticker(aliasRegistration("send_sticker"), aliasRegistration("steal_sticker"))
+	if err != nil || !trusted.IsStickerGroup(&registry) {
+		t.Fatalf("verified sticker group rejected: %v", err)
+	}
+}
+
 func TestPluginGroupReplacement(t *testing.T) {
 	var registry, foreign Registry
 	const send, steal = "send_sticker", "steal_sticker"

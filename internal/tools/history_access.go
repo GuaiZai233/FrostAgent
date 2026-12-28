@@ -13,23 +13,10 @@ import (
 // tools cannot choose a scope, fetch a raw tool record or write to the stores.
 type historySource func() (*chathistory.Recorder, *toolhistory.Store)
 
-// NativeHistoryTools borrows the same archives as the generation's recorder.
-func NativeHistoryTools(chat *chathistory.Recorder, calls *toolhistory.Store) (Tool, Tool) {
+// The readers borrow the same archives as the generation's recorder.
+func nativeHistoryTools(chat *chathistory.Recorder, calls *toolhistory.Store) (Tool, Tool) {
 	source := historySource(func() (*chathistory.Recorder, *toolhistory.Store) { return chat, calls })
 	return chatHistoryTool(source.openChat), toolHistoryTool(source.openCalls)
-}
-
-// Direct constructors also support engines populated after tool creation.
-func engineHistory(engine *llm.Engine) historySource {
-	return func() (*chathistory.Recorder, *toolhistory.Store) { return engine.ChatHistory, engine.ToolHistory }
-}
-
-func NewChatHistoryTool(engine *llm.Engine) Tool {
-	return chatHistoryTool(engineHistory(engine).openChat)
-}
-
-func NewToolHistoryTool(engine *llm.Engine) Tool {
-	return toolHistoryTool(engineHistory(engine).openCalls)
 }
 
 const chatAccessDenied = "当前会话没有聊天档案访问权限"

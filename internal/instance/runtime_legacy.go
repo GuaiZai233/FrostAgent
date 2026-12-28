@@ -44,7 +44,6 @@ func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, models *r
 	dispatcher := core.NewDefaultDispatcher()
 	engine := newRuntimeAgent(b, models, mem, skills, backend, dispatcher)
 	r.Engine = engine
-	initHistoryTools(b)
 	initAgentTools(b, engine)
 	initManagement(b, actions, dispatcher)
 	scheduled := initPlatform(b, connection, actions, dispatcher)
