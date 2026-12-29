@@ -19,6 +19,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"golang.org/x/net/http2"
 )
 
 const (
@@ -147,8 +148,18 @@ func retryableChatError(err error) bool {
 	if errors.As(err, &requestErr) {
 		err = requestErr.Err
 	}
+	// net/http supports errors.As into http2.StreamError, also when a
+	// response read or SSE decoder wraps a reset after partial output.
+	var stream http2.StreamError
+	if errors.As(err, &stream) {
+		return stream.Code == http2.ErrCodeInternal
+	}
+	// A dial failure can wrap a permanent address/configuration error.
+	var addr *net.AddrError
+	var invalid net.InvalidAddrError
+	var unknown net.UnknownNetworkError
 	var dns *net.DNSError
-	if errors.As(err, &dns) && dns.IsNotFound {
+	if errors.As(err, &addr) || errors.As(err, &invalid) || errors.As(err, &unknown) || errors.As(err, &dns) && dns.IsNotFound {
 		return false
 	}
 	var network net.Error
@@ -162,14 +173,21 @@ func retryableChatError(err error) bool {
 // 429 or an HTML gateway error doesn't need to be valid provider JSON.
 var permanentChatFailure = regexp.MustCompile(`(?i)\b(?:` +
 	`authentication_error|permission_error|invalid[ _-]api[ _-]key|invalid_request_error|unauthenticated|permission_denied|invalid_argument|` +
-	`insufficient[ _-]+(?:quota|balance|credits?)|(?:quota|usage[ _-]+limit)[ _-]+(?:exceeded|exhausted|reached)|` +
-	`exceed(?:ed|s)?[ _-]+(?:(?:your|the)[ _-]+)?(?:current[ _-]+)?quota|` +
+	`insufficient[ _-]+(?:quota|balance|credits?)|(?:account|total|billing)[ _-]+quota[ _-]+(?:exceeded|exhausted|reached)|` +
 	`(?:balance|credits?)[ _-]+(?:exhausted|depleted)|out[ _-]+of[ _-]+(?:credits?|budget)|` +
 	`context[ _-](?:length|window)[ _-](?:exceed(?:ed|s)?|overflow(?:ed)?|limit[ _-]exceeded)|` +
 	`max(?:imum)? (?:allowed |supported )?context (?:length|window)|` +
 	`(?:input|prompt|request|messages?) (?:is |are )?too (?:long|large) for (?:this |the )?(?:model|context)|` +
 	`(?:input|prompt|request|messages?)\b.{0,40}\b(?:exceed(?:s|ed)?|overflows?|is larger than)\b.{0,40}\bcontext` +
 	`)\b`)
+
+// Some providers call both account limits and per-minute throttling a
+// "quota". An explicit rate limit only overrides ambiguous quota wording.
+var quotaLimit = regexp.MustCompile(`(?i)\b(?:` +
+	`(?:quota|usage[ _-]+limit)[ _-]+(?:exceeded|exhausted|reached)|` +
+	`exceed(?:ed|s)?[ _-]+(?:(?:your|the)[ _-]+)?(?:current[ _-]+)?quota)\b`)
+var shortRateLimit = regexp.MustCompile(`(?i)\b(?:rate[ _-]limit(?:[ _-](?:error|exceeded))?|too_many_requests|` +
+	`(?:per[ _-]+|/)(?:second|minute|sec|min)s?|rpm|tpm|rps|tps)\b`)
 
 func permanentChatError(body string) bool {
 	var detail map[string]any
@@ -179,10 +197,14 @@ func permanentChatError(body string) bool {
 	if nested, ok := detail["error"].(map[string]any); ok {
 		detail = nested
 	}
+	var quota, rateLimit bool
 	for _, field := range []string{"type", "code", "status", "message", "error"} {
-		if text, ok := detail[field].(string); ok && permanentChatFailure.MatchString(text) {
+		text, _ := detail[field].(string)
+		if permanentChatFailure.MatchString(text) {
 			return true
 		}
+		quota = quota || quotaLimit.MatchString(text)
+		rateLimit = rateLimit || shortRateLimit.MatchString(text)
 	}
-	return false
+	return quota && !rateLimit
 }

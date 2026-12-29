@@ -6,8 +6,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
+	"golang.org/x/net/http2"
 )
 
 type timeoutTestTransport func(*http.Request) (*http.Response, error)
@@ -122,7 +126,10 @@ func TestChatRetryHTTPFailures(t *testing.T) {
 		{"past", 503, "busy", "past", -1},
 		{"over cap", 429, "slow down", "10.001", 0},
 		{"huge seconds", 503, "slow down", "1000000000000000000", 0},
-		{"quota", 429, `{"error":{"code":"insufficient_quota"}}`, "1", 0},
+		{"quota", 429, `{"error":{"code":"insufficient_quota","message":"Quota exceeded for requests per minute."}}`, "2", 0},
+		{"rate limit code", 429, `{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded."}}`, "2", 2 * time.Second},
+		{"account exhausted", 429, `{"error":{"type":"rate_limit_error","message":"Insufficient balance."}}`, "2", 0},
+		{"total quota exhausted", 429, `{"error":{"code":"rate_limit_exceeded","message":"Total quota exhausted."}}`, "2", 0},
 		{"quota message", 429, `{"error":{"message":"You exceeded your current quota."}}`, "", 0},
 		{"balance", 500, `{"message":"Insufficient Balance"}`, "", 0},
 		{"auth", 503, `{"error":{"type":"authentication_error"}}`, "", 0},
@@ -185,6 +192,10 @@ func TestChatRetryStopsOnCancellationOrPermanentFailure(t *testing.T) {
 		{"deadline during Retry-After", nil, time.Second, 1},
 		{"permanent transport error", errors.New("synthetic configuration error"), 0, 1},
 		{"unknown host", &net.DNSError{IsNotFound: true}, 0, 1},
+		{"invalid port", &net.OpError{Op: "dial", Err: &net.AddrError{Err: "invalid port", Addr: "65536"}}, 0, 1},
+		{"invalid network", &net.OpError{Op: "dial", Err: net.UnknownNetworkError("invalid")}, 0, 1},
+		{"stream protocol error", http2.StreamError{StreamID: 1, Code: http2.ErrCodeProtocol}, 0, 1},
+		{"stream canceled", http2.StreamError{StreamID: 1, Code: http2.ErrCodeCancel}, 0, 1},
 		{"canceled transport", context.Canceled, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -218,6 +229,70 @@ func TestChatRetryStopsOnCancellationOrPermanentFailure(t *testing.T) {
 	}
 }
 
+func TestChatRetryShortQuotaWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient("https://upstream.invalid", "", ChatCompletions, 0)
+		attempts := 0
+		client.HTTPClient.Transport = timeoutTestTransport(func(*http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				body := `{"error":{"message":"Quota exceeded for requests per minute. Please retry in 2s."}}`
+				return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"2"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"done"}}]}`))}, nil
+		})
+		started := time.Now()
+		result, err := client.Chat(context.Background(), core.ChatRequest{Model: "test-model", RetryDialogue: true})
+		if err != nil || attempts != 2 || time.Since(started) != 2*time.Second || result.Message.Content != "done" {
+			t.Fatalf("attempts=%d elapsed=%v result=%+v err=%v", attempts, time.Since(started), result, err)
+		}
+	})
+}
+
+func TestChatRetryHTTP2Reset(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		stream            bool
+		partial, complete string
+	}{
+		{"json", false, `{"choices":[{"message":{"content":"partial`, `{"choices":[{"message":{"role":"assistant","content":"done"}}],"usage":{"total_tokens":42}}`},
+		{"sse", true, `data: {"choices":[{"delta":{"content":"partial"}}],"usage":{"total_tokens":1}}` + "\n\n", `data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"total_tokens":42}}` + "\n\ndata: [DONE]\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 2 {
+					t.Errorf("got %s, want HTTP/2", r.Proto)
+				}
+				if attempts.Add(1) == 1 {
+					w.Header().Set("Retry-After", "0.001")
+					io.WriteString(w, tc.partial)
+					w.(http.Flusher).Flush()
+					panic(http.ErrAbortHandler)
+				}
+				io.WriteString(w, tc.complete)
+			}))
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			defer server.Close()
+			client := NewClient(server.URL, "", ChatCompletions, 0)
+			client.HTTPClient = server.Client()
+			client.Stream = tc.stream
+			observed := 0
+			client.ObserveUsage = func(u *core.Usage) {
+				observed++
+				if u == nil || u.TotalTokens != 42 {
+					t.Errorf("unexpected usage: %+v", u)
+				}
+			}
+			result, err := client.Chat(context.Background(), core.ChatRequest{Model: "test-model", RetryDialogue: true})
+			if err != nil || attempts.Load() != 2 || observed != 1 || result.Message.Content != "done" {
+				t.Fatalf("attempts=%d observed=%d result=%+v err=%v", attempts.Load(), observed, result, err)
+			}
+		})
+	}
+}
+
 func TestChatRetrySharedBudget(t *testing.T) {
 	for _, format := range []Format{ChatCompletions, Anthropic} {
 		synctest.Test(t, func(t *testing.T) {
@@ -228,7 +303,10 @@ func TestChatRetrySharedBudget(t *testing.T) {
 				attempts++
 				switch attempts {
 				case 1:
-					return nil, &net.OpError{Op: "read", Err: errors.New("connection reset")}
+					if format == Anthropic {
+						return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+					}
+					return nil, &net.OpError{Op: "read", Err: syscall.ECONNRESET}
 				case 2:
 					return &http.Response{StatusCode: 429, Body: http.NoBody}, nil
 				case 3:
