@@ -31,7 +31,7 @@ type builtinPluginRegistry struct {
 
 // The registry includes business owners even when the distribution omits the
 // legacy engine. Offline data management uses the same factory without activation.
-func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.Engine) (builtinPluginRegistry, error) {
+func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, rt *Runtime) (builtinPluginRegistry, error) {
 	version := buildinfo.DisplayVersion()
 	store, err := pluginstorage.DefinitionWithQuota(host.db, host.instanceID, version, quota)
 	if err != nil {
@@ -43,6 +43,10 @@ func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.En
 	}
 	resources = append([]pluginlife.Definition{store}, resources...)
 
+	var engine *llm.Engine
+	if rt != nil {
+		engine = rt.Engine
+	}
 	balance, query, tool := tools.BalancePlugins(version, host.config.Get, engine)
 	history, readers := tools.HistoryPlugin(version, engine)
 	var additional []pluginlife.Definition
@@ -51,29 +55,28 @@ func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.En
 	}
 	official := modelrouter.Plugin{DB: host.db, InstanceID: host.instanceID, ManagementOnly: !host.enabled}
 	var client *modelservice.Client
-	if engine != nil {
-		official.Scope, official.Usage = engine.Scope, engine.TokenUsage
+	if rt != nil && rt.models != nil {
+		official.Scope, official.Usage = rt.Scope, rt.models.usage
 		official.Administration = &modelrouter.Administration{}
-		client = engine.Models
+		client = rt.models.client
 	}
 	models := []pluginlife.Definition{official.Definition(version), modelservice.LegacyConsumer(version, client)}
 	business := []pluginlife.Definition{balance, query, history}
 	registry := builtinPluginRegistry{all: slices.Concat(resources, models, business, additional)}
-	if engine == nil {
-		registry.registered = slices.Concat(resources, additional)
-	} else {
-		registry.registered = registry.all
-		if client == nil { // A distribution may omit the legacy model consumers.
-			registry.registered = slices.Concat(resources, business, additional)
-		} else {
-			path, handler := routersvc.Handler(official)
-			registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
-		}
+	registry.registered = slices.Clone(resources)
+	if client != nil {
+		registry.registered = append(registry.registered, models...)
+		path, handler := routersvc.Handler(official)
+		registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
+	}
+	if engine != nil {
+		registry.registered = append(registry.registered, business...)
 		bot := botstatus.New(engine, engine.Version, host.wsListenAddr).WithCatalog(official.HistoryLabels, official.Administration)
 		path, handler := bot.Handler()
 		registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
 		registry.catalog = append([]llm.ToolExecutor{tool}, readers...)
 	}
+	registry.registered = append(registry.registered, additional...)
 	return registry, nil
 }
 

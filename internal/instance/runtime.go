@@ -32,6 +32,7 @@ type Runtime struct {
 	Handler        http.Handler
 	Onebot         *onebot.Adapter
 	stickers       *runtimeStickers // P7 compatibility until the sticker migration
+	models         *runtimeModels
 	classifier     *security.LLMClassifier
 	security       *security.Controller
 	startLegacy    func()

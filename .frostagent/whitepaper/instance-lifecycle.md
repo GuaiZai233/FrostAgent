@@ -32,6 +32,8 @@
 
 业务契约在 `internal/modelservice`，不在 `pluginlife`。Go 消费者声明依赖 `model`，在运行代内用 `modelservice.ForRun(run)` 取得客户端；提供方以 `modelservice.Provide` 一次发布 `snapshot`、`resolve`、`chat`、`stream`、`embed`。官方 `model-router` 以原生内置插件随二进制编译，默认启用、可停用且不可卸载，只在激活时打开实例的 SQL 路由器并提供 `model` 与可选 `balance-reference`。协议、凭据、目录发布、群组覆盖和记忆输入窗口限制仍由提供方处理；宿主只装配公共客户端，不决定供应商、协议、模型或 Endpoint/凭据。
 
+模型客户端、用量统计和安全分类器在实例装配时独立于 Agent 初始化。选择装配模型能力的发行版不需要创建 `llm.Engine` 就可以注册 Model Router、管理接口和受控 TS 模型提供方。纯 Host 发行版仍可省略模型能力。
+
 LLM 引擎、Agent、子代理、记忆、视觉、分类器和表情等现有消费者通过 `model-consumers` 使用公共 `model` 服务。停用提供方后，必选依赖进入 `waiting`，新调用失败。服务重新发布时，消费者以新运行代恢复。额度工具通过独立的可选服务 `balance-reference` 引用官方凭据。
 
 首次切换 `model-router` 或 `model-consumers` 前，按[内置插件启停规则](general.md#内置插件显式启停意图)升级所有读取该实例的程序。只启动新版不会写入这两个开关的默认值。显式切换后，重新启用也会保留记录。旧程序不认识记录，会拒绝加载该实例；[版本兼容说明](../../docs/version-compatibility.md#模型插件的启停记录)列出了回退影响和恢复检查。
@@ -118,9 +120,9 @@ SQL 快照、目录版本和凭据读取都使用调用上下文。取消不会�
 
 ### Go 与受控 TypeScript 扩展入口
 
-Go 入口使用正式构建可用的生命周期与工具接缝。插件 `Definition`/`Activate` 获得 `Run`，用 `ProvideService`、`Own`、`Go`、`Every` 等登记服务与资源。宿主适配器通过 `toolruntime.Registry.PrepareExtension` 或 `llm.Engine` 的扩展宿主准备普通工具组，并交给 `Run.Stage` / `StagePrepared` 在提交期发布。Go 到 Go 的服务调用保持原生值传递，不要求经过 JavaScript 引擎或 JSON 序列化。
+Go 入口使用正式构建可用的生命周期与工具接缝。插件 `Definition`/`Activate` 获得 `Run`，用 `ProvideService`、`Own`、`Go`、`Every` 等登记服务与资源。实例装配持有 `toolruntime.Registry`，旧引擎存在时也使用同一份目录。宿主适配器通过 `toolruntime.Registry.PrepareExtension` 准备普通工具组，并交给 `Run.Stage` / `StagePrepared` 在提交期发布。Go 到 Go 的服务调用保持原生值传递，不要求经过 JavaScript 引擎或 JSON 序列化。
 
-TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider`、`extension-consumer`、`extension-storage`、`extension-storage-fail`、`extension-resources`、`extension-model` 与 `extension-model-consumer` 这几份仓库内固定摘要的 fixture。模型 fixture 使用单独的 `NewControlledModelDefinition` 适配器，在 `CapabilityGate` 与公共 `model` 契约之间显式绑定，只允许 guest 声明并实现宿主核验的操作子集。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对引擎、事件 Hub 和运行代是否属于同一个运行时。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
+TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider`、`extension-consumer`、`extension-storage`、`extension-storage-fail`、`extension-resources`、`extension-model` 与 `extension-model-consumer` 这几份仓库内固定摘要的 fixture。模型 fixture 使用单独的 `NewControlledModelDefinition` 适配器，在 `CapabilityGate` 与公共 `model` 契约之间显式绑定，只允许 guest 声明并实现宿主核验的操作子集。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对实例作用域、事件 Hub 和运行代是否属于同一个运行时。受控服务、事件和工具注册无需创建官方引擎；没有可信前台请求来源时，普通扩展工具仍可注册，但对请求不可见、不可执行。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
 
 宿主能力使用 `CapabilityGate` 的 `Stage` 与 `Commit`。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只拿到宿主签发的 `CapabilityScope`，其中包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。服务调用、事件 `next`、能力调用和工具执行每次桥接都重新核验身份、运行代、授权与撤销。该入口的内部线路是本阶段私有实验协议，不是长期跨语言契约。它不改变旧 P7 制品信任，也不允许任意目录、任意脚本或未经固定摘要校验的源码安装。普通第三方安装、稳定 SDK/API 兼容承诺和正式跨语言协议均未开放。
 
