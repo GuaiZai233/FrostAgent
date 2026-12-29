@@ -73,3 +73,16 @@ Maintainer 已明确选择**不归档这些退休值**。因此不能称这次�
 - [迁移回归](../internal/storage/schema_v1_test.go)、[模块回归](../internal/storage/module_payloads_test.go)、[快照回归](../internal/storage/snapshot_test.go)、[实例生命周期](../internal/instance/module_payloads_test.go)覆盖现用数据、条件写、绑定状态和清理。PostgreSQL 测试在 Linux CI 的真实数据库运行；未设置测试 DSN 时仅为跳过。
 
 采用本协议的程序之间才有这些保证；不承诺任意未来 SQL 结构、未知固定 JSON 语义或多进程混合写库。
+
+### 复验 4B 模型插件回退
+
+原生兼容版固定为 `c0fde07929d0a2d7f554b9f271aea4d66b969867`。在该提交的独立检出目录生成 Go 协议代码，编译测试二进制。不要用完整版关闭构建标签来代替旧程序。下面的命令从完整版仓库执行，`COMPAT` 指向兼容版目录；先按 CI 准备好完整版的 Go 协议和插件制品，并将 `FROSTAGENT_TEST_POSTGRES_DSN` 指向隔离测试库。
+
+```sh
+make -C "$COMPAT" proto-generate-go
+export FROSTAGENT_MODEL_COMPAT_BIN="$(mktemp -d)/model-compat.test"
+go test -C "$COMPAT" -race -c -o "$FROSTAGENT_MODEL_COMPAT_BIN" ./internal/instance
+go test -race -tags plugins,purego -count=1 -timeout 5m -v -run '^Test(Postgres)?ModelReleaseRoundTrip$' ./internal/instance
+```
+
+[跨版本测试](../internal/instance/extension_model_release_test.go)先用兼容版创建实例，再由完整版写入两种开关并接入受控 TS。兼容版重开同库、追加历史并修改一个开关，完整版再次打开核对。每个后端各有六个实例，覆盖缺省、两个插件各自显式停用或重新启用、同时停用。检查两个测试均为 `PASS`，未设置对应环境变量的 `SKIP` 不算通过。

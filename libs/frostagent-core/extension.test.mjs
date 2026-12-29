@@ -39,6 +39,8 @@ test('controlled fixture bundles rebuild deterministically from TypeScript', () 
     'extension-storage',
     'extension-storage-fail',
     'extension-resources',
+    'extension-model',
+    'extension-model-consumer',
   ]);
   for (const pkg of Object.values(packages)) {
     assert.equal(typeof pkg.script, 'string');
@@ -466,6 +468,245 @@ test('storage fixture declares storage and routes declarative db/kv calls', asyn
   assert.equal(kvDelete.result.data, '1');
 
   assert.deepEqual((await run('stop')).result, success('disposed'));
+});
+
+test('model fixture routes the public model service through host capabilities', async () => {
+  const run = load('extension-model');
+  const started = await run('start');
+  assert.equal(started.result.ok, true);
+  assert.deepEqual(JSON.parse(started.result.data), {
+    services: [
+      {
+        name: 'model',
+        operations: ['snapshot', 'resolve', 'chat', 'stream', 'embed'],
+      },
+    ],
+    requires: [],
+    events: [],
+    tools: [],
+    capabilities: ['model.config', 'network.http', 'model.emit'],
+  });
+  const config = () => success(JSON.stringify({
+    endpoint: 'http://127.0.0.1:12345',
+    api_key: 'synthetic-model-key',
+    model: 'wn',
+    revision: 7,
+    embedding_fingerprint: 'space-1',
+  }));
+  const snapshot = await run(
+    'service',
+    JSON.stringify({ service: 'model', operation: 'snapshot', input: JSON.stringify({ token: 'first' }) }),
+    config,
+  );
+  assert.equal(snapshot.result.ok, true);
+  assert.deepEqual(JSON.parse(snapshot.result.data), { revision: 7 });
+  assert.equal(snapshot.calls.length, 1);
+  assert.deepEqual(
+    (
+      await run(
+        'service',
+        JSON.stringify({ service: 'model', operation: 'missing', input: '{}' }),
+      )
+    ).result,
+    failure,
+  );
+  const resolve = await run(
+    'service',
+    JSON.stringify({
+      service: 'model',
+      operation: 'resolve',
+      input: JSON.stringify({ token: 'second', input: { workload: 'dialogue' } }),
+    }),
+    config,
+  );
+  assert.equal(resolve.calls.length, 1);
+  assert.equal(resolve.calls[0].method, 'host.call');
+  const call = JSON.parse(resolve.calls[0].payload);
+  assert.equal(call.capability, 'model.config');
+  assert.equal(call.operation, 'get');
+  assert.deepEqual(JSON.parse(call.input), { token: 'second' });
+  assert.equal(resolve.result.ok, true);
+  assert.deepEqual(JSON.parse(resolve.result.data), {
+    mode: 'model',
+    model_id: 'ts-extension-model',
+    model_display_name: 'TS Extension Model',
+    upstream_model: 'wn',
+    max_input_tokens: 8192,
+    capabilities: [
+      'text',
+      'vision',
+      'audio',
+      'video',
+      'stream',
+      'tools',
+      'embedding',
+    ],
+    inline_media: true,
+    streaming: true,
+    embedding_fingerprint: '',
+  });
+  assert.deepEqual((await run('stop')).result, success('disposed'));
+});
+
+test('model provider rejects broken streams and drops tools on truncation', async () => {
+  const run = load('extension-model');
+  await run('start');
+  const tool = { index: 0, id: 'c1', type: 'function', function: { name: 'run', arguments: '{}' } };
+  const upstream = { choices: [{ message: { content: 'partial', tool_calls: [tool] }, finish_reason: 'length' }] };
+  const delta = { choices: [{ delta: upstream.choices[0].message }] };
+  const request = {
+    Messages: [{ Role: 'user', Content: '🌨小雪'.repeat(1024) }],
+    Tools: [{ Name: 'run' }], ToolChoice: 'run', MaxTokens: 32,
+  };
+  async function invoke(operation, events, bounded) {
+    const frame = { token: 'synthetic', input: { request: { ...request, BoundedOutput: bounded } } };
+    const lines = events?.flatMap(event => {
+      if (Array.isArray(event)) return event;
+      const line = event === 'event: error' ? event : 'data: ' + (typeof event === 'string' ? event : JSON.stringify(event));
+      return [line + '\n', '\n'];
+    });
+    let body = '';
+    const { calls, result } = await run('service', JSON.stringify({
+      service: 'model', operation, input: JSON.stringify(frame),
+    }), (req) => {
+      const call = JSON.parse(req.payload);
+      const input = JSON.parse(call.input);
+      const ok = value => success(JSON.stringify(value));
+      if (call.capability === 'model.config') return ok({ endpoint: 'http://localhost', api_key: 'synthetic', model: 'm', revision: 1, embedding_fingerprint: 'space' });
+      if (call.capability === 'model.emit' || call.operation === 'close') return ok({});
+      if (call.operation === 'write') {
+        body += input.chunk;
+        return ok({});
+      }
+      if (call.operation === 'read') {
+        if (!lines.length) return ok({ done: true });
+        const part = lines.shift();
+        return ok(typeof part === 'string' ? { line: part } : part);
+      }
+      body += input.body;
+      return ok({ status: 200, body: JSON.stringify(upstream) });
+    });
+    assert.ok(calls.every(req => Buffer.byteLength(req.payload) <= 4096));
+    const sent = JSON.parse(body);
+    assert.equal(sent.messages[0].content, request.Messages[0].Content);
+    assert.deepEqual(sent.tool_choice, { type: 'function', function: { name: 'run' } });
+    assert.equal(sent.max_tokens, bounded ? 32 : undefined);
+    assert.deepEqual(sent.stream_options, operation === 'stream' ? { include_usage: true } : undefined);
+    return result;
+  }
+  const finished = { choices: [{ finish_reason: 'tool_calls' }] };
+  const annotation = {
+    index: 0, finish_reason: null,
+    content_filter_results: { hate: { filtered: false, severity: 'safe' }, violence: { filtered: false, severity: 'safe' } },
+    content_filter_offsets: { check_offset: 2, start_offset: 0, end_offset: 2 },
+  };
+  const safe = { choices: [annotation], usage: null };
+  const usage = { choices: [], usage: { prompt_tokens: 5, completion_tokens: 1 } };
+  for (const events of [
+    [delta], [delta, '[DONE]'], [delta, finished],
+    [delta, { choices: [{ finish_reason: 'error' }] }, '[DONE]'],
+    [delta, finished, { error: { message: 'private' } }, '[DONE]'],
+    [delta, finished, 'event: error', '[DONE]'],
+    [delta, finished, { code: 'error', message: 'private' }, '[DONE]'],
+    [delta, finished, delta, '[DONE]'],
+    [delta, finished, { choices: [annotation, annotation] }, '[DONE]'],
+    [delta, finished, safe, delta, '[DONE]'],
+    [delta, finished, safe, usage],
+    ...[
+      { delta: { content: 'late' } }, { delta: { tool_calls: [tool] } }, { finish_reason: 'stop' },
+      { content_filter_results: { hate: { filtered: false }, violence: { filtered: true } } },
+      { content_filter_results: {} }, { content_filter_results: { hate: { severity: 'safe' } } },
+      { content_filter_results: { hate: { filtered: 'false' } } }, { content_filter_offsets: null },
+    ].map(extra => [delta, finished, { choices: [{ ...annotation, ...extra }] }, usage, '[DONE]']),
+    [{ choices: [delta.choices[0], { index: 0, finish_reason: 'content_filter' }] }, finished, '[DONE]'],
+    [delta, finished, ['data: [DONE]']],
+    [delta, finished, ['data: [DONE]\n']],
+    [delta, finished, ['data: [DONE]\n', 'event: error\n', '\n']],
+    [delta, finished, ['data: [DONE]\n', 'data: extra\n', '\n']],
+    [delta, finished, ['data: [DONE]\n', ' \n']],
+    [delta, finished, [...Array(17).fill('data: ' + ' '.repeat(2000) + '\n'), 'data: [DONE]\n', '\n']],
+  ]) {
+    assert.deepEqual(await invoke('stream', events, false), failure);
+  }
+  const annotated = await invoke('stream', [delta, finished, safe, usage, '[DONE]'], false);
+  assert.equal(annotated.ok, true);
+  assert.equal(JSON.parse(annotated.data).message.tool_calls[0].function.name, 'run');
+  assert.equal(JSON.parse(annotated.data).usage.total_tokens, 6);
+  const multi = await invoke('stream', [[
+    '\uFEFFdata:{"choices":\r', ': heartbeat\r', 'id: ignored\r',
+    { line: 'data: [{"delta":', more: true }, JSON.stringify(delta.choices[0].delta) + '}]}\r', '\r',
+  ], finished, [{ line: 'data: [DO', more: true }, 'NE]\r\n', '\r\n']], false);
+  assert.equal(multi.ok, true);
+  assert.equal(JSON.parse(multi.data).message.tool_calls[0].function.name, 'run');
+  for (const result of [
+    await invoke('chat', null, false),
+    await invoke('stream', [delta, { choices: [{ finish_reason: 'length' }] }, '[DONE]'], true),
+    await invoke('stream', [delta, { choices: [{ finish_reason: 'length' }] }, safe, '[DONE]'], true),
+  ]) {
+    assert.equal(result.ok, true);
+    const final = JSON.parse(result.data);
+    assert.equal(final.output_truncated, true);
+    assert.deepEqual(final.message.tool_calls, []);
+    assert.equal(final.message.content, 'partial');
+  }
+  upstream.choices[0].finish_reason = 'content_filter';
+  for (const result of [
+    await invoke('chat', null, false),
+    await invoke('stream', [delta, { choices: [{ finish_reason: 'content_filter' }] }, '[DONE]'], false),
+  ]) {
+    assert.deepEqual(JSON.parse(result.data), { unusable: true, usage: null });
+  }
+  upstream.error = { message: 'private' };
+  assert.deepEqual(await invoke('chat', null, true), failure);
+  await run('stop');
+});
+
+test('model provider preserves reported usage and rejects unusable paid responses', async () => {
+  const run = load('extension-model');
+  await run('start');
+  async function invoke(operation, response) {
+    const frame = { token: 'synthetic', input: { request: {}, input: ['one', 'two'] } };
+    const { result } = await run('service', JSON.stringify({
+      service: 'model', operation, input: JSON.stringify(frame),
+    }), (req) => {
+      const { capability } = JSON.parse(req.payload);
+      return success(JSON.stringify(capability === 'model.config'
+        ? { endpoint: 'http://localhost', api_key: 'synthetic', model: 'm', revision: 1, embedding_fingerprint: 'space' }
+        : { status: 200, body: JSON.stringify(response) }));
+    });
+    assert.equal(result.ok, true);
+    return JSON.parse(result.data);
+  }
+  const reported = (prompt, completion, total, cached) => ({
+    prompt_tokens: prompt ?? 0, completion_tokens: completion ?? 0, total_tokens: total ?? 0,
+    reported: { prompt: prompt != null, completion: completion != null, total: total != null },
+    ...(cached === undefined ? {} : { cached_prompt_tokens: cached }),
+  });
+  for (const [usage, want] of [
+    [undefined, null], [null, null], [{}, reported()],
+    [{ prompt_tokens: null, completion_tokens: -2, total_tokens: -3, prompt_cache_hit_tokens: -1 }, reported()],
+    [{ prompt_tokens: 0, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 0 }, prompt_cache_hit_tokens: 9 }, reported(0, 0, 0, 0)],
+    [{ prompt_tokens: 12 }, reported(12)],
+    [{ total_tokens: 15 }, reported(null, null, 15)],
+    [{ prompt_tokens: 12, completion_tokens: 3, prompt_cache_hit_tokens: 9 }, reported(12, 3, 15, 9)],
+    [{ prompt_tokens: 12, completion_tokens: 3, total_tokens: 22, prompt_tokens_details: { cached_tokens: 4 } }, reported(12, 3, 22, 4)],
+  ]) {
+    const chat = await invoke('chat', { choices: [{ message: { content: 'ok' } }], usage });
+    assert.deepEqual(chat.usage, want);
+  }
+  assert.deepEqual(await invoke('chat', { choices: [], usage: { total_tokens: 20 } }),
+    { unusable: true, usage: reported(null, null, 20) });
+  const usage = { prompt_tokens: 4 };
+  const first = { index: 0, embedding: [0, 1] };
+  const second = { index: 1, embedding: [1, 0] };
+  assert.deepEqual(await invoke('embed', { data: [second, first], usage }),
+    { vectors: [[0, 1], [1, 0]], usage: reported(4, 0, 4) });
+  for (const data of [[], [first], [first, first], [first, null],
+    ...[[], [1], [0, 0], [1e-60, 0], [1e60, 0], ['bad', 0]].map(embedding => [first, { index: 1, embedding }]),
+  ]) {
+    assert.deepEqual(await invoke('embed', { data, usage }), { unusable: true, usage: reported(4, 0, 4) });
+  }
+  await run('stop');
 });
 
 test('storage failure fixture carries one plugin-level migration declaration', async () => {

@@ -101,10 +101,11 @@ jobs:
         with:
           node-version: '22'
           cache: 'pnpm'
-      - name: Build management test assets
+      - name: Build management and plugin test assets
         run: |
           pnpm install --frozen-lockfile
           make build-web
+          pnpm --filter frostagent_core build
       - name: Test Docker control token initialization on database switch
         env:
           FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
@@ -120,6 +121,25 @@ jobs:
         run: |
           psql "$FROSTAGENT_TEST_POSTGRES_DSN" -c "CREATE EXTENSION IF NOT EXISTS vector"
           go test ./internal/memory -run '^TestPostgresEmbedding' -count=1 -v
+          go test -race -tags plugins,purego ./internal/instance -run '^TestPostgresModelExtension' -count=1 -v
+
+      - name: Checkout native model rollback release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: c0fde07929d0a2d7f554b9f271aea4d66b969867
+          path: .compat-model
+          persist-credentials: false
+      - name: Test model release round trips on SQLite and PostgreSQL
+        env:
+          FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
+          FROSTAGENT_MODEL_COMPAT_BIN: ${{ runner.temp }}/model-compat.test
+        shell: bash
+        run: |
+          make -C .compat-model proto-generate-go
+          go test -C .compat-model -race -c -o "$FROSTAGENT_MODEL_COMPAT_BIN" ./internal/instance
+          go test -race -tags plugins,purego -count=1 -timeout 5m -v -run '^Test(Postgres)?ModelReleaseRoundTrip$' ./internal/instance | tee "$RUNNER_TEMP/model-release.log"
+          grep -q '^--- PASS: TestModelReleaseRoundTrip ' "$RUNNER_TEMP/model-release.log"
+          grep -q '^--- PASS: TestPostgresModelReleaseRoundTrip ' "$RUNNER_TEMP/model-release.log"
 
       - name: Upload PostgreSQL coverage to Codecov
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

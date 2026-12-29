@@ -15,6 +15,9 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
+
+	// Typed bindings for TS consumers.
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice/modelts"
 )
 
 // ExtensionAdapterConfig is the host-owned input for one controlled
@@ -133,6 +136,7 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 		GrantedCapabilities: slices.Clone(cfg.GrantedCapabilities),
 		OnStart:             cfg.OnStart,
 		AuthorizeCall:       state.authorizeCall,
+		BindDependency:      modelts.BindDependency,
 		PrepareHost: func(_ context.Context, run *pluginlife.Run, ext *pluginpoc.Extension) (func(context.Context, *pluginlife.Run) error, error) {
 			return state.prepareHost(run, ext, modelVisible)
 		},

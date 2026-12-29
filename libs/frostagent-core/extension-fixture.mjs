@@ -12,6 +12,8 @@ const fixtures = {
   'extension-storage': { name: 'storage', source: 'storage' },
   'extension-storage-fail': { name: 'storageFail', source: 'storage-fail' },
   'extension-resources': { name: 'resources', source: 'resources' },
+  'extension-model': { name: 'model', source: 'model' },
+  'extension-model-consumer': { name: 'modelConsumer', source: 'model-consumer' },
 };
 
 export async function assembleExtensionFixtures() {
