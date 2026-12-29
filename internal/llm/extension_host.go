@@ -45,7 +45,8 @@ var hostReservedExtensionTools = map[string]struct{}{
 	"use_subagent":               {},
 }
 
-func reservedExtensionHostTool(name string) bool {
+// ReservedExtensionHostTool also protects inactive tools in agent-free runtimes.
+func ReservedExtensionHostTool(name string) bool {
 	if _, ok := hostReservedExtensionTools[name]; ok {
 		return true
 	}
