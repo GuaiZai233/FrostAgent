@@ -130,6 +130,41 @@ func TestChatRejectsFilteredToolsAndObservesUsage(t *testing.T) {
 	}
 }
 
+func TestChatStreamFilterAnnotations(t *testing.T) {
+	const annotation = `{"index":0,"finish_reason":null,"content_filter_results":{"hate":{"filtered":false,"severity":"safe"},"violence":{"filtered":false,"severity":"safe"}},"content_filter_offsets":{"check_offset":2,"start_offset":0,"end_offset":2}}`
+	const start = `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"length"}]}` + "\n\n"
+	const end = `data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1}}` + "\n\ndata: [DONE]\n\n"
+	frame := func(choices string) string { return `data: {"choices":[` + choices + `],"usage":null}` + "\n\n" }
+	for _, tc := range []struct {
+		name, tail string
+		valid      bool
+	}{
+		{"passing annotations", frame(annotation) + frame(annotation), true},
+		{"duplicate choice", frame(annotation + "," + annotation), false},
+		{"one category filtered", frame(strings.Replace(annotation, `"filtered":false`, `"filtered":true`, 1)), false},
+		{"missing verdict", frame(strings.Replace(annotation, `"filtered":false,`, "", 1)), false},
+		{"not a boolean", frame(strings.Replace(annotation, `"filtered":false`, `"filtered":"false"`, 1)), false},
+		{"missing offset", frame(strings.Replace(annotation, `"start_offset":0,`, "", 1)), false},
+		{"another finish", frame(strings.Replace(annotation, "null", `"stop"`, 1)), false},
+		{"late tool", frame(strings.Replace(annotation, `"index":0`, `"index":0,"delta":{"tool_calls":[{"index":0,"id":"late"}]}`, 1)), false},
+		{"late text", frame(annotation) + frame(`{"index":0,"delta":{"content":"late"}}`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var emitted strings.Builder
+			out, err := decodeChatStream(strings.NewReader(start+tc.tail+end), func(text string) error {
+				emitted.WriteString(text)
+				return nil
+			})
+			if emitted.String() != "ok" || (err == nil) != tc.valid {
+				t.Fatalf("emitted=%q err=%v", emitted.String(), err)
+			}
+			if tc.valid && (len(out.Choices) != 1 || out.Choices[0].FinishReason != "length" || out.Usage == nil || out.Usage.coreUsage(false).TotalTokens != 6) {
+				t.Fatal("lost terminal state or usage")
+			}
+		})
+	}
+}
+
 func TestChatRejectsInvalidToolFinishes(t *testing.T) {
 	const tool = `{"role":"assistant","content":"probe","tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"lookup","arguments":"{}"}}]}`
 	const usage = `"usage":{"prompt_tokens":5,"completion_tokens":1}`

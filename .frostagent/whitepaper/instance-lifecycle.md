@@ -46,7 +46,7 @@ TS 提供方每轮捕获自己的配置和目录版本。`model.config`、`netwo
 
 TS 示例收齐一行后解析字段，在空行处分派 SSE 事件。多个 `data` 字段用 LF 拼接，合计最多 32 KiB。只有完整、非错误的 `[DONE]` 事件才能确认流结束。缺少空行的断流不交付工具，也不计为完成请求。
 
-官方 OpenAI 路径和 TS 示例都拒绝 `finish_reason: "error"` 的普通和流式回复。流中同一选择一帧只能出现一次，结束后允许追加用量，但不能再覆盖结束原因、发送文本或追加工具。遇到 `content_filter` 时拒绝最终回复和全部工具调用，不发送过滤帧文本，仍读取后续用量。先前已发送的增量不撤回。TS 示例遇到 `length` 时保留截断标记并丢弃工具调用。
+官方 OpenAI 路径和 TS 示例都拒绝 `finish_reason: "error"` 的普通和流式回复。流中同一选择一帧只能出现一次，结束后仍可接收用量和 [Azure 异步过滤通过注解](https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/content-streaming#sample-response-stream-passes-filters)，但不能再覆盖结束原因、发送文本或追加工具。注解只携带选择索引、空结束原因、过滤结果和位置，要求每项都明确为 `filtered: false`。它不会清除截断标记，也不能代替 `[DONE]`。遇到 `content_filter` 时拒绝最终回复和全部工具调用，不发送过滤帧文本，仍读取后续用量。先前已发送的增量不撤回。TS 示例遇到 `length` 时保留截断标记并丢弃工具调用。
 
 `snapshot` 捕获一次路由及凭据版本。业务轮次用 `WithSnapshot` 固定它；跨服务时不复制调用者的上下文，而是通过原生不透明引用回到同一运行代。每次解析、聊天和每批向量请求都重新经过 `CallOperation`。换代使旧引用失效，不把旧请求重放给新提供方。`resolve` 只投影有效模型、能力、窗口、跟随模式和向量空间标识，不含 Endpoint、密钥引用和供应商协议。官方向量指纹算法不变，目录版本独立用于凭据修复后的重试。
 

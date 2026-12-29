@@ -191,6 +191,17 @@ function readLine(call: HostCall, token: string) {
   }
 }
 
+// Azure asynchronous filtering can annotate a completed choice before [DONE].
+// Accept only the metadata-only shape, never another delta or finish reason.
+function isPassingAnnotation(choice: Record<string, unknown>): boolean {
+  if (choice.index !== 0 || choice.finish_reason !== null || Object.keys(choice).length !== 4) return false;
+  const offsets = record(choice.content_filter_offsets);
+  const keys = ['check_offset', 'start_offset', 'end_offset'];
+  if (Object.keys(offsets).length !== keys.length || keys.some(key => tokens(offsets[key]) === undefined)) return false;
+  const results = Object.values(record(choice.content_filter_results));
+  return results.length > 0 && results.every(result => record(result).filtered === false);
+}
+
 // Only a blank line dispatches an event. A later field can still make a
 // pending [DONE] an error, or contribute another line to the same payload.
 function eventReader(call: HostCall, token: string) {
@@ -320,6 +331,7 @@ export const model = defineExtension((core) => {
           if (updates.length > 1) throw Error();
           const choice = updates[0];
           if (!choice) continue;
+          if (finishReason && isPassingAnnotation(choice)) continue;
           if (finishReason || choice.finish_reason === 'error') throw Error();
           if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
             finishReason = choice.finish_reason;

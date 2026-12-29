@@ -595,6 +595,13 @@ test('model provider rejects broken streams and drops tools on truncation', asyn
     return result;
   }
   const finished = { choices: [{ finish_reason: 'tool_calls' }] };
+  const annotation = {
+    index: 0, finish_reason: null,
+    content_filter_results: { hate: { filtered: false, severity: 'safe' }, violence: { filtered: false, severity: 'safe' } },
+    content_filter_offsets: { check_offset: 2, start_offset: 0, end_offset: 2 },
+  };
+  const safe = { choices: [annotation], usage: null };
+  const usage = { choices: [], usage: { prompt_tokens: 5, completion_tokens: 1 } };
   for (const events of [
     [delta], [delta, '[DONE]'], [delta, finished],
     [delta, { choices: [{ finish_reason: 'error' }] }, '[DONE]'],
@@ -602,6 +609,15 @@ test('model provider rejects broken streams and drops tools on truncation', asyn
     [delta, finished, 'event: error', '[DONE]'],
     [delta, finished, { code: 'error', message: 'private' }, '[DONE]'],
     [delta, finished, delta, '[DONE]'],
+    [delta, finished, { choices: [annotation, annotation] }, '[DONE]'],
+    [delta, finished, safe, delta, '[DONE]'],
+    [delta, finished, safe, usage],
+    ...[
+      { delta: { content: 'late' } }, { delta: { tool_calls: [tool] } }, { finish_reason: 'stop' },
+      { content_filter_results: { hate: { filtered: false }, violence: { filtered: true } } },
+      { content_filter_results: {} }, { content_filter_results: { hate: { severity: 'safe' } } },
+      { content_filter_results: { hate: { filtered: 'false' } } }, { content_filter_offsets: null },
+    ].map(extra => [delta, finished, { choices: [{ ...annotation, ...extra }] }, usage, '[DONE]']),
     [{ choices: [delta.choices[0], { index: 0, finish_reason: 'content_filter' }] }, finished, '[DONE]'],
     [delta, finished, ['data: [DONE]']],
     [delta, finished, ['data: [DONE]\n']],
@@ -612,6 +628,10 @@ test('model provider rejects broken streams and drops tools on truncation', asyn
   ]) {
     assert.deepEqual(await invoke('stream', events, false), failure);
   }
+  const annotated = await invoke('stream', [delta, finished, safe, usage, '[DONE]'], false);
+  assert.equal(annotated.ok, true);
+  assert.equal(JSON.parse(annotated.data).message.tool_calls[0].function.name, 'run');
+  assert.equal(JSON.parse(annotated.data).usage.total_tokens, 6);
   const multi = await invoke('stream', [[
     '\uFEFFdata:{"choices":\r', ': heartbeat\r', 'id: ignored\r',
     { line: 'data: [{"delta":', more: true }, JSON.stringify(delta.choices[0].delta) + '}]}\r', '\r',
@@ -621,6 +641,7 @@ test('model provider rejects broken streams and drops tools on truncation', asyn
   for (const result of [
     await invoke('chat', null, false),
     await invoke('stream', [delta, { choices: [{ finish_reason: 'length' }] }, '[DONE]'], true),
+    await invoke('stream', [delta, { choices: [{ finish_reason: 'length' }] }, safe, '[DONE]'], true),
   ]) {
     assert.equal(result.ok, true);
     const final = JSON.parse(result.data);
