@@ -68,18 +68,9 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 	}
 	request.Header.Set("Content-Type", "application/json")
 	c.Format.Authorize(request, c.APIKey)
-	response, err := c.DoChatRequest(request, req)
+	raw, err := c.DoChatRequest(request, req)
 	if err != nil {
 		return nil, err
-	}
-	defer response.Body.Close()
-	raw, err := io.ReadAll(response.Body)
-	if err != nil {
-		return nil, err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		c.log().Error(logs.HTTP, fmt.Sprintf("API error (status %d): %s", response.StatusCode, raw), req.TraceID)
-		return nil, &openai.HTTPError{Status: response.Status, StatusCode: response.StatusCode, Body: string(raw)}
 	}
 	c.log().LLMResponse(string(raw), req.TraceID)
 	var result *core.ChatResponse
