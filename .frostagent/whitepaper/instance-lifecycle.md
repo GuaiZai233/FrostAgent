@@ -28,6 +28,12 @@
 
 真实替换验证中，停用原生 `balance` 后 `balance-query` 进入 `waiting`。注册受控 TS provider 后，`balance` 由该 provider 提供，`balance-query` 以新运行代恢复 `active`，真实 `balance_query` 工具返回 provider 结果 `{"balance":777}`。停用该 provider 并重新启用原生 `balance` 后，`balance-query` 恢复原提供方与工具。
 
+### Agent 回复与投递确认（Phase 4C）
+
+`agentservice.Delivery` 是供可信 Go 适配器使用的投递结果。OneBot、Mock 和主动感知从中取得审核后的正文或本地提示、用量和终态。平台仍须复核轮次、中断、静默和投递条件。原始模型消息、请求内对话记录和投递确认标识留在引擎与本轮记录器中。Go 错误保留计费和故障分类，JSON 编码跳过错误详情。
+
+平台确认的完整文本必须与模型原文一致，才能在会话中保留对应的模型续接状态。脱敏、拦截、改写或部分确认均不能将原文的状态附给另一条消息。迟到确认仍遵循原会话版本及历史提交规则。`MessageSent` 由实际的平台确认触发，复制投递结果无法触发该事件。模型的流式增量也不代表平台已经确认投递。
+
 ### 公共模型服务（Phase 4B）
 
 业务契约在 `internal/modelservice`，不在 `pluginlife`。Go 消费者声明依赖 `model`，在运行代内用 `modelservice.ForRun(run)` 取得客户端；提供方以 `modelservice.Provide` 一次发布 `snapshot`、`resolve`、`chat`、`stream`、`embed`。官方 `model-router` 以原生内置插件随二进制编译，默认启用、可停用且不可卸载，只在激活时打开实例的 SQL 路由器并提供 `model` 与可选 `balance-reference`。协议、凭据、目录发布、群组覆盖和记忆输入窗口限制仍由提供方处理；宿主只装配公共客户端，不决定供应商、协议、模型或 Endpoint/凭据。

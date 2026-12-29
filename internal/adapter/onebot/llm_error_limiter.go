@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 )
 
 // llmErrorReplyLimiter is shared by all connections of one adapter instance.
@@ -32,7 +32,7 @@ func (l *llmErrorReplyLimiter) allowAt(now time.Time) bool {
 	return true
 }
 
-func (c *wsConnection) allowLLMErrorReply(result llm.AgentRunResult) bool {
+func (c *wsConnection) allowLLMErrorReply(result agentservice.Delivery) bool {
 	// Direct Chat must neither consume nor be hidden by the production quota.
 	if !result.LLMFailed || c.mock || c.llmErrorReplies == nil {
 		return true

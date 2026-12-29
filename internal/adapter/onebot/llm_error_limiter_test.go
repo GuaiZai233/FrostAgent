@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
@@ -62,7 +63,7 @@ func TestLLMErrorReplyLimiterConcurrent(t *testing.T) {
 func TestLLMErrorReplyLimiterClassificationAndIsolation(t *testing.T) {
 	var limiter llmErrorReplyLimiter
 	conn := &wsConnection{llmErrorReplies: &limiter}
-	failure := llm.AgentRunResult{Error: errors.New("synthetic provider failure"), LLMFailed: true}
+	failure := agentservice.Delivery{Error: errors.New("synthetic provider failure"), LLMFailed: true}
 	mock := &wsConnection{mock: true, llmErrorReplies: &limiter}
 	for i := 0; i < 5; i++ {
 		if !mock.allowLLMErrorReply(failure) {
@@ -77,7 +78,7 @@ func TestLLMErrorReplyLimiterClassificationAndIsolation(t *testing.T) {
 	if conn.allowLLMErrorReply(failure) {
 		t.Fatal("fourth production error admitted")
 	}
-	for _, result := range []llm.AgentRunResult{
+	for _, result := range []agentservice.Delivery{
 		{Content: "FrostAgent 错误：LLM 响应失败：quoted normal answer"},
 		{Error: security.ErrLocked, OutputBlocked: true},
 		{Error: billing.ErrInsufficientFunds},

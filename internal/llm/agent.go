@@ -79,7 +79,7 @@ func truncateRunes(value string, limit int) string {
 type AgentRunResult struct {
 	deliveryRef      observation.DeliveryRef // Host-only correlation, never serialized or supplied by the model.
 	Content          string
-	FinalMessage     *core.ChatMessage // Original terminal response; state is reusable only for identical confirmed text.
+	finalMessage     *core.ChatMessage // Only the reply log can reuse this for identical confirmed text.
 	MemoryWritten    bool
 	Silent           bool
 	StaySilentCalled bool
@@ -87,9 +87,9 @@ type AgentRunResult struct {
 	Banned           bool
 	OutputBlocked    bool
 	Usage            core.Usage
-	Error            error
+	Error            error         `json:"-"`
 	LLMFailed        bool          // Dialogue route or model response failed; excludes security, billing, and tool errors.
-	Transcript       []ChatMessage // Request-private checkpoint; never committed as public history.
+	Transcript       []ChatMessage `json:"-"` // Request-private checkpoint; never committed as public history.
 }
 
 // IsProactiveAllowedTool reports whether a tool is safe to invoke during an unaddressed proactive turn.

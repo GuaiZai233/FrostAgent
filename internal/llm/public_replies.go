@@ -1,11 +1,13 @@
 package llm
 
 import (
-	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"slices"
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/observation"
 )
 
 // IsPlaceholderFinal reports whether a final model answer has no speakable
@@ -42,6 +44,7 @@ type PublicReplyLog struct {
 	finalAccepted bool
 	finalID       uint64
 	finalMessage  *core.ChatMessage
+	deliveryRef   observation.DeliveryRef
 	// A committed history body can be raw structured JSON. Only separately
 	// recorded ACK text proves that it matches the model's visible response.
 	acknowledgedFinalText *string
@@ -84,6 +87,10 @@ func NewTransientReplyLog() *PublicReplyLog {
 func (p *PublicReplyLog) SetFinalMessage(message *core.ChatMessage) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.setFinalMessageLocked(message)
+}
+
+func (p *PublicReplyLog) setFinalMessageLocked(message *core.ChatMessage) {
 	p.finalMessage = nil
 	if message == nil || message.Role != core.RoleAssistant || len(message.ToolCalls) != 0 {
 		return

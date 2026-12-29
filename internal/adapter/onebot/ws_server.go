@@ -8,6 +8,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/botloop"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/parity"
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
@@ -1104,7 +1105,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		replyText    string
 		replyParts   []string
 		receiptText  string
-		runResult    llm.AgentRunResult
+		runResult    agentservice.Delivery
 		finalSticker bool
 		deliveries   *llm.PublicReplyLog
 	)
@@ -1426,9 +1427,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			run.LoadObservedSticker = nil
 			run.PlatformActionHook = wake.limitPlatformAction(run.PlatformActionHook)
 		}
-		runResult = engine.RunMessagesWithContext(messages, run)
+		runResult = engine.RunForDelivery(messages, run, deliveries)
 		stopThinking()
-		deliveries.SetFinalMessage(runResult.FinalMessage)
 		replyText = filterStructuredSegmentMarks(runResult.Content)
 		multiSegment := replyformat.Enabled(engine.Getenv)
 		if wakeSignals.Proactive {
@@ -1665,7 +1665,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					nativeVisible = append(nativeVisible, *visible)
 				}
 				engine.RecordBotMessage(stickerSent)
-				engine.ObserveFinalACK(&runResult)
+				engine.ObserveFinalACK(deliveries)
 				if wake == nil {
 					deliveries.RecordFinalProgress(qqDeliveredText(acknowledged), turn)
 				} else {
@@ -1828,7 +1828,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if !conn.mock && (strings.TrimSpace(replyText) != "" || receiptText != "") {
 				engine.RecordBotMessage(finalSticker)
-				engine.ObserveFinalACK(&runResult)
+				engine.ObserveFinalACK(deliveries)
 			}
 		}
 		if (err != nil && turn.Interrupted()) || (session != nil && session.Epoch() != startEpoch) {
