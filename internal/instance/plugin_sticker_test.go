@@ -46,6 +46,7 @@ func TestPluginStickerAbsentFromAgentCandidate(t *testing.T) {
 	admin := enableStickerPlugin(t, m, id)
 	item := m.instances[id]
 	candidate, err := buildRuntime(candidateHost(m, item, item.config, true), func(b *runtimeBuild) error {
+		b.managedPlugins = true
 		b.Engine = &llm.Engine{InstanceID: id, Scope: b.Scope}
 		return nil
 	})

@@ -105,7 +105,7 @@ func buildRuntime(host runtimeHost, configure func(*runtimeBuild) error) (_ *Run
 	if err := b.prepare(configure); err != nil {
 		return nil, err
 	}
-	if r.Engine != nil {
+	if b.managedPlugins {
 		r.plugins.initialize(r)
 	}
 	complete = true
@@ -151,9 +151,7 @@ func (r *Runtime) StartBackground() {
 		r.publish()
 		r.assembly.eventHub.Start()
 		r.assembly.lifecycle.Start()
-		if r.Engine != nil {
-			r.plugins.start(r)
-		}
+		r.plugins.start(r)
 		r.assembly.events.Start()
 		if r.startLegacy != nil {
 			r.startLegacy()

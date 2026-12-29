@@ -182,8 +182,8 @@ func TestPluginExtensionAdapterIndependentToolRequest(t *testing.T) {
 	m := testManager(t)
 	m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error {
 		scope := b.Scope
-		b.assembly.foreground = func(ctx context.Context) (string, string, string, bool) {
-			return adapterFixtureSession, "fixture", "fixture-actor", ctx.Value(requestKey{}) == scope
+		b.assembly.foreground = func(ctx context.Context) (foregroundIdentity, bool) {
+			return foregroundIdentity{instance: scope.InstanceID(), session: adapterFixtureSession, platform: "fixture", actor: "fixture-actor"}, ctx.Value(requestKey{}) == scope
 		}
 		return nil
 	})

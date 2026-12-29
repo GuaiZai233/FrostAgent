@@ -19,6 +19,7 @@ func configureLegacy(b *runtimeBuild) error {
 	if b.enabled && err != nil {
 		return fmt.Errorf("OneBot connection: %w", err)
 	}
+	b.managedPlugins = true
 	initRuntimeModels(b)
 	return configureLegacyAgent(b, connection, newRuntimeSandbox(b))
 }

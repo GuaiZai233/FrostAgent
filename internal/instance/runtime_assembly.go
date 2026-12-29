@@ -21,13 +21,20 @@ import (
 
 var pluginGeneration atomic.Uint64
 
+// Only a trusted request adapter can resolve a live foreground turn. Neither
+// the plugin payload nor a tool call ID carries this authority.
+type foregroundIdentity struct {
+	instance, session, platform, actor string
+	epoch                              uint64
+}
+
 type runtimeAssembly struct {
 	scope        *runtimescope.Scope
 	lifecycle    *pluginlife.Manager
 	events       *observation.Bus
 	eventHub     *events.Hub
 	tools        *toolruntime.Registry
-	foreground   func(context.Context) (session, platform, actor string, ok bool)
+	foreground   func(context.Context) (foregroundIdentity, bool)
 	quotas       *pluginquota.Manager
 	nativeIDs    []string
 	protectedIDs []string
@@ -45,6 +52,7 @@ func newAssembly(scope *runtimescope.Scope) *runtimeAssembly {
 type runtimeBuild struct {
 	runtimeHost
 	*Runtime
+	managedPlugins             bool // Select the legacy approved packages independently of the agent.
 	tools, childTools, catalog []llm.ToolExecutor
 	handlers                   []runtimeHandler
 }
@@ -171,9 +179,12 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 			return err
 		}
 		host := engine.ExtensionHost()
-		a.foreground = func(ctx context.Context) (string, string, string, bool) {
+		a.foreground = func(ctx context.Context) (foregroundIdentity, bool) {
 			run, ok := host.Resolve(ctx)
-			return run.SessionID, run.ActorPlatform, run.ActorUserID, ok
+			return foregroundIdentity{
+				instance: run.InstanceID, session: run.SessionID, epoch: run.Epoch,
+				platform: run.ActorPlatform, actor: run.ActorUserID,
+			}, ok
 		}
 	} else {
 		// Registration is independent of a foreground consumer. In its absence
@@ -201,12 +212,18 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 	return nil
 }
 
-func (a *runtimeAssembly) resolveForeground(ctx context.Context) (string, string, string, bool) {
+func (a *runtimeAssembly) foregroundTurn(ctx context.Context) (foregroundIdentity, bool) {
 	if a.foreground == nil || ctx == nil || ctx.Err() != nil || a.scope.Lifetime().Err() != nil {
-		return "", "", "", false
+		return foregroundIdentity{}, false
 	}
-	session, platform, actor, ok := a.foreground(ctx)
-	return session, platform, actor, ok && session != "" && platform != "" && actor != ""
+	turn, ok := a.foreground(ctx)
+	return turn, ok && turn.instance == a.scope.InstanceID() && turn.session != "" && turn.actor != ""
+}
+
+// Ordinary extension grants additionally require the actor's platform.
+func (a *runtimeAssembly) resolveForeground(ctx context.Context) (string, string, string, bool) {
+	turn, ok := a.foregroundTurn(ctx)
+	return turn.session, turn.platform, turn.actor, ok && turn.platform != ""
 }
 
 func (b *runtimeBuild) installTools() error {
