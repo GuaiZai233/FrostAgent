@@ -185,6 +185,11 @@ func TestSQLiteRestoreFailureRollsBackSharedCatalog(t *testing.T) {
 }
 
 func TestPostgresRestoreFailureRollsBackSharedCatalog(t *testing.T) {
+	assertRestoreFailureLeavesCatalog(t, postgresRestoreManager(t))
+}
+
+func postgresRestoreManager(t *testing.T) *Manager {
+	t.Helper()
 	base := os.Getenv("FROSTAGENT_TEST_POSTGRES_DSN")
 	if base == "" {
 		t.Skip("FROSTAGENT_TEST_POSTGRES_DSN is unset")
@@ -221,6 +226,6 @@ func TestPostgresRestoreFailureRollsBackSharedCatalog(t *testing.T) {
 		db.Close()
 		t.Fatal(err)
 	}
-	defer m.Close()
-	assertRestoreFailureLeavesCatalog(t, m)
+	t.Cleanup(m.Close)
+	return m
 }

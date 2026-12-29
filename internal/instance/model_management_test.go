@@ -19,16 +19,45 @@ import (
 )
 
 func TestModelManagementBackupRetainsPluginIntent(t *testing.T) {
-	m := testManager(t)
+	checkModelPluginIntent(t, testManager(t))
+}
+
+func TestPostgresModelManagementBackupRetainsPluginIntent(t *testing.T) {
+	checkModelPluginIntent(t, postgresRestoreManager(t))
+}
+
+func checkModelPluginIntent(t *testing.T, m *Manager) {
+	t.Helper()
 	for _, id := range []string{modelrouter.PluginID, "model-consumers"} {
 		t.Run(id, func(t *testing.T) {
 			source := create(t, m, "backup-"+id)
 			if err := m.Enable(source.ID, true); err != nil {
 				t.Fatal(err)
 			}
+			if err := nativeInstanceGraph(t, m, source.ID).Disable("cache"); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Restart(source.ID); err != nil {
+				t.Fatal(err)
+			}
+			// A reader that knows only the previously written plugin must still
+			// be able to load the instance until a new switch is explicitly used.
+			previous, err := loadNativePluginIntents(t.Context(), m.db, source.ID, []string{"cache"})
+			if err != nil || previous["cache"] {
+				t.Fatalf("loading defaults changed existing intent: %v %v", previous, err)
+			}
 			graph := nativeInstanceGraph(t, m, source.ID)
+			if s, ok := graph.Status(id); !ok || s.State != pluginlife.Active || !s.Enabled {
+				t.Fatalf("missing model intent did not default to active: %+v", s)
+			}
 			if err := graph.Disable(id); err != nil {
 				t.Fatal(err)
+			}
+			if err := m.Restart(source.ID); err != nil {
+				t.Fatal(err)
+			}
+			if s, ok := nativeInstanceGraph(t, m, source.ID).Status(id); !ok || s.State != pluginlife.Disabled || s.Enabled {
+				t.Fatalf("disabled intent lost on restart: %+v", s)
 			}
 			archive, err := m.InstanceZIP(source.ID)
 			if err != nil {
@@ -56,6 +85,16 @@ func TestModelManagementBackupRetainsPluginIntent(t *testing.T) {
 			}
 			if s, ok := graph.Status("model-consumers"); !ok || s.State != pluginlife.Active {
 				t.Fatalf("consumer did not recover: %+v", s)
+			}
+			if err := m.Restart(restored.ID); err != nil {
+				t.Fatal(err)
+			}
+			graph = nativeInstanceGraph(t, m, restored.ID)
+			if s, ok := graph.Status("cache"); !ok || s.State != pluginlife.Disabled || s.Enabled {
+				t.Fatalf("restoring model intent changed another plugin: %+v", s)
+			}
+			if s, ok := graph.Status(id); !ok || s.State != pluginlife.Active || !s.Enabled {
+				t.Fatalf("explicit enable lost on restart: %+v", s)
 			}
 		})
 	}

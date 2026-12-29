@@ -82,10 +82,10 @@ jobs:
         env:
           FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
         run: go test ./internal/service/dialogue -run '^TestPostgresDialogueCompatibility' -count=1 -v
-      - name: Test PostgreSQL restore rollback
+      - name: Test PostgreSQL restore rollback and model plugin intent
         env:
           FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
-        run: go test ./internal/instance -run '^TestPostgresRestoreFailureRollsBackSharedCatalog$' -count=1 -v
+        run: go test ./internal/instance -run '^TestPostgres(RestoreFailureRollsBackSharedCatalog|ModelManagementBackupRetainsPluginIntent)$' -count=1 -v
       - name: Test Skills on PostgreSQL
         env:
           FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
