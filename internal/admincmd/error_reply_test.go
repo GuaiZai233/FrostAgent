@@ -12,7 +12,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
@@ -48,7 +48,7 @@ func TestCompactAsyncErrorsExposeOnlySummaryAndReference(t *testing.T) {
 			}
 			replies := make(chan string, 2)
 			cmdCtx := CommandContext{SessionID: sessionID, IsGroup: group, Owner: "test:synthetic-owner",
-				RouteScope: modelrouter.Scope{Platform: "test", GroupID: "synthetic-group"},
+				RouteScope: modelservice.Scope{Platform: "test", GroupID: "synthetic-group"},
 				Reply:      func(_ context.Context, text string, _ bool) error { replies <- text; return nil }}
 			if err := NewExecutor(engine).Execute(context.Background(), cmdCtx, ParsedCommand{Type: CmdCompact}); err != nil {
 				t.Fatal(err)

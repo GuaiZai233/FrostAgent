@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 // newRoutedRouter builds a router through the public draft/save/publish path.
@@ -14,7 +16,7 @@ func newRoutedRouter(t *testing.T, mutate func(cfg *modelrouter.Configuration)) 
 	t.Helper()
 	router := modelrouter.New(filepath.Join(t.TempDir(), "router.json"))
 	cfg := router.Draft()
-	cfg.Endpoints = []modelrouter.Endpoint{{ID: "endpoint", DisplayName: "Endpoint", BaseURL: "https://example.com/v1", Enabled: true}}
+	cfg.Endpoints = []modelrouter.Endpoint{{ID: "endpoint", DisplayName: "Endpoint", BaseURL: "https://example.invalid/v1", Enabled: true}}
 	cfg.Models = []modelrouter.Model{
 		{ID: "global", DisplayName: "Global", EndpointID: "endpoint", UpstreamModel: "global-upstream", Enabled: true},
 		{ID: "group", DisplayName: "Group", EndpointID: "endpoint", UpstreamModel: "group-upstream", Enabled: true},
@@ -39,11 +41,11 @@ func groupDialogueOverride(modelID string) modelrouter.GroupOverride {
 	}
 }
 
-func runCtxFor(router *modelrouter.Manager, scope modelrouter.Scope) context.Context {
-	ctx := router.WithSnapshot(context.Background(), router.Snapshot())
-	return WithRunContext(ctx, RunContext{
+func runCtxFor(ctx context.Context, models *modelservice.Client, scope modelservice.Scope) context.Context {
+	snapshot := models.Snapshot(ctx)
+	return WithRunContext(models.WithSnapshot(ctx, snapshot), RunContext{
 		RouteScope:    scope,
-		RouteSnapshot: router.Snapshot(),
+		RouteSnapshot: snapshot,
 	})
 }
 
@@ -53,7 +55,8 @@ func TestDialogueModelForRunHonorsGroupOverrideOverGlobal(t *testing.T) {
 		cfg.GroupOverrides = []modelrouter.GroupOverride{groupDialogueOverride("group")}
 	})
 
-	got, display, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "123"}), router)
+	models := modeltest.Client(t, router)
+	got, display, err := DialogueModelForRun(runCtxFor(t.Context(), models, modelservice.Scope{Platform: "onebot", GroupID: "123"}), models)
 	if err != nil {
 		t.Fatalf("group request: %v", err)
 	}
@@ -61,7 +64,7 @@ func TestDialogueModelForRunHonorsGroupOverrideOverGlobal(t *testing.T) {
 		t.Fatalf("group request reported %q / %q, want the group override model", got, display)
 	}
 
-	got, display, err = DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "999"}), router)
+	got, display, err = DialogueModelForRun(runCtxFor(t.Context(), models, modelservice.Scope{Platform: "onebot", GroupID: "999"}), models)
 	if err != nil {
 		t.Fatalf("other group request: %v", err)
 	}
@@ -76,7 +79,8 @@ func TestDialogueModelForRunReportsGroupOnlyBinding(t *testing.T) {
 		cfg.GroupOverrides = []modelrouter.GroupOverride{groupDialogueOverride("group")}
 	})
 
-	got, display, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "123"}), router)
+	models := modeltest.Client(t, router)
+	got, display, err := DialogueModelForRun(runCtxFor(t.Context(), models, modelservice.Scope{Platform: "onebot", GroupID: "123"}), models)
 	if err != nil {
 		t.Fatalf("group-only binding reported unavailable: %v", err)
 	}
@@ -84,7 +88,7 @@ func TestDialogueModelForRunReportsGroupOnlyBinding(t *testing.T) {
 		t.Fatalf("group-only binding reported %q / %q", got, display)
 	}
 
-	if _, _, err := DialogueModelForRun(runCtxFor(router, modelrouter.Scope{Platform: "onebot", GroupID: "999"}), router); err == nil {
+	if _, _, err := DialogueModelForRun(runCtxFor(t.Context(), models, modelservice.Scope{Platform: "onebot", GroupID: "999"}), models); err == nil {
 		t.Fatal("ungrouped request should be disabled when only the group binding is enabled")
 	}
 }
@@ -94,7 +98,7 @@ func TestDialogueModelForRunWithoutRequestUsesGlobalRoute(t *testing.T) {
 		cfg.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "global"}
 		cfg.GroupOverrides = []modelrouter.GroupOverride{groupDialogueOverride("group")}
 	})
-	got, display, err := DialogueModelForRun(context.Background(), router)
+	got, display, err := DialogueModelForRun(t.Context(), modeltest.Client(t, router))
 	if err != nil {
 		t.Fatalf("out-of-band query: %v", err)
 	}
@@ -103,8 +107,8 @@ func TestDialogueModelForRunWithoutRequestUsesGlobalRoute(t *testing.T) {
 	}
 }
 
-func TestDialogueModelForRunWithoutRouterIsUnavailable(t *testing.T) {
+func TestDialogueModelForRunWithoutModelServiceIsUnavailable(t *testing.T) {
 	if _, _, err := DialogueModelForRun(context.Background(), nil); err == nil {
-		t.Fatal("nil router should be reported as unavailable")
+		t.Fatal("nil model service should be reported as unavailable")
 	}
 }

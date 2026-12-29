@@ -7,7 +7,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"strings"
@@ -20,7 +20,7 @@ type CommandContext struct {
 	Owner        string
 	IsGroup      bool
 	CallerUserID string
-	RouteScope   modelrouter.Scope
+	RouteScope   modelservice.Scope
 	Reply        func(ctx context.Context, text string, isIntermediate bool) error
 	ReplyPrivate func(ctx context.Context, text string) error
 	// BanQuotedSticker resolves the sticker quoted by the command message and
@@ -240,7 +240,7 @@ func (e *Executor) executeCompact(ctx context.Context, cmdCtx CommandContext) er
 	if e == nil || e.Engine == nil || e.Engine.SessionManager == nil {
 		return errors.New("会话管理器不可用")
 	}
-	if e.Engine.ModelRouter != nil && e.Engine.ModelRouter.Snapshot().IsUnavailable(modelrouter.WorkloadGroupCompact, cmdCtx.RouteScope) {
+	if models := e.Engine.Models; models != nil && models.Snapshot(ctx).IsUnavailable(ctx, modelservice.WorkloadGroupCompact, cmdCtx.RouteScope) {
 		return cmdCtx.Reply(ctx, "上下文压缩功能已被禁用。", false)
 	}
 	session := e.Engine.SessionManager.GetOrCreate(cmdCtx.SessionID)

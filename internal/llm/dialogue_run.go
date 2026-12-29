@@ -8,7 +8,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/agent"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 )
 
@@ -32,23 +32,26 @@ type dialogueRun struct {
 
 func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) (result AgentRunResult) {
 	runCtx, hasRunCtx := RunContextFromContext(ctx)
+	if e.Models != nil {
+		needsSnapshot := runCtx.RouteSnapshot == nil
+		ctx = e.pinModelSnapshot(ctx, &runCtx)
+		if needsSnapshot && hasRunCtx {
+			ctx = context.WithValue(ctx, runContextKey{}, runCtx)
+		}
+	}
 	r := &dialogueRun{dialogueServices: dialogueServices{engine: e, events: e.observations.StartRun()},
 		runCtx: runCtx, hasRunCtx: hasRunCtx, messages: messages,
 		billingActive: e.billingEnabledFor(runCtx, hasRunCtx), startedTools: make(map[string]bool)}
 	memoryWritten := runCtx.Turn.memoryState(false)
 	defer r.finalize(ctx, &result, memoryWritten)
 	modelName := e.ModelName
-	if e.ModelRouter != nil {
-		var snapshot *modelrouter.Snapshot
-		if hasRunCtx {
-			snapshot = runCtx.RouteSnapshot
-		}
-		if snapshot == nil {
-			snapshot = e.ModelRouter.Snapshot()
-		}
-		target, err := snapshot.Resolve(modelrouter.WorkloadDialogue, runCtx.RouteScope)
+	if e.Models != nil {
+		target, err := runCtx.RouteSnapshot.Resolve(ctx, modelservice.WorkloadDialogue, runCtx.RouteScope)
 		if err != nil {
-			if errors.Is(err, modelrouter.ErrDisabled) {
+			if runCanceled(ctx) {
+				return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
+			}
+			if errors.Is(err, modelservice.ErrDisabled) {
 				return AgentRunResult{Silent: true, SilenceReason: "route_disabled"}
 			}
 			return AgentRunResult{

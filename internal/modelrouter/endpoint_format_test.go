@@ -59,14 +59,14 @@ func TestEndpointFormatsPersistAndRoute(t *testing.T) {
 			if err := manager.SaveDraft(cfg); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := manager.TestModel("fixture-model"); err != nil {
+			if _, _, err := manager.testModel(context.Background(), "fixture-model", "", ""); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := manager.Publish(); err != nil {
 				t.Fatal(err)
 			}
 			manager = New(manager.path)
-			result, err := manager.Provider(WorkloadDialogue, false, 0).Chat(context.Background(), core.ChatRequest{Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hello"}}})
+			result, err := modelClient(t, manager).Provider(WorkloadDialogue, 0).Chat(context.Background(), core.ChatRequest{Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hello"}}})
 			if err != nil || result.Message.Content != "done" || calls != 2 {
 				t.Fatalf("route result: %+v, %v; calls=%d", result, err, calls)
 			}
@@ -75,7 +75,7 @@ func TestEndpointFormatsPersistAndRoute(t *testing.T) {
 				t.Fatalf("target lost format: %+v %v", target, err)
 			}
 			if format == api.Custom {
-				if _, err := manager.ListUpstreamModels("fixture-endpoint"); err == nil || !strings.Contains(err.Error(), "自定义") {
+				if _, err := manager.listUpstreamModels(context.Background(), "fixture-endpoint", ""); err == nil || !strings.Contains(err.Error(), "自定义") {
 					t.Errorf("custom listing: %v", err)
 				}
 			}
@@ -174,7 +174,7 @@ func TestEndpointModelsProtocol(t *testing.T) {
 					{ID: "z-model", DisplayName: "Gemini Display"},
 				}
 			}
-			models, err := manager.ListUpstreamModels("fixture")
+			models, err := manager.listUpstreamModels(context.Background(), "fixture", "")
 			if err != nil || !slices.Equal(models, want) {
 				t.Fatalf("models = %v, err = %v; want %v", models, err, want)
 			}

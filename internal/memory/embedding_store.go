@@ -7,39 +7,77 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
-func (m *Embeddings) withEntriesLocked(s SearchScope, fn func([]MemoryEntry) error) error {
+// Store writers and index publication can hold locks while waiting on SQL.
+// Only retry on contention; never leave a goroutine acquiring a canceled lock.
+func lockForSearch(ctx context.Context, lock sync.Locker, try func() bool) error {
+	if ctx.Done() == nil {
+		lock.Lock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !try() {
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+			}
+			if try() {
+				break
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		lock.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (m *Embeddings) withEntriesLocked(ctx context.Context, s SearchScope, fn func([]MemoryEntry) error) error {
 	if s.Type == ScopeGroup {
-		g, err := m.groups.GetGroupStoreForPlatform(s.Platform, s.GroupID)
+		g, err := m.groups.getGroupStoreForPlatform(ctx, s.Platform, s.GroupID)
 		if err != nil {
 			return err
 		}
-		g.mu.RLock()
+		if err := lockForSearch(ctx, g.mu.RLocker(), g.mu.TryRLock); err != nil {
+			return err
+		}
 		defer g.mu.RUnlock()
-		brain, err := g.loadMemoryLocked()
+		brain, err := g.loadMemoryLockedContext(ctx)
 		if err != nil {
 			return err
 		}
 		return fn(embeddingEligible(brain.Entries))
 	}
-	m.store.mu.RLock()
+	if err := lockForSearch(ctx, m.store.mu.RLocker(), m.store.mu.TryRLock); err != nil {
+		return err
+	}
 	defer m.store.mu.RUnlock()
-	brain, err := m.store.load()
+	brain, err := m.store.loadContext(ctx)
 	if err != nil {
 		return err
 	}
 	entries := embeddingEligible(brain.Entries)
 	if s.Owner != "" {
-		entries = nil
-		for _, e := range embeddingEligible(brain.Entries) {
+		owned := entries[:0]
+		for _, e := range entries {
 			if CanonicalOwner(e.Owner) == s.Owner {
-				entries = append(entries, e)
+				owned = append(owned, e)
 			}
 		}
+		entries = owned
 	}
 	return fn(entries)
 }
@@ -192,7 +230,7 @@ func (m *Embeddings) pgScores(ctx context.Context, s SearchScope, fp string, vec
 }
 
 func (m *Embeddings) searchAllPrivate(ctx context.Context, query string, limit int) ([]MemoryEntry, error) {
-	entries, err := m.entries(SearchScope{Type: ScopePrivate})
+	entries, err := m.entries(ctx, SearchScope{Type: ScopePrivate})
 	if err != nil {
 		return nil, err
 	}
@@ -206,19 +244,19 @@ func (m *Embeddings) searchAllPrivate(ctx context.Context, query string, limit i
 	ready := []SearchScope{}
 	for owner := range owners {
 		s := SearchScope{Type: ScopePrivate, Owner: owner}
-		if _, err := m.ensure(s); err != nil {
+		if _, err := m.ensureContext(ctx, s); err != nil {
 			return nil, err
 		}
 		ready = append(ready, s)
 	}
-	target, provider, err := m.router.EmbeddingSession(ctx, modelrouter.Scope{})
+	target, provider, err := m.models.EmbeddingSession(ctx, modelservice.Scope{})
 	if err != nil {
 		return nil, err
 	}
-	fp := modelrouter.EmbeddingFingerprint(target)
+	fp := target.EmbeddingFingerprint
 	generations := make(map[SearchScope]uint64, len(ready))
 	for _, s := range ready {
-		generation, err := m.indexGeneration(s, fp)
+		generation, err := m.indexGeneration(ctx, s, fp)
 		if err != nil {
 			return nil, err
 		}
@@ -234,7 +272,7 @@ func (m *Embeddings) searchAllPrivate(ctx context.Context, query string, limit i
 	}
 	vector := response.Vectors[0]
 	var result []MemoryEntry
-	err = m.withEntriesLocked(SearchScope{Type: ScopePrivate}, func(current []MemoryEntry) error {
+	err = m.withEntriesLocked(ctx, SearchScope{Type: ScopePrivate}, func(current []MemoryEntry) error {
 		var scores []embeddingScore
 		var dimensionErr error
 		for _, s := range ready {

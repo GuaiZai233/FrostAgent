@@ -15,7 +15,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 	"github.com/GuaiZai233/FrostAgent/subagent"
@@ -153,14 +153,15 @@ func (d *subagentDestination) complete(ctx context.Context, ticket llm.SubagentT
 	if ctx.Err() != nil || turn.Interrupted() || !d.allowed(turn.Context()) {
 		return
 	}
-	var snapshot *modelrouter.Snapshot
-	if d.engine.ModelRouter != nil {
-		snapshot = d.engine.ModelRouter.Snapshot()
+	var snapshot *modelservice.Snapshot
+	if d.engine.Models != nil {
+		routeCtx := turn.Context()
+		snapshot = d.engine.Models.Snapshot(routeCtx)
 		if err := snapshot.LoadError(); err != nil {
 			d.engine.PauseOnStorageError(err)
 			return
 		}
-		if snapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(d.event)) {
+		if snapshot.IsUnavailable(routeCtx, modelservice.WorkloadDialogue, oneBotRouteScope(d.event)) {
 			return
 		}
 	}

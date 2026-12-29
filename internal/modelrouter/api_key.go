@@ -202,6 +202,13 @@ func (b *SecretBackend) resolve(ctx context.Context, endpoint Endpoint) (string,
 }
 
 func (b *SecretBackend) ResolveDraft(endpoint Endpoint) (string, error) {
+	return b.resolveDraft(context.Background(), endpoint)
+}
+
+func (b *SecretBackend) resolveDraft(ctx context.Context, endpoint Endpoint) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	b.mu.RLock()
 	mutation, exists := b.draft[endpoint.ID]
 	b.mu.RUnlock()
@@ -211,7 +218,7 @@ func (b *SecretBackend) ResolveDraft(endpoint Endpoint) (string, error) {
 		}
 		return mutation.Value, nil
 	}
-	return b.Resolve(endpoint)
+	return b.resolve(ctx, endpoint)
 }
 
 func (b *SecretBackend) Stage(endpoint Endpoint, value string, clearSecret bool) {

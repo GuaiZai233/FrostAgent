@@ -10,7 +10,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/replyformat"
 )
@@ -196,11 +196,11 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 	}
 	messages = append(messages, ChatMessage{Role: "system", Content: guidance.Prompt, systemTrigger: true})
 	// Pin one route snapshot so the archived model is the one that generated.
-	var routeSnapshot *modelrouter.Snapshot
+	var routeSnapshot *modelservice.Snapshot
 	dialogueModel := ""
-	if e.ModelRouter != nil {
-		routeSnapshot = e.ModelRouter.Snapshot()
-		if t, err := routeSnapshot.Resolve(modelrouter.WorkloadDialogue, modelrouter.Scope{Platform: target.Platform, GroupID: groupID}); err == nil {
+	if e.Models != nil {
+		routeSnapshot = e.Models.Snapshot(ctx)
+		if t, err := routeSnapshot.Resolve(ctx, modelservice.WorkloadDialogue, modelservice.Scope{Platform: target.Platform, GroupID: groupID}); err == nil {
 			dialogueModel = t.UpstreamModel
 		}
 	}
@@ -236,7 +236,7 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 			}
 		})
 		if target.Kind == "group" && e.GroupCompactor != nil {
-			e.GroupCompactor.TriggerWithScope(session, owner, modelrouter.Scope{Platform: target.Platform, GroupID: target.ID})
+			e.GroupCompactor.TriggerWithScope(session, owner, modelservice.Scope{Platform: target.Platform, GroupID: target.ID})
 		}
 		return nil
 	}
@@ -244,7 +244,7 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 	result := e.RunMessagesWithContext(messages, RunContext{
 		Context: ctx, Turn: turn, Epoch: epoch, SessionID: target.SessionID, Owner: owner, OwnerType: ownerType,
 		ActorUserID: actor, ActorPlatform: actorPlatform, AdapterID: target.AdapterID, InstanceID: e.InstanceID,
-		RouteScope: modelrouter.Scope{Platform: target.Platform, GroupID: groupID}, Proactive: true, Awareness: true, RouteSnapshot: routeSnapshot,
+		RouteScope: modelservice.Scope{Platform: target.Platform, GroupID: groupID}, Proactive: true, Awareness: true, RouteSnapshot: routeSnapshot,
 		SendHook: func(args string) error {
 			parts, err := proactive.ParseAwarenessMessages(args)
 			if err != nil {

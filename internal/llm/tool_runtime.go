@@ -123,7 +123,14 @@ func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (to
 			if r.HasExtension(name) && (run.Proactive || run.Mock || run.TempChat != nil || run.InstanceID != e.InstanceID) {
 				return false
 			}
-			return name != SubagentToolName || (run.SubagentCompletion != nil && e.SubagentRouteError(run) == nil)
+			if name != SubagentToolName {
+				return true
+			}
+			if run.SubagentCompletion == nil {
+				return false
+			}
+			_, err := e.resolveSubagentTarget(ctx, run)
+			return err == nil
 		})
 		if provider == e.policyProvider() || ctx.Err() != nil {
 			ctx, snapshot = requestCtx, current

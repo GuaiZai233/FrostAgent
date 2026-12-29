@@ -3,30 +3,77 @@ package modelrouter
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
+	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	"github.com/GuaiZai233/FrostAgent/internal/modelcatalog"
 	router "github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 
 	"connectrpc.com/connect"
 )
 
 type Service struct {
-	manager *router.Manager
+	catalog router.Editor
+	admin   *router.Administration
+}
+
+// Configuration editing remains available without an active provider. Network
+// previews pass the loader itself to Administration for run-scoped admission.
+func (s *Service) manager() *router.Manager {
+	return s.catalog(context.Background())
 }
 
 const draftOwnerHeader = "X-FrostAgent-Catalog-Draft"
 const missingDraftOwner = "共享供应商修改需要编辑页面标识"
 
 func (s *Service) missingDraftOwner(owner string) bool {
-	return s.manager.IsSharedCatalog() && owner == ""
+	return s.manager().IsSharedCatalog() && owner == ""
 }
 
-func New(manager *router.Manager) *Service {
-	return &Service{manager: manager}
+type managementHandler struct{ http.Handler }
+
+// The provider run gate takes over admission for network calls only.
+func (managementHandler) ReleasesOperationLock(method, path string) bool {
+	return method == http.MethodPost && (path == pbconnect.ModelRouterServiceListUpstreamModelsProcedure ||
+		path == pbconnect.ModelRouterServiceTestModelProcedure)
+}
+
+type sharedPreviewKey struct{}
+
+// SharedHandler keeps one control-plane editor. For a preview the explicitly
+// selected instance supplies the live operator binding, while the endpoint and
+// draft owner are still resolved by the original editor. Never pick a default.
+func SharedHandler(db *storage.DB, serveInstance func(http.ResponseWriter, *http.Request, string, string)) (string, http.Handler) {
+	catalog := (router.Plugin{DB: db}).Editor()
+	prefix, handler := pbconnect.NewModelRouterServiceHandler(&Service{catalog: catalog})
+	return prefix, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.Header.Get("X-Instance-ID"))
+		if id != "" && (managementHandler{}).ReleasesOperationLock(r.Method, r.URL.Path) {
+			ctx := context.WithValue(r.Context(), sharedPreviewKey{}, catalog)
+			serveInstance(w, r.WithContext(ctx), id, r.URL.Path)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
+// Handler owns one editor per instance. A forwarded shared preview cannot
+// replace this editor or change the instance used for subsequent requests.
+func Handler(plugin router.Plugin) (string, http.Handler) {
+	prefix, handler := pbconnect.NewModelRouterServiceHandler(&Service{catalog: plugin.Editor(), admin: plugin.Administration})
+	return prefix, managementHandler{handler}
+}
+
+func (s *Service) previewCatalog(ctx context.Context) router.Editor {
+	if shared, ok := ctx.Value(sharedPreviewKey{}).(router.Editor); ok {
+		return shared
+	}
+	return s.catalog
 }
 
 func (s *Service) GetState(
@@ -34,8 +81,8 @@ func (s *Service) GetState(
 	req *connect.Request[v1.GetStateRequest],
 ) (*connect.Response[v1.GetStateResponse], error) {
 	owner := strings.TrimSpace(req.Header().Get(draftOwnerHeader))
-	active, draft, err := s.manager.StateForOwner(owner)
-	if s.manager.IsSharedCatalog() && owner == "" {
+	active, draft, err := s.manager().StateForOwner(owner)
+	if s.manager().IsSharedCatalog() && owner == "" {
 		draft = active
 	}
 	loadError := ""
@@ -46,7 +93,7 @@ func (s *Service) GetState(
 		Active:                configurationForRead(active, req.Msg.RedactCredentials),
 		Draft:                 configurationForRead(draft, req.Msg.RedactCredentials),
 		LoadError:             loadError,
-		HasDraftSecretChanges: owner != "" && s.manager.HasDraftSecretChangesForOwner(owner),
+		HasDraftSecretChanges: owner != "" && s.manager().HasDraftSecretChangesForOwner(owner),
 	}), nil
 }
 
@@ -64,12 +111,12 @@ func (s *Service) SaveDraft(
 	if s.missingDraftOwner(owner) {
 		return connect.NewResponse(&v1.SaveDraftResponse{Error: missingDraftOwner}), nil
 	}
-	if err := s.manager.SaveDraftForOwner(cfg, owner); err != nil {
+	if err := s.manager().SaveDraftForOwner(cfg, owner); err != nil {
 		return connect.NewResponse(&v1.SaveDraftResponse{Error: err.Error()}), nil
 	}
 	return connect.NewResponse(&v1.SaveDraftResponse{
 		Success: true,
-		Draft:   configurationToProto(s.manager.Draft()),
+		Draft:   configurationToProto(s.manager().Draft()),
 	}), nil
 }
 
@@ -81,7 +128,7 @@ func (s *Service) SetDraftEndpointSecret(
 	if s.missingDraftOwner(owner) {
 		return connect.NewResponse(&v1.SetDraftEndpointSecretResponse{Error: missingDraftOwner}), nil
 	}
-	configured, err := s.manager.SetDraftEndpointSecretForOwner(
+	configured, err := s.manager().SetDraftEndpointSecretForOwner(
 		strings.TrimSpace(req.Msg.GetEndpointId()),
 		req.Msg.GetApiKey(),
 		owner,
@@ -103,7 +150,7 @@ func (s *Service) ClearDraftEndpointSecret(
 	if s.missingDraftOwner(owner) {
 		return connect.NewResponse(&v1.ClearDraftEndpointSecretResponse{Error: missingDraftOwner}), nil
 	}
-	configured, err := s.manager.ClearDraftEndpointSecretForOwner(strings.TrimSpace(req.Msg.GetEndpointId()),
+	configured, err := s.manager().ClearDraftEndpointSecretForOwner(strings.TrimSpace(req.Msg.GetEndpointId()),
 		owner)
 	if err != nil {
 		return connect.NewResponse(&v1.ClearDraftEndpointSecretResponse{Error: err.Error()}), nil
@@ -121,13 +168,13 @@ func (s *Service) DiscardDraft(
 	var draft router.Configuration
 	var err error
 	if req.Header().Get("X-FrostAgent-Catalog-Draft-Reset") == "true" {
-		draft, err = s.manager.ResetSharedDraft()
+		draft, err = s.manager().ResetSharedDraft()
 	} else {
 		owner := strings.TrimSpace(req.Header().Get(draftOwnerHeader))
 		if s.missingDraftOwner(owner) {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New(missingDraftOwner))
 		}
-		draft, err = s.manager.DiscardDraftForOwner(owner)
+		draft, err = s.manager().DiscardDraftForOwner(owner)
 	}
 	if err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
@@ -147,13 +194,13 @@ func (s *Service) Publish(
 	}
 	var active router.Configuration
 	var err error
-	if s.manager.IsSharedCatalog() {
-		active, err = s.manager.PublishForOwner(owner)
+	if s.manager().IsSharedCatalog() {
+		active, err = s.manager().PublishForOwner(owner)
 	} else {
 		if req.Msg.GetExpectedConfiguration() == nil {
 			return connect.NewResponse(&v1.PublishResponse{Error: "实例路由发布缺少预期配置，请刷新页面后重试"}), nil
 		}
-		active, err = s.manager.PublishExpectedRoutes(configurationFromProto(req.Msg.GetExpectedConfiguration()))
+		active, err = s.manager().PublishExpectedRoutes(configurationFromProto(req.Msg.GetExpectedConfiguration()))
 	}
 	if err != nil {
 		return connect.NewResponse(&v1.PublishResponse{Error: err.Error()}), nil
@@ -164,20 +211,30 @@ func (s *Service) Publish(
 	}), nil
 }
 
+func previewError(err error, activeOnly bool, redacted string) string {
+	if errors.Is(err, pluginlife.ErrRetired) {
+		if activeOnly {
+			return "model preview unavailable; use --instance to select an instance with the official model router enabled"
+		}
+		return "无法获取上游模型或测试模型，请选择已启用官方模型路由器的实例。"
+	}
+	if activeOnly {
+		return redacted
+	}
+	return err.Error()
+}
+
 func (s *Service) ListUpstreamModels(
-	_ context.Context,
+	ctx context.Context,
 	req *connect.Request[v1.ListUpstreamModelsRequest],
 ) (*connect.Response[v1.ListUpstreamModelsResponse], error) {
 	owner := strings.TrimSpace(req.Header().Get(draftOwnerHeader))
 	if req.Msg.ActiveOnly {
 		owner = router.ActiveConfigurationOwner
 	}
-	models, err := s.manager.ListUpstreamModelsForOwner(strings.TrimSpace(req.Msg.GetEndpointId()), owner)
+	models, err := s.admin.List(ctx, s.previewCatalog(ctx), strings.TrimSpace(req.Msg.GetEndpointId()), owner)
 	if err != nil {
-		message := err.Error()
-		if req.Msg.ActiveOnly {
-			message = "upstream model discovery failed; inspect endpoint and credentials"
-		}
+		message := previewError(err, req.Msg.ActiveOnly, "upstream model discovery failed; inspect endpoint and credentials")
 		return connect.NewResponse(&v1.ListUpstreamModelsResponse{Error: message}), nil
 	}
 	response := &v1.ListUpstreamModelsResponse{
@@ -205,19 +262,15 @@ func (s *Service) InferModelCapabilities(
 }
 
 func (s *Service) TestModel(ctx context.Context, req *connect.Request[v1.TestModelRequest]) (*connect.Response[v1.TestModelResponse], error) {
-	var content string
-	var duration time.Duration
-	var err error
+	owner := strings.TrimSpace(req.Header().Get(draftOwnerHeader))
+	endpointID := ""
 	if req.Msg.ActiveOnly {
-		content, duration, err = s.manager.TestActiveModel(ctx, strings.TrimSpace(req.Msg.ModelId), strings.TrimSpace(req.Msg.EndpointId))
-	} else {
-		content, duration, err = s.manager.TestModelForOwner(strings.TrimSpace(req.Msg.ModelId), strings.TrimSpace(req.Header().Get(draftOwnerHeader)))
+		owner = router.ActiveConfigurationOwner
+		endpointID = strings.TrimSpace(req.Msg.EndpointId)
 	}
+	content, duration, err := s.admin.Test(ctx, s.previewCatalog(ctx), strings.TrimSpace(req.Msg.ModelId), endpointID, owner)
 	if err != nil {
-		message := err.Error()
-		if req.Msg.ActiveOnly {
-			message = "active model test failed; inspect model, endpoint, credentials, and upstream availability"
-		}
+		message := previewError(err, req.Msg.ActiveOnly, "active model test failed; inspect model, endpoint, credentials, and upstream availability")
 		return connect.NewResponse(&v1.TestModelResponse{Error: message, DurationMs: duration.Milliseconds()}), nil
 	}
 	return connect.NewResponse(&v1.TestModelResponse{Success: true, Content: content, DurationMs: duration.Milliseconds()}), nil
@@ -243,13 +296,13 @@ func (s *Service) ApplyConfiguration(_ context.Context, req *connect.Request[v1.
 		change.Workload = workloadFromProto(binding.Workload)
 		change.Binding = bindingFromProto(binding)
 	}
-	return directResponse(s.manager.ApplyDirect(change))
+	return directResponse(s.manager().ApplyDirect(change))
 }
 func (s *Service) SetEndpointSecret(_ context.Context, req *connect.Request[v1.SetEndpointSecretRequest]) (*connect.Response[v1.ApplyConfigurationResponse], error) {
-	return directResponse(s.manager.ApplyDirect(router.Mutation{Operation: "secret-set", EndpointID: req.Msg.EndpointId, Secret: req.Msg.ApiKey}))
+	return directResponse(s.manager().ApplyDirect(router.Mutation{Operation: "secret-set", EndpointID: req.Msg.EndpointId, Secret: req.Msg.ApiKey}))
 }
 func (s *Service) ClearEndpointSecret(_ context.Context, req *connect.Request[v1.ClearEndpointSecretRequest]) (*connect.Response[v1.ApplyConfigurationResponse], error) {
-	return directResponse(s.manager.ApplyDirect(router.Mutation{Operation: "secret-unset", EndpointID: req.Msg.EndpointId}))
+	return directResponse(s.manager().ApplyDirect(router.Mutation{Operation: "secret-unset", EndpointID: req.Msg.EndpointId}))
 }
 
 func configurationForRead(cfg router.Configuration, redact bool) *v1.ModelRouterConfiguration {

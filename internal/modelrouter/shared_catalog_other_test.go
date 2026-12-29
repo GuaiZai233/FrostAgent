@@ -40,8 +40,12 @@ func TestUnusedWindowsProviderDoesNotBlockOtherInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindInstance(t, a, "windows-model")
-	_, err := a.Provider(WorkloadDialogue, false, time.Second).Chat(context.Background(), core.ChatRequest{})
-	if err == nil || !strings.Contains(err.Error(), "Windows Credential Manager") {
-		t.Fatalf("selected Windows provider should report local availability: %v", err)
+	_, err := modelClient(t, a).Provider(WorkloadDialogue, time.Second).Chat(context.Background(), core.ChatRequest{})
+	if err == nil || strings.Contains(err.Error(), "Windows Credential Manager") {
+		t.Fatalf("public model call should not expose local credential details: %v", err)
+	}
+	_, _, diagnostic := a.testModel(context.Background(), "windows-model", "", "")
+	if diagnostic == nil || !strings.Contains(diagnostic.Error(), "Windows Credential Manager") {
+		t.Fatalf("selected Windows provider should report local availability: %v", diagnostic)
 	}
 }

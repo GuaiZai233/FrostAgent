@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 func TestGroupCompactAllowed(t *testing.T) {
@@ -72,7 +72,7 @@ func TestGroupCompactorAutoTriggerSkipsNonWhitelistedGroup(t *testing.T) {
 	session := &SessionContext{ConversationID: "group:222"}
 	session.AppendGroupCompactMessage("msg", 10)
 
-	compactor.TriggerWithScope(session, "owner", modelrouter.Scope{})
+	compactor.TriggerWithScope(session, "owner", modelservice.Scope{})
 
 	time.Sleep(30 * time.Millisecond)
 	if n := llm.CallCount(); n != 0 {

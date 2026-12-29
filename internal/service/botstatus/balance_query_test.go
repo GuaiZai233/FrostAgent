@@ -2,6 +2,7 @@ package botstatus
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -172,7 +174,7 @@ func TestBalanceQueryConfigReferencesProviderWithoutCopyingKey(t *testing.T) {
 	if _, err := router.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	service := New(&llm.Engine{Scope: scope, ModelRouter: router}, "test", "")
+	service := catalogService(t, &llm.Engine{Scope: scope}, router)
 	ctx := context.Background()
 	for _, id := range []string{"no-key", "disabled", "missing"} {
 		response, err := service.SaveBalanceQueryConfig(ctx, connect.NewRequest(&v1.SaveBalanceQueryConfigRequest{Curl: balancequery.DefaultCurl, ProviderId: id}))
@@ -274,22 +276,28 @@ func TestTestBalanceQueryConfigNeverReusesKeyForChangedEndpoint(t *testing.T) {
 	}
 }
 
-
 // Non-finite or negative exchange rates must be rejected by both Save and Test.
 // Save must never ignore json.Marshal errors and overwrite a valid configuration with an empty value.
 func TestBalanceQueryRejectsInvalidExchangeRatesWithoutLosingConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "instance.env")
 	config, err := instanceconfig.Open(path, false)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	scope := runtimescope.New(config, nil, nil)
 	t.Cleanup(scope.Cancel)
 	service := New(&llm.Engine{Scope: scope}, "test", "")
 	ctx := context.Background()
 	const curl = "curl http://127.0.0.1:12345/balance -H 'Authorization: Bearer {{API_KEY}}'"
 	const key = "synthetic-preserved-balance-key"
-	if _, err := service.SaveBalanceQueryConfig(ctx, connect.NewRequest(&v1.SaveBalanceQueryConfigRequest{Curl: curl, ApiKey: key})); err != nil { t.Fatal(err) }
+	if _, err := service.SaveBalanceQueryConfig(ctx, connect.NewRequest(&v1.SaveBalanceQueryConfigRequest{Curl: curl, ApiKey: key})); err != nil {
+		t.Fatal(err)
+	}
 	before := config.Get(balancequery.ConfigKey)
-	cases := []struct { name string; usd, custom float64 }{
+	cases := []struct {
+		name        string
+		usd, custom float64
+	}{
 		{"USD NaN", math.NaN(), 0}, {"USD +Inf", math.Inf(1), 0}, {"USD -Inf", math.Inf(-1), 0},
 		{"CUSTOM NaN", 0, math.NaN()}, {"CUSTOM +Inf", 0, math.Inf(1)}, {"CUSTOM -Inf", 0, math.Inf(-1)},
 		{"negative USD", -1, 0}, {"negative CUSTOM", 0, -1},
@@ -300,14 +308,82 @@ func TestBalanceQueryRejectsInvalidExchangeRatesWithoutLosingConfig(t *testing.T
 			if response, err := service.SaveBalanceQueryConfig(ctx, connect.NewRequest(saveReq)); response != nil || connect.CodeOf(err) != connect.CodeInvalidArgument {
 				t.Fatalf("invalid rate Save returned %v, %v", response, err)
 			}
-			if config.Get(balancequery.ConfigKey) != before { t.Fatal("invalid rate Save modified existing config") }
+			if config.Get(balancequery.ConfigKey) != before {
+				t.Fatal("invalid rate Save modified existing config")
+			}
 			testReq := &v1.TestBalanceQueryConfigRequest{Curl: curl, ApiKey: key, UsdExchangeRate: tc.usd, CustomCurrencyExchangeRate: tc.custom}
 			if response, err := service.TestBalanceQueryConfig(ctx, connect.NewRequest(testReq)); err != nil || response.Msg.Ok || !strings.Contains(response.Msg.Message, "汇率必须是有限的非负数") {
 				t.Fatalf("invalid rate Test returned %v, %v", response, err)
 			}
-			if config.Get(balancequery.ConfigKey) != before { t.Fatal("invalid rate Test modified existing config") }
+			if config.Get(balancequery.ConfigKey) != before {
+				t.Fatal("invalid rate Test modified existing config")
+			}
 		})
 	}
 	stored, err := balancequery.Load(config.Get)
-	if err != nil || stored.Curl != curl || stored.APIKey != key { t.Fatal("original template or key was lost") }
+	if err != nil || stored.Curl != curl || stored.APIKey != key {
+		t.Fatal("original template or key was lost")
+	}
+}
+
+type unavailableBalanceReferences struct{ err error }
+
+func (r unavailableBalanceReferences) BalanceProviders(context.Context) []balancequery.Provider {
+	return nil
+}
+
+func (r unavailableBalanceReferences) BalanceRequest(context.Context, balancequery.Config, bool) (string, error) {
+	return "", r.err
+}
+
+func TestBalanceQueryConfigReportsDisabledModelProviderAsUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		refs balancequery.References
+	}{
+		{"retired lifecycle", unavailableBalanceReferences{err: pluginlife.ErrRetired}},
+		{"missing operation", unavailableBalanceReferences{err: pluginlife.ErrOperation}},
+		{"missing references", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "instance.env")
+			config, err := instanceconfig.Open(path, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope := runtimescope.New(config, nil, nil)
+			t.Cleanup(scope.Cancel)
+			const providerCurl = "curl https://example.invalid/v1/user/balance -H 'Authorization: Bearer {{API_KEY}}'"
+			raw, _ := json.Marshal(balancequery.Config{ProviderID: "fixture-provider", Curl: providerCurl})
+			if err := config.Update(balancequery.ConfigKey, string(raw), false); err != nil {
+				t.Fatal(err)
+			}
+			service := New(&llm.Engine{Scope: scope}, "test", "").WithCatalog(nil, tc.refs)
+			ctx := context.Background()
+			response, err := service.GetBalanceQueryConfig(ctx, connect.NewRequest(&v1.GetBalanceQueryConfigRequest{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.Msg.ApiKeyConfigured || len(response.Msg.Providers) != 0 || response.Msg.ProviderId != "fixture-provider" {
+				t.Fatalf("unavailable provider metadata: %v", response.Msg)
+			}
+			public, _ := protojson.Marshal(response.Msg)
+			if strings.Contains(string(public), pluginlife.ErrRetired.Error()) || strings.Contains(string(public), pluginlife.ErrOperation.Error()) {
+				t.Fatalf("lifecycle internals leaked: %s", public)
+			}
+			if _, err := service.SaveBalanceQueryConfig(ctx, connect.NewRequest(&v1.SaveBalanceQueryConfigRequest{Curl: providerCurl, ProviderId: "fixture-provider"})); connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), balancequery.ErrProviderUnavailable.Error()) || strings.Contains(err.Error(), pluginlife.ErrRetired.Error()) || strings.Contains(err.Error(), pluginlife.ErrOperation.Error()) {
+				t.Fatalf("save unavailable provider error: %v", err)
+			}
+			tested, err := service.TestBalanceQueryConfig(ctx, connect.NewRequest(&v1.TestBalanceQueryConfigRequest{Curl: providerCurl, ProviderId: "fixture-provider"}))
+			if err != nil || tested.Msg.Ok || tested.Msg.Message != balancequery.ErrProviderUnavailable.Error() {
+				t.Fatalf("test unavailable provider: %v, %v", tested, err)
+			}
+			// Returning to manual credentials never consults the model provider.
+			const manualCurl = "curl http://127.0.0.1:1/balance -H 'Authorization: Bearer {{API_KEY}}'"
+			saved, err := service.SaveBalanceQueryConfig(ctx, connect.NewRequest(&v1.SaveBalanceQueryConfigRequest{Curl: manualCurl, ApiKey: "synthetic-manual-key"}))
+			if err != nil || !saved.Msg.ApiKeyConfigured || saved.Msg.ProviderId != "" {
+				t.Fatalf("manual credentials depended on references: %v, %v", saved, err)
+			}
+		})
+	}
 }

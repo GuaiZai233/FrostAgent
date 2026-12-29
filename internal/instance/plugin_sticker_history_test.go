@@ -37,7 +37,7 @@ func stickerHistoryFixture(t *testing.T) (*Manager, *llm.Engine, llm.RunContext,
 		t.Fatal(err)
 	}
 	e := item.runtime.Engine
-	e.ModelRouter = nil
+	e.Models = nil
 	return m, e, stickerRun(id), key
 }
 

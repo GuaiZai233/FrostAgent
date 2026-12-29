@@ -9,7 +9,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 func TestStagedMediaDescriptionBindsToExactUserSlot(t *testing.T) {
@@ -63,7 +63,7 @@ func TestMediaProvenanceSurvivesExtractionAndCompaction(t *testing.T) {
 			} else {
 				compactor := NewGroupCompactor(nil, nil, "", 1, 0)
 				compactor.SetMemoryWriter(writer)
-				compactor.distillGroupMemories(nil, "group:"+groupID, modelrouter.Scope{GroupID: groupID},
+				compactor.distillGroupMemories(nil, "group:"+groupID, modelservice.Scope{GroupID: groupID},
 					GroupCompactSnapshot{Messages: []GroupCompactMessage{{Role: "user", Content: "[语音]",
 						SenderID: "synthetic-sender", MessageID: "media-msg", MediaDescription: "说话内容：我每周六游泳"}}})
 			}

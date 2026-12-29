@@ -13,6 +13,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 
 	"connectrpc.com/connect"
@@ -112,8 +113,18 @@ func newDisplayNameTestRouter(t *testing.T) *modelrouter.Manager {
 	return router
 }
 
+func catalogService(t *testing.T, engine *llm.Engine, router *modelrouter.Manager) *Service {
+	t.Helper()
+	client, admin := modeltest.Bind(t, router)
+	engine.Models = client
+	return New(engine, "test", "").WithCatalog(func(ctx context.Context) func(string) string {
+		names, _ := router.PublishedModelDisplayNames(ctx)
+		return names.Resolve
+	}, admin)
+}
+
 func TestGetOverviewReportsUpstreamAndDisplayNames(t *testing.T) {
-	service := New(&llm.Engine{ModelRouter: newDisplayNameTestRouter(t)}, "test", "")
+	service := catalogService(t, &llm.Engine{}, newDisplayNameTestRouter(t))
 	response, err := service.GetOverview(context.Background(), connect.NewRequest(&v1.GetOverviewRequest{}))
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +138,7 @@ func TestGetSessionContextReportsUpstreamAndDisplayNames(t *testing.T) {
 	const sessionID = "private:fixture-user"
 	sessions := llm.NewSessionManager()
 	session := sessions.GetOrCreate(sessionID)
-	service := New(&llm.Engine{ModelRouter: newDisplayNameTestRouter(t), SessionManager: sessions}, "test", "")
+	service := catalogService(t, &llm.Engine{SessionManager: sessions}, newDisplayNameTestRouter(t))
 	for upstream, display := range map[string]string{
 		"fixture-chat[1m]": "Fixture Chat",
 		"fixture-shared":   "fixture-shared",
@@ -155,7 +166,7 @@ func TestGetSessionContextPreservesPromptAndMockRedaction(t *testing.T) {
 	session.SetLastActualRequest(session.Epoch(), upstream, core.ChatRequest{Messages: []core.ChatMessage{
 		{Role: core.RoleUser, Content: "fixture request"},
 	}})
-	service := New(&llm.Engine{ModelRouter: newDisplayNameTestRouter(t), SessionManager: sessions}, "test", "")
+	service := catalogService(t, &llm.Engine{SessionManager: sessions}, newDisplayNameTestRouter(t))
 	includePrompt := false
 	response, err := service.GetSessionContext(ctx, connect.NewRequest(&v1.GetSessionContextRequest{SessionId: sessionID, IncludePrompt: &includePrompt}))
 	if err != nil {

@@ -124,7 +124,7 @@ func stickerRun(id string) llm.RunContext {
 func stickerDialogue(t *testing.T, r *Runtime, run llm.RunContext, name, args string, offered bool) string {
 	t.Helper()
 	e := r.Engine
-	e.ModelRouter = nil
+	e.Models = nil
 	var out string
 	provider := &stepSecurityLLMProvider{onCall: func(n int, req core.ChatRequest) (*core.ChatResponse, error) {
 		if n == 1 {
@@ -507,7 +507,7 @@ func TestPluginStickerInFlightSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := m.instances[id].runtime
-	r.Engine.ModelRouter = nil
+	r.Engine.Models = nil
 	if err := m.instances[id].config.Update(sticker.ActivityEnvKey, "1", false); err != nil {
 		t.Fatal(err)
 	}

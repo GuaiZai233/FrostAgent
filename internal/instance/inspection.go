@@ -1,12 +1,12 @@
 package instance
 
 import (
+	"errors"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"net/http"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -41,34 +41,16 @@ func (m *Manager) serveInspection(w http.ResponseWriter, r *http.Request, id, ki
 	}
 	defer i.op.RUnlock()
 	if kind == "routes" {
-		router := modelrouter.NewSQL(m.db, id)
-		cfg, err := router.ActiveChecked()
+		routes, err := modelrouter.InspectRoutes(r.Context(), m.db, id, r.URL.Query().Get("workload"))
+		if errors.Is(err, modelrouter.ErrUnknownWorkload) {
+			http.Error(w, "unknown workload", 400)
+			return
+		}
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		selected := strings.ReplaceAll(r.URL.Query().Get("workload"), "-", "_")
-		routes := []map[string]any{}
-		for _, item := range router.Effective(modelrouter.Scope{}) {
-			if selected != "" && selected != string(item.Workload) {
-				continue
-			}
-			route := map[string]any{"name": item.Workload, "binding": item.Binding, "inherited": item.Inherited, "runtime_applied": item.RuntimeApplied, "status": "unavailable"}
-			if target, err := router.Resolve(item.Workload, modelrouter.Scope{}); err != nil {
-				route["reason"] = err.Error()
-			} else {
-				route["status"] = "available"
-				route["model_id"] = target.ModelID
-				route["endpoint_id"] = target.EndpointID
-				route["upstream_model"] = target.UpstreamModel
-			}
-			routes = append(routes, route)
-		}
-		if selected != "" && len(routes) == 0 {
-			http.Error(w, "unknown workload", 400)
-			return
-		}
-		writeJSON(w, map[string]any{"revision": cfg.Revision, "routes": routes, "group_overrides": cfg.GroupOverrides})
+		writeJSON(w, routes)
 		return
 	}
 	trace, errorID := r.URL.Query().Get("trace"), r.URL.Query().Get("error")

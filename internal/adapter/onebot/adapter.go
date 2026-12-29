@@ -18,7 +18,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
@@ -652,13 +652,15 @@ func (a *Adapter) processInbound(wsConn *wsConnection, inbound <-chan model.OneB
 
 		wsConn.rememberInboundFiles(event)
 
-		var routeSnapshot *modelrouter.Snapshot
-		if a.engine != nil && a.engine.ModelRouter != nil && event.PostType == "message" &&
+		routeCtx := wsConn.Context()
+		routeScope := oneBotRouteScope(event)
+		var routeSnapshot *modelservice.Snapshot
+		if a.engine != nil && a.engine.Models != nil && event.PostType == "message" &&
 			(event.MessageType == "group" || event.MessageType == "private") {
-			routeSnapshot = a.engine.ModelRouter.Snapshot()
+			routeSnapshot = a.engine.Models.Snapshot(routeCtx)
 		}
 		botLoopEligible := isWoken(event, a.engine, routing) && (routeSnapshot == nil ||
-			(routeSnapshot.LoadError() == nil && !routeSnapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(event))))
+			(routeSnapshot.LoadError() == nil && !routeSnapshot.IsUnavailable(routeCtx, modelservice.WorkloadDialogue, routeScope)))
 		var botLoopExceeded bool
 		if event.PokeID != "" {
 			var admitted bool
@@ -707,7 +709,7 @@ func (a *Adapter) processInbound(wsConn *wsConnection, inbound <-chan model.OneB
 				a.engine.PauseOnStorageError(err)
 				continue
 			}
-			if routeSnapshot.IsUnavailable(modelrouter.WorkloadDialogue, oneBotRouteScope(event)) {
+			if routeSnapshot.IsUnavailable(routeCtx, modelservice.WorkloadDialogue, routeScope) {
 				continue
 			}
 		}

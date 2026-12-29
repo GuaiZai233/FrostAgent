@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 )
 
@@ -53,12 +54,12 @@ func TestOneBotMediaRouting(t *testing.T) {
 			engine := newTestEngine(dialogue)
 			engine.MediaProvider = media
 			engine.Scope = newTestScopeWithEnv(t, map[string]string{"BOT_NAME": "synthetic-bot", "BOT_ALIASES": ""})
-			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadMedia, tc.mode, tc.unavailable, func(cfg *modelrouter.Configuration) {
+			engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadMedia, tc.mode, tc.unavailable, func(cfg *modelrouter.Configuration) {
 				if tc.withoutVideo {
 					cfg.Models[0].Capabilities = []string{"text", "audio"}
 				}
 				cfg.Endpoints[0].APIFormat = string(tc.format)
-			})
+			}))
 			conn := openMultimodalWS(t, engine)
 			// Short numeric IDs are synthetic transport fixtures.
 			event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 1, Message: json.RawMessage(tc.message)}

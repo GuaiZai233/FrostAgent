@@ -6,11 +6,15 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginresources"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
+	"github.com/GuaiZai233/FrostAgent/internal/service/botstatus"
+	routersvc "github.com/GuaiZai233/FrostAgent/internal/service/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
@@ -22,6 +26,7 @@ type pluginDefinitions func() []pluginlife.Definition
 type builtinPluginRegistry struct {
 	all, registered []pluginlife.Definition
 	catalog         []llm.ToolExecutor
+	handlers        []runtimeHandler
 }
 
 // The registry includes business owners even when the distribution omits the
@@ -44,11 +49,29 @@ func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, engine *llm.En
 	if host.additionalPlugins != nil {
 		additional = host.additionalPlugins()
 	}
-	registry := builtinPluginRegistry{all: slices.Concat(resources, []pluginlife.Definition{balance, query, history}, additional)}
+	official := modelrouter.Plugin{DB: host.db, InstanceID: host.instanceID, ManagementOnly: !host.enabled}
+	var client *modelservice.Client
+	if engine != nil {
+		official.Scope, official.Usage = engine.Scope, engine.TokenUsage
+		official.Administration = &modelrouter.Administration{}
+		client = engine.Models
+	}
+	models := []pluginlife.Definition{official.Definition(version), modelservice.LegacyConsumer(version, client)}
+	business := []pluginlife.Definition{balance, query, history}
+	registry := builtinPluginRegistry{all: slices.Concat(resources, models, business, additional)}
 	if engine == nil {
 		registry.registered = slices.Concat(resources, additional)
 	} else {
 		registry.registered = registry.all
+		if client == nil { // A distribution may omit the legacy model consumers.
+			registry.registered = slices.Concat(resources, business, additional)
+		} else {
+			path, handler := routersvc.Handler(official)
+			registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
+		}
+		bot := botstatus.New(engine, engine.Version, host.wsListenAddr).WithCatalog(official.HistoryLabels, official.Administration)
+		path, handler := bot.Handler()
+		registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
 		registry.catalog = append([]llm.ToolExecutor{tool}, readers...)
 	}
 	return registry, nil

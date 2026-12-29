@@ -9,6 +9,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
@@ -43,7 +44,7 @@ func TestAgentClassifiesDialogueRouteFailures(t *testing.T) {
 			if unavailable {
 				router = modelrouter.NewSQL(db, "test-instance")
 			}
-			engine := &Engine{MaxIterations: 1, ModelRouter: router}
+			engine := &Engine{MaxIterations: 1, Models: modeltest.Client(t, router)}
 			result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "hello"}}, RunContext{})
 			if unavailable {
 				if !result.LLMFailed || result.Error == nil || result.Silent {

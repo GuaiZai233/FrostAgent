@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"os"
 	"strings"
@@ -155,7 +155,7 @@ func (s *Summarizer) process(job summaryJob) {
 	}
 	desc, keywords, suspectedInappropriate, err := s.vision.DescribeContext(gen.ctx, b64, mime)
 	if err != nil {
-		if errors.Is(err, modelrouter.ErrDisabled) {
+		if errors.Is(err, modelservice.ErrDisabled) {
 			return
 		}
 		s.Log().Error(logs.SYSTEM, fmt.Sprintf("sticker summarizer: vision call failed for %.12s: %v", id, err))

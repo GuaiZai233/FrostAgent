@@ -507,8 +507,12 @@ func (s *GroupStore) SetObservedMemberPreferredName(userID, preferredName string
 
 // loadMemoryLocked reads the group memory entries from disk.
 func (s *GroupStore) loadMemoryLocked() (*BrainData, error) {
+	return s.loadMemoryLockedContext(context.Background())
+}
+
+func (s *GroupStore) loadMemoryLockedContext(ctx context.Context) (*BrainData, error) {
 	if s.sql != nil {
-		brain, err := s.sql.load()
+		brain, err := s.sql.loadContext(ctx)
 		if err == nil {
 			s.normalizeGroupBrain(brain)
 		}

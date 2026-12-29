@@ -12,7 +12,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
 	"github.com/GuaiZai233/FrostAgent/internal/poke"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
@@ -128,7 +128,7 @@ type Engine struct {
 	BaseURL                string           // API 地址
 	APIKey                 string           // API 密钥
 	ModelName              string           // 模型名称
-	ModelRouter            *modelrouter.Manager
+	Models                 *modelservice.Client
 	VisionProvider         core.LLMProvider
 	MediaProvider          core.LLMProvider // Audio/video transcription workload.
 	SessionManager         *SessionManager  // 会话上下文管理器
@@ -285,12 +285,23 @@ func (e *Engine) RunMessages(messages []ChatMessage) string {
 
 func (e *Engine) newRoutingContext() context.Context {
 	ctx := runtimescope.WithContext(e.Context(), e.Scope)
-	if e.ModelRouter == nil {
+	if e.Models == nil {
 		return ctx
 	}
-	snapshot := e.ModelRouter.Snapshot()
-	ctx = e.ModelRouter.WithSnapshot(ctx, snapshot)
-	return withRunContext(ctx, RunContext{RouteSnapshot: snapshot})
+	var run RunContext
+	ctx = e.pinModelSnapshot(ctx, &run)
+	return withRunContext(ctx, run)
+}
+
+// pinModelSnapshot keeps route metadata and every model call on the same view.
+func (e *Engine) pinModelSnapshot(ctx context.Context, run *RunContext) context.Context {
+	if e.Models == nil {
+		return ctx
+	}
+	if run.RouteSnapshot == nil {
+		run.RouteSnapshot = e.Models.Snapshot(ctx)
+	}
+	return e.Models.WithSnapshot(ctx, run.RouteSnapshot)
 }
 
 // RunMessagesWithUser 执行智能体的主循环（带记忆上下文）。
@@ -369,12 +380,7 @@ func (e *Engine) RunMessagesWithContext(
 			cancel()
 		}
 	}
-	if e.ModelRouter != nil {
-		if runContext.RouteSnapshot == nil {
-			runContext.RouteSnapshot = e.ModelRouter.Snapshot()
-		}
-		ctx = e.ModelRouter.WithSnapshot(ctx, runContext.RouteSnapshot)
-	}
+	ctx = e.pinModelSnapshot(ctx, &runContext)
 	ctx = withRunContext(ctx, runContext)
 	if runContext.Proactive && runContext.ProactiveStickerOnly {
 		return e.staySilentForInboundSticker(ctx, messages, runContext)
@@ -419,8 +425,8 @@ func (e *Engine) RunMessagesWithContext(
 				// session-level Prompt Inspector.
 				if sysContent, ok := messages[0].Content.(string); ok && !runContext.Mock && tempChat == nil {
 					modelName := e.ModelName
-					if e.ModelRouter != nil {
-						if target, err := runContext.RouteSnapshot.Resolve(modelrouter.WorkloadDialogue, runContext.RouteScope); err == nil {
+					if e.Models != nil {
+						if target, err := runContext.RouteSnapshot.Resolve(ctx, modelservice.WorkloadDialogue, runContext.RouteScope); err == nil {
 							modelName = target.UpstreamModel
 						}
 					}
@@ -645,13 +651,13 @@ func effectiveMaxHistory(fallback int, scopes ...*runtimescope.Scope) int {
 
 // TrimSession 将会话持久化的历史裁剪到配置的消息上限
 // （MAX_CONTEXT_MESSAGES env，未配置时回退 SessionManager.MaxHistory）。
-func (e *Engine) TrimSession(session *SessionContext, routes ...modelrouter.Scope) {
+func (e *Engine) TrimSession(session *SessionContext, routes ...modelservice.Scope) {
 	if session == nil {
 		return
 	}
 	limit := effectiveMaxHistory(e.SessionManager.MaxHistory, e.Scope)
 	if e.GroupCompactor != nil && isPrivateConversation(session.ConversationID) && !session.IsMock() {
-		route := modelrouter.Scope{Platform: "onebot"}
+		route := modelservice.Scope{Platform: "onebot"}
 		if len(routes) > 0 {
 			route = routes[0]
 		}

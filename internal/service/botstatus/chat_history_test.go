@@ -129,7 +129,7 @@ func TestSessionHistoryResolvesModelDisplayNamesLive(t *testing.T) {
 	const sessionID = "private:fixture-user"
 	sessions := llm.NewSessionManager()
 	sessions.GetOrCreate(sessionID).SetLastPromptTrace("fixture prompt", models["known"])
-	service := New(&llm.Engine{ModelRouter: router, SessionManager: sessions, ChatHistory: chathistory.NewRecorder(store, nil, nil)}, "test", "")
+	service := catalogService(t, &llm.Engine{SessionManager: sessions, ChatHistory: chathistory.NewRecorder(store, nil, nil)}, router)
 	assertContext := func(ctx context.Context, wantLabel string) {
 		t.Helper()
 		response, err := service.GetSessionContext(ctx, connect.NewRequest(&v1.GetSessionContextRequest{SessionId: sessionID}))

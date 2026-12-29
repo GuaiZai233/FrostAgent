@@ -15,10 +15,11 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 )
 
-func installBalanceQuery(t *testing.T, engine *llm.Engine, get func(string) string) Tool {
+func installBalanceQuery(t *testing.T, engine *llm.Engine, get func(string) string, routers ...*modelrouter.Manager) Tool {
 	t.Helper()
 	if err := engine.InstallTools(nil, nil); err != nil {
 		t.Fatal(err)
@@ -29,6 +30,11 @@ func installBalanceQuery(t *testing.T, engine *llm.Engine, get func(string) stri
 			t.Error(err)
 		}
 	})
+	if len(routers) > 0 {
+		if err := graph.Register(t.Context(), modeltest.Definition(routers[0], nil), true); err != nil {
+			t.Fatal(err)
+		}
+	}
 	provider, consumer, view := BalancePlugins("1", get, engine)
 	engine.ToolRegistry[view.Name()] = view
 	for _, def := range []pluginlife.Definition{provider, consumer} {
@@ -138,8 +144,8 @@ func TestBalanceQueryModelRoundTripNeverExposesRequestMaterial(t *testing.T) {
 	}
 	publishBalanceKey(t, router, key)
 	provider := &balanceModelProvider{t: t, key: key, endpoint: server.URL}
-	engine := &llm.Engine{Scope: scope, MaxIterations: 2, Provider: provider, ModelRouter: router}
-	installBalanceQuery(t, engine, scope.Config.Get)
+	engine := &llm.Engine{Scope: scope, MaxIterations: 2, Provider: provider, Models: modeltest.Client(t, router)}
+	installBalanceQuery(t, engine, scope.Config.Get, router)
 	if got := engine.Run("query synthetic balance"); got != "checked" || provider.rounds != 2 {
 		t.Fatalf("roundtrip failed: %q, rounds=%d", got, provider.rounds)
 	}
@@ -164,7 +170,7 @@ func TestBalanceQueryUsesCurrentProviderKeyAndFailsClosed(t *testing.T) {
 	raw, _ := json.Marshal(balancequery.Config{Curl: "curl " + server.URL + " -H 'Authorization: Bearer {{API_KEY}}'", ProviderID: "fixture-provider"})
 	get := func(string) string { return string(raw) }
 	router := balanceRouter(t, server.URL)
-	tool := installBalanceQuery(t, &llm.Engine{ModelRouter: router}, get)
+	tool := installBalanceQuery(t, &llm.Engine{}, get, router)
 	if tool.IsEnabled() {
 		t.Fatal("unpublished provider was advertised")
 	}

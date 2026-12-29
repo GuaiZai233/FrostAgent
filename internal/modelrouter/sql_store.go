@@ -87,8 +87,26 @@ func (m *Manager) loadSQLContext(ctx context.Context) error {
 		return err
 	}
 	rows.Close()
-	rows, err = m.db.SQL.QueryContext(ctx, m.db.Bind(`SELECT platform, group_id, workload,
-		mode, model_id FROM model_bindings WHERE instance_id = ?`), m.instanceID)
+	if err := readPublishedBindings(ctx, m.db, m.db.SQL, m.instanceID, &cfg); err != nil {
+		return err
+	}
+	m.active = cfg
+	// Imports and restores update the shared catalog outside this manager. A
+	// clean in-memory draft follows those changes, while pending edits retain
+	// their original revision so the editor can report a conflict.
+	if m.instanceID == "" && !m.draftPending && m.draftOwner == "" && !m.secrets.HasDraftChanges() {
+		m.draft = cloneConfiguration(cfg)
+	}
+	return nil
+}
+
+// The live manager and the read-only inspection transaction use the same
+// binding decoder, defaults and publication validation.
+func readPublishedBindings(ctx context.Context, db *storage.DB, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, instanceID string, cfg *Configuration) error {
+	rows, err := q.QueryContext(ctx, db.Bind(`SELECT platform, group_id, workload,
+		mode, model_id FROM model_bindings WHERE instance_id = ?`), instanceID)
 	if err != nil {
 		return err
 	}
@@ -120,19 +138,12 @@ func (m *Manager) loadSQLContext(ctx context.Context) error {
 	for _, override := range overrides {
 		cfg.GroupOverrides = append(cfg.GroupOverrides, *override)
 	}
-	normalizeConfiguration(&cfg)
-	if err := validateStoredConfiguration(cfg); err != nil {
+	normalizeConfiguration(cfg)
+	if err := validateStoredConfiguration(*cfg); err != nil {
 		return err
 	}
-	if err := validateSQLSources(cfg); err != nil {
+	if err := validateSQLSources(*cfg); err != nil {
 		return err
-	}
-	m.active = cfg
-	// Imports and restores update the shared catalog outside this manager. A
-	// clean in-memory draft follows those changes, while pending edits retain
-	// their original revision so the editor can report a conflict.
-	if m.instanceID == "" && !m.draftPending && m.draftOwner == "" && !m.secrets.HasDraftChanges() {
-		m.draft = cloneConfiguration(cfg)
 	}
 	return nil
 }

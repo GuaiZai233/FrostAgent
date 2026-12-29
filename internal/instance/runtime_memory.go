@@ -11,7 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	memsvc "github.com/GuaiZai233/FrostAgent/internal/service/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -24,22 +24,22 @@ type runtimeMemory struct {
 	sessions  *llm.SessionManager
 }
 
-func newRuntimeMemory(d *runtimeBuild, routerManager *modelrouter.Manager) (*runtimeMemory, error) {
+func newRuntimeMemory(d *runtimeBuild, models *modelservice.Client) (*runtimeMemory, error) {
 	db, instanceID, scope, dir := d.db, d.instanceID, d.Scope, d.dir
-	memoryProvider := routerManager.Provider(modelrouter.WorkloadMemoryExtract, false, 120*time.Second)
+	memoryProvider := models.MemoryExtract()
 	memoryConfig := memory.DefaultConfig()
 	memoryConfig.ReflectTimeout = durationFromEnv(scope,
 		"MEMORY_REFLECTION_TIMEOUT",
 		memoryConfig.ReflectTimeout,
 	)
-	reflectionProvider := routerManager.Provider(modelrouter.WorkloadReflection, false, memoryConfig.ReflectTimeout)
+	reflectionProvider := models.Reflection(memoryConfig.ReflectTimeout)
 	store := memory.NewSQLStore(db, instanceID)
 	groupManager := memory.NewSQLGroupManager(db, instanceID, scope)
 	reader := memory.NewReader(store, 20)
 	writer := memory.NewWriter(store)
 	writer.Scope = scope
 	writer.SetGroupManager(groupManager)
-	writer.SetLLM(memoryProvider, "model-router-memory-extract")
+	writer.SetLLM(memoryProvider, modelservice.Name)
 	groupSummaryStore, err := groupsummary.NewSQLStore(db, instanceID)
 	if err != nil {
 		return nil, err
@@ -55,9 +55,9 @@ func newRuntimeMemory(d *runtimeBuild, routerManager *modelrouter.Manager) (*run
 	groupCompactMaxBufferSize := positiveIntFromEnv(scope, "GROUP_COMPACT_MAX_BUFFER_SIZE", 0)
 	groupCompactMinInterval := durationFromEnv(scope, "GROUP_COMPACT_MIN_INTERVAL", 30*time.Second)
 	groupCompactor := llm.NewGroupCompactor(
-		routerManager.Provider(modelrouter.WorkloadGroupCompact, false, 120*time.Second),
+		models.GroupCompact(),
 		groupSummaryStore,
-		"model-router-group-compact",
+		modelservice.Name,
 		groupCompactBufferSize,
 		groupCompactMinInterval,
 	)
@@ -87,7 +87,7 @@ func newRuntimeMemory(d *runtimeBuild, routerManager *modelrouter.Manager) (*run
 		store,
 		catalog,
 		reflectionProvider,
-		"model-router-reflection",
+		modelservice.Name,
 		memoryConfig,
 	)
 	reflectionSummary := fmt.Sprintf("✓ 记忆反思独立超时: %s", memoryConfig.ReflectTimeout)
@@ -106,7 +106,7 @@ func newRuntimeMemory(d *runtimeBuild, routerManager *modelrouter.Manager) (*run
 	}
 	groupCompactor.SetMemoryModule(module)
 	if strings.EqualFold(scope.Getenv("ENABLE_EMBEDDING"), "true") {
-		embeddings, err := memory.NewEmbeddings(scope, store, groupManager, routerManager, reflector)
+		embeddings, err := memory.NewEmbeddings(scope, store, groupManager, models, reflector)
 		if err != nil {
 			return nil, err
 		}

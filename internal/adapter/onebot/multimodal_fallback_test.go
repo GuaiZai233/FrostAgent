@@ -13,6 +13,8 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -59,11 +61,11 @@ func TestOneBotMultimodalFallbackRequest(t *testing.T) {
 			engine := newTestEngine(dialogue)
 			engine.VisionProvider = vision
 			engine.Scope = newTestScopeWithEnv(t, map[string]string{"BOT_NAME": "synthetic-bot", "BOT_ALIASES": ""})
-			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, tc.mode, tc.unavailable, func(cfg *modelrouter.Configuration) {
+			engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, tc.mode, tc.unavailable, func(cfg *modelrouter.Configuration) {
 				if tc.withoutCapability {
 					cfg.Models[0].Capabilities = []string{"text"}
 				}
-			})
+			}))
 			engine.ToolRegistry[tools.InspectMessageImageToolName] = tools.InspectMessageImageTool(engine)
 			conn := openMultimodalWS(t, engine)
 			event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 2, Message: tc.message}
@@ -148,7 +150,7 @@ func TestForwardIngressKeepsTransportPayloadOutOfDialogue(t *testing.T) {
 			engine.Scope = newTestScopeWithEnv(t, map[string]string{
 				"BOT_NAME": "synthetic-bot", "BOT_ALIASES": "", "ENABLE_PROACTIVE_REPLY": "false", "GROUP_REPLY_ON_MENTION": "true",
 			})
-			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false)
+			engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false))
 			conn := openMultimodalWS(t, engine)
 			event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 1, Message: tc.message}
 			wantAction := "send_private_msg"
@@ -209,16 +211,17 @@ func TestImageInspectionGuidanceUsesGroupTurnCatalog(t *testing.T) {
 				engine.Scope = newTestScopeWithEnv(t, map[string]string{
 					"PROACTIVE_REPLY_PROBABILITY": "1", "ENABLE_PROACTIVE_REPLY_WHITELIST": "false", "BOT_NAME": "synthetic-bot", "BOT_ALIASES": "",
 				})
-				engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingModel, false)
+				router := newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingModel, false)
+				engine.Models = modeltest.Client(t, router)
 				if !enabled {
-					cfg := engine.ModelRouter.Active()
+					cfg := router.Active()
 					cfg.GroupOverrides = []modelrouter.GroupOverride{{Platform: "onebot", GroupID: "13", Bindings: map[modelrouter.Workload]modelrouter.Binding{
 						modelrouter.WorkloadVision: {Mode: modelrouter.BindingDisabled},
 					}}}
-					if err := engine.ModelRouter.SaveDraft(cfg); err != nil {
+					if err := router.SaveDraft(cfg); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := engine.ModelRouter.PublishExpectedRoutes(cfg); err != nil {
+					if _, err := router.PublishExpectedRoutes(cfg); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -384,6 +387,40 @@ func assertImagePart(t *testing.T, parts []core.ContentPart) {
 	if len(parts) != 1 || parts[0].Type != string(core.ContentPartTypeImage) || parts[0].ImageURL == nil ||
 		!strings.HasSuffix(parts[0].ImageURL.URL, ";base64,"+testImageData) {
 		t.Fatalf("expected native image bytes, got %+v", parts)
+	}
+}
+
+func TestAttachmentRouteDistinguishesDisabledBindingFromDisabledDialogue(t *testing.T) {
+	ctx := t.Context()
+	engine := newTestEngine(&mockLLMProvider{})
+	vision := &mockLLMProvider{}
+	router := newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false)
+	cfg := router.Active()
+	cfg.GroupOverrides = []modelrouter.GroupOverride{
+		{Platform: "onebot", GroupID: "41", Bindings: map[modelrouter.Workload]modelrouter.Binding{
+			modelrouter.WorkloadVision: {Mode: modelrouter.BindingDisabled},
+		}},
+		{Platform: "onebot", GroupID: "42", Bindings: map[modelrouter.Workload]modelrouter.Binding{
+			modelrouter.WorkloadDialogue: {Mode: modelrouter.BindingDisabled},
+		}},
+	}
+	if err := router.SaveDraft(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.PublishExpectedRoutes(cfg); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := modeltest.Client(t, router).Snapshot(ctx)
+	for _, tc := range []struct{ group, guidance string }{
+		{"41", parity.NoVisionGuidance},
+		{"42", parity.VisionRouteUnavailableGuidance},
+	} {
+		scope := modelservice.Scope{Platform: "onebot", GroupID: tc.group}
+		mode, _, guidance := attachmentRoute(ctx, engine, snapshot, scope, modelservice.WorkloadVision, vision,
+			parity.NoVisionGuidance, parity.VisionRouteUnavailableGuidance)
+		if mode != modelservice.BindingDisabled || guidance != tc.guidance {
+			t.Errorf("group %s: got mode %q and guidance %q, want disabled and %q", tc.group, mode, guidance, tc.guidance)
+		}
 	}
 }
 

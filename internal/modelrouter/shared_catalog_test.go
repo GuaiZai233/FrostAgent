@@ -105,14 +105,14 @@ func TestCatalogDraftOwnerKeepsEndpointAndSecretTogether(t *testing.T) {
 			if _, err := catalog.SetDraftEndpointSecretForOwner("shared", "synthetic-new-key", "page-a"); err != nil {
 				t.Fatal(err)
 			}
-			previewEndpoint, _, previewKey, err := catalog.previewEndpointForOwner("shared", "", "page-a")
+			previewEndpoint, _, previewKey, err := catalog.previewEndpointForOwner(context.Background(), "shared", "", "page-a")
 			if err != nil || previewEndpoint.BaseURL != "https://new.invalid/v1" || previewKey != "synthetic-new-key" {
 				t.Fatalf("owner preview lost matching URL and key: %+v, %v", previewEndpoint, err)
 			}
-			if _, _, _, err := catalog.previewEndpointForOwner("shared", "", "page-b"); err == nil {
+			if _, _, _, err := catalog.previewEndpointForOwner(context.Background(), "shared", "", "page-b"); err == nil {
 				t.Fatal("other page previewed staged URL and key")
 			}
-			if _, _, _, err := catalog.previewEndpointForOwner("shared", "", ""); err == nil {
+			if _, _, _, err := catalog.previewEndpointForOwner(context.Background(), "shared", "", ""); err == nil {
 				t.Fatal("ownerless client previewed staged URL and key")
 			}
 			otherActive, otherDraft, err := catalog.StateForOwner("page-b")
@@ -304,7 +304,8 @@ func TestSharedProviderSnapshotKeepsMatchingCredential(t *testing.T) {
 	catalog := seedCatalog(t, db, server.URL+"/old/v1")
 	a := NewSQL(db, "instance-a")
 	bindInstance(t, a, "model-a")
-	old := a.Snapshot()
+	client := modelClient(t, a)
+	old := client.Snapshot(context.Background())
 	cfg := catalog.Draft()
 	cfg.Endpoints[0].BaseURL = server.URL + "/new/v1"
 	if err := catalog.SaveDraft(cfg); err != nil {
@@ -316,8 +317,8 @@ func TestSharedProviderSnapshotKeepsMatchingCredential(t *testing.T) {
 	if _, err := catalog.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	provider := a.Provider(WorkloadDialogue, false, time.Second)
-	for _, ctx := range []context.Context{a.WithSnapshot(context.Background(), old), context.Background()} {
+	provider := client.Provider(WorkloadDialogue, time.Second)
+	for _, ctx := range []context.Context{client.WithSnapshot(context.Background(), old), context.Background()} {
 		if _, err := provider.Chat(ctx, core.ChatRequest{Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "test"}}}); err != nil {
 			t.Fatal(err)
 		}

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -545,7 +545,7 @@ func TestWriter_ExtractGroupMemories_DisabledRoute(t *testing.T) {
 
 	mockLLM := &mockWriterLLM{
 		customReply: func(req core.ChatRequest) (string, error) {
-			return "", modelrouter.ErrDisabled
+			return "", modelservice.ErrDisabled
 		},
 	}
 	writer := NewWriter(store)

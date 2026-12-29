@@ -475,7 +475,7 @@ func configureRouter(t *testing.T, m *Manager, id, url string) {
 	if _, err := catalog.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	router := m.instances[id].runtime.Engine.ModelRouter
+	router := modelrouter.NewSQL(m.db, id)
 	routes := router.Draft()
 	routes.GlobalBindings[modelrouter.WorkloadDialogue] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: mid}
 	if err := router.SaveDraft(routes); err != nil {
@@ -532,8 +532,9 @@ func TestCopyPublishedSQLSettingsPreservesMemoryAndSharedCredentials(t *testing.
 	if err := m.Copy(dst.ID, src.ID); err != nil {
 		t.Fatal(err)
 	}
-	copied := target.runtime.Engine.ModelRouter.Active()
-	original := source.runtime.Engine.ModelRouter.Active()
+	targetCatalog := modelrouter.NewSQL(m.db, dst.ID)
+	copied := targetCatalog.Active()
+	original := modelrouter.NewSQL(m.db, src.ID).Active()
 	if len(copied.Endpoints) != 1 || copied.Endpoints[0].ID != original.Endpoints[0].ID || copied.Endpoints[0].DisplayName == "unpublished" {
 		t.Fatal("copy changed shared provider identity or published configuration")
 	}
@@ -550,7 +551,7 @@ func TestCopyPublishedSQLSettingsPreservesMemoryAndSharedCredentials(t *testing.
 	if err := deleteSQLInstance(m, src.ID); err != nil {
 		t.Fatal(err)
 	}
-	credential, err := target.runtime.Engine.ModelRouter.EndpointCredential(copied.Endpoints[0].ID)
+	credential, err := targetCatalog.EndpointCredential(copied.Endpoints[0].ID)
 	if err != nil || credential.APIKey != "synthetic-test-secret" {
 		t.Fatalf("source deletion changed shared credential: %v", err)
 	}

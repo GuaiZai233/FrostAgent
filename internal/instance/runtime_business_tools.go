@@ -38,7 +38,7 @@ func initRuntimeInfo(d *runtimeBuild, actionsCatClient *actionscat.Client, backe
 			return platforms
 		},
 		DialogueModel: func(ctx context.Context) (upstreamModel, displayName string, err error) {
-			return llm.DialogueModelForRun(ctx, engine.ModelRouter)
+			return llm.DialogueModelForRun(ctx, engine.Models)
 		},
 		Features: func() map[string]bool {
 			sandboxEnabled := backend != nil && sandboxManager != nil && sandboxManager.Get().Enabled

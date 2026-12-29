@@ -8,7 +8,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -84,7 +84,7 @@ func TestExecutor_Reset(t *testing.T) {
 		Owner:        "group:1001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test", GroupID: "1001"},
+		RouteScope:   modelservice.Scope{Platform: "test", GroupID: "1001"},
 		Reply:        replyFunc,
 	}
 
@@ -550,6 +550,7 @@ func TestExecutor_Compact_Group(t *testing.T) {
 
 	mockProvider := &mockLLM{response: "新的群聊总结"}
 	compactor := llm.NewGroupCompactor(mockProvider, summaryStore, "mock-model", 10, 30*time.Second)
+	t.Cleanup(compactor.Close)
 
 	sessionMgr := llm.NewSessionManager()
 	engine := &llm.Engine{
@@ -578,7 +579,7 @@ func TestExecutor_Compact_Group(t *testing.T) {
 		Owner:        "group:1001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test", GroupID: "1001"},
+		RouteScope:   modelservice.Scope{Platform: "test", GroupID: "1001"},
 		Reply:        replyFunc,
 	}
 
@@ -600,9 +601,11 @@ func TestExecutor_Compact_Group(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compact failed: %v", err)
 	}
+	mu.Lock()
 	if len(replies) == 0 || replies[0] != "已开始群聊上下文压缩总结..." {
 		t.Errorf("expected start receipt, got: %v", replies)
 	}
+	mu.Unlock()
 
 	// Wait for background completion
 	deadline := time.Now().Add(2 * time.Second)
@@ -650,7 +653,7 @@ func TestExecutor_Compact_Private(t *testing.T) {
 		Owner:        "private:2001",
 		IsGroup:      false,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test"},
+		RouteScope:   modelservice.Scope{Platform: "test"},
 		Reply:        replyFunc,
 	}
 
@@ -672,9 +675,11 @@ func TestExecutor_Compact_Private(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compact failed: %v", err)
 	}
+	mu.Lock()
 	if len(replies) == 0 || replies[0] != "已开始私聊上下文压缩总结..." {
 		t.Errorf("expected start receipt, got: %v", replies)
 	}
+	mu.Unlock()
 
 	// Wait for background private compact to complete
 	deadline := time.Now().Add(2 * time.Second)
@@ -722,7 +727,7 @@ func TestExecutor_BanAndUnban_NonQQPlatform(t *testing.T) {
 		Owner:        "group:1001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "telegram", GroupID: "1001"},
+		RouteScope:   modelservice.Scope{Platform: "telegram", GroupID: "1001"},
 		Reply:        replyFunc,
 	}
 
@@ -802,7 +807,7 @@ func TestExecutor_Reset_GroupSummaryStoreDeleteError(t *testing.T) {
 		Owner:        "group:2001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test", GroupID: "2001"},
+		RouteScope:   modelservice.Scope{Platform: "test", GroupID: "2001"},
 		Reply:        replyFunc,
 	}
 
@@ -860,7 +865,7 @@ func TestExecutor_Compact_Private_WorkloadRouting(t *testing.T) {
 		Owner:        "private:3001",
 		IsGroup:      false,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test"},
+		RouteScope:   modelservice.Scope{Platform: "test"},
 		Reply:        replyFunc,
 	}
 
@@ -892,6 +897,7 @@ func TestExecutor_ReceiptOrderingGate(t *testing.T) {
 	mockProvider := &mockLLM{response: "即刻完成总结"}
 	summaryStore, _ := groupsummary.NewStore(filepath.Join(t.TempDir(), "summaries.json"))
 	compactor := llm.NewGroupCompactor(mockProvider, summaryStore, "mock-model", 10, 30*time.Second)
+	t.Cleanup(compactor.Close)
 
 	sessionMgr := llm.NewSessionManager()
 	sessionID := "test:group:4001"
@@ -931,7 +937,7 @@ func TestExecutor_ReceiptOrderingGate(t *testing.T) {
 		Owner:        "group:4001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "test", GroupID: "4001"},
+		RouteScope:   modelservice.Scope{Platform: "test", GroupID: "4001"},
 		Reply:        replyFunc,
 	}
 
@@ -1001,7 +1007,7 @@ func TestExecutor_LockedAdminRejected(t *testing.T) {
 		Owner:        "group:1001",
 		IsGroup:      true,
 		CallerUserID: "admin-1",
-		RouteScope:   modelrouter.Scope{Platform: "qq"},
+		RouteScope:   modelservice.Scope{Platform: "qq"},
 		Reply:        replyFunc,
 	}
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 )
@@ -47,24 +48,25 @@ func TestRoutedWorkloadsRecordUsageOnce(t *testing.T) {
 	}
 	usage, _ := tokenusage.New(nil, "", "")
 	m.SetUsageStore(usage)
+	client := modeltest.Client(t, m)
 	for _, workload := range modelrouter.Workloads {
 		if workload == modelrouter.WorkloadEmbedding {
 			continue
 		}
-		provider := m.Provider(workload, false, time.Second)
+		provider := client.Provider(workload, time.Second)
 		if _, err := provider.Chat(context.Background(), core.ChatRequest{Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "synthetic"}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// The sticker parser rejects this text, but its model request still consumed tokens.
-	v := sticker.LLMVisionCaller{Provider: m.Provider(modelrouter.WorkloadVision, false, time.Second), ModelName: "synthetic"}
+	v := sticker.LLMVisionCaller{Provider: client.Provider(modelrouter.WorkloadVision, time.Second), ModelName: "synthetic"}
 	if _, _, _, err := v.Describe("c3ludGhldGlj", "image/png"); err == nil {
 		t.Fatal("invalid sticker response unexpectedly accepted")
 	}
-	if _, err := m.Provider(modelrouter.WorkloadDialogue, false, time.Second).Chat(context.Background(), core.ChatRequest{UsageModule: "security"}); err != nil {
+	if _, err := client.Provider(modelrouter.WorkloadDialogue, time.Second).Chat(context.Background(), core.ChatRequest{UsageModule: "security"}); err != nil {
 		t.Fatal(err)
 	}
-	_, embedding, err := m.EmbeddingSession(context.Background(), modelrouter.Scope{})
+	_, embedding, err := client.EmbeddingSession(context.Background(), modelrouter.Scope{})
 	if err != nil {
 		t.Fatal(err)
 	}

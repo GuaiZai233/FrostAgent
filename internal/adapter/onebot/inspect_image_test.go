@@ -12,6 +12,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 
 	"github.com/gorilla/websocket"
@@ -165,7 +166,7 @@ func testWSInspectMessageImage(t *testing.T, mode modelrouter.BindingMode, unava
 	}}
 	engine := newTestEngine(dialogueProvider)
 	engine.VisionProvider = visionProvider
-	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, mode, unavailable)
+	engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, mode, unavailable))
 	engine.ToolRegistry[tools.InspectMessageImageToolName] = tools.InspectMessageImageTool(engine)
 
 	srv, wsURL := startReplyWSTestServer(t, engine)

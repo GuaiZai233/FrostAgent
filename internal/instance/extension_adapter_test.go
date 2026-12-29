@@ -112,6 +112,30 @@ func adapterWaitState(t *testing.T, graph *pluginlife.Manager, id string, want p
 	}
 }
 
+func TestPluginExtensionAdapterRejectsGenericModelService(t *testing.T) {
+	rt, graph, engine := adapterBaseRuntime(t)
+	if err := graph.Disable("model-router"); err != nil {
+		t.Fatal(err)
+	}
+	script := adapterLoadFixture(t, "extension-provider")
+	spec := adapterProviderSpec()
+	spec.ProvidesServices = append(spec.ProvidesServices, pluginpoc.ExtensionServiceSpec{
+		Name: "model", Operations: []string{"snapshot", "resolve", "chat", "stream", "embed"},
+	})
+	_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
+		Runtime: rt, Engine: engine, Hub: rt.assembly.eventHub,
+		Identity: pluginpoc.ExtensionIdentity{
+			Instance: engine.InstanceID, PluginID: "fixture-ts-provider",
+			ArtifactID: script.Fixture(), ArtifactDigest: script.Digest(),
+		},
+		Spec: spec, Script: script, SessionAllowed: adapterSessionPolicy(adapterFixtureSession),
+	})
+	if !errors.Is(err, pluginpoc.ErrDenied) {
+		t.Fatalf("generic provider claimed model: %v", err)
+	}
+	adapterWaitState(t, graph, "model-consumers", pluginlife.Waiting)
+}
+
 func adapterRegisterProvider(t *testing.T, rt *Runtime, graph *pluginlife.Manager, engine *llm.Engine) pluginpoc.ControlledScript {
 	t.Helper()
 	script := adapterLoadFixture(t, "extension-provider")
@@ -276,7 +300,7 @@ func adapterDialogue(t *testing.T, engine *llm.Engine, run llm.RunContext, onCal
 	if run.ActorUserID == "" {
 		run.ActorUserID = "fixture-actor"
 	}
-	engine.ModelRouter = nil
+	engine.Models = nil
 	engine.Provider = &stepSecurityLLMProvider{onCall: onCall}
 	return engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "fixture"}}, run)
 }
@@ -678,7 +702,7 @@ func TestPluginExtensionAdapterSessionAuthorizationFailsClosed(t *testing.T) {
 			testRun.InstanceID = engine.InstanceID
 			// Invoke the engine directly so missing session/actor fields are not
 			// filled by the test dialogue helper.
-			engine.ModelRouter = nil
+			engine.Models = nil
 			engine.Provider = &stepSecurityLLMProvider{onCall: func(round int, req core.ChatRequest) (*core.ChatResponse, error) {
 				switch round {
 				case 1:
