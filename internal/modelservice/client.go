@@ -178,7 +178,7 @@ var errSinkStopped = errors.New("model stream sink stopped")
 
 // bind is called inside CallOperation. Only cancellation crosses back into the
 // consumer; its private callback error is never handed to the provider.
-func (s *streamSink) bind(call context.Context) (func(string) error, func()) {
+func (s *streamSink) bind(call context.Context) (func(context.Context, string) error, func()) {
 	deadline, _ := call.Deadline() // Stream always supplies a request deadline.
 	ctx, cancel := context.WithDeadline(s.parent, deadline)
 	stop := context.AfterFunc(call, func() {
@@ -189,7 +189,7 @@ func (s *streamSink) bind(call context.Context) (func(string) error, func()) {
 	})
 	var mu sync.Mutex
 	closed := false
-	yield := func(text string) (err error) {
+	yield := func(live context.Context, text string) (err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if closed || !s.service.Available() {
@@ -207,10 +207,31 @@ func (s *streamSink) bind(call context.Context) (func(string) error, func()) {
 				err = errSinkStopped
 			}
 		}()
-		if s.err = s.emit(ctx, text); s.err != nil {
+		if live == nil {
+			return pluginlife.ErrOperation
+		}
+		// Keep the consumer's values and carry only the provider's cancellation,
+		// deadline and recursion markers. A VM capability can expire or be
+		// revoked well before the enclosing model request ends.
+		until, ok := live.Deadline()
+		if !ok || deadline.Before(until) {
+			until = deadline
+		}
+		callback, finish := context.WithDeadline(ctx, until)
+		defer finish()
+		unlink := context.AfterFunc(live, func() {
+			if live.Err() != context.DeadlineExceeded {
+				finish()
+			}
+		})
+		defer unlink()
+		if err := live.Err(); err != nil {
+			return err
+		}
+		if s.err = s.emit(pluginlife.CarryCallPathMarkers(callback, live), text); s.err != nil {
 			return errSinkStopped
 		}
-		return nil
+		return callback.Err()
 	}
 	closeSink := func() {
 		stop()

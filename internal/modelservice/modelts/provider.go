@@ -214,7 +214,7 @@ func guestRequest(req core.ChatRequest) core.ChatRequest {
 	return req
 }
 
-func (s *session) Chat(ctx context.Context, workload modelservice.Workload, req core.ChatRequest, timeout time.Duration, emit func(string) error) (*core.ChatResponse, error) {
+func (s *session) Chat(ctx context.Context, workload modelservice.Workload, req core.ChatRequest, timeout time.Duration, emit func(context.Context, string) error) (*core.ChatResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -295,7 +295,7 @@ func (s *session) Embed(ctx context.Context, req core.EmbeddingRequest) (*core.E
 	return &core.EmbeddingResponse{Vectors: wire.Vectors, Usage: usage}, nil
 }
 
-func (s *session) call(ctx context.Context, operation string, input any, emit func(string) error, output any) error {
+func (s *session) call(ctx context.Context, operation string, input any, emit func(context.Context, string) error, output any) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}

@@ -71,23 +71,58 @@ func (m *Manager) ownsCatalog(other *Manager) bool {
 		(m.instanceID == other.instanceID || other.IsSharedCatalog()))
 }
 
-func (a *Administration) List(ctx context.Context, catalog *Manager, endpointID, owner string) ([]UpstreamModelInfo, error) {
+// Editor loads the control-plane catalog on first use. A preview must enter
+// its provider run before even the first SQL or credential read. Concurrent
+// callers can abandon their own read without waiting on another initializer.
+type Editor func(context.Context) *Manager
+
+func (p Plugin) Editor() Editor {
+	var current atomic.Pointer[Manager]
+	return func(ctx context.Context) *Manager {
+		if m := current.Load(); m != nil {
+			return m
+		}
+		m := newSQL(ctx, p.DB, p.InstanceID, p.Scope)
+		if ctx.Err() != nil || current.CompareAndSwap(nil, m) {
+			return m
+		}
+		return current.Load()
+	}
+}
+
+func (m *Manager) previewEditor(ctx context.Context, editor Editor) (*Manager, error) {
+	if editor == nil {
+		return nil, pluginlife.ErrOperation
+	}
+	catalog := editor(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !m.ownsCatalog(catalog) {
+		return nil, pluginlife.ErrOperation
+	}
+	return catalog, nil
+}
+
+func (a *Administration) List(ctx context.Context, editor Editor, endpointID, owner string) ([]UpstreamModelInfo, error) {
 	return withRouter(ctx, a, func(call context.Context, m *Manager) ([]UpstreamModelInfo, error) {
-		if !m.ownsCatalog(catalog) {
-			return nil, pluginlife.ErrOperation
+		catalog, err := m.previewEditor(call, editor)
+		if err != nil {
+			return nil, err
 		}
 		return catalog.listUpstreamModels(call, endpointID, owner)
 	})
 }
 
-func (a *Administration) Test(ctx context.Context, catalog *Manager, modelID, endpointID, owner string) (string, time.Duration, error) {
+func (a *Administration) Test(ctx context.Context, editor Editor, modelID, endpointID, owner string) (string, time.Duration, error) {
 	type result struct {
 		content  string
 		duration time.Duration
 	}
 	out, err := withRouter(ctx, a, func(call context.Context, m *Manager) (result, error) {
-		if !m.ownsCatalog(catalog) {
-			return result{}, pluginlife.ErrOperation
+		catalog, err := m.previewEditor(call, editor)
+		if err != nil {
+			return result{}, err
 		}
 		content, duration, err := catalog.testModel(call, modelID, endpointID, owner)
 		return result{content, duration}, err

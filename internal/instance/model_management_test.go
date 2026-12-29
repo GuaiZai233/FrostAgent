@@ -16,6 +16,7 @@ import (
 	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 )
 
 func TestModelManagementBackupRetainsPluginIntent(t *testing.T) {
@@ -95,6 +96,86 @@ func checkModelPluginIntent(t *testing.T, m *Manager) {
 			}
 			if s, ok := graph.Status(id); !ok || s.State != pluginlife.Active || !s.Enabled {
 				t.Fatalf("explicit enable lost on restart: %+v", s)
+			}
+		})
+	}
+}
+
+func TestModelManagementColdPreviewCancelsBeforeCatalogRead(t *testing.T) {
+	const token = "synthetic-control-token"
+	for _, shared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared=%t", shared), func(t *testing.T) {
+			m := testManagerWithGlobal(t, map[string]string{"CONTROL_TOKEN": token})
+			info := create(t, m, "cold-preview")
+			if err := m.Enable(info.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			// Observe the real handoff without bypassing the handler or releasing
+			// the operation lock on behalf of a request that never got admitted.
+			rt := m.instances[info.ID].runtime
+			inner := rt.Handler
+			admitted := make(chan struct{}, 1)
+			rt.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx := runtimescope.WithOperationRelease(r.Context(), func() {
+					runtimescope.ReleaseOperation(r.Context())
+					admitted <- struct{}{}
+				})
+				inner.ServeHTTP(w, r.WithContext(ctx))
+			})
+			preview := func(ctx context.Context) *httptest.ResponseRecorder {
+				path := "/instances/" + info.ID + pbconnect.ModelRouterServiceTestModelProcedure
+				body := `{"modelId":"cold"}`
+				if shared {
+					path, body = pbconnect.ModelRouterServiceListUpstreamModelsProcedure, `{"endpointId":"missing"}`
+				}
+				r := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Connect-Protocol-Version", "1")
+				if shared {
+					r.Header.Set("X-Instance-ID", info.ID)
+				}
+				w := httptest.NewRecorder()
+				m.ServeHTTP(w, r)
+				return w
+			}
+			func() {
+				m.db.ModelRouterMu.Lock()
+				defer m.db.ModelRouterMu.Unlock()
+				for _, retire := range []bool{false, true} {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					done := make(chan *httptest.ResponseRecorder, 1)
+					go func() { done <- preview(ctx) }()
+					select {
+					case <-admitted:
+					case w := <-done:
+						t.Fatalf("preview returned before admission: %d %s", w.Code, w.Body.String())
+					case <-time.After(2 * time.Second):
+						t.Fatal("cold editor waited for catalog before entering the run")
+					}
+					if retire {
+						w, _ := nativeStatusHTTP(t, m, info.ID, token, http.MethodPost, `{"id":"model-router","action":"disable"}`)
+						if w.Code != http.StatusOK {
+							t.Fatalf("disable blocked by cold preview: %d", w.Code)
+						}
+					} else {
+						cancel()
+					}
+					select {
+					case <-done:
+					case <-time.After(2 * time.Second):
+						t.Fatal("canceled preview still waiting for catalog")
+					}
+				}
+			}()
+			w, _ := nativeStatusHTTP(t, m, info.ID, token, http.MethodPost, `{"id":"model-router","action":"enable"}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("enable: %d", w.Code)
+			}
+			// An unknown endpoint/model proves the new run reached the SQL view.
+			// Use an unredacted preview so a cached cancellation cannot look valid.
+			if w := preview(t.Context()); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "does not exist") {
+				t.Fatalf("retry after cold cancellation: %d %s", w.Code, w.Body.String())
 			}
 		})
 	}

@@ -19,7 +19,7 @@ import (
 
 var fixtureOwner = pluginpoc.ExtensionIdentity{Instance: "test-instance", PluginID: "fixture-model", ArtifactID: "extension-model", ArtifactDigest: "fixture-digest"}
 
-func scopedCalls(t *testing.T, endpoint string, emit func(string) error, grants ...string) (*Capabilities, *pluginpoc.CapabilityAccess, string, func()) {
+func scopedCalls(t *testing.T, endpoint string, emit func(context.Context, string) error, grants ...string) (*Capabilities, *pluginpoc.CapabilityAccess, string, func()) {
 	t.Helper()
 	h, err := NewCapabilities(fixtureOwner, Config{Endpoint: endpoint, APIKey: "fixture-credential", Model: "synthetic-model"})
 	if err != nil {
@@ -62,7 +62,7 @@ func TestModelExtensionCapabilityScopeAndOriginBoundaries(t *testing.T) {
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	defer local.Close()
-	h, access, token, release := scopedCalls(t, local.URL+"/api", func(string) error { emitted.Add(1); return nil }, "model.config", "model.emit", "network.http")
+	h, access, token, release := scopedCalls(t, local.URL+"/api", func(context.Context, string) error { emitted.Add(1); return nil }, "model.config", "model.emit", "network.http")
 	ctx := t.Context()
 	get := `{"token":"` + token + `"}`
 	out, err := access.CallRaw(ctx, "model.config", "get", get)
@@ -167,7 +167,7 @@ func TestModelExtensionHTTPChunkLimits(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	_, access, token, _ := scopedCalls(t, server.URL, func(string) error { return nil }, "network.http")
+	_, access, token, _ := scopedCalls(t, server.URL, func(context.Context, string) error { return nil }, "network.http")
 	call := func(op, input string, want error) {
 		t.Helper()
 		out, err := access.CallRaw(t.Context(), "network.http", op, input)
@@ -212,7 +212,7 @@ func cancelOpeningStream(t *testing.T, revoke bool) {
 		}
 	}))
 	defer server.Close()
-	_, access, token, _ := scopedCalls(t, server.URL, func(string) error { return nil }, "network.http")
+	_, access, token, _ := scopedCalls(t, server.URL, func(context.Context, string) error { return nil }, "network.http")
 	result := make(chan error, 1)
 	go func() {
 		_, err := access.CallRaw(ctx, "network.http", "open", httpInput(token, server.URL+"/stream", nil))

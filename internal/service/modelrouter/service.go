@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 
 	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
 	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
@@ -18,15 +17,21 @@ import (
 )
 
 type Service struct {
-	manager *router.Manager
+	catalog router.Editor
 	admin   *router.Administration
+}
+
+// Configuration editing remains available without an active provider. Network
+// previews pass the loader itself to Administration for run-scoped admission.
+func (s *Service) manager() *router.Manager {
+	return s.catalog(context.Background())
 }
 
 const draftOwnerHeader = "X-FrostAgent-Catalog-Draft"
 const missingDraftOwner = "共享供应商修改需要编辑页面标识"
 
 func (s *Service) missingDraftOwner(owner string) bool {
-	return s.manager.IsSharedCatalog() && owner == ""
+	return s.manager().IsSharedCatalog() && owner == ""
 }
 
 type managementHandler struct{ http.Handler }
@@ -43,39 +48,31 @@ type sharedPreviewKey struct{}
 // selected instance supplies the live operator binding, while the endpoint and
 // draft owner are still resolved by the original editor. Never pick a default.
 func SharedHandler(db *storage.DB, serveInstance func(http.ResponseWriter, *http.Request, string, string)) (string, http.Handler) {
-	catalog := sync.OnceValue(func() *router.Manager { return router.NewSQL(db, "") })
-	load := sync.OnceValue(func() http.Handler {
-		_, handler := pbconnect.NewModelRouterServiceHandler(&Service{manager: catalog()})
-		return handler
-	})
-	return "/" + pbconnect.ModelRouterServiceName + "/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	catalog := (router.Plugin{DB: db}).Editor()
+	prefix, handler := pbconnect.NewModelRouterServiceHandler(&Service{catalog: catalog})
+	return prefix, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.Header.Get("X-Instance-ID"))
 		if id != "" && (managementHandler{}).ReleasesOperationLock(r.Method, r.URL.Path) {
 			ctx := context.WithValue(r.Context(), sharedPreviewKey{}, catalog)
 			serveInstance(w, r.WithContext(ctx), id, r.URL.Path)
 			return
 		}
-		load().ServeHTTP(w, r)
+		handler.ServeHTTP(w, r)
 	})
 }
 
 // Handler owns one editor per instance. A forwarded shared preview cannot
 // replace this editor or change the instance used for subsequent requests.
 func Handler(plugin router.Plugin) (string, http.Handler) {
-	prefix := "/" + pbconnect.ModelRouterServiceName + "/"
-	load := sync.OnceValue(func() http.Handler {
-		catalog := router.NewSQL(plugin.DB, plugin.InstanceID, plugin.Scope)
-		_, handler := pbconnect.NewModelRouterServiceHandler(&Service{manager: catalog, admin: plugin.Administration})
-		return handler
-	})
-	return prefix, managementHandler{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { load().ServeHTTP(w, r) })}
+	prefix, handler := pbconnect.NewModelRouterServiceHandler(&Service{catalog: plugin.Editor(), admin: plugin.Administration})
+	return prefix, managementHandler{handler}
 }
 
-func (s *Service) previewCatalog(ctx context.Context) *router.Manager {
-	if shared, ok := ctx.Value(sharedPreviewKey{}).(func() *router.Manager); ok {
-		return shared()
+func (s *Service) previewCatalog(ctx context.Context) router.Editor {
+	if shared, ok := ctx.Value(sharedPreviewKey{}).(router.Editor); ok {
+		return shared
 	}
-	return s.manager
+	return s.catalog
 }
 
 func (s *Service) GetState(
@@ -83,8 +80,8 @@ func (s *Service) GetState(
 	req *connect.Request[v1.GetStateRequest],
 ) (*connect.Response[v1.GetStateResponse], error) {
 	owner := strings.TrimSpace(req.Header().Get(draftOwnerHeader))
-	active, draft, err := s.manager.StateForOwner(owner)
-	if s.manager.IsSharedCatalog() && owner == "" {
+	active, draft, err := s.manager().StateForOwner(owner)
+	if s.manager().IsSharedCatalog() && owner == "" {
 		draft = active
 	}
 	loadError := ""
@@ -95,7 +92,7 @@ func (s *Service) GetState(
 		Active:                configurationForRead(active, req.Msg.RedactCredentials),
 		Draft:                 configurationForRead(draft, req.Msg.RedactCredentials),
 		LoadError:             loadError,
-		HasDraftSecretChanges: owner != "" && s.manager.HasDraftSecretChangesForOwner(owner),
+		HasDraftSecretChanges: owner != "" && s.manager().HasDraftSecretChangesForOwner(owner),
 	}), nil
 }
 
@@ -113,12 +110,12 @@ func (s *Service) SaveDraft(
 	if s.missingDraftOwner(owner) {
 		return connect.NewResponse(&v1.SaveDraftResponse{Error: missingDraftOwner}), nil
 	}
-	if err := s.manager.SaveDraftForOwner(cfg, owner); err != nil {
+	if err := s.manager().SaveDraftForOwner(cfg, owner); err != nil {
 		return connect.NewResponse(&v1.SaveDraftResponse{Error: err.Error()}), nil
 	}
 	return connect.NewResponse(&v1.SaveDraftResponse{
 		Success: true,
-		Draft:   configurationToProto(s.manager.Draft()),
+		Draft:   configurationToProto(s.manager().Draft()),
 	}), nil
 }
 
@@ -130,7 +127,7 @@ func (s *Service) SetDraftEndpointSecret(
 	if s.missingDraftOwner(owner) {
 		return connect.NewResponse(&v1.SetDraftEndpointSecretResponse{Error: missingDraftOwner}), nil
 	}
-	configured, err := s.manager.SetDraftEndpointSecretForOwner(
+	configured, err := s.manager().SetDraftEndpointSecretForOwner(
 		strings.TrimSpace(req.Msg.GetEndpointId()),
 		req.Msg.GetApiKey(),
 		owner,
@@ -152,7 +149,7 @@ func (s *Service) ClearDraftEndpointSecret(
 	if s.missingDraftOwner(owner) {
 		return connect.NewResponse(&v1.ClearDraftEndpointSecretResponse{Error: missingDraftOwner}), nil
 	}
-	configured, err := s.manager.ClearDraftEndpointSecretForOwner(strings.TrimSpace(req.Msg.GetEndpointId()),
+	configured, err := s.manager().ClearDraftEndpointSecretForOwner(strings.TrimSpace(req.Msg.GetEndpointId()),
 		owner)
 	if err != nil {
 		return connect.NewResponse(&v1.ClearDraftEndpointSecretResponse{Error: err.Error()}), nil
@@ -170,13 +167,13 @@ func (s *Service) DiscardDraft(
 	var draft router.Configuration
 	var err error
 	if req.Header().Get("X-FrostAgent-Catalog-Draft-Reset") == "true" {
-		draft, err = s.manager.ResetSharedDraft()
+		draft, err = s.manager().ResetSharedDraft()
 	} else {
 		owner := strings.TrimSpace(req.Header().Get(draftOwnerHeader))
 		if s.missingDraftOwner(owner) {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New(missingDraftOwner))
 		}
-		draft, err = s.manager.DiscardDraftForOwner(owner)
+		draft, err = s.manager().DiscardDraftForOwner(owner)
 	}
 	if err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
@@ -196,13 +193,13 @@ func (s *Service) Publish(
 	}
 	var active router.Configuration
 	var err error
-	if s.manager.IsSharedCatalog() {
-		active, err = s.manager.PublishForOwner(owner)
+	if s.manager().IsSharedCatalog() {
+		active, err = s.manager().PublishForOwner(owner)
 	} else {
 		if req.Msg.GetExpectedConfiguration() == nil {
 			return connect.NewResponse(&v1.PublishResponse{Error: "实例路由发布缺少预期配置，请刷新页面后重试"}), nil
 		}
-		active, err = s.manager.PublishExpectedRoutes(configurationFromProto(req.Msg.GetExpectedConfiguration()))
+		active, err = s.manager().PublishExpectedRoutes(configurationFromProto(req.Msg.GetExpectedConfiguration()))
 	}
 	if err != nil {
 		return connect.NewResponse(&v1.PublishResponse{Error: err.Error()}), nil
@@ -291,13 +288,13 @@ func (s *Service) ApplyConfiguration(_ context.Context, req *connect.Request[v1.
 		change.Workload = workloadFromProto(binding.Workload)
 		change.Binding = bindingFromProto(binding)
 	}
-	return directResponse(s.manager.ApplyDirect(change))
+	return directResponse(s.manager().ApplyDirect(change))
 }
 func (s *Service) SetEndpointSecret(_ context.Context, req *connect.Request[v1.SetEndpointSecretRequest]) (*connect.Response[v1.ApplyConfigurationResponse], error) {
-	return directResponse(s.manager.ApplyDirect(router.Mutation{Operation: "secret-set", EndpointID: req.Msg.EndpointId, Secret: req.Msg.ApiKey}))
+	return directResponse(s.manager().ApplyDirect(router.Mutation{Operation: "secret-set", EndpointID: req.Msg.EndpointId, Secret: req.Msg.ApiKey}))
 }
 func (s *Service) ClearEndpointSecret(_ context.Context, req *connect.Request[v1.ClearEndpointSecretRequest]) (*connect.Response[v1.ApplyConfigurationResponse], error) {
-	return directResponse(s.manager.ApplyDirect(router.Mutation{Operation: "secret-unset", EndpointID: req.Msg.EndpointId}))
+	return directResponse(s.manager().ApplyDirect(router.Mutation{Operation: "secret-unset", EndpointID: req.Msg.EndpointId}))
 }
 
 func configurationForRead(cfg router.Configuration, redact bool) *v1.ModelRouterConfiguration {

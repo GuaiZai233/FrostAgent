@@ -30,7 +30,7 @@ func TestListUpstreamModelsIncludesDisplayNamesWithoutChangingIDs(t *testing.T) 
 		t.Fatal(err)
 	}
 	_, admin := modeltest.Bind(t, manager)
-	_, handler := frostagentv1connect.NewModelRouterServiceHandler(&Service{manager: manager, admin: admin})
+	_, handler := frostagentv1connect.NewModelRouterServiceHandler(&Service{catalog: func(context.Context) *router.Manager { return manager }, admin: admin})
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	client := frostagentv1connect.NewModelRouterServiceClient(server.Client(), server.URL)
@@ -65,7 +65,7 @@ func TestPublishRejectsReplacedRouteDraftOverRPC(t *testing.T) {
 				manager = router.NewSQL(db, "synthetic-instance")
 			}
 			_, admin := modeltest.Bind(t, manager)
-			_, handler := frostagentv1connect.NewModelRouterServiceHandler(&Service{manager: manager, admin: admin})
+			_, handler := frostagentv1connect.NewModelRouterServiceHandler(&Service{catalog: func(context.Context) *router.Manager { return manager }, admin: admin})
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			clientA := frostagentv1connect.NewModelRouterServiceClient(server.Client(), server.URL)

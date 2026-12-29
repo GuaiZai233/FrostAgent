@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/events"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice/modelts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
@@ -98,6 +99,13 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 		cfg.Engine == nil || cfg.Hub == nil || cfg.Identity.Instance == "" ||
 		cfg.Identity.Instance != cfg.Engine.InstanceID || cfg.SessionAllowed == nil {
 		return pluginlife.Definition{}, pluginpoc.ErrInvalid
+	}
+	// The generic JSON binding cannot issue model snapshots. Only the typed
+	// adapter may publish this service after checking all capability grants.
+	for _, service := range cfg.Spec.ProvidesServices {
+		if service.Name == modelservice.Name {
+			return pluginlife.Definition{}, pluginpoc.ErrDenied
+		}
 	}
 	// The actual host objects always come from one Runtime. The caller's
 	// claimed Engine/Hub are checked against them, together with the Run's

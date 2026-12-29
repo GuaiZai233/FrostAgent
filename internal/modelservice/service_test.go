@@ -17,8 +17,12 @@ type nativeSession struct {
 }
 
 func (s nativeSession) CatalogRevision() int64 { return 1 }
-func (s nativeSession) Chat(ctx context.Context, _ Workload, req core.ChatRequest, _ time.Duration, emit func(string) error) (*core.ChatResponse, error) {
-	return s.chat(ctx, req, emit)
+func (s nativeSession) Chat(ctx context.Context, _ Workload, req core.ChatRequest, _ time.Duration, emit func(context.Context, string) error) (*core.ChatResponse, error) {
+	var send func(string) error
+	if emit != nil {
+		send = func(text string) error { return emit(ctx, text) }
+	}
+	return s.chat(ctx, req, send)
 }
 
 func attach(t *testing.T, s Session) (*pluginlife.Manager, *Client) {

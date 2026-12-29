@@ -88,11 +88,12 @@ func (t Target) HasCapability(capability string) bool {
 // Session belongs to the provider. Capture once per turn (or indexing pass),
 // including any routing and credential state. Consumers never receive this
 // interface: each operation must re-enter the same live service generations.
-// A non-nil emit requests synchronous incremental visible text. The returned
-// response alone is authoritative for tool calls, truncation and final usage.
+// A non-nil emit requests synchronous incremental visible text. Pass the live
+// operation context so a shorter provider deadline or revocation stops blocked
+// callbacks. Only the final response authorizes tool calls and reports usage.
 type Session interface {
 	CatalogRevision() int64
 	Resolve(context.Context, Workload, Scope) (Target, error)
-	Chat(ctx context.Context, workload Workload, req core.ChatRequest, timeout time.Duration, emit func(string) error) (*core.ChatResponse, error)
+	Chat(ctx context.Context, workload Workload, req core.ChatRequest, timeout time.Duration, emit func(context.Context, string) error) (*core.ChatResponse, error)
 	Embed(context.Context, core.EmbeddingRequest) (*core.EmbeddingResponse, error)
 }

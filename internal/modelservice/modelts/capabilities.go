@@ -33,7 +33,7 @@ type invocation struct {
 	owner   pluginpoc.CapabilityIdentity
 	config  configSnapshot
 	network *pluginpoc.HTTPCall
-	emit    func(string) error
+	emit    func(context.Context, string) error
 }
 
 // Capabilities services only the pinned artifact and only after CapabilityGate
@@ -99,7 +99,7 @@ func (h *Capabilities) snapshot() configSnapshot {
 
 // A session owns an immutable configuration. Only the random dispatch token
 // crosses the service boundary. Each capability still needs an explicit grant.
-func (h *Capabilities) begin(ctx context.Context, id pluginpoc.CapabilityIdentity, config configSnapshot, emit func(string) error) (string, func(), error) {
+func (h *Capabilities) begin(ctx context.Context, id pluginpoc.CapabilityIdentity, config configSnapshot, emit func(context.Context, string) error) (string, func(), error) {
 	if !h.Owns(pluginpoc.ExtensionIdentity(id)) || id.Generation == 0 {
 		return "", nil, pluginpoc.ErrDenied
 	}
@@ -156,7 +156,7 @@ func (h *Capabilities) Call(ctx context.Context, req pluginpoc.CapabilityRequest
 		if req.Operation != "emit" || call.emit == nil {
 			return "", pluginpoc.ErrDenied
 		}
-		if err := call.emit(input.Text); err != nil {
+		if err := call.emit(ctx, input.Text); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return "", err
 			}

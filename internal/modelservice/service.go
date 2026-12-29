@@ -65,7 +65,7 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 			if stream != (c.sink != nil) || c.workload == "" || c.workload == WorkloadEmbedding || !prepareChatData(&c.request) {
 				return nil, pluginlife.ErrOperation
 			}
-			var emit func(string) error
+			var emit func(context.Context, string) error
 			if stream {
 				var closeSink func()
 				emit, closeSink = c.sink.bind(ctx)

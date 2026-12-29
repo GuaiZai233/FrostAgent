@@ -25,7 +25,7 @@ type interruptedSession struct {
 
 func (*interruptedSession) CatalogRevision() int64 { return 1 }
 
-func (s *interruptedSession) Chat(ctx context.Context, _ modelservice.Workload, _ core.ChatRequest, _ time.Duration, _ func(string) error) (*core.ChatResponse, error) {
+func (s *interruptedSession) Chat(ctx context.Context, _ modelservice.Workload, _ core.ChatRequest, _ time.Duration, _ func(context.Context, string) error) (*core.ChatResponse, error) {
 	close(s.started)
 	<-ctx.Done()
 	out := &core.ChatResponse{

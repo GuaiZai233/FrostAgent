@@ -217,7 +217,7 @@ func (*rebuildModelSession) Resolve(context.Context, modelservice.Workload, mode
 	return modelservice.Target{UpstreamModel: "synthetic-model", EmbeddingFingerprint: "synthetic-vector-space"}, nil
 }
 
-func (m *rebuildModelSession) Chat(ctx context.Context, workload modelservice.Workload, req core.ChatRequest, _ time.Duration, _ func(string) error) (*core.ChatResponse, error) {
+func (m *rebuildModelSession) Chat(ctx context.Context, workload modelservice.Workload, req core.ChatRequest, _ time.Duration, _ func(context.Context, string) error) (*core.ChatResponse, error) {
 	if workload != modelservice.WorkloadReflection {
 		return nil, errors.New("unexpected workload for rebuild chat")
 	}

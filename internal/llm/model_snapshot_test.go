@@ -26,7 +26,7 @@ func (s *turnModelSession) Resolve(context.Context, modelservice.Workload, model
 	return modelservice.Target{UpstreamModel: s.model, Capabilities: []string{"text"}}, nil
 }
 
-func (s *turnModelSession) Chat(_ context.Context, _ modelservice.Workload, req core.ChatRequest, _ time.Duration, _ func(string) error) (*core.ChatResponse, error) {
+func (s *turnModelSession) Chat(_ context.Context, _ modelservice.Workload, req core.ChatRequest, _ time.Duration, _ func(context.Context, string) error) (*core.ChatResponse, error) {
 	s.calls.Add(1)
 	if req.Model != s.model {
 		return nil, fmt.Errorf("model request uses %q, resolved snapshot uses %q", req.Model, s.model)

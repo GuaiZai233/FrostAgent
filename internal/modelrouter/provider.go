@@ -15,7 +15,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 )
 
-func (s session) Chat(ctx context.Context, workload Workload, req core.ChatRequest, timeout time.Duration, emit func(string) error) (*core.ChatResponse, error) {
+func (s session) Chat(ctx context.Context, workload Workload, req core.ChatRequest, timeout time.Duration, emit func(context.Context, string) error) (*core.ChatResponse, error) {
 	target, err := s.snapshot.Resolve(workload, Scope(req.Route))
 	if err != nil {
 		return nil, err
@@ -38,7 +38,9 @@ func (s session) Chat(ctx context.Context, workload Workload, req core.ChatReque
 	client := api.NewClient(target.BaseURL, apiKey, api.Format(target.APIFormat), timeout)
 	client.EndpointID = target.EndpointID
 	client.Stream = target.streaming()
-	client.EmitText = emit
+	if emit != nil {
+		client.EmitText = func(text string) error { return emit(ctx, text) }
+	}
 	client.Logger = s.manager.Log()
 	module, err := modelservice.UsageModule(workload, req.UsageModule)
 	if err != nil {

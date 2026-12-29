@@ -339,6 +339,126 @@ func modelFixtureDefinition(t *testing.T, m *Manager, rt *Runtime, graph *plugin
 	return handler
 }
 
+func TestControlledModelExtensionRejectsGenericProvider(t *testing.T) {
+	m := testManager(t)
+	info := create(t, m, "model-admission")
+	if err := m.Enable(info.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[info.ID].runtime
+	graph := rt.assembly.lifecycle
+	if err := graph.Disable(modelrouter.PluginID); err != nil {
+		t.Fatal(err)
+	}
+	script := adapterLoadFixture(t, modelFixtureArtifact)
+	identity := pluginpoc.ExtensionIdentity{Instance: info.ID, PluginID: modelFixturePluginID, ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()}
+	server := newTSModelMock(t)
+	handler, err := modelts.NewCapabilities(identity, modelts.Config{Endpoint: server.server.URL, APIKey: modelFixtureTSKey, Model: modelFixtureTSModel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, grants := range [][]string{nil, modelFixtureCapabilities} {
+		_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
+			Runtime: rt, Engine: rt.Engine, Hub: rt.assembly.eventHub, Gate: handler.Gate(),
+			Identity: identity, Spec: modelExtensionSpec(), Script: script, GrantedCapabilities: grants,
+			SessionAllowed: adapterSessionPolicy(adapterFixtureSession),
+		})
+		if !errors.Is(err, pluginpoc.ErrDenied) {
+			t.Fatalf("generic model binding with %d grants: %v", len(grants), err)
+		}
+	}
+	adapterWaitState(t, graph, "model-consumers", pluginlife.Waiting)
+	if _, ok := graph.ServiceStatus(modelservice.Name); ok || server.calls.Load() != 0 {
+		t.Fatal("generic extension occupied the model service or reached upstream")
+	}
+	modelFixtureDefinition(t, m, rt, graph, server.server.URL, modelFixturePluginID)
+	adapterWaitState(t, graph, "model-consumers", pluginlife.Active)
+}
+
+func TestControlledModelExtensionStreamCallbackCancellation(t *testing.T) {
+	for _, mode := range []string{"deadline", "revoke"} {
+		t.Run(mode, func(t *testing.T) {
+			m := testManager(t)
+			info := create(t, m, "callback")
+			if err := m.Enable(info.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			rt := m.instances[info.ID].runtime
+			graph := rt.assembly.lifecycle
+			if err := graph.Disable(modelrouter.PluginID); err != nil {
+				t.Fatal(err)
+			}
+			server := newTSModelMock(t)
+			grants := modelFixtureDefinition(t, m, rt, graph, server.server.URL, modelFixturePluginID)
+			models := rt.Engine.Models
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered, drained := make(chan struct{}), make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				out, err := models.Provider(modelservice.WorkloadDialogue, 8*time.Second).Stream(ctx,
+					core.ChatRequest{Tools: []core.Tool{{Name: "ts_echo"}}}, func(live context.Context, _ string) error {
+						defer close(drained)
+						if _, ok := pluginpoc.CapabilityScopeFromContext(live); ok {
+							t.Error("grant identity escaped into callback")
+						}
+						if deadline, ok := live.Deadline(); !ok || time.Until(deadline) > 3*time.Second {
+							t.Error("callback missed the VM deadline")
+						}
+						close(entered)
+						<-live.Done()
+						return live.Err()
+					})
+				if out != nil {
+					t.Error("canceled callback returned a final response")
+				}
+				done <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("stream callback did not start")
+			}
+			limit := 4 * time.Second
+			if mode == "revoke" {
+				status, _ := graph.Status(modelFixturePluginID)
+				script := adapterLoadFixture(t, modelFixtureArtifact)
+				if !grants.Gate().Revoke(pluginpoc.CapabilityIdentity{Instance: info.ID, PluginID: modelFixturePluginID,
+					Generation: status.Generation, ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()}) {
+					t.Fatal("grant missing")
+				}
+				limit = time.Second
+			}
+			select {
+			case err := <-done:
+				if err == nil || ctx.Err() != nil {
+					t.Fatalf("stream error=%v parent=%v", err, ctx.Err())
+				}
+				select {
+				case <-drained:
+				default:
+					t.Fatal("stream returned before the callback drained")
+				}
+			case <-time.After(limit):
+				t.Fatal("blocked callback outlived VM or grant")
+			}
+			if mode == "revoke" {
+				if err := graph.Disable(modelFixturePluginID); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.Enable(ctx, modelFixturePluginID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probe, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			if _, err := models.Snapshot(probe).Resolve(probe, modelservice.WorkloadDialogue, modelservice.Scope{}); err != nil {
+				t.Fatalf("snapshot after cancellation: %v", err)
+			}
+		})
+	}
+}
+
 func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) {
 	m := testManager(t)
 	info := create(t, m, "extension-model-runtime")
