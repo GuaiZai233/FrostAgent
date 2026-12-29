@@ -9,11 +9,84 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice/modelts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+func TestPluginExtensionAdapterRejectsReservedOwner(t *testing.T) {
+	m := testManager(t)
+	m.buildRuntime = managedRuntimeBuilder(nil)
+	id := create(t, m, "storage-owner").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	a := rt.assembly
+	script := adapterLoadFixture(t, "extension-storage")
+	for _, owner := range []string{historyPluginID, "localdemo"} {
+		_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
+			Runtime: rt, Scope: rt.Scope, Hub: a.eventHub,
+			Identity: pluginpoc.ExtensionIdentity{Instance: id, PluginID: owner, ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()},
+			Spec:     pluginpoc.ExtensionSpec{RequiresServices: []string{"storage"}, Tools: []string{"fixture_storage"}, Storage: controlledStorageSpec()},
+			Script:   script, SessionAllowed: adapterSessionPolicy(adapterFixtureSession),
+		})
+		if !errors.Is(err, pluginpoc.ErrDenied) {
+			t.Errorf("reserved ID %s not rejected at definition: %v", owner, err)
+		}
+		if _, ok := a.lifecycle.Status(owner); ok || a.tools.HasExtension("fixture_storage") {
+			t.Errorf("published extension as %s", owner)
+		}
+		overview, err := m.PluginDataOverview(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, data := range overview.Owners {
+			if data.PluginID == owner && data.StorageVersion != 0 {
+				t.Errorf("declared storage for %s: v%d", owner, data.StorageVersion)
+			}
+		}
+	}
+}
+
+func TestControlledModelExtensionRejectsReservedOwner(t *testing.T) {
+	m := testManager(t)
+	m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error {
+		initRuntimeModels(b)
+		return nil
+	})
+	id := create(t, m, "model-owner").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	graph := m.instances[id].runtime.assembly.lifecycle
+	if err := graph.Disable(modelrouter.PluginID); err != nil {
+		t.Fatal(err)
+	}
+	script := adapterLoadFixture(t, modelFixtureArtifact)
+	identity := pluginpoc.ExtensionIdentity{Instance: id, PluginID: "balance-query", ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()}
+	server := newTSModelMock(t)
+	handler, err := modelts.NewCapabilities(identity, modelts.Config{Endpoint: server.server.URL, APIKey: modelFixtureTSKey, Model: modelFixtureTSModel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = m.RegisterControlledModel(t.Context(), ModelExtensionAdapterConfig{
+		Capabilities: handler, Identity: identity, Spec: modelExtensionSpec(), Script: script, GrantedCapabilities: modelFixtureCapabilities,
+	})
+	if !errors.Is(err, pluginpoc.ErrDenied) {
+		t.Errorf("reserved model owner: %v", err)
+	}
+	if _, ok := graph.Status(identity.PluginID); ok {
+		t.Error("registered model definition under a native ID")
+	}
+	if _, ok := graph.ServiceStatus(modelservice.Name); ok {
+		t.Fatal("published model service under a native ID")
+	}
+	modelFixtureDefinition(t, m, m.instances[id].runtime, graph, server.server.URL, modelFixturePluginID)
+}
 
 func TestControlledModelExtensionWithoutEngine(t *testing.T) {
 	m := testManager(t)

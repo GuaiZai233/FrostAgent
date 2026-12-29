@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/events"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
@@ -86,6 +87,17 @@ type extensionAdapterTool struct {
 	handle atomic.Pointer[toolruntime.Handle]
 }
 
+// Storage ownership follows the plugin ID, not the service name or source.
+// Reserve omitted native plugins and managed artifacts even when the graph
+// has no definition for them (including while an artifact is uninstalled).
+func (a *runtimeAssembly) controlledDefinition(cfg pluginpoc.ExtensionConfig) (pluginlife.Definition, error) {
+	id := cfg.Identity.PluginID
+	if slices.Contains(a.protectedIDs, id) || pluginbackup.IsManagedPluginRecord(pluginbackup.MiddlewareID, id) {
+		return pluginlife.Definition{}, pluginpoc.ErrDenied
+	}
+	return pluginpoc.NewExtensionDefinition(cfg)
+}
+
 // NewControlledExtensionDefinition builds one pluginlife definition that runs
 // a pinned TypeScript fixture and publishes its declared tools through the
 // runtime's ordinary extension host. The returned definition owns only its own
@@ -124,7 +136,7 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 	if slices.Contains(cfg.Spec.RequiresServices, modelservice.Name) || slices.Contains(cfg.Spec.OptionalServices, modelservice.Name) {
 		bindDependency = modelts.BindDependency
 	}
-	def, err := pluginpoc.NewExtensionDefinition(pluginpoc.ExtensionConfig{
+	def, err := state.assembly.controlledDefinition(pluginpoc.ExtensionConfig{
 		Identity:            cfg.Identity,
 		Version:             cfg.Version,
 		Source:              cfg.Source,

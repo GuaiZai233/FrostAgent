@@ -84,7 +84,7 @@ func NewControlledModelDefinition(cfg ModelExtensionAdapterConfig) (pluginlife.D
 		return pluginlife.Definition{}, pluginpoc.ErrInvalid
 	}
 	assembly, models := rt.assembly, rt.models
-	def, err := pluginpoc.NewExtensionDefinition(pluginpoc.ExtensionConfig{
+	def, err := assembly.controlledDefinition(pluginpoc.ExtensionConfig{
 		Identity:            cfg.Identity,
 		Version:             cfg.Version,
 		Source:              cfg.Source,
