@@ -1,5 +1,9 @@
 ## 全局安全控制体系
 
+Agent 业务层通过 `internal/agentservice.Gate` 复用同一个 `security.Controller`，不需要构造 `llm.Engine`。Go 调用方绑定实例、会话、规范化主体和 Mock 标记，不从模型或插件返回值读取这些字段。每个检查点重新检查访问权限。工具入参被拦截或要求过滤时不执行；工具结果被隔离时禁止投递，历史仍受限。定时任务等保留各自更严格的结果处理规则。
+
+对话回复审查接收完整草稿。调用方只能使用审查返回的正文：`high` 可能已替换正文但并未阻断，不能凭 `blocked=false` 取回原文。该检查不授予发送权限，后续静默、去重、重试、取消和平台投递检查仍须执行。审计详情、分类原因及原始草稿不是对外回复字段。
+
 FrostAgent 将安全控制收束在共享的 `security.Controller`，而不是把权限判断分散到各个工具、平台适配器或实例运行时。本体系为 FrostAgent 所有平台适配器（OneBot 以及未来的 Telegram 等）提供统一的 Global Access Control 与 Watchdog 安全基础设施。
 
 - **主体身份规范化与 Transport 解耦**：可信身份始终由平台适配器统一归一化生成，主键为 `(canonical_platform, user_id)`。Adapter/Transport 协议名称（如 `onebot`、`cqhttp`）明确与用户平台身份解耦，统一映射为标准平台标识（如 `qq`），确保同一真实用户在不同协议传输接入下共享同一身份标识与安全审计边界。模型输入、工具参数与模型文本均不可声明或伪造身份。

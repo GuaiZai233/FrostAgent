@@ -10,6 +10,8 @@
 
 受控扩展的注册、事件和服务调用不要求实例创建官方 Agent。工具注册也不授予调用权限：实例适配器要求宿主提供 `SessionAllowed`，缺少可信前台请求来源时，即使设置了 `ModelVisible` 也不能展示或执行工具。工具展示和执行均须通过前台请求、会话、平台及操作人身份检查。字段缺失或回调拒绝时，宿主不会调用工具。受控适配器的工具入口还会通过 `Handle.CheckExtensionCall` 复核精确发布句柄和当前授权。`CallTool` 进入 VM 前与取得 VM gate 后、每次桥接副作用前以及接受结果前都会再次复核。通用工具运行时在准入时验证请求快照、策略和注册检查，不自动为所有 Go 工具的结果再执行检查。
 
+工具授权和 Agent 内容审查是两道独立检查。模型返回的工具参数不是执行许可，模型正文也不是已批准投递的回复。可信 Go 适配器负责绑定主体、调用场景和审查阶段；插件不能通过参数自报为 Mock、替换审查结论或读取审计详情。`TestPluginAgentGateWithoutEngine` 验证的是无官方引擎时的检查与模型切换，不是 TS Agent 的开放注册入口。
+
 `balance-query` 通过公共服务 `balance` 的 `configured` 和 `query` 操作探测可用性和查询余额。`configured` 表示提供方是否已配置，不授予执行权限。替换提供方不会重置 `balance_query` 的单项开关，也不会把内置提供方的凭据交给 TS。
 
 真实 `balance_query` 替换已有集成测试覆盖。停用内置 `balance` 后，`balance-query` 进入等待。启动受控 TS provider 后，`balance` 由其提供，`balance-query` 以新运行代恢复，`balance_query` 返回 provider 结果。停用该 provider 并重新启用内置 `balance` 后，原提供方与工具恢复。原生 `balance` 仍活跃时，新 provider 声明 `balance` 返回冲突且不扰动原提供方。显式停用后旧句柄失效，不能调用新 provider。
@@ -69,7 +71,7 @@ pnpm --filter frostagent_core test
 go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'
 go test -tags plugins,purego ./internal/pluginstorage
 go test -tags plugins,purego ./internal/modelservice/modelts
-go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension'
+go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension|TestPluginAgentGateWithoutEngine'
 go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 ```
 
