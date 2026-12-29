@@ -32,6 +32,7 @@ type Runtime struct {
 	Handler        http.Handler
 	Onebot         *onebot.Adapter
 	stickers       *runtimeStickers // P7 compatibility until the sticker migration
+	models         *runtimeModels
 	classifier     *security.LLMClassifier
 	security       *security.Controller
 	startLegacy    func()
@@ -104,9 +105,7 @@ func buildRuntime(host runtimeHost, configure func(*runtimeBuild) error) (_ *Run
 	if err := b.prepare(configure); err != nil {
 		return nil, err
 	}
-	if r.Engine != nil {
-		r.plugins.initialize(r)
-	}
+	r.plugins.initialize(r, b.managedPlugins)
 	complete = true
 	return r, nil
 }
@@ -150,9 +149,7 @@ func (r *Runtime) StartBackground() {
 		r.publish()
 		r.assembly.eventHub.Start()
 		r.assembly.lifecycle.Start()
-		if r.Engine != nil {
-			r.plugins.start(r)
-		}
+		r.plugins.start(r)
 		r.assembly.events.Start()
 		if r.startLegacy != nil {
 			r.startLegacy()

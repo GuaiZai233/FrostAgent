@@ -8,7 +8,9 @@
 
 宿主能力由 `CapabilityGate` 的 `Stage` 与 `Commit` 管理。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只收到宿主签发的 `CapabilityScope`，包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。
 
-实例适配器要求宿主提供 `SessionAllowed`。工具展示和执行均须通过前台请求、会话、平台及操作人身份检查。字段缺失或回调拒绝时，宿主不会调用工具。受控适配器的工具入口还会通过 `Handle.CheckExtensionCall` 复核精确发布句柄和当前授权。`CallTool` 进入 VM 前与取得 VM gate 后、每次桥接副作用前以及接受结果前都会再次复核。通用工具运行时在准入时验证请求快照、策略和注册检查，不自动为所有 Go 工具的结果再执行检查。
+受控扩展的注册、事件和服务调用不要求实例创建官方 Agent。工具注册也不授予调用权限：实例适配器要求宿主提供 `SessionAllowed`，缺少可信前台请求来源时，即使设置了 `ModelVisible` 也不能展示或执行工具。工具展示和执行均须通过前台请求、会话、平台及操作人身份检查。字段缺失或回调拒绝时，宿主不会调用工具。受控适配器的工具入口还会通过 `Handle.CheckExtensionCall` 复核精确发布句柄和当前授权。`CallTool` 进入 VM 前与取得 VM gate 后、每次桥接副作用前以及接受结果前都会再次复核。通用工具运行时在准入时验证请求快照、策略和注册检查，不自动为所有 Go 工具的结果再执行检查。
+
+工具授权和 Agent 内容审查是两道独立检查。模型返回的工具参数不是执行许可，模型正文也不是已批准投递的回复。可信 Go 适配器负责绑定主体、调用场景和审查阶段；插件不能通过参数自报为 Mock、替换审查结论或读取审计详情。`TestPluginAgentGateWithoutEngine` 验证的是无官方引擎时的检查与模型切换，不是 TS Agent 的开放注册入口。
 
 `balance-query` 通过公共服务 `balance` 的 `configured` 和 `query` 操作探测可用性和查询余额。`configured` 表示提供方是否已配置，不授予执行权限。替换提供方不会重置 `balance_query` 的单项开关，也不会把内置提供方的凭据交给 TS。
 
@@ -58,6 +60,8 @@ export const consumer = defineExtension((core) => {
 
 普通工具仍须由宿主适配器发布到实例级共享工具目录，遵守保留名、冲突、运行代与执行授权边界。旧的 `plugin__<PluginID>__<LocalName>` 工具名和已有配置继续保留。同一本地名可在不同插件 ID 下共存。旧工具的实例工具开关和已有配置按原名称生效，不因普通扩展或服务迁移而重命名、合并或改写。五份原始 P7 制品摘要及原有插件管理、信任与授权流程保持原样。
 
+选装 P7 的实例无需官方 Agent 即可激活和重载已审批的普通制品。没有可信前台会话时，工具不可见也不可调用。普通 P7 工具按完整注册名实时检查 `DISABLED_TOOLS`，已取得的快照也不能调用停用的工具。纯 Host 不启动旧 VM；缺少 Sticker 后端或未装配 P7 VM 时，已选择插件模式的实例不会自动回退到 Go。受控扩展不能借用 P7 或原生插件的 ID，即使对应插件未装配；这不限制其他 ID 提供同名公共服务。
+
 安装工作区依赖并生成 Go 协议代码（`buf generate --template buf.gen.yaml`）后，在仓库根目录执行以下命令。`build` 会准备 Go 插件测试需要嵌入的原有受信制品，不会修改信任清单。
 
 ```sh
@@ -67,7 +71,7 @@ pnpm --filter frostagent_core test
 go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'
 go test -tags plugins,purego ./internal/pluginstorage
 go test -tags plugins,purego ./internal/modelservice/modelts
-go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension'
+go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension|TestPluginAgentGateWithoutEngine'
 go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 ```
 
@@ -164,7 +168,7 @@ export const plugin = defineExtension((ctx) => {
 
 管理客户端通过已鉴权的 `GET /api/instances/{id}/plugins/native` 读取当前实例的内置插件清单。请按返回的 ID 和顺序展示，使用 `enabled` 表示显式启停意愿，用 `state` 判断运行状态。例如 `balance-query` 可以同时为 `enabled=true` 和 `state=waiting`。`POST` 到同一路径并传入 `{"id":"balance","action":"disable"}` 可以停用提供方，恢复时使用 `enable`。依赖变化不会覆盖用户意愿。社区插件实现同名服务不会获得内置插件的身份、配置或管理权限。
 
-清单只包含当前运行时实际注册的定义。没有装配旧业务引擎的宿主仍可管理资源插件，但不会展示依赖旧工具目录的业务插件。清单缺项不代表插件数据可以清理，数据所有权以资源总览为准。扩展按公共服务名声明依赖，不要从内置插件列表推断服务是否可用。
+清单只包含当前运行时实际注册的定义。没有装配旧业务引擎的宿主仍可管理资源插件，选择装配模型服务时也可管理 Model Router；依赖旧业务对象的插件不会因此自动注册。清单缺项不代表插件数据可以清理，数据所有权以资源总览为准。扩展按公共服务名声明依赖，不要从内置插件列表推断服务是否可用。
 
 使用 `history-tools` 的管理开关可以同时停用 `search_chat_history` 和 `read_tool_history`。重新启用后仍尊重各工具原有的开关。该插件只控制检索，不影响归档写入。两个工具名在停用期间仍由系统保留，TypeScript 扩展不能注册同名工具，也不能通过插件 ID 获取会话档案。
 

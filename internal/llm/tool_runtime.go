@@ -214,7 +214,7 @@ func (e *Engine) configureToolRegistry(r *toolruntime.Registry) error {
 			return err
 		}
 	}
-	r.SetExtensionHostPolicy(reservedExtensionHostTool)
+	r.SetExtensionHostPolicy(ReservedExtensionHostTool)
 	r.SetExtensionAccessPolicy(toolruntime.ExtensionAccessPolicy{
 		Foreground: func(ctx context.Context) bool {
 			_, ok := e.resolveForegroundExtension(ctx)
@@ -230,7 +230,12 @@ func (e *Engine) configureToolRegistry(r *toolruntime.Registry) error {
 // InstallTools runs once during construction, before publication. Build both
 // management projections only after every registration has succeeded.
 func (e *Engine) InstallTools(builtins, child []ToolExecutor) error {
-	r := new(toolruntime.Registry)
+	return e.InstallToolsInto(new(toolruntime.Registry), builtins, child)
+}
+
+// InstallToolsInto uses the private candidate's fresh registry. A failed
+// installation discards the candidate; no partial registrations go live.
+func (e *Engine) InstallToolsInto(r *toolruntime.Registry, builtins, child []ToolExecutor) error {
 	if err := e.configureToolRegistry(r); err != nil {
 		return err
 	}

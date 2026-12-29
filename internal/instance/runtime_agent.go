@@ -13,38 +13,15 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
-	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
-	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 )
 
-type runtimeModels struct {
-	client     *modelservice.Client
-	usage      *tokenusage.Store
-	vision     core.LLMProvider
-	classifier *security.LLMClassifier
-}
-
-func newRuntimeModels(d *runtimeBuild) *runtimeModels {
-	usage, err := tokenusage.New(d.db, d.instanceID, "")
-	if err != nil {
-		d.Scope.Log().Error(logs.SYSTEM, fmt.Sprintf("Token 用量无法读取，统计暂不可用: %v", err))
-	}
-	client := &modelservice.Client{}
-	models := &runtimeModels{client: client, usage: usage, vision: client.Vision()}
-	if d.enabled && d.securityController != nil {
-		// Always install the classifier. Missing model service must fail closed.
-		timeout := resolveSecurityGatewayTimeout(d.Scope, security.DefaultClassifierTimeout)
-		models.classifier = security.NewLLMClassifier(client.Dialogue(timeout), modelservice.Name, timeout)
-	}
-	return models
-}
-
-func newRuntimeAgent(d *runtimeBuild, models *runtimeModels, mem *runtimeMemory, skills *skills.Module, backend sandbox.Backend, dispatcher *core.DefaultDispatcher) *llm.Engine {
+func newRuntimeAgent(d *runtimeBuild, mem *runtimeMemory, skills *skills.Module, backend sandbox.Backend, dispatcher *core.DefaultDispatcher) *llm.Engine {
 	scope, db, instanceID := d.Scope, d.db, d.instanceID
+	models := d.models
 	billingCfg := billing.LoadConfig(scope.Getenv)
 
 	dialoguePrompt, err := dialogue.LoadPromptSQL(db, instanceID)

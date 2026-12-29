@@ -16,15 +16,25 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 var pluginGeneration atomic.Uint64
+
+// Only a trusted request adapter can resolve a live foreground turn. Neither
+// the plugin payload nor a tool call ID carries this authority.
+type foregroundIdentity struct {
+	instance, session, platform, actor string
+	epoch                              uint64
+}
 
 type runtimeAssembly struct {
 	scope        *runtimescope.Scope
 	lifecycle    *pluginlife.Manager
 	events       *observation.Bus
 	eventHub     *events.Hub
+	tools        *toolruntime.Registry
+	foreground   func(context.Context) (foregroundIdentity, bool)
 	quotas       *pluginquota.Manager
 	nativeIDs    []string
 	protectedIDs []string
@@ -42,6 +52,7 @@ func newAssembly(scope *runtimescope.Scope) *runtimeAssembly {
 type runtimeBuild struct {
 	runtimeHost
 	*Runtime
+	managedPlugins             bool // Select the legacy approved packages independently of the agent.
 	tools, childTools, catalog []llm.ToolExecutor
 	handlers                   []runtimeHandler
 }
@@ -114,7 +125,7 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 			return fmt.Errorf("nil runtime closer for %q", closer.name)
 		}
 	}
-	registry, err := builtinPlugins(b.runtimeHost, quota, b.Engine)
+	registry, err := builtinPlugins(b.runtimeHost, quota, b.Runtime)
 	if err != nil {
 		return err
 	}
@@ -151,6 +162,10 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 		return err
 	}
 	complete := false
+	a.tools = new(toolruntime.Registry)
+	if err := a.tools.BindInstance(b.instanceID); err != nil {
+		return err
+	}
 	if b.Engine != nil {
 		b.catalog = append(b.catalog, registry.catalog...)
 		engine := b.Engine
@@ -163,6 +178,28 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 		if err := b.installTools(); err != nil {
 			return err
 		}
+		host := engine.ExtensionHost()
+		a.foreground = func(ctx context.Context) (foregroundIdentity, bool) {
+			run, ok := host.Resolve(ctx)
+			return foregroundIdentity{
+				instance: run.InstanceID, session: run.SessionID, epoch: run.Epoch,
+				platform: run.ActorPlatform, actor: run.ActorUserID,
+			}, ok
+		}
+	} else {
+		// Registration is independent of a foreground consumer. In its absence
+		// nothing may discover or execute an ordinary extension tool.
+		a.tools.SetExtensionHostPolicy(llm.ReservedExtensionHostTool)
+		foreground := func(ctx context.Context) bool {
+			_, _, _, ok := a.resolveForeground(ctx)
+			return ok
+		}
+		a.tools.SetExtensionAccessPolicy(toolruntime.ExtensionAccessPolicy{
+			Foreground: foreground,
+			Execute: func(ctx context.Context, name string) bool {
+				return foreground(ctx) && a.toolEnabled(name)
+			},
+		})
 	}
 	if err := b.register(registry.registered); err != nil {
 		return err
@@ -175,6 +212,24 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 	return nil
 }
 
+func (a *runtimeAssembly) toolEnabled(name string) bool {
+	return llm.ToolEnabledForScope(a.scope, name)
+}
+
+func (a *runtimeAssembly) foregroundTurn(ctx context.Context) (foregroundIdentity, bool) {
+	if a.foreground == nil || ctx == nil || ctx.Err() != nil || a.scope.Lifetime().Err() != nil {
+		return foregroundIdentity{}, false
+	}
+	turn, ok := a.foreground(ctx)
+	return turn, ok && turn.instance == a.scope.InstanceID() && turn.session != "" && turn.actor != ""
+}
+
+// Ordinary extension grants additionally require the actor's platform.
+func (a *runtimeAssembly) resolveForeground(ctx context.Context) (string, string, string, bool) {
+	turn, ok := a.foregroundTurn(ctx)
+	return turn.session, turn.platform, turn.actor, ok && turn.platform != ""
+}
+
 func (b *runtimeBuild) installTools() error {
 	for _, set := range [][]llm.ToolExecutor{b.tools, b.childTools, b.catalog} {
 		for _, tool := range set {
@@ -183,7 +238,7 @@ func (b *runtimeBuild) installTools() error {
 			}
 		}
 	}
-	if err := b.Engine.InstallTools(b.tools, b.childTools); err != nil {
+	if err := b.Engine.InstallToolsInto(b.assembly.tools, b.tools, b.childTools); err != nil {
 		return fmt.Errorf("register instance tools: %w", err)
 	}
 	// Only the installed handles grant execution. The management projection
