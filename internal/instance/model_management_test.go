@@ -181,19 +181,47 @@ func TestModelManagementColdPreviewCancelsBeforeCatalogRead(t *testing.T) {
 	}
 }
 
+// Exercise the Web draft and CLI published-catalog paths separately.
+func assertModelPreviewsUnavailable(t *testing.T, server *httptest.Server, instanceID, owner, endpointID, modelID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for _, active := range []bool{false, true} {
+		base, hint := server.URL, "官方模型路由器"
+		list := connect.NewRequest(&v1.ListUpstreamModelsRequest{EndpointId: endpointID, ActiveOnly: active})
+		test := connect.NewRequest(&v1.TestModelRequest{ModelId: modelID, ActiveOnly: active})
+		if active {
+			hint = "--instance"
+			test.Msg.EndpointId = endpointID
+			if instanceID != "" {
+				base += "/instances/" + instanceID
+			}
+		} else {
+			for _, header := range []http.Header{list.Header(), test.Header()} {
+				header.Set("X-FrostAgent-Catalog-Draft", owner)
+				if instanceID != "" {
+					header.Set("X-Instance-ID", instanceID)
+				}
+			}
+		}
+		client := pbconnect.NewModelRouterServiceClient(server.Client(), base)
+		models, err := client.ListUpstreamModels(ctx, list)
+		if err != nil || len(models.Msg.Models) != 0 || len(models.Msg.ModelDetails) != 0 || !strings.Contains(models.Msg.Error, hint) {
+			t.Errorf("expected discovery rejection with %q (activeOnly=%t): %v", hint, active, err)
+		}
+		result, err := client.TestModel(ctx, test)
+		if err != nil || result.Msg.Success || result.Msg.Content != "" || !strings.Contains(result.Msg.Error, hint) {
+			t.Errorf("expected test rejection with %q (activeOnly=%t): %v", hint, active, err)
+		}
+	}
+}
+
 func TestModelManagementSelectedCatalogAndBalanceRetireWithProvider(t *testing.T) {
 	const token = "synthetic-control-token"
 	const owner = "synthetic-editor"
 	const publishedKey = "synthetic-published-key"
 	const previewKey = "synthetic-preview-key"
 	m := testManagerWithGlobal(t, map[string]string{"CONTROL_TOKEN": token})
-	selected := create(t, m, "selected")
-	other := create(t, m, "other")
-	for _, id := range []string{selected.ID, other.ID} {
-		if err := m.Enable(id, true); err != nil {
-			t.Fatal(err)
-		}
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	var block atomic.Bool
@@ -248,7 +276,6 @@ func TestModelManagementSelectedCatalogAndBalanceRetireWithProvider(t *testing.T
 	server := httptest.NewServer(m)
 	defer server.Close()
 	global := pbconnect.NewModelRouterServiceClient(server.Client(), server.URL)
-	bot := pbconnect.NewBotStatusServiceClient(server.Client(), server.URL+"/instances/"+selected.ID)
 	state, err := global.GetState(ctx, connect.NewRequest(&v1.GetStateRequest{}))
 	if err != nil || state.Msg.LoadError != "" {
 		t.Fatalf("load: %v", err)
@@ -265,6 +292,28 @@ func TestModelManagementSelectedCatalogAndBalanceRetireWithProvider(t *testing.T
 	if res, err := global.SetDraftEndpointSecret(ctx, key); err != nil || !res.Msg.Success {
 		t.Fatalf("set key: %v", err)
 	}
+	// Both a valid draft and a published credential exist. Neither authorizes a
+	// preview without an explicitly selected, live official plugin.
+	assertUnavailable := func(t *testing.T, id string) {
+		t.Helper()
+		before := calls.Load()
+		assertModelPreviewsUnavailable(t, server, id, owner, "shared", "model-a")
+		if calls.Load() != before {
+			t.Fatal("unauthorized preview reached upstream")
+		}
+	}
+	assertUnavailable(t, "") // No instances yet; editing and staging a key succeeded.
+	start := func(name string) Info {
+		info := create(t, m, name)
+		if err := m.Enable(info.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		assertUnavailable(t, "") // Even a single active instance is not an implicit selection.
+		return info
+	}
+	selected := start("selected")
+	other := start("other")
+	bot := pbconnect.NewBotStatusServiceClient(server.Client(), server.URL+"/instances/"+selected.ID)
 	list := func(id, page string, active bool) bool {
 		req := connect.NewRequest(&v1.ListUpstreamModelsRequest{EndpointId: "shared", ActiveOnly: active})
 		req.Header().Set("X-Instance-ID", id)
@@ -330,6 +379,7 @@ func TestModelManagementSelectedCatalogAndBalanceRetireWithProvider(t *testing.T
 				t.Fatal("retired call did not return")
 			}
 			block.Store(false)
+			assertUnavailable(t, selected.ID)
 			before := calls.Load()
 			if test.call() || calls.Load() != before {
 				t.Fatal("disabled provider fell back to another instance")

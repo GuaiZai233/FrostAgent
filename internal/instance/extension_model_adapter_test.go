@@ -27,6 +27,7 @@ const (
 	modelFixturePluginID    = "fixture-ts-model"
 	modelFixtureArtifact    = "extension-model"
 	modelFixtureOfficialID  = "fixture-official-endpoint"
+	modelFixtureEntryID     = "official-model-entry"
 	modelFixtureOfficialMD  = "official-model"
 	modelFixtureOfficialKey = "synthetic-official-key"
 	modelFixtureTSModel     = "ts-model"
@@ -88,7 +89,7 @@ func seedInstanceOfficialCatalog(t *testing.T, m *Manager, instanceID, baseURL s
 		ID: modelFixtureOfficialID, DisplayName: "Official endpoint", BaseURL: baseURL + "/v1", Enabled: true,
 	}}
 	cfg.Models = []modelrouter.Model{{
-		ID: "official-model-entry", DisplayName: "Official model", EndpointID: modelFixtureOfficialID,
+		ID: modelFixtureEntryID, DisplayName: "Official model", EndpointID: modelFixtureOfficialID,
 		UpstreamModel: modelFixtureOfficialMD, Enabled: true, Capabilities: append([]string{"text", "tools", "vision"}, extraCapabilities...),
 	}}
 	if err := shared.SaveDraft(cfg); err != nil {
@@ -103,7 +104,7 @@ func seedInstanceOfficialCatalog(t *testing.T, m *Manager, instanceID, baseURL s
 	routes := modelrouter.NewSQL(m.db, instanceID)
 	rcfg := routes.Draft()
 	for _, workload := range modelrouter.Workloads {
-		rcfg.GlobalBindings[workload] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "official-model-entry"}
+		rcfg.GlobalBindings[workload] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: modelFixtureEntryID}
 	}
 	if err := routes.SaveDraft(rcfg); err != nil {
 		t.Fatal(err)
@@ -507,6 +508,13 @@ func TestControlledModelExtensionReplacesOfficialRuntimeLifecycle(t *testing.T) 
 	service, ok = graph.ServiceStatus(modelservice.Name)
 	if !ok || service.ProviderID != modelFixturePluginID || service.Generation != tsStatus.Generation || len(service.Operations) != len(modelFixtureOperations) {
 		t.Fatalf("TS model service: %+v %t", service, ok)
+	}
+	// Owning model does not authorize access to the official shared catalog.
+	management := httptest.NewServer(m)
+	defer management.Close()
+	assertModelPreviewsUnavailable(t, management, info.ID, "synthetic-editor", modelFixtureOfficialID, modelFixtureEntryID)
+	if official.calls.Load() != officialBefore || ts.calls.Load() != 0 {
+		t.Fatal("management preview used a provider after the official plugin was disabled")
 	}
 	reply, err = engine.Models.Provider(modelservice.WorkloadDialogue, time.Second).Chat(t.Context(), req)
 	if err != nil || reply == nil || reply.Message.Content != "ts-reply" || official.calls.Load() != officialBefore || ts.calls.Load() != 1 {

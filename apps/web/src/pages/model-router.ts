@@ -244,7 +244,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         <header class="page-header">
           <div>
             <h1 class="page-title">模型路由器</h1>
-            ${api.hasInstance ? '' : '<p class="text-xs text-muted">请先选择实例以配置路由。</p>'}
+            ${api.hasInstance ? '' : '<p class="text-xs text-muted">可编辑并发布共享目录。配置路由需先选择实例；获取上游模型和测试模型还需启用该实例的官方模型路由器。</p>'}
           </div>
           <div class="flex items-center gap-2 flex-wrap">
             <button class="btn btn-outline btn-sm" id="router-discard" ${busy ? 'disabled' : ''}>放弃改动</button>
@@ -357,7 +357,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
           <td class="font-mono text-xs">${escapeHtml(model.upstreamModel)}</td>
           <td><div class="flex flex-wrap gap-1">${model.capabilities.length ? model.capabilities.map((cap) => `<span class="badge badge-outline">${escapeHtml(cap)}</span>`).join('') : '<span class="text-muted text-xs">未标记</span>'}</div></td>
           <td><div class="flex flex-wrap justify-end gap-1">
-            <button class="btn btn-ghost btn-sm" data-action="test-model" data-id="${id}" ${busy || testingModelId ? 'disabled' : ''} aria-busy="${testing}">${modelTestButtonContent(testing)}</button>
+            <button class="btn btn-ghost btn-sm" data-action="test-model" data-id="${id}" ${!api.hasInstance || busy || testingModelId ? 'disabled' : ''} aria-busy="${testing}">${modelTestButtonContent(testing)}</button>
             <button class="btn btn-ghost btn-icon-sm" data-action="edit-model" data-id="${id}" title="编辑模型" aria-label="编辑模型 ${name}" ${busy ? 'disabled' : ''}>${icon('edit')}</button>
             <button class="btn btn-ghost btn-icon-sm text-destructive" data-action="delete-model" data-id="${id}" title="删除模型" aria-label="删除模型 ${name}" ${busy ? 'disabled' : ''}>${icon('trash')}</button>
           </div></td>
@@ -703,8 +703,9 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
         let fetchedModels: { id: string; displayName: string }[] = [];
         const updateFetchAvailability = () => {
           const custom = draft.endpoints.find((endpoint) => endpoint.id === endpointSelect.value)?.apiFormat === 'custom';
-          fetchButton.disabled = custom || fetchingModels;
-          fetchButton.title = custom ? '自定义端点请手动填写模型名称' : '';
+          fetchButton.disabled = !api.hasInstance || custom || fetchingModels;
+          fetchButton.title = custom ? '自定义端点请手动填写模型名称'
+            : !api.hasInstance ? '请选择已启用官方模型路由器的实例，或手动填写模型名称' : '';
         };
         updateFetchAvailability();
         const displayInput = dialog.querySelector<HTMLInputElement>('#model-name')!;
@@ -987,7 +988,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
   }
 
   async function testModel(modelId: string) {
-    if (busy || testingModelId) return;
+    if (!api.hasInstance || busy || testingModelId) return;
     testingModelId = modelId;
     busy = true;
     render();
@@ -1023,7 +1024,7 @@ export function mountModelRouterPage(container: HTMLElement, api = createModelRo
   function updateModelTestButtons() {
     container.querySelectorAll<HTMLButtonElement>('[data-action="test-model"]').forEach((button) => {
       const testing = testingModelId === button.dataset.id;
-      button.disabled = busy || testingModelId !== '';
+      button.disabled = !api.hasInstance || busy || testingModelId !== '';
       button.setAttribute('aria-busy', String(testing));
       button.innerHTML = modelTestButtonContent(testing);
     });

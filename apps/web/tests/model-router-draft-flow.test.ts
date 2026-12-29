@@ -34,6 +34,7 @@ const upstreamDisplayNames = new Map([
 function fixture(
   initial = create(ModelRouterConfigurationSchema, { version: 1 }),
   upstreamModels = ['synthetic-model', 'unlabeled-model'],
+  withInstance = false,
 ) {
   let active = structuredClone(initial);
   let draft = structuredClone(active);
@@ -101,10 +102,13 @@ function fixture(
     },
   };
   type CatalogAPI = NonNullable<Parameters<typeof createModelRouterEditorAPI>[0]>;
-  const editor = createModelRouterEditorAPI(catalog as CatalogAPI);
+  const routes = withInstance ? {
+    async getModelRouterState() { return { active: create(ModelRouterConfigurationSchema, { version: 1 }), loadError: '' }; },
+  } as CatalogAPI : undefined;
+  const editor = () => createModelRouterEditorAPI(catalog as CatalogAPI, routes);
   const root = document.createElement('div');
   document.body.appendChild(root);
-  let stop = mountModelRouterPage(root, editor);
+  let stop = mountModelRouterPage(root, editor());
   return {
     root, draftKeys, storedKeys,
     get draft() { return draft; },
@@ -120,7 +124,7 @@ function fixture(
     releaseSave() { assert.ok(releaseSave); releaseSave(); },
     releaseList() { assert.ok(releaseList); releaseList(); },
     advanceActiveRevision() { active.revision++; },
-    remount() { stop(); stop = mountModelRouterPage(root, createModelRouterEditorAPI(catalog as CatalogAPI)); },
+    remount() { stop(); stop = mountModelRouterPage(root, editor()); },
     dispose() { stop(); root.remove(); document.querySelectorAll('dialog').forEach((dialog) => dialog.remove()); },
   };
 }
@@ -142,9 +146,12 @@ try {
       models: [{ id: 'fixture-model', endpointId: 'fixture-endpoint', upstreamModel: 'qwen3.5-omni-plus', enabled: true, capabilities: [' STREAM '] }],
     }));
     await settle();
+    assert.match(f.root.textContent ?? '', /官方模型路由器/);
+    assert.equal(f.root.querySelector<HTMLButtonElement>('[data-action="test-model"]')!.disabled, true);
     click(f.root, '[data-action="edit-model"]');
     const dialog = document.querySelector<HTMLDialogElement>('dialog')!;
     await settle();
+    assert.equal(dialog.querySelector<HTMLButtonElement>('#fetch-models')!.disabled, true);
     assert.equal(dialog.querySelector<HTMLInputElement>('.model-cap[value="stream"]')?.checked, true);
     dialog.querySelector<HTMLInputElement>('#model-name')!.value = 'Renamed fixture';
     click(dialog, '#model-confirm');
@@ -152,6 +159,10 @@ try {
     assert.equal(dialog.isConnected, false);
     assert.equal(f.draft.models[0].displayName, 'Renamed fixture');
     assert.deepEqual(f.draft.models[0].capabilities, ['stream'], 'a display-name edit must keep the manual streaming opt-in');
+    click(f.root, '#router-publish');
+    await settle();
+    assert.equal(f.publishes, 1, 'a catalog without an instance must remain editable');
+    assert.equal(f.tests, 0);
     f.dispose();
   }
 
@@ -162,7 +173,7 @@ try {
       'same-name-model',
       ...Array.from({ length: 12 }, (_, index) => `synthetic-model-${index + 3}`),
     ];
-    const f = fixture(undefined, upstreamModels);
+    const f = fixture(undefined, upstreamModels, true);
     await settle();
     const endpointDialog = fillEndpoint(f.root);
     click(endpointDialog, '#endpoint-confirm');

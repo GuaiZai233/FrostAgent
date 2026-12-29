@@ -11,6 +11,7 @@ import (
 	pbconnect "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	"github.com/GuaiZai233/FrostAgent/internal/modelcatalog"
 	router "github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 
 	"connectrpc.com/connect"
@@ -210,6 +211,19 @@ func (s *Service) Publish(
 	}), nil
 }
 
+func previewError(err error, activeOnly bool, redacted string) string {
+	if errors.Is(err, pluginlife.ErrRetired) {
+		if activeOnly {
+			return "model preview unavailable; use --instance to select an instance with the official model router enabled"
+		}
+		return "无法获取上游模型或测试模型，请选择已启用官方模型路由器的实例。"
+	}
+	if activeOnly {
+		return redacted
+	}
+	return err.Error()
+}
+
 func (s *Service) ListUpstreamModels(
 	ctx context.Context,
 	req *connect.Request[v1.ListUpstreamModelsRequest],
@@ -220,10 +234,7 @@ func (s *Service) ListUpstreamModels(
 	}
 	models, err := s.admin.List(ctx, s.previewCatalog(ctx), strings.TrimSpace(req.Msg.GetEndpointId()), owner)
 	if err != nil {
-		message := err.Error()
-		if req.Msg.ActiveOnly {
-			message = "upstream model discovery failed; inspect endpoint and credentials"
-		}
+		message := previewError(err, req.Msg.ActiveOnly, "upstream model discovery failed; inspect endpoint and credentials")
 		return connect.NewResponse(&v1.ListUpstreamModelsResponse{Error: message}), nil
 	}
 	response := &v1.ListUpstreamModelsResponse{
@@ -259,10 +270,7 @@ func (s *Service) TestModel(ctx context.Context, req *connect.Request[v1.TestMod
 	}
 	content, duration, err := s.admin.Test(ctx, s.previewCatalog(ctx), strings.TrimSpace(req.Msg.ModelId), endpointID, owner)
 	if err != nil {
-		message := err.Error()
-		if req.Msg.ActiveOnly {
-			message = "active model test failed; inspect model, endpoint, credentials, and upstream availability"
-		}
+		message := previewError(err, req.Msg.ActiveOnly, "active model test failed; inspect model, endpoint, credentials, and upstream availability")
 		return connect.NewResponse(&v1.TestModelResponse{Error: message, DurationMs: duration.Milliseconds()}), nil
 	}
 	return connect.NewResponse(&v1.TestModelResponse{Success: true, Content: content, DurationMs: duration.Milliseconds()}), nil
