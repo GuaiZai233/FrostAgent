@@ -305,6 +305,10 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 		return nil, fmt.Errorf("API returned error: %s", openAIResp.Error.Message)
 	}
 
+	if len(openAIResp.Choices) > 0 && openAIResp.Choices[0].FinishReason == "error" {
+		return nil, fmt.Errorf("Chat Completions response finished with an error")
+	}
+
 	usage := openAIResp.Usage.coreUsage(false)
 	if c.ObserveUsage != nil {
 		c.ObserveUsage(usage)

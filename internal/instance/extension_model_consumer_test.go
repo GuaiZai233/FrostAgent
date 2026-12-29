@@ -55,17 +55,22 @@ func registerModelProbe(t *testing.T, rt *Runtime) *atomic.Pointer[pluginlife.Ru
 	return &probe
 }
 
-func TestModelExtensionOfficialFilter(t *testing.T) {
+func TestModelExtensionOfficialFinish(t *testing.T) {
+	const stop = `data: {"choices":[{"delta":{"content":"late-text"},"finish_reason":"stop"}]}` + "\n\n"
 	for _, tc := range []struct {
-		op    string
-		extra []string
+		name, op, toolFinish string
+		before, after        string
+		wantRequests         int64
 	}{
-		{"chat", nil},
-		{"stream", []string{"stream"}},
+		{"filtered chat", "chat", "content_filter", "", "", 2},
+		{"filtered stream", "stream", "content_filter", "", "", 2},
+		{"error chat", "chat", "error", "", "", 0},
+		{"override length", "stream", "length", "", stop, 0},
+		{"append tool after stop", "stream", "stop", stop, "", 0},
 	} {
-		t.Run(tc.op, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			m := testManager(t)
-			info := create(t, m, "official-filter")
+			info := create(t, m, "official-finish")
 			var requests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := requests.Add(1)
@@ -81,18 +86,23 @@ func TestModelExtensionOfficialFilter(t *testing.T) {
 				if n > 1 {
 					tool = "ts_echo"
 				}
-				message := fmt.Sprintf(`{"role":"assistant","content":"filtered-text","tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":%q,"arguments":"{}"}}]}`, tool)
+				message := fmt.Sprintf(`{"role":"assistant","content":"probe","tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":%q,"arguments":"{}"}}]}`, tool)
 				const usage = `"usage":{"prompt_tokens":5,"completion_tokens":1}`
 				if !req.Stream {
-					fmt.Fprintf(w, `{"choices":[{"message":%s,"finish_reason":"content_filter"}],%s}`, message, usage)
+					fmt.Fprintf(w, `{"choices":[{"message":%s,"finish_reason":%q}],%s}`, message, tc.toolFinish, usage)
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				fmt.Fprintf(w, `data: {"choices":[{"delta":%s,"finish_reason":"content_filter"}]}`+"\n\n", message)
-				fmt.Fprint(w, `data: {"choices":[],`+usage+`}`+"\n\ndata: [DONE]\n\n")
+				fmt.Fprint(w, tc.before)
+				fmt.Fprintf(w, `data: {"choices":[{"delta":%s,"finish_reason":%q}]}`+"\n\n", message, tc.toolFinish)
+				fmt.Fprint(w, tc.after, `data: {"choices":[],`+usage+`}`+"\n\ndata: [DONE]\n\n")
 			}))
 			t.Cleanup(server.Close)
-			seedInstanceOfficialCatalog(t, m, info.ID, server.URL, tc.extra...)
+			var extra []string
+			if tc.op == "stream" {
+				extra = []string{"stream"}
+			}
+			seedInstanceOfficialCatalog(t, m, info.ID, server.URL, extra...)
 			if err := m.Enable(info.ID, true); err != nil {
 				t.Fatal(err)
 			}
@@ -103,16 +113,16 @@ func TestModelExtensionOfficialFilter(t *testing.T) {
 			})
 			rows, err := rt.Engine.ToolHistory.Export(t.Context())
 			if err != nil || len(rows) != 0 || requests.Load() != 1 || result.Error == nil || !result.LLMFailed {
-				t.Fatalf("filtered agent turn: tools=%d requests=%d failed=%t history error=%v", len(rows), requests.Load(), result.LLMFailed, err)
+				t.Fatalf("invalid agent turn: tools=%d requests=%d failed=%t history error=%v", len(rows), requests.Load(), result.LLMFailed, err)
 			}
 			probe := registerModelProbe(t, rt)
 			out, err := probe.Load().ServiceByName("modelprobe").CallOperation(t.Context(), tc.op, nil)
 			if out != nil || err == nil || requests.Load() != 2 {
-				t.Fatalf("TS received filtered %s: out=%v err=%v requests=%d", tc.op, out, err, requests.Load())
+				t.Fatalf("TS received invalid %s: out=%v err=%v requests=%d", tc.op, out, err, requests.Load())
 			}
 			count, total := modelUsageTotals(t, rt)
-			if count != 2 || total != 12 {
-				t.Fatalf("filtered usage: requests=%d tokens=%d", count, total)
+			if count != tc.wantRequests || total != tc.wantRequests*6 {
+				t.Fatalf("usage: requests=%d tokens=%d", count, total)
 			}
 		})
 	}

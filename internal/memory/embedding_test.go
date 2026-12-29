@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,6 +123,43 @@ func newSQLiteEmbeddingFixture(t *testing.T, handler http.HandlerFunc) embedding
 	}
 	t.Cleanup(func() { db.Close() })
 	return newSQLEmbeddingFixture(t, db, handler)
+}
+
+func TestEmbeddingSearchLockCancellation(t *testing.T) {
+	f := newSQLiteEmbeddingFixture(t, embeddingHandler)
+	m := f.manager
+	owner := SearchScope{Type: ScopePrivate, Owner: "fixture-owner"}
+	group := SearchScope{Type: ScopeGroup, Platform: "fixture", GroupID: "fixture-group"}
+	seedEmbeddingMemory(t, f.store, "note", owner.Owner, "tea")
+	rebuildFixture(t, f, owner)
+	for _, tc := range []struct {
+		name  string
+		lock  sync.Locker
+		scope SearchScope
+	}{
+		{"index state", &m.mu, owner},
+		{"group lookup", &m.groups.mu, group},
+		{"group creation", m.groups.mu.RLocker(), group},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.lock.Lock()
+			// Bound a regression even if Search ignores its own deadline.
+			watchdog := time.AfterFunc(2*time.Second, tc.lock.Unlock)
+			lookup, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+			defer cancel()
+			_, err := m.Search(lookup, tc.scope, "tea", 1)
+			if !watchdog.Stop() {
+				t.Fatalf("lookup waited for lock release: %v", err)
+			}
+			tc.lock.Unlock()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("lookup error: %v", err)
+			}
+		})
+	}
+	if hits, err := m.Search(t.Context(), owner, "tea", 1); err != nil || len(hits) != 1 {
+		t.Fatalf("search after unlock: %v %v", hits, err)
+	}
 }
 
 func TestEmbeddingSQLitePartialChanges(t *testing.T) {

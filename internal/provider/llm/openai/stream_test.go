@@ -29,6 +29,7 @@ func TestChatStreamAggregatesDeltasAndUsage(t *testing.T) {
 			`data: {"role":"assistant","content":"He","reasoning_content":"step ","tool_calls":[{"index":1,"id":"call-B","type":"function","function":{"name":"look","arguments":"{\"id\":"}}]}}],"usage":null}` + "\r\n\r\n",
 			`data: {"choices":[{"index":0,"delta":{"content":"llo","reasoning_content":"one","tool_calls":[{"index":0,"id":"call-A","type":"function","function":{"name":"sea","arguments":"{\"q\":\"fr"}},{"index":1,"function":{"name":"up","arguments":"2}"}}]}}]}` + "\n\n",
 			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"rch","arguments":"ost\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n",
+			`data: {"choices":[{"index":1,"delta":{"content":"ignored"},"finish_reason":"stop"}]}` + "\n\n",
 			`data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0}}}` + "\n\ndata: [DO",
 			"NE]\n\n",
 		} {
@@ -124,6 +125,42 @@ func TestChatRejectsFilteredToolsAndObservesUsage(t *testing.T) {
 			}
 			if len(observed) != 1 || observed[0] == nil || observed[0].TotalTokens != 6 {
 				t.Errorf("filtered usage: %+v", observed)
+			}
+		})
+	}
+}
+
+func TestChatRejectsInvalidToolFinishes(t *testing.T) {
+	const tool = `{"role":"assistant","content":"probe","tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"lookup","arguments":"{}"}}]}`
+	const usage = `"usage":{"prompt_tokens":5,"completion_tokens":1}`
+	const done = `data: {"choices":[],` + usage + `}` + "\n\ndata: [DONE]\n\n"
+	const stop = `{"index":0,"delta":{"content":"late-text"},"finish_reason":"stop"}`
+	const length = `{"index":0,"delta":` + tool + `,"finish_reason":"length"}`
+	frame := func(choices string) string { return `data: {"choices":[` + choices + `]}` + "\n\n" }
+	for _, tc := range []struct {
+		name, body, wantText string
+		stream               bool
+	}{
+		{"ordinary error", `{"choices":[{"message":` + tool + `,"finish_reason":"error"}],` + usage + `}`, "", false},
+		{"override length", frame(length) + frame(stop) + done, "probe", true},
+		{"append tool", frame(`{"delta":{},"finish_reason":"stop"}`) + frame(`{"delta":`+tool+`,"finish_reason":"stop"}`) + done, "", true},
+		{"late delta", frame(length) + frame(`{"delta":{"content":"late"}}`) + done, "probe", true},
+		{"duplicate choice", frame(length+","+stop) + done, "", true},
+		{"same frame error", frame(stop+`,{"index":0,"finish_reason":"error"}`) + done, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "")
+			client.Stream = tc.stream
+			var emitted strings.Builder
+			client.EmitText = func(text string) error { emitted.WriteString(text); return nil }
+			client.ObserveUsage = func(*core.Usage) { t.Error("failed response observed usage") }
+			out, err := client.Chat(t.Context(), core.ChatRequest{Model: "test-model", Tools: []core.Tool{{Name: "lookup"}, {Name: "stay_silent"}}})
+			if err == nil || out != nil || emitted.String() != tc.wantText {
+				t.Errorf("out=%+v emitted=%q err=%v", out, emitted.String(), err)
 			}
 		})
 	}

@@ -179,6 +179,10 @@ func (m *Embeddings) scan() {
 	}
 }
 
+func (m *Embeddings) lockState(ctx context.Context) error {
+	return lockForSearch(ctx, &m.mu, m.mu.TryLock)
+}
+
 func (m *Embeddings) ensure(s SearchScope) (*embeddingState, error) {
 	return m.ensureContext(m.Context(), s)
 }
@@ -201,7 +205,9 @@ func (m *Embeddings) ensureContext(ctx context.Context, s SearchScope) (*embeddi
 		return nil, err
 	}
 	sourceHash := memorySnapshotHash(entries)
-	m.mu.Lock()
+	if err := m.lockState(ctx); err != nil {
+		return nil, err
+	}
 	state := m.states[s]
 	if state == nil {
 		state = &embeddingState{}
@@ -221,7 +227,9 @@ func (m *Embeddings) ensureContext(ctx context.Context, s SearchScope) (*embeddi
 				state.Fingerprint, state.Ready = fp, true
 				state.SourceHash, state.RequestedHash = storedHash, storedHash
 			}
-			m.mu.Lock()
+			if err := m.lockState(ctx); err != nil {
+				return nil, err
+			}
 		}
 		if current := m.states[s]; current != nil {
 			state = current
@@ -590,7 +598,7 @@ func (m *Embeddings) Search(ctx context.Context, s SearchScope, query string, li
 		return nil, err
 	}
 	fp := target.EmbeddingFingerprint
-	generation, err := m.indexGeneration(s, fp)
+	generation, err := m.indexGeneration(ctx, s, fp)
 	if err != nil {
 		return nil, err
 	}
@@ -615,8 +623,10 @@ func (m *Embeddings) Search(ctx context.Context, s SearchScope, query string, li
 	return result, err
 }
 
-func (m *Embeddings) indexGeneration(s SearchScope, fp string) (uint64, error) {
-	m.mu.Lock()
+func (m *Embeddings) indexGeneration(ctx context.Context, s SearchScope, fp string) (uint64, error) {
+	if err := m.lockState(ctx); err != nil {
+		return 0, err
+	}
 	defer m.mu.Unlock()
 	state := m.states[s]
 	if state == nil || !state.Ready || state.Fingerprint != fp {
@@ -626,7 +636,9 @@ func (m *Embeddings) indexGeneration(s SearchScope, fp string) (uint64, error) {
 }
 
 func (m *Embeddings) searchScores(ctx context.Context, s SearchScope, fp string, query []float32, generation uint64) ([]embeddingScore, error) {
-	m.mu.Lock()
+	if err := m.lockState(ctx); err != nil {
+		return nil, err
+	}
 	state := m.states[s]
 	if state == nil || !state.Ready || state.Fingerprint != fp {
 		m.mu.Unlock()
@@ -648,23 +660,28 @@ func (m *Embeddings) searchScores(ctx context.Context, s SearchScope, fp string,
 		}
 	}
 	if errors.Is(err, errEmbeddingDimensionsChanged) {
-		m.invalidateDimensions(s, fp, generation)
+		if lockErr := m.invalidateDimensions(ctx, s, fp, generation); lockErr != nil {
+			return nil, lockErr
+		}
 		return nil, fmt.Errorf("%w: %w", ErrEmbeddingNotReady, err)
 	}
 	return scores, err
 }
 
-func (m *Embeddings) invalidateDimensions(s SearchScope, fp string, generation uint64) {
-	m.mu.Lock()
+func (m *Embeddings) invalidateDimensions(ctx context.Context, s SearchScope, fp string, generation uint64) error {
+	if err := m.lockState(ctx); err != nil {
+		return err
+	}
 	defer m.mu.Unlock()
 	state := m.states[s]
 	// A query against the previous publication must not invalidate a newer one.
 	if state == nil || !state.Ready || state.Fingerprint != fp || state.Generation != generation {
-		return
+		return nil
 	}
 	state.Ready, state.Reflect = false, true
 	state.RetryAt, state.Failures = time.Time{}, 0
 	m.queueLocked(s, state)
+	return nil
 }
 
 type embeddingScore struct {

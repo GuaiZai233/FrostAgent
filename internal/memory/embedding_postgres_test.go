@@ -216,6 +216,59 @@ func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
 	}
 }
 
+func TestPostgresEmbeddingSearchDuringPublication(t *testing.T) {
+	db, config := newEmbeddingPostgresDBWithConfig(t)
+	f := newSQLEmbeddingFixture(t, db, embeddingHandler)
+	s := SearchScope{Type: ScopePrivate, Owner: "fixture-owner"}
+	seedEmbeddingMemory(t, f.store, "note", s.Owner, "tea")
+	rebuildFixture(t, f, s)
+	m := f.manager
+	fp, generation := m.states[s].Fingerprint, m.states[s].Generation
+
+	locker, err := sql.Open("pgx", config.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	guard, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	tx, err := locker.BeginTx(guard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Allow reads but block the worker's DELETE inside the publication lock.
+	if _, err := tx.ExecContext(guard, `LOCK TABLE memory_embedding_scopes IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	m.Update(s)
+	for {
+		var waiting bool
+		if err := tx.QueryRowContext(guard, `SELECT EXISTS (SELECT 1 FROM pg_locks
+			WHERE relation = 'memory_embedding_scopes'::regclass AND mode = 'RowExclusiveLock' AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Enter after the initial SQL read: the publisher holds the entire pool.
+	lookup, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	_, err = m.searchScores(lookup, s, fp, []float32{1, 0}, generation)
+	if !errors.Is(err, context.DeadlineExceeded) || guard.Err() != nil {
+		t.Fatalf("search waited for publication: %v (guard=%v)", err, guard.Err())
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	m.Wait()
+	if state := m.states[s]; !state.Ready || state.Generation <= generation || state.LastError != nil {
+		t.Fatalf("canceled lookup disrupted publication: %+v", state)
+	}
+}
+
 func TestPostgresEmbeddingPartialChanges(t *testing.T) {
 	db := newEmbeddingPostgresDB(t)
 	exerciseEmbeddingPartialChanges(t, func(handler http.HandlerFunc) embeddingFixture {

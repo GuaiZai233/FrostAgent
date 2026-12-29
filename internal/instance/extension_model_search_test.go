@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +24,99 @@ func TestModelExtensionSearchContext(t *testing.T) {
 
 func TestPostgresModelExtensionSearchContext(t *testing.T) {
 	checkModelSearchContext(t, postgresRestoreManager(t))
+}
+
+func TestModelExtensionSearchBlockedWriter(t *testing.T) {
+	m := testManager(t)
+	rt := modelHTTPRuntime(t, m, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/embeddings" {
+			fmt.Fprint(w, `{"data":[{"embedding":[0,1]}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"live"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+	})
+	scope := runtimescope.New(nil, nil, nil)
+	t.Cleanup(func() { scope.Cancel(); scope.Wait() })
+	store := memory.NewSQLStore(m.db, rt.Engine.InstanceID)
+	groups := memory.NewSQLGroupManager(m.db, rt.Engine.InstanceID, scope)
+	models := rt.Engine.Models
+	indexes, err := memory.NewEmbeddings(scope, store, groups, models, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := memory.SearchScope{Type: memory.ScopePrivate, Owner: "fixture-owner"}
+	group := memory.SearchScope{Type: memory.ScopeGroup, Platform: "fixture", GroupID: "fixture-group"}
+	g, err := groups.GetGroupStoreForPlatform(group.Platform, group.GroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the only SQL connection. Both validators run under their respective
+	// write locks, before the writers try to use the connection.
+	guard, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+	defer cancel()
+	tx, err := m.db.SQL.BeginTx(guard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked, written := make(chan struct{}, 2), make(chan error, 2)
+	validate := func() bool { locked <- struct{}{}; return true }
+	go func() {
+		written <- store.SaveConditionally(memory.MemoryEntry{ID: "note", Owner: owner.Owner, Content: "note", Source: memory.SourceManual}, validate)
+	}()
+	go func() {
+		written <- g.SaveGroupEntriesConditionallyContext(t.Context(), []memory.MemoryEntry{{ID: "group-note", Content: "note", Source: memory.SourceManual}}, validate)
+	}()
+	resume := sync.OnceFunc(func() {
+		_ = tx.Rollback()
+		for range 2 {
+			if err := <-written; err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	defer resume()
+	for range 2 {
+		select {
+		case <-locked:
+		case <-guard.Done():
+			t.Fatal("writers did not acquire both locks")
+		}
+	}
+
+	// All-private search needs the store before it can resolve a model. The
+	// callback must drain on the VM deadline, not when the SQL writer finishes.
+	var lookupErr error
+	out, err := models.Provider(modelservice.WorkloadDialogue, 8*time.Second).Stream(t.Context(), core.ChatRequest{}, func(live context.Context, _ string) error {
+		_, lookupErr = indexes.Search(live, memory.SearchScope{Type: memory.ScopePrivate}, "note", 1)
+		return lookupErr
+	})
+	if err == nil || out != nil || !errors.Is(lookupErr, context.DeadlineExceeded) || guard.Err() != nil {
+		t.Fatalf("stream=%v search=%v guard=%v", err, lookupErr, guard.Err())
+	}
+	probe, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	if _, err := models.Snapshot(probe).Resolve(probe, modelservice.WorkloadDialogue, modelservice.Scope{}); err != nil || guard.Err() != nil || len(written) != 0 {
+		t.Fatalf("VM did not recover before writers resumed: %v", err)
+	}
+	for _, s := range []memory.SearchScope{owner, group} {
+		lookup, stop := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		_, err := indexes.Search(lookup, s, "note", 1)
+		stop()
+		if !errors.Is(err, context.DeadlineExceeded) || guard.Err() != nil {
+			t.Fatalf("search %+v waited for a writer: %v (guard=%v)", s, err, guard.Err())
+		}
+	}
+	resume()
+	for _, s := range []memory.SearchScope{owner, group} {
+		indexes.Update(s)
+		indexes.Wait()
+		hits, err := indexes.Search(t.Context(), s, "note", 1)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("search %+v after writer committed: hits=%d err=%v", s, len(hits), err)
+		}
+	}
 }
 
 func checkModelSearchContext(t *testing.T, m *Manager) {

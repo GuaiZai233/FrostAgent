@@ -67,56 +67,60 @@ func decodeChatStream(body io.Reader, emit func(string) error) (chatResponse, er
 		if chunk.Usage != nil {
 			usage = chunk.Usage
 		}
-		// Check the whole frame before emitting any text. Once filtered, only
-		// drain for usage and [DONE]; later deltas cannot revive the response.
-		for _, update := range chunk.Choices {
-			if update.Index == 0 && update.FinishReason == "content_filter" {
-				choice.FinishReason = update.FinishReason
-				break
-			}
-		}
 		if choice.FinishReason == "content_filter" {
+			// The result is already unusable. Drain only for usage and [DONE].
 			continue
 		}
-		for _, update := range chunk.Choices {
-			// The request uses the default of one choice, and Chat returns choice zero.
-			if update.Index != 0 {
+		// Validate the entire frame before emitting. Only choice zero is requested;
+		// it can appear once per frame and never again after a finish reason.
+		selected := -1
+		for i := range chunk.Choices {
+			if chunk.Choices[i].Index != 0 {
 				continue
 			}
-			if update.FinishReason == "error" {
-				return chatResponse{}, fmt.Errorf("Chat Completions stream finished with an error")
+			if selected >= 0 || choice.FinishReason != "" {
+				return chatResponse{}, fmt.Errorf("duplicate or late choice in Chat Completions stream")
 			}
-			if update.FinishReason != "" {
-				choice.FinishReason = update.FinishReason
-			}
-			delta := update.Delta
-			if delta.Role != "" {
-				choice.Message.Role = delta.Role
-			}
-			if delta.Content != nil {
-				hasContent = true
-				content.WriteString(*delta.Content)
-				if emit != nil && *delta.Content != "" {
-					if err := emit(*delta.Content); err != nil {
-						return chatResponse{}, err
-					}
+			selected = i
+		}
+		if selected < 0 {
+			continue
+		}
+		update := chunk.Choices[selected]
+		choice.FinishReason = update.FinishReason
+		switch choice.FinishReason {
+		case "error":
+			return chatResponse{}, fmt.Errorf("Chat Completions stream finished with an error")
+		case "content_filter":
+			continue
+		}
+		delta := update.Delta
+		if delta.Role != "" {
+			choice.Message.Role = delta.Role
+		}
+		if delta.Content != nil {
+			hasContent = true
+			content.WriteString(*delta.Content)
+			if emit != nil && *delta.Content != "" {
+				if err := emit(*delta.Content); err != nil {
+					return chatResponse{}, err
 				}
 			}
-			if delta.ReasoningContent != nil {
-				hasReasoning = true
-				reasoning.WriteString(*delta.ReasoningContent)
+		}
+		if delta.ReasoningContent != nil {
+			hasReasoning = true
+			reasoning.WriteString(*delta.ReasoningContent)
+		}
+		for _, tool := range delta.ToolCalls {
+			if tool.Index == nil || *tool.Index < 0 {
+				return chatResponse{}, fmt.Errorf("invalid tool call index in Chat Completions stream")
 			}
-			for _, tool := range delta.ToolCalls {
-				if tool.Index == nil || *tool.Index < 0 {
-					return chatResponse{}, fmt.Errorf("invalid tool call index in Chat Completions stream")
-				}
-				call := tools[*tool.Index]
-				if call == nil {
-					call = &streamedToolCall{}
-					tools[*tool.Index] = call
-				}
-				call.append(tool.toolCall)
+			call := tools[*tool.Index]
+			if call == nil {
+				call = &streamedToolCall{}
+				tools[*tool.Index] = call
 			}
+			call.append(tool.toolCall)
 		}
 	}
 	if choice.FinishReason == "" {
