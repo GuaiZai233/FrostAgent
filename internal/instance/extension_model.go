@@ -57,30 +57,6 @@ func (m *Manager) RegisterControlledModel(ctx context.Context, cfg ModelExtensio
 	return rt.assembly.lifecycle.Register(ctx, def, true)
 }
 
-type modelExtensionState struct {
-	runtime  *Runtime
-	identity pluginpoc.ExtensionIdentity
-}
-
-func (s *modelExtensionState) validateHost(run *pluginlife.Run) error {
-	if s == nil || s.runtime == nil || run == nil {
-		return pluginpoc.ErrDenied
-	}
-	rt := s.runtime
-	if rt.Engine == nil || rt.assembly == nil || rt.assembly.lifecycle == nil ||
-		rt.Engine.InstanceID == "" || s.identity.Instance != rt.Engine.InstanceID ||
-		s.identity.PluginID == "" || run.ID() != s.identity.PluginID {
-		return pluginpoc.ErrDenied
-	}
-	if s.identity.Generation != 0 && s.identity.Generation != run.Generation {
-		return pluginpoc.ErrDenied
-	}
-	if !rt.assembly.lifecycle.OwnsRun(run) {
-		return pluginpoc.ErrDenied
-	}
-	return nil
-}
-
 var modelExtensionOperations = []string{"snapshot", "resolve", "chat", "stream", "embed"}
 
 // NewControlledModelDefinition builds one pluginlife definition that provides
@@ -88,9 +64,10 @@ var modelExtensionOperations = []string{"snapshot", "resolve", "chat", "stream",
 // declares all five operations; the Host binds the typed modelservice contract
 // to that declaration instead of exposing a JSON-only approximation.
 func NewControlledModelDefinition(cfg ModelExtensionAdapterConfig) (pluginlife.Definition, error) {
-	if cfg.Runtime == nil || cfg.Runtime.Engine == nil || cfg.Runtime.Engine.InstanceID == "" ||
-		cfg.Runtime.assembly == nil || cfg.Runtime.assembly.lifecycle == nil ||
-		cfg.Capabilities == nil || !cfg.Capabilities.Owns(cfg.Identity) || cfg.Identity.Instance != cfg.Runtime.Engine.InstanceID ||
+	rt := cfg.Runtime
+	if rt == nil || rt.Scope == nil || rt.models == nil || rt.assembly == nil || rt.assembly.lifecycle == nil ||
+		rt.Scope != rt.assembly.scope || cfg.Identity.Instance == "" || cfg.Identity.Instance != rt.Scope.InstanceID() ||
+		cfg.Capabilities == nil || !cfg.Capabilities.Owns(cfg.Identity) ||
 		len(cfg.Spec.ProvidesServices) != 1 {
 		return pluginlife.Definition{}, pluginpoc.ErrInvalid
 	}
@@ -106,7 +83,7 @@ func NewControlledModelDefinition(cfg ModelExtensionAdapterConfig) (pluginlife.D
 		!slices.Equal(slices.Sorted(slices.Values(service.Operations)), slices.Sorted(slices.Values(modelExtensionOperations))) {
 		return pluginlife.Definition{}, pluginpoc.ErrInvalid
 	}
-	state := &modelExtensionState{runtime: cfg.Runtime, identity: cfg.Identity}
+	assembly, models := rt.assembly, rt.models
 	def, err := pluginpoc.NewExtensionDefinition(pluginpoc.ExtensionConfig{
 		Identity:            cfg.Identity,
 		Version:             cfg.Version,
@@ -120,7 +97,7 @@ func NewControlledModelDefinition(cfg ModelExtensionAdapterConfig) (pluginlife.D
 			if provided.Name != modelservice.Name {
 				return false, nil
 			}
-			if err := cfg.Capabilities.Provide(run, ext, cfg.Runtime.Engine.TokenUsage, cfg.Runtime.Scope.Log()); err != nil {
+			if err := cfg.Capabilities.Provide(run, ext, models.usage, assembly.scope.Log()); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -131,7 +108,10 @@ func NewControlledModelDefinition(cfg ModelExtensionAdapterConfig) (pluginlife.D
 	}
 	activate := def.Activate
 	def.Activate = func(ctx context.Context, run *pluginlife.Run) error {
-		if err := state.validateHost(run); err != nil {
+		if rt.assembly != assembly || rt.Scope != assembly.scope || rt.models != models {
+			return pluginpoc.ErrDenied
+		}
+		if err := assembly.validateExtension(run, cfg.Identity); err != nil {
 			return err
 		}
 		return activate(ctx, run)

@@ -35,7 +35,10 @@ func (d *runtimeBuild) hostManagement() {
 	var sessionManager *llm.SessionManager
 	var models *modelservice.Client
 	if d.Engine != nil {
-		sessionManager, models = d.Engine.SessionManager, d.Engine.Models
+		sessionManager = d.Engine.SessionManager
+	}
+	if d.models != nil {
+		models = d.models.client
 	}
 	settingsService.SetEmbeddingStorage(backend, func(ctx context.Context) error {
 		if models == nil {

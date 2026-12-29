@@ -16,6 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 var pluginGeneration atomic.Uint64
@@ -25,6 +26,8 @@ type runtimeAssembly struct {
 	lifecycle    *pluginlife.Manager
 	events       *observation.Bus
 	eventHub     *events.Hub
+	tools        *toolruntime.Registry
+	foreground   func(context.Context) (session, platform, actor string, ok bool)
 	quotas       *pluginquota.Manager
 	nativeIDs    []string
 	protectedIDs []string
@@ -114,7 +117,7 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 			return fmt.Errorf("nil runtime closer for %q", closer.name)
 		}
 	}
-	registry, err := builtinPlugins(b.runtimeHost, quota, b.Engine)
+	registry, err := builtinPlugins(b.runtimeHost, quota, b.Runtime)
 	if err != nil {
 		return err
 	}
@@ -151,6 +154,10 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 		return err
 	}
 	complete := false
+	a.tools = new(toolruntime.Registry)
+	if err := a.tools.BindInstance(b.instanceID); err != nil {
+		return err
+	}
 	if b.Engine != nil {
 		b.catalog = append(b.catalog, registry.catalog...)
 		engine := b.Engine
@@ -163,6 +170,25 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 		if err := b.installTools(); err != nil {
 			return err
 		}
+		host := engine.ExtensionHost()
+		a.foreground = func(ctx context.Context) (string, string, string, bool) {
+			run, ok := host.Resolve(ctx)
+			return run.SessionID, run.ActorPlatform, run.ActorUserID, ok
+		}
+	} else {
+		// Registration is independent of a foreground consumer. In its absence
+		// nothing may discover or execute an ordinary extension tool.
+		a.tools.SetExtensionHostPolicy(llm.ReservedExtensionHostTool)
+		foreground := func(ctx context.Context) bool {
+			_, _, _, ok := a.resolveForeground(ctx)
+			return ok
+		}
+		a.tools.SetExtensionAccessPolicy(toolruntime.ExtensionAccessPolicy{
+			Foreground: foreground,
+			Execute: func(ctx context.Context, name string) bool {
+				return foreground(ctx) && llm.ToolEnabledForScope(a.scope, name)
+			},
+		})
 	}
 	if err := b.register(registry.registered); err != nil {
 		return err
@@ -175,6 +201,14 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 	return nil
 }
 
+func (a *runtimeAssembly) resolveForeground(ctx context.Context) (string, string, string, bool) {
+	if a.foreground == nil || ctx == nil || ctx.Err() != nil || a.scope.Lifetime().Err() != nil {
+		return "", "", "", false
+	}
+	session, platform, actor, ok := a.foreground(ctx)
+	return session, platform, actor, ok && session != "" && platform != "" && actor != ""
+}
+
 func (b *runtimeBuild) installTools() error {
 	for _, set := range [][]llm.ToolExecutor{b.tools, b.childTools, b.catalog} {
 		for _, tool := range set {
@@ -183,7 +217,7 @@ func (b *runtimeBuild) installTools() error {
 			}
 		}
 	}
-	if err := b.Engine.InstallTools(b.tools, b.childTools); err != nil {
+	if err := b.Engine.InstallToolsInto(b.assembly.tools, b.tools, b.childTools); err != nil {
 		return fmt.Errorf("register instance tools: %w", err)
 	}
 	// Only the installed handles grant execution. The management projection
