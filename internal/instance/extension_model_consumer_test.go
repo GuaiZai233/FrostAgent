@@ -6,33 +6,30 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 )
 
-func TestControlledModelExtensionConsumerAcrossProviders(t *testing.T) {
-	m := testManager(t)
-	info := create(t, m, "model-consumer")
-	official := newOfficialModelMock(t)
-	seedInstanceOfficialCatalog(t, m, info.ID, official.server.URL)
-	if err := m.Enable(info.ID, true); err != nil {
-		t.Fatal(err)
-	}
-	rt := m.instances[info.ID].runtime
+const modelConsumerID = "fixture-model-consumer"
+
+func registerModelProbe(t *testing.T, rt *Runtime) *atomic.Pointer[pluginlife.Run] {
+	t.Helper()
 	graph := rt.assembly.lifecycle
-	t.Cleanup(func() { _ = graph.Close() })
 	script := adapterLoadFixture(t, "extension-model-consumer")
-	const consumerID = "fixture-model-consumer"
 	def, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
 		Runtime: rt, Engine: rt.Engine, Hub: rt.assembly.eventHub,
-		Identity: pluginpoc.ExtensionIdentity{Instance: info.ID, PluginID: consumerID, ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()},
+		Identity: pluginpoc.ExtensionIdentity{Instance: rt.Engine.InstanceID, PluginID: modelConsumerID, ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()},
 		Spec: pluginpoc.ExtensionSpec{
 			RequiresServices: []string{modelservice.Name},
 			ProvidesServices: []pluginpoc.ExtensionServiceSpec{{Name: "modelprobe", Operations: []string{"chat", "stream", "embed"}}},
@@ -45,7 +42,7 @@ func TestControlledModelExtensionConsumerAcrossProviders(t *testing.T) {
 	if err := graph.Register(t.Context(), def, true); err != nil {
 		t.Fatal(err)
 	}
-	adapterWaitState(t, graph, consumerID, pluginlife.Active)
+	adapterWaitState(t, graph, modelConsumerID, pluginlife.Active)
 	var probe atomic.Pointer[pluginlife.Run]
 	err = graph.Register(t.Context(), pluginlife.Definition{
 		ID: "test-model-probe", Version: "1.0.0", Source: pluginlife.Native, RequiresServices: []string{"modelprobe"},
@@ -54,6 +51,85 @@ func TestControlledModelExtensionConsumerAcrossProviders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	adapterWaitState(t, graph, "test-model-probe", pluginlife.Active)
+	return &probe
+}
+
+func TestModelExtensionOfficialFilter(t *testing.T) {
+	for _, tc := range []struct {
+		op    string
+		extra []string
+	}{
+		{"chat", nil},
+		{"stream", []string{"stream"}},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			m := testManager(t)
+			info := create(t, m, "official-filter")
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := requests.Add(1)
+				var req struct {
+					Stream bool `json:"stream"`
+				}
+				if json.NewDecoder(r.Body).Decode(&req) != nil || n > 2 || req.Stream != (tc.op == "stream") || r.Header.Get("Authorization") != "Bearer "+modelFixtureOfficialKey {
+					t.Error("unexpected official request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				tool := "get_frostagent_info"
+				if n > 1 {
+					tool = "ts_echo"
+				}
+				message := fmt.Sprintf(`{"role":"assistant","content":"filtered-text","tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":%q,"arguments":"{}"}}]}`, tool)
+				const usage = `"usage":{"prompt_tokens":5,"completion_tokens":1}`
+				if !req.Stream {
+					fmt.Fprintf(w, `{"choices":[{"message":%s,"finish_reason":"content_filter"}],%s}`, message, usage)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, `data: {"choices":[{"delta":%s,"finish_reason":"content_filter"}]}`+"\n\n", message)
+				fmt.Fprint(w, `data: {"choices":[],`+usage+`}`+"\n\ndata: [DONE]\n\n")
+			}))
+			t.Cleanup(server.Close)
+			seedInstanceOfficialCatalog(t, m, info.ID, server.URL, tc.extra...)
+			if err := m.Enable(info.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			rt := m.instances[info.ID].runtime
+			t.Cleanup(func() { _ = rt.assembly.lifecycle.Close() })
+			result := rt.Engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "probe"}}, llm.RunContext{
+				InstanceID: info.ID, SessionID: adapterFixtureSession, ActorPlatform: "fixture", ActorUserID: "fixture-actor",
+			})
+			rows, err := rt.Engine.ToolHistory.Export(t.Context())
+			if err != nil || len(rows) != 0 || requests.Load() != 1 || result.Error == nil || !result.LLMFailed {
+				t.Fatalf("filtered agent turn: tools=%d requests=%d failed=%t history error=%v", len(rows), requests.Load(), result.LLMFailed, err)
+			}
+			probe := registerModelProbe(t, rt)
+			out, err := probe.Load().ServiceByName("modelprobe").CallOperation(t.Context(), tc.op, nil)
+			if out != nil || err == nil || requests.Load() != 2 {
+				t.Fatalf("TS received filtered %s: out=%v err=%v requests=%d", tc.op, out, err, requests.Load())
+			}
+			count, total := modelUsageTotals(t, rt)
+			if count != 2 || total != 12 {
+				t.Fatalf("filtered usage: requests=%d tokens=%d", count, total)
+			}
+		})
+	}
+}
+
+func TestControlledModelExtensionConsumerAcrossProviders(t *testing.T) {
+	m := testManager(t)
+	info := create(t, m, "model-consumer")
+	official := newOfficialModelMock(t)
+	seedInstanceOfficialCatalog(t, m, info.ID, official.server.URL)
+	if err := m.Enable(info.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[info.ID].runtime
+	graph := rt.assembly.lifecycle
+	t.Cleanup(func() { _ = graph.Close() })
+	probe := registerModelProbe(t, rt)
 	invoke := func(operation string, expected ...string) {
 		t.Helper()
 		adapterWaitState(t, graph, "test-model-probe", pluginlife.Active)
@@ -83,7 +159,7 @@ func TestControlledModelExtensionConsumerAcrossProviders(t *testing.T) {
 	if err := graph.Disable(modelrouter.PluginID); err != nil {
 		t.Fatal(err)
 	}
-	adapterWaitState(t, graph, consumerID, pluginlife.Waiting)
+	adapterWaitState(t, graph, modelConsumerID, pluginlife.Waiting)
 	ts := newTSModelMock(t)
 	modelFixtureDefinition(t, m, rt, graph, ts.server.URL, modelFixturePluginID)
 	invoke("chat", "ts-reply", modelFixtureTSModel, `"TotalTokens":5`)
@@ -95,7 +171,7 @@ func TestControlledModelExtensionConsumerAcrossProviders(t *testing.T) {
 	if err := graph.Disable(modelFixturePluginID); err != nil {
 		t.Fatal(err)
 	}
-	adapterWaitState(t, graph, consumerID, pluginlife.Waiting)
+	adapterWaitState(t, graph, modelConsumerID, pluginlife.Waiting)
 	if err := graph.Enable(t.Context(), modelrouter.PluginID); err != nil {
 		t.Fatal(err)
 	}

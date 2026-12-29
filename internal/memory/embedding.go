@@ -180,8 +180,13 @@ func (m *Embeddings) scan() {
 }
 
 func (m *Embeddings) ensure(s SearchScope) (*embeddingState, error) {
+	return m.ensureContext(m.Context(), s)
+}
+
+// Foreground checks must retain the caller's deadline and service call path.
+// Any rebuild queued here is shared and still runs under the instance scope.
+func (m *Embeddings) ensureContext(ctx context.Context, s SearchScope) (*embeddingState, error) {
 	s = s.normalized()
-	ctx := m.Context()
 	snapshot := m.models.Snapshot(ctx)
 	target, err := snapshot.Resolve(ctx, modelservice.WorkloadEmbedding, modelservice.Scope(s.route()))
 	if err != nil {
@@ -191,7 +196,7 @@ func (m *Embeddings) ensure(s SearchScope) (*embeddingState, error) {
 	if fp == "" {
 		return nil, fmt.Errorf("Embedding 模型未配置或不可用: %w", pluginlife.ErrOperation)
 	}
-	entries, err := m.entries(s)
+	entries, err := m.entries(ctx, s)
 	if err != nil {
 		return nil, err
 	}
@@ -200,23 +205,28 @@ func (m *Embeddings) ensure(s SearchScope) (*embeddingState, error) {
 	state := m.states[s]
 	if state == nil {
 		state = &embeddingState{}
-		m.states[s] = state
 		if m.vectorType != "" {
-			stored, storedHash, loadErr := m.persistedState(m.Context(), s)
-			if loadErr != nil {
-				m.mu.Unlock()
-				return nil, loadErr
+			// A blocked cold read must not hold up other scopes. Publish only a
+			// complete state, and never overwrite a concurrent initialization.
+			m.mu.Unlock()
+			stored, storedHash, err := m.persistedState(ctx, s)
+			if err != nil {
+				return nil, err
 			}
 			if stored == fp {
-				state.Fingerprint, state.Ready = fp, true
-				state.SourceHash = storedHash
-				state.RequestedHash = storedHash
-				state.Vectors, loadErr = m.persistedHashes(m.Context(), s)
-				if loadErr != nil {
-					m.mu.Unlock()
-					return nil, loadErr
+				state.Vectors, err = m.persistedHashes(ctx, s)
+				if err != nil {
+					return nil, err
 				}
+				state.Fingerprint, state.Ready = fp, true
+				state.SourceHash, state.RequestedHash = storedHash, storedHash
 			}
+			m.mu.Lock()
+		}
+		if current := m.states[s]; current != nil {
+			state = current
+		} else {
+			m.states[s] = state
 		}
 	}
 	if state.Fingerprint != fp {
@@ -370,21 +380,13 @@ func embeddingRecoveryDelay(failures int) time.Duration {
 	return min(delay, 5*time.Minute)
 }
 
-func (m *Embeddings) entries(s SearchScope) ([]MemoryEntry, error) {
-	if s.Type == ScopeGroup {
-		g, err := m.groups.GetGroupStoreForPlatform(s.Platform, s.GroupID)
-		if err != nil {
-			return nil, err
-		}
-		entries, err := g.ListAll()
-		return embeddingEligible(entries), err
-	}
-	if s.Owner == "" {
-		entries, err := m.store.ListAll()
-		return embeddingEligible(entries), err
-	}
-	entries, err := m.store.ListByOwner(s.Owner)
-	return embeddingEligible(entries), err
+func (m *Embeddings) entries(ctx context.Context, s SearchScope) ([]MemoryEntry, error) {
+	var entries []MemoryEntry
+	err := m.withEntriesLocked(ctx, s, func(current []MemoryEntry) error {
+		entries = current
+		return nil
+	})
+	return entries, err
 }
 
 func embeddingEligible(entries []MemoryEntry) []MemoryEntry {
@@ -449,7 +451,7 @@ func (m *Embeddings) rebuild(ctx context.Context, s SearchScope, fp string, snap
 	if target.EmbeddingFingerprint != fp {
 		return ErrConditionFailed
 	}
-	entries, err := m.entries(s)
+	entries, err := m.entries(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -476,7 +478,7 @@ func (m *Embeddings) rebuild(ctx context.Context, s SearchScope, fp string, snap
 			}
 		}
 	}
-	entries, err = m.entries(s)
+	entries, err = m.entries(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -523,7 +525,7 @@ func (m *Embeddings) rebuild(ctx context.Context, s SearchScope, fp string, snap
 	if current.EmbeddingFingerprint != fp {
 		return ErrConditionFailed
 	}
-	return m.withEntriesLocked(s, func(after []MemoryEntry) error {
+	return m.withEntriesLocked(ctx, s, func(after []MemoryEntry) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -580,7 +582,7 @@ func (m *Embeddings) Search(ctx context.Context, s SearchScope, query string, li
 	if s.Type == ScopePrivate && s.Owner == "" {
 		return m.searchAllPrivate(ctx, query, limit)
 	}
-	if _, err := m.ensure(s); err != nil {
+	if _, err := m.ensureContext(ctx, s); err != nil {
 		return nil, err
 	}
 	target, provider, err := m.models.EmbeddingSession(ctx, modelservice.Scope(s.route()))
@@ -602,7 +604,7 @@ func (m *Embeddings) Search(ctx context.Context, s SearchScope, query string, li
 	}
 	queryVector := response.Vectors[0]
 	var result []MemoryEntry
-	err = m.withEntriesLocked(s, func(entries []MemoryEntry) error {
+	err = m.withEntriesLocked(ctx, s, func(entries []MemoryEntry) error {
 		scores, err := m.searchScores(ctx, s, fp, queryVector, generation)
 		if err != nil {
 			return err

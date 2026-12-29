@@ -80,7 +80,7 @@ func newOfficialModelMock(t *testing.T) *officialModelMock {
 	return mock
 }
 
-func seedInstanceOfficialCatalog(t *testing.T, m *Manager, instanceID, baseURL string) {
+func seedInstanceOfficialCatalog(t *testing.T, m *Manager, instanceID, baseURL string, extraCapabilities ...string) {
 	t.Helper()
 	shared := modelrouter.NewSQL(m.db, "")
 	cfg := shared.Draft()
@@ -89,7 +89,7 @@ func seedInstanceOfficialCatalog(t *testing.T, m *Manager, instanceID, baseURL s
 	}}
 	cfg.Models = []modelrouter.Model{{
 		ID: "official-model-entry", DisplayName: "Official model", EndpointID: modelFixtureOfficialID,
-		UpstreamModel: modelFixtureOfficialMD, Enabled: true, Capabilities: []string{"text", "tools", "vision"},
+		UpstreamModel: modelFixtureOfficialMD, Enabled: true, Capabilities: append([]string{"text", "tools", "vision"}, extraCapabilities...),
 	}}
 	if err := shared.SaveDraft(cfg); err != nil {
 		t.Fatal(err)

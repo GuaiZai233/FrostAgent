@@ -1,4 +1,5 @@
 import { defineExtension } from '../../src/extension';
+import { utf8Prefix } from '../../src/index';
 
 function record(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value))
@@ -184,8 +185,41 @@ function readLine(call: HostCall, token: string) {
     const part = record(call.capability('network.http', 'read', { token }));
     if (part.done === true || typeof part.line !== 'string') throw Error();
     line += part.line;
-    if (part.more !== true) return line.trim();
+    if (part.more === true) continue;
+    if (!line.endsWith('\n') && !line.endsWith('\r')) throw Error();
+    return line.slice(0, line.endsWith('\r\n') ? -2 : -1);
   }
+}
+
+// Only a blank line dispatches an event. A later field can still make a
+// pending [DONE] an error, or contribute another line to the same payload.
+function eventReader(call: HostCall, token: string) {
+  let first = true;
+  return () => {
+    const data: string[] = [];
+    let bytes = 0;
+    let failed = false;
+    for (;;) {
+      let line = readLine(call, token);
+      if (first && line.startsWith('\uFEFF')) line = line.slice(1);
+      first = false;
+      if (!line) {
+        if (failed) throw Error();
+        if (data.length) return data.join('\n');
+        continue;
+      }
+      const colon = line.indexOf(':');
+      const field = colon < 0 ? line : line.slice(0, colon);
+      let value = colon < 0 ? '' : line.slice(colon + 1);
+      if (value.startsWith(' ')) value = value.slice(1);
+      if (field === 'event' && value.trim() === 'error') failed = true;
+      if (field === 'data') {
+        bytes += utf8Prefix(value).size + (data.length ? 1 : 0);
+        if (bytes > 32 * 1024) throw Error();
+        data.push(value);
+      }
+    }
+  };
 }
 
 function responseFrom(raw: unknown) {
@@ -274,18 +308,17 @@ export const model = defineExtension((core) => {
         let finishReason = '';
         const calls = new Map<number, { id: string; type: string; function: { name: string; arguments: string } }>();
         let usage: unknown = null;
+        const readEvent = eventReader(call, token);
         for (;;) {
-          const line = readLine(call, token);
-          if (!line || line.startsWith(':')) continue;
-          if (line.startsWith('event:') && line.slice(6).trim() === 'error') throw Error();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (payload === '[DONE]') break;
+          const payload = readEvent();
+          if (payload.trim() === '[DONE]') break;
           const event = record(JSON.parse(payload));
           if (event.error || (event.code !== undefined && event.message)) throw Error();
           if (event.usage !== undefined && event.usage !== null) usage = usageFrom(event.usage);
           if (!Array.isArray(event.choices) || event.choices.length === 0) continue;
-          const choice = event.choices.map(record).find(c => c.index === undefined || c.index === 0);
+          const updates = event.choices.map(record).filter(c => c.index === undefined || c.index === 0);
+          if (updates.length > 1) throw Error();
+          const choice = updates[0];
           if (!choice) continue;
           if (finishReason || choice.finish_reason === 'error') throw Error();
           if (typeof choice.finish_reason === 'string' && choice.finish_reason) {

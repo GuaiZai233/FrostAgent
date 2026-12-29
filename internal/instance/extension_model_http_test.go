@@ -48,6 +48,19 @@ func modelHTTPRuntime(t *testing.T, m *Manager, serve http.HandlerFunc) *Runtime
 	return rt
 }
 
+func modelUsageTotals(t *testing.T, rt *Runtime) (requests, tokens int64) {
+	t.Helper()
+	snap, err := rt.Engine.TokenUsage.Snapshot(t.Context())
+	if err != nil || snap.Incomplete {
+		t.Fatalf("missing usage: %v", err)
+	}
+	for _, row := range snap.Modules {
+		requests += row.Requests
+		tokens += row.Total.Value
+	}
+	return requests, tokens
+}
+
 func TestModelExtensionStreamEscaping(t *testing.T) {
 	const prefix = `data: {"choices":[{"delta":{"content":"`
 	const suffix = `"},"finish_reason":"stop"}]}` + "\n"
@@ -85,6 +98,58 @@ func TestModelExtensionStreamEscaping(t *testing.T) {
 			}
 		} else if err != nil || out == nil || out.Message.Content != text || got.String() != text {
 			t.Fatalf("case %d: got %d delta bytes, want %d, err=%v", i, got.Len(), len(text), err)
+		}
+	}
+}
+
+func TestModelExtensionStreamEvents(t *testing.T) {
+	const tool = `data: {"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"ts_echo","arguments":"{}"}}]}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	type streamCase struct {
+		name, body string
+		valid      bool
+	}
+	cases := []streamCase{
+		{"EOF without terminator", tool + "data: [DONE]", false},
+		{"EOF before dispatch", tool + "data: [DONE]\n", false},
+		{"CRLF without dispatch", tool + "data: [DONE]\r\n", false},
+		{"late error field", tool + "data: [DONE]\nevent: error\n\n", false},
+		{"late data field", tool + "data: [DONE]\ndata: not-done\n\n", false},
+		{"whitespace is not a blank line", tool + "data: [DONE]\n \n", false},
+		{"overlong CRLF line", ":" + strings.Repeat("x", 2046) + "\r\n" + tool + done, false},
+	}
+	text := strings.Repeat("<", 700) + "🦊:雪"
+	first := "\ufeff: heartbeat\n\nid: id\nretry: 1000\ndata:{\"choices\":[\n" +
+		`data: {"delta":{"content":"` + text + `"}}]}` + "\n\n"
+	for _, eol := range []string{"\n", "\r\n", "\r"} {
+		cases = append(cases, streamCase{fmt.Sprintf("multi-data %q", eol), strings.ReplaceAll(first+tool+done, "\n", eol), true})
+	}
+	var current atomic.Int32
+	rt := modelHTTPRuntime(t, testManager(t), func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, cases[current.Load()].body)
+	})
+	p := rt.Engine.Models.Provider(modelservice.WorkloadDialogue, 5*time.Second)
+	var successes int64
+	for i, tc := range cases {
+		current.Store(int32(i))
+		var emitted strings.Builder
+		out, err := p.Stream(t.Context(), core.ChatRequest{Tools: []core.Tool{{Name: "ts_echo"}}}, func(_ context.Context, s string) error {
+			emitted.WriteString(s)
+			return nil
+		})
+		if tc.valid {
+			successes++
+			if err != nil || out == nil || out.Message.Content != text || emitted.String() != text || len(out.Message.ToolCalls) != 1 || out.Message.ToolCalls[0].Function.Name != "ts_echo" || out.Usage == nil || out.Usage.TotalTokens != 6 {
+				t.Errorf("%s: invalid tool, usage or text; emitted=%d err=%v", tc.name, emitted.Len(), err)
+			}
+		} else if err == nil || out != nil || emitted.Len() != 0 {
+			t.Errorf("%s: accepted invalid stream", tc.name)
+		}
+		count, total := modelUsageTotals(t, rt)
+		if count != successes || total != 6*successes {
+			t.Errorf("%s: requests=%d tokens=%d, want %d completed streams", tc.name, count, total, successes)
 		}
 	}
 }

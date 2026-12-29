@@ -560,7 +560,11 @@ test('model provider rejects broken streams and drops tools on truncation', asyn
   };
   async function invoke(operation, events, bounded) {
     const frame = { token: 'synthetic', input: { request: { ...request, BoundedOutput: bounded } } };
-    const lines = events?.map(event => event === 'event: error' ? event : 'data: ' + (typeof event === 'string' ? event : JSON.stringify(event)));
+    const lines = events?.flatMap(event => {
+      if (Array.isArray(event)) return event;
+      const line = event === 'event: error' ? event : 'data: ' + (typeof event === 'string' ? event : JSON.stringify(event));
+      return [line + '\n', '\n'];
+    });
     let body = '';
     const { calls, result } = await run('service', JSON.stringify({
       service: 'model', operation, input: JSON.stringify(frame),
@@ -574,7 +578,11 @@ test('model provider rejects broken streams and drops tools on truncation', asyn
         body += input.chunk;
         return ok({});
       }
-      if (call.operation === 'read') return ok(lines.length ? { line: lines.shift() } : { done: true });
+      if (call.operation === 'read') {
+        if (!lines.length) return ok({ done: true });
+        const part = lines.shift();
+        return ok(typeof part === 'string' ? { line: part } : part);
+      }
       body += input.body;
       return ok({ status: 200, body: JSON.stringify(upstream) });
     });
@@ -593,9 +601,23 @@ test('model provider rejects broken streams and drops tools on truncation', asyn
     [delta, finished, { error: { message: 'private' } }, '[DONE]'],
     [delta, finished, 'event: error', '[DONE]'],
     [delta, finished, { code: 'error', message: 'private' }, '[DONE]'],
+    [delta, finished, delta, '[DONE]'],
+    [{ choices: [delta.choices[0], { index: 0, finish_reason: 'content_filter' }] }, finished, '[DONE]'],
+    [delta, finished, ['data: [DONE]']],
+    [delta, finished, ['data: [DONE]\n']],
+    [delta, finished, ['data: [DONE]\n', 'event: error\n', '\n']],
+    [delta, finished, ['data: [DONE]\n', 'data: extra\n', '\n']],
+    [delta, finished, ['data: [DONE]\n', ' \n']],
+    [delta, finished, [...Array(17).fill('data: ' + ' '.repeat(2000) + '\n'), 'data: [DONE]\n', '\n']],
   ]) {
     assert.deepEqual(await invoke('stream', events, false), failure);
   }
+  const multi = await invoke('stream', [[
+    '\uFEFFdata:{"choices":\r', ': heartbeat\r', 'id: ignored\r',
+    { line: 'data: [{"delta":', more: true }, JSON.stringify(delta.choices[0].delta) + '}]}\r', '\r',
+  ], finished, [{ line: 'data: [DO', more: true }, 'NE]\r\n', '\r\n']], false);
+  assert.equal(multi.ok, true);
+  assert.equal(JSON.parse(multi.data).message.tool_calls[0].function.name, 'run');
   for (const result of [
     await invoke('chat', null, false),
     await invoke('stream', [delta, { choices: [{ finish_reason: 'length' }] }, '[DONE]'], true),

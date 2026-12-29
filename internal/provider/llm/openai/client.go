@@ -335,6 +335,10 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 		return nil, fmt.Errorf("no choices in response")
 	}
 
+	if openAIResp.Choices[0].FinishReason == "content_filter" {
+		return nil, fmt.Errorf("Chat Completions response was filtered")
+	}
+
 	// Map back to core response
 	choice := openAIResp.Choices[0].Message
 	coreMsg := core.ChatMessage{

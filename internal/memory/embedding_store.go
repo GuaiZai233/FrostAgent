@@ -12,7 +12,10 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
-func (m *Embeddings) withEntriesLocked(s SearchScope, fn func([]MemoryEntry) error) error {
+func (m *Embeddings) withEntriesLocked(ctx context.Context, s SearchScope, fn func([]MemoryEntry) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.Type == ScopeGroup {
 		g, err := m.groups.GetGroupStoreForPlatform(s.Platform, s.GroupID)
 		if err != nil {
@@ -20,7 +23,7 @@ func (m *Embeddings) withEntriesLocked(s SearchScope, fn func([]MemoryEntry) err
 		}
 		g.mu.RLock()
 		defer g.mu.RUnlock()
-		brain, err := g.loadMemoryLocked()
+		brain, err := g.loadMemoryLockedContext(ctx)
 		if err != nil {
 			return err
 		}
@@ -28,18 +31,19 @@ func (m *Embeddings) withEntriesLocked(s SearchScope, fn func([]MemoryEntry) err
 	}
 	m.store.mu.RLock()
 	defer m.store.mu.RUnlock()
-	brain, err := m.store.load()
+	brain, err := m.store.loadContext(ctx)
 	if err != nil {
 		return err
 	}
 	entries := embeddingEligible(brain.Entries)
 	if s.Owner != "" {
-		entries = nil
-		for _, e := range embeddingEligible(brain.Entries) {
+		owned := entries[:0]
+		for _, e := range entries {
 			if CanonicalOwner(e.Owner) == s.Owner {
-				entries = append(entries, e)
+				owned = append(owned, e)
 			}
 		}
+		entries = owned
 	}
 	return fn(entries)
 }
@@ -192,7 +196,7 @@ func (m *Embeddings) pgScores(ctx context.Context, s SearchScope, fp string, vec
 }
 
 func (m *Embeddings) searchAllPrivate(ctx context.Context, query string, limit int) ([]MemoryEntry, error) {
-	entries, err := m.entries(SearchScope{Type: ScopePrivate})
+	entries, err := m.entries(ctx, SearchScope{Type: ScopePrivate})
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +210,7 @@ func (m *Embeddings) searchAllPrivate(ctx context.Context, query string, limit i
 	ready := []SearchScope{}
 	for owner := range owners {
 		s := SearchScope{Type: ScopePrivate, Owner: owner}
-		if _, err := m.ensure(s); err != nil {
+		if _, err := m.ensureContext(ctx, s); err != nil {
 			return nil, err
 		}
 		ready = append(ready, s)
@@ -234,7 +238,7 @@ func (m *Embeddings) searchAllPrivate(ctx context.Context, query string, limit i
 	}
 	vector := response.Vectors[0]
 	var result []MemoryEntry
-	err = m.withEntriesLocked(SearchScope{Type: ScopePrivate}, func(current []MemoryEntry) error {
+	err = m.withEntriesLocked(ctx, SearchScope{Type: ScopePrivate}, func(current []MemoryEntry) error {
 		var scores []embeddingScore
 		var dimensionErr error
 		for _, s := range ready {

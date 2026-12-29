@@ -30,6 +30,7 @@ type HTTPCall struct {
 	mu        sync.Mutex
 	body      io.ReadCloser
 	reader    *bufio.Reader
+	crBytes   int // size of the previous CR-terminated line, pending an optional LF
 	upload    strings.Builder
 	remaining string
 }
@@ -67,7 +68,7 @@ func (c *HTTPCall) Close() {
 func (c *HTTPCall) closeBody() {
 	if c.body != nil {
 		_ = c.body.Close()
-		c.body, c.reader, c.remaining = nil, nil, ""
+		c.body, c.reader, c.remaining, c.crBytes = nil, nil, "", 0
 	}
 }
 
@@ -132,28 +133,57 @@ func (c *HTTPCall) Call(ctx context.Context, request CapabilityRequest) (string,
 		if c.remaining != "" {
 			return c.lineChunk(), nil
 		}
-		// ReadSlice enforces the allocation limit even for an endless line.
-		line, err := c.reader.ReadSlice('\n')
-		if errors.Is(err, bufio.ErrBufferFull) || len(line) > 2048 {
+		line, err := c.readLine()
+		if err != nil {
 			c.closeBody()
-			return "", ErrQuota
+			if errors.Is(err, io.EOF) {
+				return `{"line":"","done":true}`, nil
+			}
+			return "", err
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			c.closeBody()
-			return "", c.transportFailure(err)
-		}
-		if len(line) == 0 && errors.Is(err, io.EOF) {
-			c.closeBody()
-			return `{"line":"","done":true}`, nil
-		}
-		if !utf8.Valid(line) {
-			c.closeBody()
-			return "", ErrInvalid
-		}
-		c.remaining = string(line)
+		c.remaining = line
 		return c.lineChunk(), nil
 	default:
 		return "", ErrDenied
+	}
+}
+
+// readLine returns only terminated lines. Deliver CR immediately so a live
+// producer need not send another byte before the guest can process the line.
+func (c *HTTPCall) readLine() (string, error) {
+	var line [2048]byte
+	n := 0
+	for {
+		b, err := c.reader.ReadByte()
+		if errors.Is(err, io.EOF) {
+			return "", io.EOF
+		}
+		if err != nil {
+			return "", c.transportFailure(err)
+		}
+		if prev := c.crBytes; prev != 0 {
+			c.crBytes = 0
+			if b == '\n' {
+				if prev == len(line) {
+					return "", ErrQuota
+				}
+				continue
+			}
+		}
+		if n == len(line) {
+			return "", ErrQuota
+		}
+		line[n] = b
+		n++
+		if b == '\r' {
+			c.crBytes = n
+		} else if b != '\n' {
+			continue
+		}
+		if !utf8.Valid(line[:n]) {
+			return "", ErrInvalid
+		}
+		return string(line[:n]), nil
 	}
 }
 
@@ -205,7 +235,7 @@ func (c *HTTPCall) send(request CapabilityRequest) (string, error) {
 		return "", c.transportFailure(err)
 	}
 	if request.Operation == "open" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		c.body, c.reader = resp.Body, bufio.NewReaderSize(resp.Body, 2049)
+		c.body, c.reader = resp.Body, bufio.NewReader(resp.Body)
 		return encode(map[string]int{"status": resp.StatusCode}), nil
 	}
 	defer resp.Body.Close()

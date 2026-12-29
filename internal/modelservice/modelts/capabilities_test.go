@@ -195,7 +195,7 @@ func TestModelExtensionStreamLineChunks(t *testing.T) {
 	// The first chunk ends inside the emoji unless rounded to a rune boundary.
 	line := strings.Repeat("<", 660) + "🦊" + strings.Repeat("&", 1383) + "\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, line+"next\n")
+		_, _ = io.WriteString(w, line+"next\ncr\rcrlf\r\n\r\nno-terminator")
 	}))
 	defer server.Close()
 	_, access, token, _ := scopedCalls(t, server.URL, func(context.Context, string) error { return nil }, "network.http")
@@ -218,7 +218,7 @@ func TestModelExtensionStreamLineChunks(t *testing.T) {
 	call("read", pluginpoc.ErrDenied)
 	call("receive", pluginpoc.ErrInvalid)
 	call("open", nil)
-	for _, want := range []string{line, "next\n"} {
+	for _, want := range []string{line, "next\n", "cr\r", "crlf\r", "\r"} {
 		var got strings.Builder
 		for {
 			var part struct {
@@ -236,6 +236,12 @@ func TestModelExtensionStreamLineChunks(t *testing.T) {
 		if got.String() != want {
 			t.Fatalf("line changed: %d bytes, want %d", got.Len(), len(want))
 		}
+	}
+	var end struct {
+		Done bool `json:"done"`
+	}
+	if json.Unmarshal([]byte(call("read", nil)), &end) != nil || !end.Done {
+		t.Fatal("unterminated bytes reported as a complete line")
 	}
 	call("close", nil)
 }

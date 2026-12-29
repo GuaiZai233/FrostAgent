@@ -67,6 +67,17 @@ func decodeChatStream(body io.Reader, emit func(string) error) (chatResponse, er
 		if chunk.Usage != nil {
 			usage = chunk.Usage
 		}
+		// Check the whole frame before emitting any text. Once filtered, only
+		// drain for usage and [DONE]; later deltas cannot revive the response.
+		for _, update := range chunk.Choices {
+			if update.Index == 0 && update.FinishReason == "content_filter" {
+				choice.FinishReason = update.FinishReason
+				break
+			}
+		}
+		if choice.FinishReason == "content_filter" {
+			continue
+		}
 		for _, update := range chunk.Choices {
 			// The request uses the default of one choice, and Chat returns choice zero.
 			if update.Index != 0 {

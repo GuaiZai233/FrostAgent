@@ -63,7 +63,7 @@ func newEmbeddingPostgresDBAt(t *testing.T, base string) (*storage.DB, storage.C
 }
 
 func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
-	db := newEmbeddingPostgresDB(t)
+	db, config := newEmbeddingPostgresDBWithConfig(t)
 	for _, id := range []string{"instance-a", "instance-b"} {
 		if _, err := db.SQL.Exec(db.Bind(`INSERT INTO instances(id,name,created_at)VALUES(?,?,'now')`), id, id); err != nil {
 			t.Fatal(err)
@@ -154,6 +154,44 @@ func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
 	fresh, err := NewEmbeddings(scope, f.store, NewSQLGroupManager(db, "instance-a", scope), f.models, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The application pool has one connection. Hold it to block the initial
+	// entry read, then use a separate connection to block just the vector hashes.
+	locker, err := sql.Open("pgx", config.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	for _, phase := range []string{"entries", "hashes"} {
+		t.Run("cancel-"+phase, func(t *testing.T) {
+			lockCtx, release := context.WithTimeout(t.Context(), 4*time.Second)
+			defer release()
+			var tx *sql.Tx
+			var err error
+			if phase == "entries" {
+				tx, err = db.SQL.BeginTx(lockCtx, nil)
+			} else {
+				tx, err = locker.BeginTx(lockCtx, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if phase == "hashes" {
+				if _, err := tx.ExecContext(lockCtx, `LOCK TABLE memory_embeddings IN ACCESS EXCLUSIVE MODE`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lookup, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			defer cancel()
+			_, err = fresh.Search(lookup, s, "beverage", 20)
+			fresh.mu.Lock()
+			cached := fresh.states[s] != nil
+			fresh.mu.Unlock()
+			if err == nil || lookup.Err() != context.DeadlineExceeded || lockCtx.Err() != nil || cached {
+				t.Fatalf("lookup=%v lock=%v cached=%t: %v", lookup.Err(), lockCtx.Err(), cached, err)
+			}
+		})
 	}
 	if _, err := fresh.ensure(s); err != nil {
 		t.Fatalf("compatible persisted index not reused: %v", err)

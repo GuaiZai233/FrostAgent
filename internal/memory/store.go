@@ -54,8 +54,12 @@ func (s *Store) ListMergeArchives() ([]MemoryMergeArchive, error) {
 
 // load reads the brain data from disk.
 func (s *Store) load() (*BrainData, error) {
+	return s.loadContext(context.Background())
+}
+
+func (s *Store) loadContext(ctx context.Context) (*BrainData, error) {
 	if s.sql != nil {
-		return s.sql.load()
+		return s.sql.loadContext(ctx)
 	}
 	data, err := os.ReadFile(s.path)
 	if err != nil {

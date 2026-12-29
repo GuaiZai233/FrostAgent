@@ -92,6 +92,43 @@ func TestChatStreamAcceptsSSEFraming(t *testing.T) {
 	}
 }
 
+func TestChatRejectsFilteredToolsAndObservesUsage(t *testing.T) {
+	const message = `{"role":"assistant","content":"filtered","tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"lookup","arguments":"{}"}}]}`
+	const usage = `"usage":{"prompt_tokens":5,"completion_tokens":1}`
+	const filtered = `data: {"choices":[{"delta":` + message + `,"finish_reason":"content_filter"}]}` + "\n\n"
+	const done = `data: {"choices":[],` + usage + `}` + "\n\ndata: [DONE]\n\n"
+	const earlier = `data: {"choices":[{"delta":{"content":"first"}}]}` + "\n\n"
+	const later = `data: {"choices":[{"delta":{"content":"later"},"finish_reason":"stop"}]}` + "\n\n"
+	for _, tc := range []struct {
+		name, body, wantText string
+		stream               bool
+	}{
+		{"ordinary", `{"choices":[{"message":` + message + `,"finish_reason":"content_filter"}],` + usage + `}`, "", false},
+		{"filtered frame", filtered + done, "", true},
+		{"cannot override filter", earlier + filtered + later + done, "first", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "")
+			client.Stream = tc.stream
+			var emitted strings.Builder
+			client.EmitText = func(text string) error { emitted.WriteString(text); return nil }
+			var observed []*core.Usage
+			client.ObserveUsage = func(u *core.Usage) { observed = append(observed, u) }
+			out, err := client.Chat(t.Context(), core.ChatRequest{Model: "test-model", Tools: []core.Tool{{Name: "lookup"}, {Name: "stay_silent"}}})
+			if err == nil || out != nil || emitted.String() != tc.wantText {
+				t.Errorf("filtered response: out=%+v emitted=%q err=%v", out, emitted.String(), err)
+			}
+			if len(observed) != 1 || observed[0] == nil || observed[0].TotalTokens != 6 {
+				t.Errorf("filtered usage: %+v", observed)
+			}
+		})
+	}
+}
+
 func TestChatStreamRejectsFailures(t *testing.T) {
 	const partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
 	const finished = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
