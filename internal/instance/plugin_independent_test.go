@@ -44,7 +44,7 @@ func TestPluginManagedWithoutEngine(t *testing.T) {
 	const name = "plugin__localdemo__echo"
 	request := func(instance, session, actor string) context.Context {
 		ctx := context.WithValue(t.Context(), requestKey{}, rt.Scope)
-		return context.WithValue(ctx, turnKey{}, foregroundIdentity{instance: instance, session: session, actor: actor, epoch: epoch})
+		return context.WithValue(ctx, turnKey{}, foregroundIdentity{instance: instance, session: session, actor: actor, epoch: epoch, request: new(foregroundRequest)})
 	}
 	bind := func() (context.Context, *toolruntime.Invocation) {
 		t.Helper()
@@ -67,6 +67,9 @@ func TestPluginManagedWithoutEngine(t *testing.T) {
 		"foreign instance": request("other", "allowed", "fixture-actor"),
 		"outside grant":    request(id, "denied", "fixture-actor"),
 		"missing actor":    request(id, "allowed", ""),
+		"missing request": context.WithValue(request(id, "allowed", "fixture-actor"), turnKey{}, foregroundIdentity{
+			instance: id, session: "allowed", actor: "fixture-actor", epoch: epoch,
+		}),
 	} {
 		if _, view := rt.assembly.tools.Snapshot(denied, nil); view.Has(name) {
 			t.Fatalf("%s received an approved tool", reason)
@@ -79,6 +82,15 @@ func TestPluginManagedWithoutEngine(t *testing.T) {
 	epoch++
 	if _, err := before.Execute(ctx); !errors.Is(err, toolruntime.ErrUnavailable) {
 		t.Fatalf("expired turn: %v", err)
+	}
+	ctx, before = bind()
+	epoch++
+	newTurn := foregroundIdentity{instance: id, session: "allowed", actor: "fixture-actor", epoch: epoch, request: new(foregroundRequest)}
+	if out, err := before.Execute(context.WithValue(ctx, turnKey{}, newTurn)); !errors.Is(err, toolruntime.ErrUnavailable) || out.Content != "" {
+		t.Errorf("previous invocation followed a new turn: %+v %v", out, err)
+	}
+	if status := a.do(nil, http.StatusOK); status.Count != 0 {
+		t.Fatalf("previous turn committed a counter update: %+v", status)
 	}
 	check("from-guest #1")
 	ctx, before = bind()

@@ -46,12 +46,12 @@ func (r *Runtime) nativeToolHost() *tools.NativeToolHost {
 // must authorize this tool and the very same actor, route, turn and generation.
 func (a *runtimeAssembly) allowNativeTool(ctx context.Context, name string) bool {
 	turn, ok := a.foregroundTurn(ctx)
-	if !ok || turn.native == nil || turn.platform == "" || runtimescope.FromContext(ctx) != a.scope {
+	if !ok || turn.request == nil || turn.request.native == nil || turn.platform == "" || runtimescope.FromContext(ctx) != a.scope {
 		return false
 	}
 	run, ok := llm.ForegroundToolRun(ctx, turn.instance)
 	return ok && run.SessionID == turn.session && run.Epoch == turn.epoch &&
 		run.ActorPlatform == turn.platform && run.ActorUserID == turn.actor &&
 		run.RouteScope.Platform == turn.routePlatform && run.RouteScope.GroupID == turn.group &&
-		(run.Context == nil || run.Context.Err() == nil) && turn.native(name)
+		(run.Context == nil || run.Context.Err() == nil) && turn.request.native(name)
 }

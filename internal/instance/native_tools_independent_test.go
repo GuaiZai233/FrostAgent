@@ -58,13 +58,18 @@ func TestPluginNativeToolsWithoutEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	type requestKey struct{}
+	type actorKey struct{}
+	type grantKey struct{}
 	m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error {
 		initRuntimeNativeTools(b)
 		b.assembly.foreground = func(ctx context.Context) (foregroundIdentity, bool) {
-			return foregroundIdentity{instance: b.instanceID, session: run.SessionID, actor: run.ActorUserID, platform: run.ActorPlatform, epoch: run.Epoch,
-				native: func(name string) bool {
-					return !revoked.Load() && (name == balancequery.ToolName || name == searchHistory || name == readHistory)
-				},
+			identity := run
+			if other, ok := ctx.Value(actorKey{}).(llm.RunContext); ok {
+				identity = other
+			}
+			grant, _ := ctx.Value(grantKey{}).(*foregroundRequest)
+			return foregroundIdentity{instance: b.instanceID, session: identity.SessionID, actor: identity.ActorUserID, platform: identity.ActorPlatform, epoch: identity.Epoch,
+				request: grant,
 			}, ctx.Value(requestKey{}) == b.Scope
 		}
 		return nil
@@ -82,8 +87,14 @@ func TestPluginNativeToolsWithoutEngine(t *testing.T) {
 			t.Fatalf("%s: %+v", name, status)
 		}
 	}
-	ctx := context.WithValue(rt.Scope.Context(), requestKey{}, rt.Scope)
-	for _, denied := range []context.Context{t.Context(), ctx, llm.WithRunContext(rt.Scope.Context(), run), llm.WithRunContext(context.WithValue(t.Context(), requestKey{}, rt.Scope), run)} {
+	attach := func(ctx context.Context) context.Context {
+		grant := &foregroundRequest{native: func(name string) bool {
+			return !revoked.Load() && (name == balancequery.ToolName || name == searchHistory || name == readHistory)
+		}}
+		return context.WithValue(context.WithValue(ctx, requestKey{}, rt.Scope), grantKey{}, grant)
+	}
+	ctx := attach(rt.Scope.Context())
+	for _, denied := range []context.Context{t.Context(), ctx, llm.WithRunContext(rt.Scope.Context(), run), llm.WithRunContext(attach(t.Context()), run)} {
 		if _, s := rt.assembly.tools.Snapshot(denied, nil); len(s.Tools()) != 0 {
 			t.Fatal("missing trusted turn exposed native tools")
 		}
@@ -101,6 +112,56 @@ func TestPluginNativeToolsWithoutEngine(t *testing.T) {
 			t.Fatal("mismatched turn exposed native tools")
 		}
 	}
+	t.Run("pin original turn", func(t *testing.T) {
+		first, second := run, run
+		lifetime, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first.Context = lifetime
+		second.ActorUserID, second.SessionID = "fixture-other", "other-session"
+		scope, ok := llm.ToolHistoryScope(second)
+		if !ok {
+			t.Fatal("missing second scope")
+		}
+		other := chathistory.Record{Scope: scope, ID: "second-history", MessageID: "second-message", Role: "user", Content: "synthetic-keyword second-marker", OccurredAt: time.Now(), DeliveryStatus: "received"}
+		if err := rt.nativeTools.chat.Store.Save(t.Context(), other); err != nil {
+			t.Fatal(err)
+		}
+		original, snapshot := rt.assembly.tools.Snapshot(llm.WithRunContext(ctx, first), nil)
+		invoke := func(s *toolruntime.Snapshot, current context.Context, name, args string) (core.ToolExecutionResult, error) {
+			t.Helper()
+			call, ok := s.Bind(core.ToolCall{ID: "fixture", Type: "function", Function: core.ToolCallFunction{Name: name, Arguments: args}})
+			if !ok {
+				t.Fatalf("missing %s", name)
+			}
+			return call.Execute(current)
+		}
+		deny := func(current context.Context, name, args string) {
+			t.Helper()
+			if out, err := invoke(snapshot, current, name, args); !errors.Is(err, toolruntime.ErrUnavailable) || out.Content != "" {
+				t.Errorf("%s followed a replacement request: bytes=%d err=%v", name, len(out.Content), err)
+			}
+		}
+		deny(llm.WithRunContext(original, first), searchHistory, searchArgs)
+		deny(llm.WithRunContext(original, first), balancequery.ToolName, "{}")
+		revoked.Store(true)
+		regranted := context.WithValue(original, grantKey{}, &foregroundRequest{native: func(string) bool { return true }})
+		deny(regranted, searchHistory, searchArgs)
+		deny(regranted, balancequery.ToolName, "{}")
+		revoked.Store(false)
+		cancel()
+		deny(original, searchHistory, searchArgs)
+		deny(llm.WithRunContext(original, run), searchHistory, searchArgs)
+		changed := llm.WithRunContext(context.WithValue(original, actorKey{}, second), second)
+		deny(changed, searchHistory, searchArgs)
+		deny(changed, balancequery.ToolName, "{}")
+		if hits.Load() != 0 {
+			t.Errorf("stale HTTP requests: %d", hits.Load())
+		}
+		fresh, next := rt.assembly.tools.Snapshot(changed, nil)
+		if out, err := invoke(next, fresh, searchHistory, searchArgs); err != nil || !strings.Contains(out.Content, "second-marker") || strings.Contains(out.Content, "archive-marker") {
+			t.Fatalf("new request did not read its own archive: %+v, %v", out, err)
+		}
+	})
 	ctx = llm.WithRunContext(ctx, run)
 	bind := func(name, args string) func() (core.ToolExecutionResult, error) {
 		t.Helper()
@@ -191,7 +252,7 @@ func TestPluginNativeToolsWithoutEngine(t *testing.T) {
 	if _, s := rt.assembly.tools.Snapshot(ctx, nil); len(s.Tools()) != 0 {
 		t.Fatal("new generation accepted a retired request")
 	}
-	ctx = llm.WithRunContext(context.WithValue(rt.Scope.Context(), requestKey{}, rt.Scope), run)
+	ctx = llm.WithRunContext(attach(rt.Scope.Context()), run)
 	if _, s := rt.assembly.tools.Snapshot(ctx, nil); s.Has(searchHistory) || s.Has(readHistory) || !s.Has(balancequery.ToolName) {
 		t.Fatalf("restart lost disabled intent: %v", s.Tools())
 	}

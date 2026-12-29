@@ -185,12 +185,8 @@ func TestPluginBalanceReplacementWithoutEngine(t *testing.T) {
 		initRuntimeNativeTools(b)
 		scope := b.Scope
 		b.assembly.foreground = func(ctx context.Context) (foregroundIdentity, bool) {
-			grant, ok := ctx.Value(requestKey{}).(string)
-			turn := foregroundIdentity{instance: scope.InstanceID(), session: adapterFixtureSession, platform: "fixture", actor: "fixture-actor"}
-			if grant != "" {
-				turn.native = func(name string) bool { return name == grant }
-			}
-			return turn, ok
+			request, ok := ctx.Value(requestKey{}).(*foregroundRequest)
+			return foregroundIdentity{instance: scope.InstanceID(), session: adapterFixtureSession, platform: "fixture", actor: "fixture-actor", request: request}, ok
 		}
 		return nil
 	})
@@ -212,10 +208,11 @@ func TestPluginBalanceReplacementWithoutEngine(t *testing.T) {
 	ctx := llm.WithRunContext(rt.Scope.Context(), llm.RunContext{
 		InstanceID: id, SessionID: adapterFixtureSession, ActorPlatform: "fixture", ActorUserID: "fixture-actor",
 	})
-	if _, s := rt.assembly.tools.Snapshot(context.WithValue(ctx, requestKey{}, ""), nil); len(s.Tools()) != 0 {
+	if _, s := rt.assembly.tools.Snapshot(context.WithValue(ctx, requestKey{}, new(foregroundRequest)), nil); len(s.Tools()) != 0 {
 		t.Fatal("foreground access alone granted native tools")
 	}
-	req, s := rt.assembly.tools.Snapshot(context.WithValue(ctx, requestKey{}, balancequery.ToolName), nil)
+	grant := &foregroundRequest{native: func(name string) bool { return name == balancequery.ToolName }}
+	req, s := rt.assembly.tools.Snapshot(context.WithValue(ctx, requestKey{}, grant), nil)
 	if len(s.Tools()) != 1 || !s.Has(balancequery.ToolName) {
 		t.Fatal("a balance grant must not include archive access")
 	}
@@ -246,12 +243,13 @@ func TestPluginBalanceReplacementWithoutEngine(t *testing.T) {
 
 func TestPluginExtensionAdapterIndependentToolRequest(t *testing.T) {
 	// Only the trusted caller can attach this request, never the guest JSON.
-	type requestKey struct{}
+	type requestKey struct{ scope *runtimeAssembly }
 	m := testManager(t)
 	m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error {
 		scope := b.Scope
 		b.assembly.foreground = func(ctx context.Context) (foregroundIdentity, bool) {
-			return foregroundIdentity{instance: scope.InstanceID(), session: adapterFixtureSession, platform: "fixture", actor: "fixture-actor"}, ctx.Value(requestKey{}) == scope
+			request, ok := ctx.Value(requestKey{b.assembly}).(*foregroundRequest)
+			return foregroundIdentity{instance: scope.InstanceID(), session: adapterFixtureSession, platform: "fixture", actor: "fixture-actor", request: request}, ok
 		}
 		return nil
 	})
@@ -289,7 +287,7 @@ func TestPluginExtensionAdapterIndependentToolRequest(t *testing.T) {
 	if _, anonymous := a.tools.Snapshot(t.Context(), nil); len(anonymous.Tools()) != 0 {
 		t.Fatal("anonymous request was authorized")
 	}
-	ctx, snapshot := a.tools.Snapshot(context.WithValue(t.Context(), requestKey{}, rt.Scope), nil)
+	ctx, snapshot := a.tools.Snapshot(context.WithValue(t.Context(), requestKey{a}, new(foregroundRequest)), nil)
 	bind := func(name, input string) *toolruntime.Invocation {
 		t.Helper()
 		invocation, ok := snapshot.Bind(adapterCall("call", name, input))
@@ -299,6 +297,10 @@ func TestPluginExtensionAdapterIndependentToolRequest(t *testing.T) {
 		return invocation
 	}
 	transform := func() *toolruntime.Invocation { return bind("fixture_transform", `{"text":"data"}`) }
+	replaced := context.WithValue(ctx, requestKey{a}, new(foregroundRequest))
+	if out, err := transform().Execute(replaced); !errors.Is(err, toolruntime.ErrUnavailable) || out.Content != "" {
+		t.Fatalf("extension inherited prior invocation: %+v %v", out, err)
+	}
 	if out, err := transform().Execute(ctx); err != nil || out.Content != "[data]" {
 		t.Fatalf("TS tool to TS service: %+v %v", out, err)
 	}

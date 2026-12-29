@@ -27,7 +27,13 @@ type foregroundIdentity struct {
 	instance, session, platform, actor string
 	epoch                              uint64
 	routePlatform, group               string
-	native                             func(string) bool // Explicit request grants, separate from extension access.
+	request                            *foregroundRequest
+}
+
+// An engine-free adapter attaches one immutable grant per request. Replacing
+// the grant (even for the same actor and RunContext) requires a new snapshot.
+type foregroundRequest struct {
+	native func(string) bool // Live, per-tool permission, separate from extension access.
 }
 
 type runtimeAssembly struct {
@@ -127,7 +133,11 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 			return fmt.Errorf("nil runtime closer for %q", closer.name)
 		}
 	}
-	a.tools = new(toolruntime.Registry)
+	if b.Engine == nil {
+		a.tools = toolruntime.NewRegistryWithRequestPolicy(a.bindForeground)
+	} else {
+		a.tools = new(toolruntime.Registry) // Engine snapshots already capture their turn and subagent policy.
+	}
 	if err := a.tools.BindInstance(b.instanceID); err != nil {
 		return err
 	}
@@ -224,6 +234,23 @@ func (a *runtimeAssembly) foregroundTurn(ctx context.Context) (foregroundIdentit
 	}
 	turn, ok := a.foreground(ctx)
 	return turn, ok && turn.instance == a.scope.InstanceID() && turn.session != "" && turn.actor != ""
+}
+
+// bindForeground pins both the original attachment and its lifetime. A derived
+// context can inherit a snapshot key while replacing the trusted turn values.
+// Continue to resolve both grants live, including during plugin callbacks.
+func (a *runtimeAssembly) bindForeground(original context.Context) toolruntime.Policy {
+	first, ok := a.foregroundTurn(original)
+	if !ok || first.request == nil {
+		return nil
+	}
+	matches := func(ctx context.Context) bool {
+		turn, ok := a.foregroundTurn(ctx)
+		return ok && turn == first
+	}
+	return func(ctx context.Context, _ string) bool {
+		return llm.SameToolRequest(original, ctx) && matches(original) && matches(ctx)
+	}
 }
 
 // Ordinary extension grants additionally require the actor's platform.

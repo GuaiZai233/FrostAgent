@@ -33,17 +33,25 @@ type Snapshot struct {
 	rejected   map[string]error
 	entries    map[string]*entry
 	allow      Policy
+	bound      Policy
 	requestErr func() error
 }
 
 // Snapshot returns a request-private catalog and a matching context. Derive
 // dispatch contexts from it; a sibling request cannot spend this authority.
 func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context, *Snapshot) {
+	var bound Policy
+	if r.bindRequest != nil {
+		bound = r.bindRequest(ctx)
+		if bound == nil {
+			bound = func(context.Context, string) bool { return false }
+		}
+	}
 	for {
 		r.mu.RLock()
 		version, entries := r.replacements, maps.Clone(r.entries)
 		r.mu.RUnlock()
-		s := &Snapshot{registry: r, entries: entries, allow: allow, requestErr: ctx.Err}
+		s := &Snapshot{registry: r, entries: entries, allow: allow, bound: bound, requestErr: ctx.Err}
 		s.filter(ctx)
 		// Checks cannot run under the registry lock. A replacement during
 		// filtering may have retired only some already cloned siblings.
@@ -59,7 +67,7 @@ func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context,
 func (s *Snapshot) filter(ctx context.Context) {
 	entries, allow := s.entries, s.allow
 	for name, e := range entries {
-		if ctx.Err() != nil || (allow != nil && !allow(ctx, name)) {
+		if ctx.Err() != nil || (s.bound != nil && !s.bound(ctx, name)) || (allow != nil && !allow(ctx, name)) {
 			delete(entries, name)
 			continue
 		}
@@ -156,7 +164,7 @@ func (i *Invocation) check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.allow != nil && !s.allow(ctx, e.name) {
+	if (s.bound != nil && !s.bound(ctx, e.name)) || (s.allow != nil && !s.allow(ctx, e.name)) {
 		return ErrUnavailable
 	}
 	checkErr := e.check(ctx)
@@ -164,6 +172,10 @@ func (i *Invocation) check(ctx context.Context) error {
 	// so it still needs a current registration and an uncanceled request.
 	if _, diagnostic := checkErr.(BuiltinDiagnostic); checkErr != nil && !diagnostic {
 		return checkErr
+	}
+	// A registration check can block while the original request is revoked.
+	if s.bound != nil && !s.bound(ctx, e.name) {
+		return ErrUnavailable
 	}
 	// Check identity last: policy callbacks may block or even revoke the handle.
 	// Pointer equality pins the registration ID, owner and generation together.
@@ -236,9 +248,16 @@ func (i *Invocation) execute(ctx context.Context, start func() error, observer E
 		ctx = context.WithValue(ctx, pluginCallKey{}, call)
 	}
 	result, err := i.entry.execute(ctx, i.call)
-	failed = err != nil
 	if call != nil {
 		call.finished.Store(true)
+	}
+	// A request may retire while an executor is waiting for a response. Do
+	// not retain a result or arm a delivery on behalf of a retired caller.
+	if bound := i.snapshot.bound; bound != nil && !bound(ctx, i.entry.name) {
+		return core.ToolExecutionResult{}, ErrUnavailable
+	}
+	failed = err != nil
+	if call != nil {
 		if staged := call.sticker.Swap(&closedStage); err == nil && staged != nil {
 			i.sticker.Store(staged)
 			i.pending.Store(true)
