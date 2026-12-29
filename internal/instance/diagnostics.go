@@ -153,7 +153,7 @@ func (m *Manager) instanceDiagnostic(ctx context.Context, id, name string) diagn
 			d.Reason = "no real OneBot connection"
 		}
 	case "model-router":
-		if rt.Engine == nil || rt.Engine.Models == nil {
+		if rt.models == nil || rt.models.client == nil {
 			d.Status = "unavailable"
 			d.Reason = "model configuration unavailable"
 			return d

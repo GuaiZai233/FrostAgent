@@ -113,7 +113,7 @@ func adapterWaitState(t *testing.T, graph *pluginlife.Manager, id string, want p
 }
 
 func TestPluginExtensionAdapterRejectsGenericModelService(t *testing.T) {
-	rt, graph, engine := adapterBaseRuntime(t)
+	rt, graph, _ := adapterBaseRuntime(t)
 	if err := graph.Disable("model-router"); err != nil {
 		t.Fatal(err)
 	}
@@ -123,9 +123,9 @@ func TestPluginExtensionAdapterRejectsGenericModelService(t *testing.T) {
 		Name: "model", Operations: []string{"snapshot", "resolve", "chat", "stream", "embed"},
 	})
 	_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
-		Runtime: rt, Engine: engine, Hub: rt.assembly.eventHub,
+		Runtime: rt, Scope: rt.Scope, Hub: rt.assembly.eventHub,
 		Identity: pluginpoc.ExtensionIdentity{
-			Instance: engine.InstanceID, PluginID: "fixture-ts-provider",
+			Instance: rt.Scope.InstanceID(), PluginID: "fixture-ts-provider",
 			ArtifactID: script.Fixture(), ArtifactDigest: script.Digest(),
 		},
 		Spec: spec, Script: script, SessionAllowed: adapterSessionPolicy(adapterFixtureSession),
@@ -136,15 +136,15 @@ func TestPluginExtensionAdapterRejectsGenericModelService(t *testing.T) {
 	adapterWaitState(t, graph, "model-consumers", pluginlife.Waiting)
 }
 
-func adapterRegisterProvider(t *testing.T, rt *Runtime, graph *pluginlife.Manager, engine *llm.Engine) pluginpoc.ControlledScript {
+func adapterRegisterProvider(t *testing.T, rt *Runtime, graph *pluginlife.Manager) pluginpoc.ControlledScript {
 	t.Helper()
 	script := adapterLoadFixture(t, "extension-provider")
 	def, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
 		Runtime: rt,
-		Engine:  engine,
+		Scope:   rt.Scope,
 		Hub:     rt.assembly.eventHub,
 		Identity: pluginpoc.ExtensionIdentity{
-			Instance: engine.InstanceID, PluginID: "fixture-ts-provider",
+			Instance: rt.Scope.InstanceID(), PluginID: "fixture-ts-provider",
 			ArtifactID: script.Fixture(), ArtifactDigest: script.Digest(),
 		},
 		Spec:           adapterProviderSpec(),
@@ -258,7 +258,7 @@ type adapterConsumerOptions struct {
 	session      func(context.Context, string, string, string) bool
 }
 
-func adapterConsumerDefinition(t *testing.T, rt *Runtime, engine *llm.Engine, gate *pluginpoc.CapabilityGate, opts adapterConsumerOptions) pluginlife.Definition {
+func adapterConsumerDefinition(t *testing.T, rt *Runtime, scope *runtimescope.Scope, gate *pluginpoc.CapabilityGate, opts adapterConsumerOptions) pluginlife.Definition {
 	t.Helper()
 	if opts.session == nil {
 		opts.session = adapterSessionPolicy(adapterFixtureSession)
@@ -266,11 +266,11 @@ func adapterConsumerDefinition(t *testing.T, rt *Runtime, engine *llm.Engine, ga
 	script := adapterLoadFixture(t, "extension-consumer")
 	def, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
 		Runtime: rt,
-		Engine:  engine,
+		Scope:   scope,
 		Hub:     rt.assembly.eventHub,
 		Gate:    gate,
 		Identity: pluginpoc.ExtensionIdentity{
-			Instance: engine.InstanceID, PluginID: opts.pluginID,
+			Instance: scope.InstanceID(), PluginID: opts.pluginID,
 			ArtifactID: script.Fixture(), ArtifactDigest: script.Digest(),
 		},
 		Spec:                adapterConsumerSpec(),
@@ -352,7 +352,7 @@ func TestPluginExtensionAdapterRealBalanceQueryReplacement(t *testing.T) {
 	}
 	adapterWaitState(t, graph, "balance-query", pluginlife.Waiting)
 
-	adapterRegisterProvider(t, rt, graph, engine)
+	adapterRegisterProvider(t, rt, graph)
 	providerStatus := adapterWaitState(t, graph, "fixture-ts-provider", pluginlife.Active)
 	queryStatus := adapterWaitState(t, graph, "balance-query", pluginlife.Active)
 	if queryStatus.Generation == initial.Generation {
@@ -393,12 +393,12 @@ func TestPluginExtensionAdapterRealBalanceQueryReplacement(t *testing.T) {
 
 func TestPluginExtensionAdapterToolDialogueVisibilityAndDisable(t *testing.T) {
 	rt, graph, engine := adapterRuntime(t)
-	adapterRegisterProvider(t, rt, graph, engine)
+	adapterRegisterProvider(t, rt, graph)
 	handler := &adapterCapabilityHandler{}
 	gate := pluginpoc.NewCapabilityGate(handler)
 	var box adapterExtensionBox
 	var hideTransform atomic.Bool
-	consumer := adapterConsumerDefinition(t, rt, engine, gate, adapterConsumerOptions{
+	consumer := adapterConsumerDefinition(t, rt, rt.Scope, gate, adapterConsumerOptions{
 		pluginID: "fixture-ts-consumer",
 		granted:  []string{"fixture.notes"},
 		onStart:  box.onStart,
@@ -557,10 +557,10 @@ func TestPluginExtensionAdapterToolDialogueVisibilityAndDisable(t *testing.T) {
 
 func TestPluginExtensionAdapterDefaultModelVisibilityHonorsDisable(t *testing.T) {
 	rt, graph, engine := adapterRuntime(t)
-	adapterRegisterProvider(t, rt, graph, engine)
+	adapterRegisterProvider(t, rt, graph)
 	handler := &adapterCapabilityHandler{}
 	gate := pluginpoc.NewCapabilityGate(handler)
-	consumer := adapterConsumerDefinition(t, rt, engine, gate, adapterConsumerOptions{
+	consumer := adapterConsumerDefinition(t, rt, rt.Scope, gate, adapterConsumerOptions{
 		pluginID: "fixture-ts-consumer",
 		granted:  []string{"fixture.notes"},
 	})
@@ -630,11 +630,11 @@ func TestPluginExtensionAdapterDefaultModelVisibilityHonorsDisable(t *testing.T)
 
 func TestPluginExtensionAdapterSessionAuthorizationFailsClosed(t *testing.T) {
 	rt, graph, engine := adapterRuntime(t)
-	adapterRegisterProvider(t, rt, graph, engine)
+	adapterRegisterProvider(t, rt, graph)
 	handler := &adapterCapabilityHandler{}
 	gate := pluginpoc.NewCapabilityGate(handler)
 	var box adapterExtensionBox
-	consumer := adapterConsumerDefinition(t, rt, engine, gate, adapterConsumerOptions{
+	consumer := adapterConsumerDefinition(t, rt, rt.Scope, gate, adapterConsumerOptions{
 		pluginID: "fixture-ts-consumer",
 		granted:  []string{"fixture.notes"},
 		onStart:  box.onStart,
@@ -727,7 +727,7 @@ func TestPluginExtensionAdapterSessionAuthorizationFailsClosed(t *testing.T) {
 	script := adapterLoadFixture(t, "extension-consumer")
 	_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
 		Runtime: rt,
-		Engine:  engine,
+		Scope:   rt.Scope,
 		Hub:     rt.assembly.eventHub,
 		Gate:    gate,
 		Identity: pluginpoc.ExtensionIdentity{
@@ -744,10 +744,10 @@ func TestPluginExtensionAdapterSessionAuthorizationFailsClosed(t *testing.T) {
 
 func TestPluginExtensionAdapterUngrantedCapabilityDenied(t *testing.T) {
 	rt, graph, engine := adapterRuntime(t)
-	adapterRegisterProvider(t, rt, graph, engine)
+	adapterRegisterProvider(t, rt, graph)
 	handler := &adapterCapabilityHandler{}
 	gate := pluginpoc.NewCapabilityGate(handler)
-	consumer := adapterConsumerDefinition(t, rt, engine, gate, adapterConsumerOptions{
+	consumer := adapterConsumerDefinition(t, rt, rt.Scope, gate, adapterConsumerOptions{
 		pluginID: "fixture-ts-consumer",
 	})
 	if err := graph.Register(t.Context(), consumer, true); err != nil {
@@ -788,7 +788,7 @@ func TestPluginExtensionAdapterUngrantedCapabilityDenied(t *testing.T) {
 	script := adapterLoadFixture(t, "extension-consumer")
 	_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
 		Runtime: rt,
-		Engine:  engine,
+		Scope:   rt.Scope,
 		Hub:     rt.assembly.eventHub,
 		Gate:    gate,
 		Identity: pluginpoc.ExtensionIdentity{
@@ -807,11 +807,11 @@ func TestPluginExtensionAdapterUngrantedCapabilityDenied(t *testing.T) {
 
 func TestPluginExtensionAdapterToolConflictLifecycleAndAuthorization(t *testing.T) {
 	rt, graph, engine := adapterRuntime(t)
-	adapterRegisterProvider(t, rt, graph, engine)
+	adapterRegisterProvider(t, rt, graph)
 	handler := &adapterCapabilityHandler{}
 	gate := pluginpoc.NewCapabilityGate(handler)
 	var box adapterExtensionBox
-	consumer := adapterConsumerDefinition(t, rt, engine, gate, adapterConsumerOptions{
+	consumer := adapterConsumerDefinition(t, rt, rt.Scope, gate, adapterConsumerOptions{
 		pluginID: "fixture-ts-consumer",
 		granted:  []string{"fixture.notes"},
 		onStart:  box.onStart,
@@ -932,7 +932,7 @@ func TestPluginExtensionAdapterToolConflictLifecycleAndAuthorization(t *testing.
 
 	// A second TS extension with the same fixture fails its tool publication
 	// and must not revoke the healthy consumer's tools or capability grant.
-	conflicting := adapterConsumerDefinition(t, rt, engine, gate, adapterConsumerOptions{
+	conflicting := adapterConsumerDefinition(t, rt, rt.Scope, gate, adapterConsumerOptions{
 		pluginID: "fixture-ts-consumer-b",
 		granted:  []string{"fixture.notes"},
 	})
@@ -1119,24 +1119,24 @@ func TestPluginExtensionAdapterToolConflictLifecycleAndAuthorization(t *testing.
 }
 
 func TestPluginExtensionAdapterRejectsCrossInstanceAssembly(t *testing.T) {
-	t.Run("foreign runtime engine", func(t *testing.T) {
+	t.Run("foreign runtime scope", func(t *testing.T) {
 		rtA, graphA, engineA := adapterRuntime(t)
-		adapterRegisterProvider(t, rtA, graphA, engineA)
-		_, _, engineB := adapterRuntime(t)
+		adapterRegisterProvider(t, rtA, graphA)
+		rtB, _, engineB := adapterRuntime(t)
 		if engineA.InstanceID == engineB.InstanceID {
 			t.Fatal("test needs distinct runtimes")
 		}
 		handler := &adapterCapabilityHandler{}
 		gate := pluginpoc.NewCapabilityGate(handler)
-		def := adapterConsumerDefinition(t, rtA, engineB, gate, adapterConsumerOptions{
+		def := adapterConsumerDefinition(t, rtA, rtB.Scope, gate, adapterConsumerOptions{
 			pluginID: "foreign-consumer",
 			granted:  []string{"fixture.notes"},
 		})
 		if err := graphA.Register(t.Context(), def, true); !errors.Is(err, pluginpoc.ErrDenied) {
-			t.Fatalf("foreign engine registration = %v, want denied", err)
+			t.Fatalf("foreign scope registration = %v, want denied", err)
 		}
 		if engineB.HasManagedTool("fixture_query") || engineB.HasManagedTool("fixture_note") {
-			t.Fatal("definition using foreign engine published tools")
+			t.Fatal("definition using foreign scope published tools")
 		}
 		if handler.scopeCount() != 0 || len(handler.noteList()) != 0 {
 			t.Fatal("rejected definition reached capability handler")
@@ -1145,14 +1145,14 @@ func TestPluginExtensionAdapterRejectsCrossInstanceAssembly(t *testing.T) {
 
 	t.Run("foreign runtime hub", func(t *testing.T) {
 		rtA, graphA, engineA := adapterRuntime(t)
-		adapterRegisterProvider(t, rtA, graphA, engineA)
+		adapterRegisterProvider(t, rtA, graphA)
 		rtB, _, _ := adapterRuntime(t)
 		handler := &adapterCapabilityHandler{}
 		gate := pluginpoc.NewCapabilityGate(handler)
 		script := adapterLoadFixture(t, "extension-consumer")
 		def, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
 			Runtime: rtA,
-			Engine:  engineA,
+			Scope:   rtA.Scope,
 			Hub:     rtB.assembly.eventHub,
 			Gate:    gate,
 			Identity: pluginpoc.ExtensionIdentity{
@@ -1179,12 +1179,12 @@ func TestPluginExtensionAdapterRejectsCrossInstanceAssembly(t *testing.T) {
 	})
 
 	t.Run("wrong lifecycle graph", func(t *testing.T) {
-		rtA, _, engineA := adapterRuntime(t)
+		rtA, _, _ := adapterRuntime(t)
 		rtB, graphB, engineB := adapterRuntime(t)
-		adapterRegisterProvider(t, rtB, graphB, engineB)
+		adapterRegisterProvider(t, rtB, graphB)
 		handler := &adapterCapabilityHandler{}
 		gate := pluginpoc.NewCapabilityGate(handler)
-		def := adapterConsumerDefinition(t, rtA, engineA, gate, adapterConsumerOptions{
+		def := adapterConsumerDefinition(t, rtA, rtA.Scope, gate, adapterConsumerOptions{
 			pluginID: "wrong-graph",
 			granted:  []string{"fixture.notes"},
 		})
@@ -1225,13 +1225,13 @@ func TestPluginExtensionAdapterRejectsCrossInstanceAssembly(t *testing.T) {
 		if err := graph.Disable("balance"); err != nil {
 			t.Fatal(err)
 		}
-		adapterRegisterProvider(t, fresh, graph, fresh.Engine)
+		adapterRegisterProvider(t, fresh, graph)
 
 		// A definition captured from the previous generation with the same
 		// instance ID must not activate in the replacement runtime graph.
 		handler := &adapterCapabilityHandler{}
 		gate := pluginpoc.NewCapabilityGate(handler)
-		stale := adapterConsumerDefinition(t, oldRuntime, oldRuntime.Engine, gate, adapterConsumerOptions{
+		stale := adapterConsumerDefinition(t, oldRuntime, oldRuntime.Scope, gate, adapterConsumerOptions{
 			pluginID: "stale-runtime",
 			granted:  []string{"fixture.notes"},
 		})
@@ -1245,20 +1245,20 @@ func TestPluginExtensionAdapterRejectsCrossInstanceAssembly(t *testing.T) {
 			t.Fatal("stale runtime definition reached capability handler")
 		}
 
-		// Conversely, a fresh runtime claiming the previous generation's engine
+		// Conversely, a fresh runtime claiming the previous generation's scope
 		// must also be rejected even though the instance ID string matches.
-		claimed := adapterConsumerDefinition(t, fresh, oldRuntime.Engine, gate, adapterConsumerOptions{
-			pluginID: "claimed-old-engine",
+		claimed := adapterConsumerDefinition(t, fresh, oldRuntime.Scope, gate, adapterConsumerOptions{
+			pluginID: "claimed-old-scope",
 			granted:  []string{"fixture.notes"},
 		})
 		if err := graph.Register(t.Context(), claimed, true); !errors.Is(err, pluginpoc.ErrDenied) {
-			t.Fatalf("claimed old engine registration = %v, want denied", err)
+			t.Fatalf("claimed old scope registration = %v, want denied", err)
 		}
 		if fresh.Engine.HasManagedTool("fixture_query") || fresh.Engine.HasManagedTool("fixture_note") {
-			t.Fatal("claimed old engine definition published tools")
+			t.Fatal("claimed old scope definition published tools")
 		}
 		if handler.scopeCount() != 0 {
-			t.Fatal("claimed old engine definition reached capability handler")
+			t.Fatal("claimed old scope definition reached capability handler")
 		}
 	})
 
@@ -1269,7 +1269,7 @@ func TestPluginExtensionAdapterRejectsCrossInstanceAssembly(t *testing.T) {
 		gate := pluginpoc.NewCapabilityGate(handler)
 		base := ExtensionAdapterConfig{
 			Runtime: rt,
-			Engine:  engine,
+			Scope:   rt.Scope,
 			Hub:     rt.assembly.eventHub,
 			Gate:    gate,
 			Identity: pluginpoc.ExtensionIdentity{
@@ -1286,7 +1286,7 @@ func TestPluginExtensionAdapterRejectsCrossInstanceAssembly(t *testing.T) {
 			mutate func(*ExtensionAdapterConfig)
 		}{
 			{"missing runtime", func(cfg *ExtensionAdapterConfig) { cfg.Runtime = nil }},
-			{"missing engine", func(cfg *ExtensionAdapterConfig) { cfg.Engine = nil }},
+			{"missing scope", func(cfg *ExtensionAdapterConfig) { cfg.Scope = nil }},
 			{"missing hub", func(cfg *ExtensionAdapterConfig) { cfg.Hub = nil }},
 			{"missing instance identity", func(cfg *ExtensionAdapterConfig) { cfg.Identity.Instance = "" }},
 			{"foreign instance identity", func(cfg *ExtensionAdapterConfig) { cfg.Identity.Instance = "other-instance" }},
@@ -1302,11 +1302,11 @@ func TestPluginExtensionAdapterRejectsCrossInstanceAssembly(t *testing.T) {
 
 func TestPluginExtensionAdapterHeldGenerationHiddenAndDenied(t *testing.T) {
 	rt, graph, engine := adapterRuntime(t)
-	adapterRegisterProvider(t, rt, graph, engine)
+	adapterRegisterProvider(t, rt, graph)
 	handler := &adapterCapabilityHandler{}
 	gate := pluginpoc.NewCapabilityGate(handler)
 	var box adapterExtensionBox
-	base := adapterConsumerDefinition(t, rt, engine, gate, adapterConsumerOptions{
+	base := adapterConsumerDefinition(t, rt, rt.Scope, gate, adapterConsumerOptions{
 		pluginID: "fixture-ts-consumer",
 		granted:  []string{"fixture.notes"},
 		onStart:  box.onStart,

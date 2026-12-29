@@ -19,6 +19,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
@@ -69,12 +70,15 @@ func TestSetToolEnabledRejectsUnconfiguredBalanceQuery(t *testing.T) {
 	scope := runtimescope.New(config, nil, nil)
 	defer scope.Cancel()
 	engine := &llm.Engine{Scope: scope}
-	if err := engine.InstallTools(nil, nil); err != nil {
+	registry := new(toolruntime.Registry)
+	if err := engine.InstallToolsInto(registry, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	graph := pluginlife.New(t.Context(), nil)
 	defer graph.Close()
-	provider, consumer, balanceTool := tools.BalancePlugins("1", config.Get, engine)
+	provider, consumer, balanceTool := tools.BalancePlugins("1", config.Get, &tools.NativeToolHost{
+		Scope: scope, Registry: registry, Allow: func(context.Context, string) bool { return true },
+	})
 	engine.ToolRegistry[balanceTool.Name()] = balanceTool
 	for _, def := range []pluginlife.Definition{provider, consumer} {
 		if err := graph.Register(t.Context(), def, true); err != nil {
