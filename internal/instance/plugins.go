@@ -626,6 +626,9 @@ func (p *pluginSet) activate(ctx context.Context, r *Runtime, entry *plugins.Ent
 }
 
 func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool, run *pluginlife.Run) (pluginCandidate, error) {
+	if !p.boundTo(r) || !p.lifecycle.OwnsRun(run) {
+		return pluginCandidate{}, pluginpoc.ErrDenied
+	}
 	s := entry.Status()
 	pkg, err := entry.Activation()
 	if s.ID == plugins.Sticker {
@@ -953,7 +956,9 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 	rt := i.runtime
 	i.mu.RUnlock()
 	var p *pluginSet
-	if rt != nil && rt.plugins.boundTo(rt) {
+	// A storage pause may prevent reservation. Keep the initialized set for
+	// status and durable intent, including errors from a failed approval save.
+	if rt != nil && rt.plugins.runtime == rt && rt.plugins.instance == id {
 		p = &rt.plugins
 	} else {
 		// Revocation and removal work even without a managed package runtime.
