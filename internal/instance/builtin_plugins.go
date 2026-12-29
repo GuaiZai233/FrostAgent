@@ -43,12 +43,14 @@ func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, rt *Runtime) (
 	}
 	resources = append([]pluginlife.Definition{store}, resources...)
 
-	var engine *llm.Engine
-	if rt != nil {
-		engine = rt.Engine
+	var native runtimeNativeTools
+	var binding *tools.NativeToolHost
+	if rt != nil && rt.nativeTools != nil {
+		native = *rt.nativeTools
+		binding = rt.nativeToolHost()
 	}
-	balance, query, tool := tools.BalancePlugins(version, host.config.Get, engine)
-	history, readers := tools.HistoryPlugin(version, engine)
+	balance, query, tool := tools.BalancePlugins(version, host.config.Get, binding)
+	history, readers := tools.HistoryPlugin(version, binding, native.chat, native.calls)
 	var additional []pluginlife.Definition
 	if host.additionalPlugins != nil {
 		additional = host.additionalPlugins()
@@ -69,12 +71,14 @@ func builtinPlugins(host runtimeHost, quota *pluginquota.Manager, rt *Runtime) (
 		path, handler := routersvc.Handler(official)
 		registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
 	}
-	if engine != nil {
+	if binding != nil {
 		registry.registered = append(registry.registered, business...)
-		bot := botstatus.New(engine, engine.Version, host.wsListenAddr).WithCatalog(official.HistoryLabels, official.Administration)
+		registry.catalog = append([]llm.ToolExecutor{tool}, readers...)
+	}
+	if rt != nil && rt.Engine != nil {
+		bot := botstatus.New(rt.Engine, rt.Engine.Version, host.wsListenAddr).WithCatalog(official.HistoryLabels, official.Administration)
 		path, handler := bot.Handler()
 		registry.handlers = append(registry.handlers, runtimeHandler{path, handler})
-		registry.catalog = append([]llm.ToolExecutor{tool}, readers...)
 	}
 	registry.registered = append(registry.registered, additional...)
 	return registry, nil

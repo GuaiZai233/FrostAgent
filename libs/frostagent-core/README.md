@@ -14,6 +14,8 @@
 
 `balance-query` 通过公共服务 `balance` 的 `configured` 和 `query` 操作探测可用性和查询余额。`configured` 表示提供方是否已配置，不授予执行权限。替换提供方不会重置 `balance_query` 的单项开关，也不会把内置提供方的凭据交给 TS。
 
+`TestPluginBalanceReplacementWithoutEngine` 验证在不创建官方 Agent 的实例里，原生 `balance_query` 也能调用受控 TS 提供的 `balance` 服务。提供服务、注册工具和取得工具调用授权是三件不同的事。普通扩展的前台授权不授予原生工具；余额查询授权不包含 `search_chat_history` 或 `read_tool_history`。
+
 真实 `balance_query` 替换已有集成测试覆盖。停用内置 `balance` 后，`balance-query` 进入等待。启动受控 TS provider 后，`balance` 由其提供，`balance-query` 以新运行代恢复，`balance_query` 返回 provider 结果。停用该 provider 并重新启用内置 `balance` 后，原提供方与工具恢复。原生 `balance` 仍活跃时，新 provider 声明 `balance` 返回冲突且不扰动原提供方。显式停用后旧句柄失效，不能调用新 provider。
 
 ### 在受控扩展中调用模型

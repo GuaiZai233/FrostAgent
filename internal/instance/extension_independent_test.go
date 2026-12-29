@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice/modelts"
@@ -173,6 +175,72 @@ func TestPluginExtensionAdapterWithoutEngine(t *testing.T) {
 	adapterWaitState(t, a.lifecycle, consumer.ID, pluginlife.Waiting)
 	if a.tools.HasExtension("fixture_note") || box.get().Valid() {
 		t.Fatal("retired consumer kept its tools or grant")
+	}
+}
+
+func TestPluginBalanceReplacementWithoutEngine(t *testing.T) {
+	type requestKey struct{}
+	m := testManager(t)
+	m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error {
+		initRuntimeNativeTools(b)
+		scope := b.Scope
+		b.assembly.foreground = func(ctx context.Context) (foregroundIdentity, bool) {
+			grant, ok := ctx.Value(requestKey{}).(string)
+			turn := foregroundIdentity{instance: scope.InstanceID(), session: adapterFixtureSession, platform: "fixture", actor: "fixture-actor"}
+			if grant != "" {
+				turn.native = func(name string) bool { return name == grant }
+			}
+			return turn, ok
+		}
+		return nil
+	})
+	id := create(t, m, "native-balance").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances[id].runtime
+	if rt.Engine != nil {
+		t.Fatal("unexpected official agent")
+	}
+	graph := rt.assembly.lifecycle
+	if err := graph.Disable("balance"); err != nil {
+		t.Fatal(err)
+	}
+	adapterWaitState(t, graph, "balance-query", pluginlife.Waiting)
+	adapterRegisterProvider(t, rt, graph)
+	adapterWaitState(t, graph, "balance-query", pluginlife.Active)
+	ctx := llm.WithRunContext(rt.Scope.Context(), llm.RunContext{
+		InstanceID: id, SessionID: adapterFixtureSession, ActorPlatform: "fixture", ActorUserID: "fixture-actor",
+	})
+	if _, s := rt.assembly.tools.Snapshot(context.WithValue(ctx, requestKey{}, ""), nil); len(s.Tools()) != 0 {
+		t.Fatal("foreground access alone granted native tools")
+	}
+	req, s := rt.assembly.tools.Snapshot(context.WithValue(ctx, requestKey{}, balancequery.ToolName), nil)
+	if len(s.Tools()) != 1 || !s.Has(balancequery.ToolName) {
+		t.Fatal("a balance grant must not include archive access")
+	}
+	bind := func() *toolruntime.Invocation {
+		t.Helper()
+		call, ok := s.Bind(adapterCall("fixture", balancequery.ToolName, "{}"))
+		if !ok {
+			t.Fatal("balance_query unavailable")
+		}
+		return call
+	}
+	if out, err := bind().Execute(req); err != nil || out.Content != `{"balance":777}` {
+		t.Fatalf("TS balance provider: %+v, %v", out, err)
+	}
+	stale := bind()
+	if err := graph.Disable("fixture-ts-provider"); err != nil {
+		t.Fatal(err)
+	}
+	adapterWaitState(t, graph, "balance-query", pluginlife.Waiting)
+	if err := graph.Enable(t.Context(), "balance"); err != nil {
+		t.Fatal(err)
+	}
+	adapterWaitState(t, graph, "balance-query", pluginlife.Active)
+	if out, err := stale.Execute(req); !errors.Is(err, toolruntime.ErrUnavailable) || out.Content != "" {
+		t.Fatalf("stale invocation crossed provider generations: %+v %v", out, err)
 	}
 }
 

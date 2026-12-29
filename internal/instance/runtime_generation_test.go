@@ -270,6 +270,7 @@ func exerciseRuntimePublication(t *testing.T, failActivation bool) {
 				return err
 			}
 			initRuntimeModels(b)
+			initRuntimeNativeTools(b)
 			b.models.vision = vision
 			if err := configureLegacyAgent(b, connection, newRuntimeSandbox(b)); err != nil {
 				return err

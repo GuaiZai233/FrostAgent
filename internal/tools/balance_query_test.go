@@ -17,11 +17,13 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 func installBalanceQuery(t *testing.T, engine *llm.Engine, get func(string) string, routers ...*modelrouter.Manager) Tool {
 	t.Helper()
-	if err := engine.InstallTools(nil, nil); err != nil {
+	registry := new(toolruntime.Registry)
+	if err := engine.InstallToolsInto(registry, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	graph := pluginlife.New(t.Context(), nil)
@@ -35,7 +37,7 @@ func installBalanceQuery(t *testing.T, engine *llm.Engine, get func(string) stri
 			t.Fatal(err)
 		}
 	}
-	provider, consumer, view := BalancePlugins("1", get, engine)
+	provider, consumer, view := BalancePlugins("1", get, fixtureNativeHost(engine, registry))
 	engine.ToolRegistry[view.Name()] = view
 	for _, def := range []pluginlife.Definition{provider, consumer} {
 		if err := graph.Register(t.Context(), def, true); err != nil {

@@ -21,6 +21,7 @@ func configureLegacy(b *runtimeBuild) error {
 	}
 	b.managedPlugins = true
 	initRuntimeModels(b)
+	initRuntimeNativeTools(b)
 	return configureLegacyAgent(b, connection, newRuntimeSandbox(b))
 }
 
@@ -57,9 +58,6 @@ func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, factory s
 		stickers.summarizer.EnqueueUnsummarized()
 		if checkpoints := engine.SessionManager.Checkpoints; checkpoints != nil {
 			scope.Go(func() { checkpoints.Run(scope.Context()) })
-		}
-		if history := engine.ChatHistory; history != nil {
-			scope.Go(func() { history.Run(scope.Context()) })
 		}
 		if engine.MemoryEmbeddings != nil && scope.Context().Err() == nil {
 			engine.MemoryEmbeddings.Start()

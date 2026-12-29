@@ -33,6 +33,7 @@ type Runtime struct {
 	Onebot         *onebot.Adapter
 	stickers       *runtimeStickers // P7 compatibility until the sticker migration
 	models         *runtimeModels
+	nativeTools    *runtimeNativeTools
 	classifier     *security.LLMClassifier
 	security       *security.Controller
 	startLegacy    func()
@@ -151,6 +152,9 @@ func (r *Runtime) StartBackground() {
 		r.assembly.lifecycle.Start()
 		r.plugins.start(r)
 		r.assembly.events.Start()
+		if r.nativeTools != nil {
+			r.Scope.Go(func() { r.nativeTools.chat.Run(r.Scope.Context()) })
+		}
 		if r.startLegacy != nil {
 			r.startLegacy()
 		}

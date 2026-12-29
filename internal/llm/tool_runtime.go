@@ -21,25 +21,30 @@ func (e *Engine) RegisterBuiltin(r *toolruntime.Registry, tool ToolExecutor, sub
 }
 
 func (e *Engine) registerGoTool(r *toolruntime.Registry, tool ToolExecutor, subagentOnly, legacy bool) (toolruntime.Handle, error) {
-	return r.Register(e.goRegistration(tool, subagentOnly, legacy))
+	return r.Register(goRegistration(tool, subagentOnly, legacy, func(_ context.Context, name string) bool {
+		return e.ToolEnabled(name) && (!stickerTool(name) || e.policyProvider().legacy != nil)
+	}))
 }
 
-// PrepareNativeTools retains the same turn, subagent and settings checks as
-// static host tools. All registrations belong to one native generation.
-func (e *Engine) PrepareNativeTools(id string, generation uint64, tools ...ToolExecutor) (*toolruntime.PluginGroup, error) {
-	if e == nil || e.toolRegistry == nil {
+// PrepareNativeTools shares the Go executor and turn restrictions with static
+// tools. The instance supplies its own live request and switch checks.
+func PrepareNativeTools(registry *toolruntime.Registry, id string, generation uint64, allow toolruntime.Policy, tools ...ToolExecutor) (*toolruntime.PluginGroup, error) {
+	if registry == nil || allow == nil {
 		return nil, toolruntime.ErrInvalid
 	}
 	owner := toolruntime.Owner{Source: toolruntime.Builtin, ID: id, Generation: generation}
 	regs := make([]toolruntime.Registration, len(tools))
 	for i, tool := range tools {
-		regs[i] = e.goRegistration(tool, false, false)
+		if stickerTool(tool.Name()) {
+			return nil, toolruntime.ErrInvalid // Requires the dedicated sticker policy binding.
+		}
+		regs[i] = goRegistration(tool, false, false, allow)
 		regs[i].Owner = owner
 	}
-	return e.toolRegistry.PrepareBuiltin(regs...)
+	return registry.PrepareBuiltin(regs...)
 }
 
-func (e *Engine) goRegistration(tool ToolExecutor, subagentOnly, legacy bool) toolruntime.Registration {
+func goRegistration(tool ToolExecutor, subagentOnly, legacy bool, allow toolruntime.Policy) toolruntime.Registration {
 	name := tool.Name()
 	params := tool.Parameters()
 	// Historical llm.ToolExecutor fixtures can omit a parameterless schema.
@@ -60,7 +65,7 @@ func (e *Engine) goRegistration(tool ToolExecutor, subagentOnly, legacy bool) to
 		},
 		Check: func(ctx context.Context) error {
 			subagent, _ := ctx.Value(subagentCatalogKey{}).(bool)
-			if (subagentOnly && !subagent) || !e.ToolEnabled(name) || (stickerTool(name) && e.policyProvider().legacy == nil) {
+			if (subagentOnly && !subagent) || !allow(ctx, name) {
 				return toolruntime.ErrUnavailable
 			}
 			run, _ := RunContextFromContext(ctx)

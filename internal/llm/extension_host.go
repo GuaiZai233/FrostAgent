@@ -106,9 +106,19 @@ func (e *Engine) resolveForegroundExtension(ctx context.Context) (RunContext, bo
 	if e == nil || e.InstanceID == "" {
 		return RunContext{}, false
 	}
+	run, ok := ForegroundToolRun(ctx, e.InstanceID)
+	if !ok || e.subagentEpochStale(run) {
+		return RunContext{}, false
+	}
+	return run, true
+}
+
+// ForegroundToolRun checks the trusted Go tool context, not a plugin payload.
+// The request owner must separately check the live epoch and tool grants.
+func ForegroundToolRun(ctx context.Context, instance string) (RunContext, bool) {
 	run, ok := RunContextFromContext(ctx)
 	child, _ := ctx.Value(subagentCatalogKey{}).(bool)
-	if !ok || child || run.Mock || run.Proactive || run.TempChat != nil || run.InstanceID != e.InstanceID || !e.validToolRun(ctx, run) {
+	if !ok || child || run.Mock || run.Proactive || run.TempChat != nil || instance == "" || run.InstanceID != instance || runCanceled(ctx) {
 		return RunContext{}, false
 	}
 	return run, true

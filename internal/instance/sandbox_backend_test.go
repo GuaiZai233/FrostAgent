@@ -54,6 +54,7 @@ func TestRuntimeSandboxAdapterAndArchiveIsolation(t *testing.T) {
 				return err
 			}
 			initRuntimeModels(b)
+			initRuntimeNativeTools(b)
 			return configureLegacyAgent(b, connection, func(config sandbox.Config) sandbox.Backend {
 				if config.Owner() != "fixture" {
 					t.Errorf("policy owner changed: %s", config.Owner())

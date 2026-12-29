@@ -26,6 +26,8 @@ var pluginGeneration atomic.Uint64
 type foregroundIdentity struct {
 	instance, session, platform, actor string
 	epoch                              uint64
+	routePlatform, group               string
+	native                             func(string) bool // Explicit request grants, separate from extension access.
 }
 
 type runtimeAssembly struct {
@@ -125,6 +127,10 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 			return fmt.Errorf("nil runtime closer for %q", closer.name)
 		}
 	}
+	a.tools = new(toolruntime.Registry)
+	if err := a.tools.BindInstance(b.instanceID); err != nil {
+		return err
+	}
 	registry, err := builtinPlugins(b.runtimeHost, quota, b.Runtime)
 	if err != nil {
 		return err
@@ -162,10 +168,6 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 		return err
 	}
 	complete := false
-	a.tools = new(toolruntime.Registry)
-	if err := a.tools.BindInstance(b.instanceID); err != nil {
-		return err
-	}
 	if b.Engine != nil {
 		b.catalog = append(b.catalog, registry.catalog...)
 		engine := b.Engine

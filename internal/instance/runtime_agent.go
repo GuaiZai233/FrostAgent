@@ -7,7 +7,6 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/buildinfo"
-	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -16,7 +15,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storageusage"
-	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 )
 
 func newRuntimeAgent(d *runtimeBuild, mem *runtimeMemory, skills *skills.Module, backend sandbox.Backend, dispatcher *core.DefaultDispatcher) *llm.Engine {
@@ -72,9 +70,8 @@ func newRuntimeAgent(d *runtimeBuild, mem *runtimeMemory, skills *skills.Module,
 		// Persona dialogue prompt
 		DialoguePrompt:   dialoguePrompt,
 		MemoryEmbeddings: mem.Embeddings,
-		ToolHistory:      toolhistory.NewStore(db, instanceID),
-		ChatHistory: chathistory.NewRecorder(chathistory.NewStore(db, instanceID), scope.Getenv,
-			func(message string) { scope.Log().Warn(logs.SYSTEM, message) }),
+		ToolHistory:      d.nativeTools.calls,
+		ChatHistory:      d.nativeTools.chat,
 	}
 	scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 智能体引擎初始化完成", "✓ 智能体引擎初始化完成")
 	return engine
