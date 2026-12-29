@@ -42,7 +42,7 @@ LLM 引擎、Agent、子代理、记忆、视觉、分类器和表情等现有�
 
 `plugins` 构建下，受信调用方通过 `Manager.RegisterControlledModel` 将已授权的受控 TS 提供方 `extension-model` 注册到当前实例运行时。`internal/modelservice/modelts` 负责两端的类型转换，`pluginpoc` 只提供通用的服务绑定与网络能力。`extension-model-consumer` 通过 `requireModel(core)` 声明必选依赖。桥接在核验依赖和可用性后，为本次 VM 回调绑定原生客户端与快照。它可调用官方 Go 或 TS 提供方，无需任何网络或凭据能力。流式消费者逐次读取文本，退出回调时未完成的请求随之取消。
 
-TS 提供方每轮捕获自己的配置和目录版本。`model.config`、`network.http` 与 `model.emit` 分别授权，缺少任一项都不能发布该提供方。请求令牌只在本次操作和授权运行代内有效。网络请求限于批准的同源地址及路径前缀，不跟随重定向。取消、回调退出及撤销均会回收在途响应，包括等待响应头的请求。密钥轮换保留向量空间标识，更换模型会生成新标识。受控配置由调用方提供，实例重建不会隐式恢复授权。进入 VM 前剥离历史消息中的供应商私有推理状态、模型覆盖和本地统计标识。通用 HTTP 能力用 `write`、`receive` 传送长正文，保留 4096 字节单条能力报文限制。请求正文累计最多 96 KiB，普通响应最多 32 KiB，流式单行最多 2048 字节。受控脚本仍受 VM 调度输入、结果和 3 秒执行时间限制。
+TS 提供方每轮捕获自己的配置和目录版本。`model.config`、`network.http` 与 `model.emit` 分别授权，缺少任一项都不能发布该提供方。请求令牌只在本次操作和授权运行代内有效。网络请求限于批准的同源地址及路径前缀，不跟随重定向。取消、回调退出及撤销均会回收在途响应，包括等待响应头的请求。密钥轮换保留向量空间标识，更换模型会生成新标识。受控配置由调用方提供，实例重建不会隐式恢复授权。进入 VM 前剥离历史消息中的供应商私有推理状态、模型覆盖和本地统计标识。通用 HTTP 能力用 `write`、`receive` 传送长正文，保留 4096 字节单条能力报文限制。请求正文累计最多 96 KiB，普通响应最多 32 KiB。流式单行含换行符最多 2048 字节。`read` 按 UTF-8 边界分块，脚本收齐同一行后再解析事件。遇到 `content_filter` 时拒绝最终回复和全部工具调用，遇到 `length` 时保留截断标记并丢弃工具调用。受控脚本仍受 VM 调度输入、结果和 3 秒执行时间限制。
 
 `snapshot` 捕获一次路由及凭据版本。业务轮次用 `WithSnapshot` 固定它；跨服务时不复制调用者的上下文，而是通过原生不透明引用回到同一运行代。每次解析、聊天和每批向量请求都重新经过 `CallOperation`。换代使旧引用失效，不把旧请求重放给新提供方。`resolve` 只投影有效模型、能力、窗口、跟随模式和向量空间标识，不含 Endpoint、密钥引用和供应商协议。官方向量指纹算法不变，目录版本独立用于凭据修复后的重试。
 
@@ -52,9 +52,13 @@ TS 提供方每轮捕获自己的配置和目录版本。`model.config`、`netwo
 
 官方和受控 TS 提供方都只接受已有的 `tokenusage.Modules` 统计模块，未指定时按 workload 归属；无论默认还是显式指定，`media` 都计入 `vision`。无效模块在发送前拒绝。已付费响应的统计独立于请求取消，写入预算 5 秒，失败后尽力持久化不完整标记的预算 1 秒，均含等待统计锁的时间。统计失败不重放模型请求。
 
-SQL 快照、目录版本和凭据读取都使用调用上下文；取消不是数据库故障，不会触发缓存回退。服务只返回业务错误、HTTP 状态码、输入上限和可重试分类，不保留私有 URL、上游正文或原始错误链。`Retryable` 是分类，不是自动重试授权。管理员诊断与公共调用分离。
+受控 TS 示例按上游报告区分缺失值和零。输入和输出都已知时可补算总量，Embedding 有用量时缺失的输出按零计。缓存命中令牌不重复计入总量。空选择、过滤终态或无效向量即使返回错误，也要将已解析的用量计入一次实例统计。预扣和结算仍由原调用方处理。
 
-验证：`go test -race ./internal/modelservice ./internal/modelrouter ./internal/provider/llm/openai` 和 `go test -race -tags plugins,purego ./internal/modelservice/modelts ./internal/instance -run ModelExtension`。设置独立的 `FROSTAGENT_TEST_POSTGRES_DSN` 后，`TestModelServiceSnapshotAndWorkloads` 同时覆盖 SQLite 和 PostgreSQL。
+SQL 快照、目录版本和凭据读取都使用调用上下文。取消不会触发缓存回退。服务只返回业务错误、HTTP 状态码、输入上限和可重试分类，不保留私有 URL、上游正文或原始错误链。`Retryable` 只描述故障类别，重试权限和预算由调用方控制。管理员诊断与公共调用分离。
+
+受控适配器把 HTTP 413 以及错误正文明确提示输入超长的 400、422 标为输入超限。记忆重建仅跳过相应条目。暂时断线沿用原有重试预算，永久错误等待配置或提供方变化。向量转换为 `float32` 后必须有限且非全零，校验失败的批次不会发布新索引。
+
+运行 `go test -race ./internal/modelservice ./internal/modelrouter ./internal/provider/llm/openai` 和 `go test -race -tags plugins,purego ./internal/modelservice/modelts ./internal/instance -run ModelExtension` 可验证模型契约和受控替换。另设独立的 `FROSTAGENT_TEST_POSTGRES_DSN` 并启用 pgvector，可用 `TestPostgresModelExtension` 系列测试复验实例统计、流式过滤和记忆索引恢复。`TestModelServiceSnapshotAndWorkloads` 同时覆盖 SQLite 和 PostgreSQL。
 
 ### 历史检索工具的启停（Phase 4A）
 

@@ -32,12 +32,12 @@ func scopedCalls(t *testing.T, endpoint string, emit func(context.Context, strin
 		t.Fatal(err)
 	}
 	t.Cleanup(access.Revoke)
-	token, release, err := h.begin(t.Context(), id, h.snapshot(), emit)
+	call, release, err := h.begin(t.Context(), id, h.snapshot(), emit)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(release)
-	return h, access, token, release
+	return h, access, call.token, release
 }
 
 func httpInput(token, target string, headers map[string]string) string {
@@ -189,6 +189,55 @@ func TestModelExtensionHTTPChunkLimits(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("requests = %d", calls.Load())
 	}
+}
+
+func TestModelExtensionStreamLineChunks(t *testing.T) {
+	// The first chunk ends inside the emoji unless rounded to a rune boundary.
+	line := strings.Repeat("<", 660) + "🦊" + strings.Repeat("&", 1383) + "\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, line+"next\n")
+	}))
+	defer server.Close()
+	_, access, token, _ := scopedCalls(t, server.URL, func(context.Context, string) error { return nil }, "network.http")
+	call := func(op string, want error) string {
+		t.Helper()
+		input := `{"token":"` + token + `"}`
+		if op == "open" {
+			input = httpInput(token, server.URL, nil)
+		}
+		out, err := access.CallRaw(t.Context(), "network.http", op, input)
+		if len(out) > 4096 || !errors.Is(err, want) {
+			t.Fatalf("%s: %d bytes, err=%v, want %v", op, len(out), err, want)
+		}
+		return out
+	}
+	call("open", nil)
+	call("read", nil)
+	call("receive", pluginpoc.ErrInvalid)
+	call("close", nil)
+	call("read", pluginpoc.ErrDenied)
+	call("receive", pluginpoc.ErrInvalid)
+	call("open", nil)
+	for _, want := range []string{line, "next\n"} {
+		var got strings.Builder
+		for {
+			var part struct {
+				Line string `json:"line"`
+				More bool   `json:"more"`
+			}
+			if json.Unmarshal([]byte(call("read", nil)), &part) != nil || part.Line == "" {
+				t.Fatal("empty or malformed line fragment")
+			}
+			got.WriteString(part.Line)
+			if !part.More {
+				break
+			}
+		}
+		if got.String() != want {
+			t.Fatalf("line changed: %d bytes, want %d", got.Len(), len(want))
+		}
+	}
+	call("close", nil)
 }
 
 func TestModelExtensionCancelWhileOpeningStream(t *testing.T) {

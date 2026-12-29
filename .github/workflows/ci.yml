@@ -101,10 +101,11 @@ jobs:
         with:
           node-version: '22'
           cache: 'pnpm'
-      - name: Build management test assets
+      - name: Build management and plugin test assets
         run: |
           pnpm install --frozen-lockfile
           make build-web
+          pnpm --filter frostagent_core build
       - name: Test Docker control token initialization on database switch
         env:
           FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
@@ -120,6 +121,7 @@ jobs:
         run: |
           psql "$FROSTAGENT_TEST_POSTGRES_DSN" -c "CREATE EXTENSION IF NOT EXISTS vector"
           go test ./internal/memory -run '^TestPostgresEmbedding' -count=1 -v
+          go test -race -tags plugins,purego ./internal/instance -run '^TestPostgresModelExtension' -count=1 -v
 
       - name: Upload PostgreSQL coverage to Codecov
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

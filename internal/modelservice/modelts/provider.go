@@ -114,6 +114,7 @@ type wireChatResponse struct {
 	Message         wireMessage `json:"message"`
 	Usage           *wireUsage  `json:"usage"`
 	OutputTruncated bool        `json:"output_truncated"`
+	Unusable        bool        `json:"unusable,omitempty"`
 	ErrorStatus     int         `json:"error_status,omitempty"`
 }
 
@@ -169,6 +170,9 @@ func (w wireChatResponse) coreResponse() (*core.ChatResponse, error) {
 			return nil, modelservice.ErrFailed
 		}
 		return nil, modelservice.HTTPError{StatusCode: w.ErrorStatus}
+	}
+	if w.Unusable {
+		return nil, modelservice.ErrFailed
 	}
 	content := w.Message.Content
 	if content != nil {
@@ -249,11 +253,12 @@ func (s *session) Chat(ctx context.Context, workload modelservice.Workload, req 
 	if err := s.call(ctx, operation, input, emit, &wire); err != nil {
 		return nil, err
 	}
-	response, err := wire.coreResponse()
-	if err == nil {
-		s.record(module, response.Usage)
+	// A decoded 2xx response may have consumed tokens even when it cannot
+	// be delivered. As with the native observer, record once before validation.
+	if wire.ErrorStatus == 0 {
+		s.record(module, wire.Usage.coreUsage())
 	}
-	return response, err
+	return wire.coreResponse()
 }
 
 type wireEmbeddingRequest struct {
@@ -263,6 +268,7 @@ type wireEmbeddingRequest struct {
 }
 
 type wireEmbeddingResponse struct {
+	Unusable    bool        `json:"unusable,omitempty"`
 	Vectors     [][]float32 `json:"vectors"`
 	Usage       *wireUsage  `json:"usage"`
 	ErrorStatus int         `json:"error_status,omitempty"`
@@ -287,11 +293,17 @@ func (s *session) Embed(ctx context.Context, req core.EmbeddingRequest) (*core.E
 		}
 		return nil, modelservice.HTTPError{StatusCode: wire.ErrorStatus}
 	}
-	if len(wire.Vectors) == 0 || len(wire.Vectors) != len(req.Input) {
-		return nil, modelservice.ErrFailed
-	}
 	usage := wire.Usage.coreUsage()
 	s.record(string(modelservice.WorkloadEmbedding), usage)
+	if wire.Unusable || len(wire.Vectors) == 0 || len(wire.Vectors) != len(req.Input) {
+		return nil, modelservice.ErrFailed
+	}
+	// A nonzero JS number may still underflow in the float32 index.
+	for _, vector := range wire.Vectors {
+		if len(vector) != len(wire.Vectors[0]) || !slices.ContainsFunc(vector, func(x float32) bool { return x != 0 }) {
+			return nil, modelservice.ErrFailed
+		}
+	}
 	return &core.EmbeddingResponse{Vectors: wire.Vectors, Usage: usage}, nil
 }
 
@@ -299,23 +311,31 @@ func (s *session) call(ctx context.Context, operation string, input any, emit fu
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	token, release, err := s.capabilities.begin(ctx, pluginpoc.CapabilityIdentity(s.ext.Identity()), s.config, emit)
+	call, release, err := s.capabilities.begin(ctx, pluginpoc.CapabilityIdentity(s.ext.Identity()), s.config, emit)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return modelservice.ErrFailed
 	}
 	defer release()
 	frame := struct {
 		Token string `json:"token"`
 		Input any    `json:"input"`
-	}{token, input}
+	}{call.token, input}
 	value, err := s.ext.CallService(ctx, modelservice.Name, operation, frame)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	// The pinned guest performs one HTTP exchange synchronously. A failed
+	// transport can only return a generic bridge error to guest code.
+	if call.failure != nil && (err == nil || errors.Is(err, pluginpoc.ErrRuntime)) {
+		return call.failure
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
 		return modelservice.ErrFailed
 	}
 	raw, err := json.Marshal(value)

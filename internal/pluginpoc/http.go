@@ -19,6 +19,11 @@ import (
 // The capability handler supplies the approved base URL and binds this object
 // to the calling identity and token. No guest can create a grant by naming a URL.
 type HTTPCall struct {
+	// ObserveFailure runs synchronously on the trusted side of the capability.
+	// It may inspect a bounded response or a transport error for classification.
+	// Neither the error body nor the original error crosses the VM bridge.
+	ObserveFailure func(status int, body io.Reader, cause error)
+
 	base      *url.URL
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -62,7 +67,7 @@ func (c *HTTPCall) Close() {
 func (c *HTTPCall) closeBody() {
 	if c.body != nil {
 		_ = c.body.Close()
-		c.body, c.reader = nil, nil
+		c.body, c.reader, c.remaining = nil, nil, ""
 	}
 }
 
@@ -100,7 +105,7 @@ func (c *HTTPCall) Call(ctx context.Context, request CapabilityRequest) (string,
 		var input struct {
 			Token string `json:"token"`
 		}
-		if !decodeBounded(request.Input, &input, maxText) || input.Token == "" || c.remaining == "" {
+		if !decodeBounded(request.Input, &input, maxText) || input.Token == "" || c.body != nil || c.remaining == "" {
 			return "", ErrInvalid
 		}
 		return c.nextChunk(0), nil
@@ -124,6 +129,9 @@ func (c *HTTPCall) Call(ctx context.Context, request CapabilityRequest) (string,
 		if c.reader == nil {
 			return "", ErrDenied
 		}
+		if c.remaining != "" {
+			return c.lineChunk(), nil
+		}
 		// ReadSlice enforces the allocation limit even for an endless line.
 		line, err := c.reader.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) || len(line) > 2048 {
@@ -132,13 +140,18 @@ func (c *HTTPCall) Call(ctx context.Context, request CapabilityRequest) (string,
 		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			c.closeBody()
-			return "", ErrRuntime
+			return "", c.transportFailure(err)
 		}
-		done := len(line) == 0 && errors.Is(err, io.EOF)
-		if done {
+		if len(line) == 0 && errors.Is(err, io.EOF) {
 			c.closeBody()
+			return `{"line":"","done":true}`, nil
 		}
-		return encode(map[string]any{"line": string(line), "done": done}), nil
+		if !utf8.Valid(line) {
+			c.closeBody()
+			return "", ErrInvalid
+		}
+		c.remaining = string(line)
+		return c.lineChunk(), nil
 	default:
 		return "", ErrDenied
 	}
@@ -189,13 +202,7 @@ func (c *HTTPCall) send(request CapabilityRequest) (string, error) {
 	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		if c.ctx.Err() != nil {
-			return "", c.ctx.Err()
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			return "", context.DeadlineExceeded
-		}
-		return "", ErrRuntime
+		return "", c.transportFailure(err)
 	}
 	if request.Operation == "open" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		c.body, c.reader = resp.Body, bufio.NewReaderSize(resp.Body, 2049)
@@ -203,11 +210,14 @@ func (c *HTTPCall) send(request CapabilityRequest) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if c.ObserveFailure != nil {
+			c.ObserveFailure(resp.StatusCode, io.LimitReader(resp.Body, int64(sessionLimits.result)), nil)
+		}
 		return encode(map[string]any{"status": resp.StatusCode, "body": ""}), nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(sessionLimits.result)+1))
 	if err != nil {
-		return "", ErrRuntime
+		return "", c.transportFailure(err)
 	}
 	if len(raw) > sessionLimits.result {
 		return "", ErrQuota
@@ -219,14 +229,40 @@ func (c *HTTPCall) send(request CapabilityRequest) (string, error) {
 	return c.nextChunk(resp.StatusCode), nil
 }
 
+func (c *HTTPCall) transportFailure(err error) error {
+	if c.ctx.Err() != nil {
+		return c.ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	if c.ObserveFailure != nil {
+		c.ObserveFailure(0, nil, err)
+	}
+	return ErrRuntime
+}
+
+func (c *HTTPCall) lineChunk() string {
+	part := c.takeChunk()
+	return encode(map[string]any{"line": part, "more": c.remaining != "", "done": false})
+}
+
+func (c *HTTPCall) nextChunk(status int) string {
+	part := c.takeChunk()
+	return encode(map[string]any{"body": part, "more": c.remaining != "", "status": status})
+}
+
 // Stay under the capability envelope even if every byte needs a JSON escape.
 // Uploads and responses also have separate aggregate dispatch/result limits.
-func (c *HTTPCall) nextChunk(status int) string {
+func (c *HTTPCall) takeChunk() string {
 	n := min(len(c.remaining), (maxText-128)/6)
 	for n < len(c.remaining) && !utf8.RuneStart(c.remaining[n]) {
 		n--
 	}
 	part := c.remaining[:n]
 	c.remaining = c.remaining[n:]
-	return encode(map[string]any{"body": part, "more": c.remaining != "", "status": status})
+	return part
 }

@@ -204,7 +204,7 @@ func newTSModelMock(t *testing.T) *tsModelMock {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			switch mode {
-			case "ts-agent-truncated", "ts-agent-tool":
+			case "ts-agent-truncated", "ts-agent-filtered", "ts-agent-tool":
 				available := false
 				for _, tool := range request.Tools {
 					if tool.Function.Name == "get_frostagent_info" {
@@ -218,6 +218,8 @@ func newTSModelMock(t *testing.T) *tsModelMock {
 				finish := "tool_calls"
 				if mode == "ts-agent-truncated" {
 					finish = "length"
+				} else if mode == "ts-agent-filtered" {
+					finish = "content_filter"
 				}
 				fmt.Fprintf(w, `{"choices":[{"finish_reason":%q,"message":{"role":"assistant","content":"agent-text","tool_calls":[{"id":"agent-model","type":"function","function":{"name":"get_frostagent_info","arguments":"{\"section\":\"model\"}"}}]}}]}`, finish)
 			case "ts-error":

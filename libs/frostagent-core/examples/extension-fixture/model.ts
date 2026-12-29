@@ -40,27 +40,26 @@ function pluginConfig(frame: unknown, call: HostCall): ModelConfig {
   };
 }
 
-function usageFrom(value: unknown) {
+function tokens(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function usageFrom(value: unknown, embedding = false) {
   if (value === undefined || value === null) return null;
   const usage = record(value);
-  const prompt = typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens) ? usage.prompt_tokens : 0;
-  const completion = typeof usage.completion_tokens === 'number' && Number.isFinite(usage.completion_tokens) ? usage.completion_tokens : 0;
-  const total = typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens) ? usage.total_tokens : prompt + completion;
-  const result: Record<string, unknown> = {
-    prompt_tokens: prompt,
-    completion_tokens: completion,
-    total_tokens: total,
-    reported: {
-      prompt: typeof usage.prompt_tokens === 'number',
-      completion: typeof usage.completion_tokens === 'number',
-      total: typeof usage.total_tokens === 'number',
-    },
+  const prompt = tokens(usage.prompt_tokens);
+  const completion = tokens(usage.completion_tokens) ?? (embedding ? 0 : undefined);
+  const total = tokens(usage.total_tokens) ??
+    (prompt !== undefined && completion !== undefined ? tokens(prompt + completion) : undefined);
+  const details = record(usage.prompt_tokens_details ?? {});
+  const cached = tokens(details.cached_tokens) ?? tokens(usage.prompt_cache_hit_tokens);
+  return {
+    prompt_tokens: prompt ?? 0,
+    completion_tokens: completion ?? 0,
+    total_tokens: total ?? 0,
+    reported: { prompt: prompt !== undefined, completion: completion !== undefined, total: total !== undefined },
+    ...(cached !== undefined ? { cached_prompt_tokens: cached } : {}),
   };
-  if (usage.prompt_tokens_details !== undefined && usage.prompt_tokens_details !== null) {
-    const details = record(usage.prompt_tokens_details);
-    if (typeof details.cached_tokens === 'number') result.cached_prompt_tokens = details.cached_tokens;
-  }
-  return result;
 }
 
 function openAIMessage(value: unknown) {
@@ -143,16 +142,20 @@ type HostCall = Readonly<{
   capability(name: string, operation: string, input?: unknown): unknown;
 }>;
 
+// Both uploads and emitted text are JSON strings inside a bridge envelope.
+// Bound each fragment independently and keep UTF-16 surrogate pairs together.
+function chunkEnd(text: string, start: number) {
+  if (text.length - start <= 512) return text.length;
+  const last = text.charCodeAt(start + 511);
+  return start + (last >= 0xd800 && last <= 0xdbff ? 511 : 512);
+}
+
 function sendBody(call: HostCall, config: ModelConfig, path: string, body: unknown, stream = false) {
-  // Bound each encoded bridge message independently. Never split a UTF-16
-  // surrogate pair, since each chunk crosses the bridge as valid JSON.
   const text = JSON.stringify(body);
   const token = config.token;
   let start = 0;
   while (text.length - start > 512) {
-    let end = start + 512;
-    const last = text.charCodeAt(end - 1);
-    if (last >= 0xd800 && last <= 0xdbff) end--;
+    const end = chunkEnd(text, start);
     call.capability('network.http', 'write', { token, chunk: text.slice(start, end) });
     start = end;
   }
@@ -175,11 +178,24 @@ function requestHTTP(call: HostCall, config: ModelConfig, path: string, body: un
   return { status, body: text };
 }
 
+function readLine(call: HostCall, token: string) {
+  let line = '';
+  for (;;) {
+    const part = record(call.capability('network.http', 'read', { token }));
+    if (part.done === true || typeof part.line !== 'string') throw Error();
+    line += part.line;
+    if (part.more !== true) return line.trim();
+  }
+}
+
 function responseFrom(raw: unknown) {
   const root = record(raw);
-  if (root.error || !Array.isArray(root.choices) || root.choices.length === 0) throw Error();
+  if (root.error) throw Error();
+  const usage = usageFrom(root.usage);
+  if (!Array.isArray(root.choices) || root.choices.length === 0) return { unusable: true, usage };
   const choice = record(root.choices[0]);
   if (choice.finish_reason === 'error') throw Error();
+  if (choice.finish_reason === 'content_filter') return { unusable: true, usage };
   const message = record(choice.message);
   const content = typeof message.content === 'string' ? message.content : '';
   const toolCalls = Array.isArray(message.tool_calls)
@@ -198,7 +214,7 @@ function responseFrom(raw: unknown) {
     : [];
   return {
     message: { role: 'assistant', content, tool_calls: choice.finish_reason === 'length' ? [] : toolCalls, tool_call_id: '' },
-    usage: usageFrom(root.usage),
+    usage,
     output_truncated: choice.finish_reason === 'length',
   };
 }
@@ -255,15 +271,11 @@ export const model = defineExtension((core) => {
       try {
         if (opened.status < 200 || opened.status >= 300) return failed(opened.status as number);
         let content = '';
-        let finished = false;
-        let truncated = false;
+        let finishReason = '';
         const calls = new Map<number, { id: string; type: string; function: { name: string; arguments: string } }>();
         let usage: unknown = null;
         for (;;) {
-          const chunk = record(call.capability('network.http', 'read', { token }));
-          if (chunk.done === true) throw Error();
-          if (typeof chunk.line !== 'string') throw Error();
-          const line = chunk.line.trim();
+          const line = readLine(call, token);
           if (!line || line.startsWith(':')) continue;
           if (line.startsWith('event:') && line.slice(6).trim() === 'error') throw Error();
           if (!line.startsWith('data:')) continue;
@@ -275,17 +287,22 @@ export const model = defineExtension((core) => {
           if (!Array.isArray(event.choices) || event.choices.length === 0) continue;
           const choice = event.choices.map(record).find(c => c.index === undefined || c.index === 0);
           if (!choice) continue;
-          if (finished || choice.finish_reason === 'error') throw Error();
+          if (finishReason || choice.finish_reason === 'error') throw Error();
           if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
-            finished = true;
-            truncated = choice.finish_reason === 'length';
+            finishReason = choice.finish_reason;
+            // Still drain the usage-only event and require [DONE].
+            if (finishReason === 'content_filter') continue;
           }
           const deltaValue = choice.delta;
           if (deltaValue === undefined || deltaValue === null) continue;
           const delta = record(deltaValue);
           if (typeof delta.content === 'string' && delta.content.length > 0) {
             content += delta.content;
-            call.capability('model.emit', 'emit', { token, text: delta.content });
+            for (let start = 0; start < delta.content.length;) {
+              const end = chunkEnd(delta.content, start);
+              call.capability('model.emit', 'emit', { token, text: delta.content.slice(start, end) });
+              start = end;
+            }
           }
           if (Array.isArray(delta.tool_calls)) {
             for (const raw of delta.tool_calls) {
@@ -306,7 +323,9 @@ export const model = defineExtension((core) => {
             }
           }
         }
-        if (!finished) throw Error();
+        if (!finishReason) throw Error();
+        if (finishReason === 'content_filter') return { unusable: true, usage };
+        const truncated = finishReason === 'length';
         const toolCalls: unknown[] = [];
         for (const index of [...calls.keys()].sort((left, right) => left - right)) {
           toolCalls.push(calls.get(index));
@@ -334,21 +353,25 @@ export const model = defineExtension((core) => {
         return { error_status: response.status as number, vectors: [], usage: null };
       }
       const root = record(JSON.parse(response.body as string));
-      if (root.error || !Array.isArray(root.data) || root.data.length === 0) throw Error();
-      const ordered = root.data
-        .map((raw, position) => {
-          const item = record(raw);
-          const index = typeof item.index === 'number' ? item.index : position;
-          if (!Array.isArray(item.embedding) || item.embedding.some((value) => typeof value !== 'number' || !Number.isFinite(value)))
-            throw Error();
-          return { index, embedding: item.embedding };
-        })
-        .sort((left, right) => left.index - right.index);
-      if (ordered.length !== query.input.length || ordered.some((item, index) => item.index !== index || !item.embedding.length || item.embedding.length !== ordered[0].embedding.length)) throw Error();
-      return {
-        vectors: ordered.map((item) => item.embedding),
-        usage: usageFrom(root.usage),
-      };
+      if (root.error) throw Error();
+      const usage = usageFrom(root.usage, true);
+      const unusable = { unusable: true, usage };
+      if (!Array.isArray(root.data) || root.data.length !== query.input.length) return unusable;
+      const vectors: number[][] = [];
+      let dimensions = 0;
+      for (const [position, raw] of root.data.entries()) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return unusable;
+        const item = record(raw);
+        const index = item.index ?? position;
+        if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || index >= root.data.length || vectors[index]) return unusable;
+        const vector = item.embedding;
+        if (!Array.isArray(vector) || !vector.length || (dimensions && vector.length !== dimensions)) return unusable;
+        if (vector.some(value => typeof value !== 'number' || !Number.isFinite(Math.fround(value))) ||
+            !vector.some(value => Math.fround(value) !== 0)) return unusable;
+        dimensions = vector.length;
+        vectors[index] = vector;
+      }
+      return { vectors, usage };
     },
   });
 

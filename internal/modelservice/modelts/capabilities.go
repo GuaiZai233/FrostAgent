@@ -9,9 +9,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 )
 
@@ -30,10 +33,42 @@ type configSnapshot struct {
 }
 
 type invocation struct {
+	token   string
 	owner   pluginpoc.CapabilityIdentity
 	config  configSnapshot
 	network *pluginpoc.HTTPCall
 	emit    func(context.Context, string) error
+	failure error
+}
+
+// The pinned fixture speaks the OpenAI-compatible HTTP protocol. Only this
+// trusted adapter inspects a rejection. Never send its body or URL to the VM.
+func (i *invocation) observeFailure(status int, body io.Reader, cause error) {
+	if cause != nil {
+		i.failure = modelservice.ErrNetwork
+		if modelservice.Retryable(cause) {
+			i.failure = modelservice.ErrTemporary
+		}
+		return
+	}
+	if status < 100 || status > 599 {
+		i.failure = modelservice.ErrFailed
+		return
+	}
+	failure := modelservice.HTTPError{StatusCode: status, TooLong: status == http.StatusRequestEntityTooLarge}
+	if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+		raw, err := io.ReadAll(body)
+		if err == nil {
+			message := strings.ToLower(string(raw))
+			for _, marker := range []string{"context_length_exceeded", "maximum context", "too many tokens", "input is too long", "input exceeds", "max input tokens"} {
+				if strings.Contains(message, marker) {
+					failure.TooLong = true
+					break
+				}
+			}
+		}
+	}
+	i.failure = failure
 }
 
 // Capabilities services only the pinned artifact and only after CapabilityGate
@@ -99,24 +134,25 @@ func (h *Capabilities) snapshot() configSnapshot {
 
 // A session owns an immutable configuration. Only the random dispatch token
 // crosses the service boundary. Each capability still needs an explicit grant.
-func (h *Capabilities) begin(ctx context.Context, id pluginpoc.CapabilityIdentity, config configSnapshot, emit func(context.Context, string) error) (string, func(), error) {
+func (h *Capabilities) begin(ctx context.Context, id pluginpoc.CapabilityIdentity, config configSnapshot, emit func(context.Context, string) error) (*invocation, func(), error) {
 	if !h.Owns(pluginpoc.ExtensionIdentity(id)) || id.Generation == 0 {
-		return "", nil, pluginpoc.ErrDenied
+		return nil, nil, pluginpoc.ErrDenied
 	}
 	if err := ctx.Err(); err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	network, err := pluginpoc.NewHTTPCall(ctx, config.Endpoint)
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
-	token := rand.Text()
+	call := &invocation{token: rand.Text(), owner: id, config: config, network: network, emit: emit}
+	network.ObserveFailure = call.observeFailure
 	h.mu.Lock()
-	h.calls[token] = &invocation{owner: id, config: config, network: network, emit: emit}
+	h.calls[call.token] = call
 	h.mu.Unlock()
-	return token, func() {
+	return call, func() {
 		h.mu.Lock()
-		delete(h.calls, token)
+		delete(h.calls, call.token)
 		h.mu.Unlock()
 		network.Close()
 	}, nil

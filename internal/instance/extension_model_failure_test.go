@@ -186,15 +186,21 @@ func TestModelExtensionRealAgentTurn(t *testing.T) {
 	ts := newTSModelMock(t)
 	modelFixtureDefinition(t, m, rt, graph, ts.server.URL, modelFixturePluginID)
 	checkReply("hello", "ts-reply")
-	// Both upstream replies contain the same complete, executable tool call.
-	// Only the second one may run the real tool and send its result upstream.
-	checkReply("ts-agent-truncated", "agent-text")
+	// The filtered and truncated replies carry the same executable tool as
+	// the valid response. Neither may cause a tool or follow-up request.
+	if result := run("ts-agent-filtered"); result.Error == nil || !result.LLMFailed {
+		t.Fatalf("filtered reply accepted: %+v", result)
+	}
 	if rows, err := rt.Engine.ToolHistory.Export(t.Context()); err != nil || len(rows) != 0 || ts.calls.Load() != 2 {
+		t.Fatalf("filtered tool dispatched: rows=%d calls=%d err=%v", len(rows), ts.calls.Load(), err)
+	}
+	checkReply("ts-agent-truncated", "agent-text")
+	if rows, err := rt.Engine.ToolHistory.Export(t.Context()); err != nil || len(rows) != 0 || ts.calls.Load() != 3 {
 		t.Fatalf("truncated tool dispatched: rows=%d calls=%d err=%v", len(rows), ts.calls.Load(), err)
 	}
 	checkReply("ts-agent-tool", "ts-tool-done")
 	rows, err := rt.Engine.ToolHistory.Export(t.Context())
-	if err != nil || len(rows) != 1 || rows[0].Tool != "get_frostagent_info" || rows[0].State != "complete" || ts.calls.Load() != 4 || official.calls.Load() != 1 {
+	if err != nil || len(rows) != 1 || rows[0].Tool != "get_frostagent_info" || rows[0].State != "complete" || ts.calls.Load() != 5 || official.calls.Load() != 1 {
 		t.Fatalf("unexpected tool history or provider: rows=%d TS=%d official=%d err=%v", len(rows), ts.calls.Load(), official.calls.Load(), err)
 	}
 	if err := graph.Disable(modelFixturePluginID); err != nil {
@@ -204,7 +210,7 @@ func TestModelExtensionRealAgentTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkReply("after", "official-reply")
-	if official.calls.Load() != 2 || ts.calls.Load() != 4 {
+	if official.calls.Load() != 2 || ts.calls.Load() != 5 {
 		t.Fatal("restored agent used the wrong provider")
 	}
 }

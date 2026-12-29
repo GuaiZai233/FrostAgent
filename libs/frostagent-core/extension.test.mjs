@@ -606,8 +606,63 @@ test('model provider rejects broken streams and drops tools on truncation', asyn
     assert.deepEqual(final.message.tool_calls, []);
     assert.equal(final.message.content, 'partial');
   }
+  upstream.choices[0].finish_reason = 'content_filter';
+  for (const result of [
+    await invoke('chat', null, false),
+    await invoke('stream', [delta, { choices: [{ finish_reason: 'content_filter' }] }, '[DONE]'], false),
+  ]) {
+    assert.deepEqual(JSON.parse(result.data), { unusable: true, usage: null });
+  }
   upstream.error = { message: 'private' };
   assert.deepEqual(await invoke('chat', null, true), failure);
+  await run('stop');
+});
+
+test('model provider preserves reported usage and rejects unusable paid responses', async () => {
+  const run = load('extension-model');
+  await run('start');
+  async function invoke(operation, response) {
+    const frame = { token: 'synthetic', input: { request: {}, input: ['one', 'two'] } };
+    const { result } = await run('service', JSON.stringify({
+      service: 'model', operation, input: JSON.stringify(frame),
+    }), (req) => {
+      const { capability } = JSON.parse(req.payload);
+      return success(JSON.stringify(capability === 'model.config'
+        ? { endpoint: 'http://localhost', api_key: 'synthetic', model: 'm', revision: 1, embedding_fingerprint: 'space' }
+        : { status: 200, body: JSON.stringify(response) }));
+    });
+    assert.equal(result.ok, true);
+    return JSON.parse(result.data);
+  }
+  const reported = (prompt, completion, total, cached) => ({
+    prompt_tokens: prompt ?? 0, completion_tokens: completion ?? 0, total_tokens: total ?? 0,
+    reported: { prompt: prompt != null, completion: completion != null, total: total != null },
+    ...(cached === undefined ? {} : { cached_prompt_tokens: cached }),
+  });
+  for (const [usage, want] of [
+    [undefined, null], [null, null], [{}, reported()],
+    [{ prompt_tokens: null, completion_tokens: -2, total_tokens: -3, prompt_cache_hit_tokens: -1 }, reported()],
+    [{ prompt_tokens: 0, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 0 }, prompt_cache_hit_tokens: 9 }, reported(0, 0, 0, 0)],
+    [{ prompt_tokens: 12 }, reported(12)],
+    [{ total_tokens: 15 }, reported(null, null, 15)],
+    [{ prompt_tokens: 12, completion_tokens: 3, prompt_cache_hit_tokens: 9 }, reported(12, 3, 15, 9)],
+    [{ prompt_tokens: 12, completion_tokens: 3, total_tokens: 22, prompt_tokens_details: { cached_tokens: 4 } }, reported(12, 3, 22, 4)],
+  ]) {
+    const chat = await invoke('chat', { choices: [{ message: { content: 'ok' } }], usage });
+    assert.deepEqual(chat.usage, want);
+  }
+  assert.deepEqual(await invoke('chat', { choices: [], usage: { total_tokens: 20 } }),
+    { unusable: true, usage: reported(null, null, 20) });
+  const usage = { prompt_tokens: 4 };
+  const first = { index: 0, embedding: [0, 1] };
+  const second = { index: 1, embedding: [1, 0] };
+  assert.deepEqual(await invoke('embed', { data: [second, first], usage }),
+    { vectors: [[0, 1], [1, 0]], usage: reported(4, 0, 4) });
+  for (const data of [[], [first], [first, first], [first, null],
+    ...[[], [1], [0, 0], [1e-60, 0], [1e60, 0], ['bad', 0]].map(embedding => [first, { index: 1, embedding }]),
+  ]) {
+    assert.deepEqual(await invoke('embed', { data, usage }), { unusable: true, usage: reported(4, 0, 4) });
+  }
   await run('stop');
 });
 
