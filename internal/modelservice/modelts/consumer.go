@@ -20,8 +20,7 @@ func BindDependency(run *pluginlife.Run, name string) pluginpoc.ExtensionClient 
 	if name != modelservice.Name {
 		return nil
 	}
-	c := &consumer{models: modelservice.ForRun(run)}
-	return c.call
+	return &consumer{models: modelservice.ForRun(run)}
 }
 
 type consumer struct {
@@ -46,7 +45,19 @@ func decodeRequest(value, dst any) bool {
 	return d.Decode(dst) == nil
 }
 
-func (c *consumer) call(ctx context.Context, operation string, input any) (any, error) {
+func (*consumer) WaitsForProvider(operation string) bool {
+	switch operation {
+	case "snapshot", "resolve", "chat", "stream", "embed":
+		return true
+	}
+	return false
+}
+
+func (*consumer) AllowsLargePayload(operation string) bool {
+	return operation == "chat" || operation == "stream" || operation == "embed"
+}
+
+func (c *consumer) Call(ctx context.Context, operation string, input any) (any, error) {
 	if c.stream != nil {
 		if operation != "stream" || input != nil {
 			return nil, pluginlife.ErrOperation

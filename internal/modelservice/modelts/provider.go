@@ -311,6 +311,13 @@ func (s *session) call(ctx context.Context, operation string, input any, emit fu
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Embedding and metadata calls may arrive without a transport deadline.
+	// Match the native provider default; never replace an earlier caller limit.
+	if _, ok := ctx.Deadline(); !ok || operation == "embed" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+	}
 	call, release, err := s.capabilities.begin(ctx, pluginpoc.CapabilityIdentity(s.ext.Identity()), s.config, emit)
 	if err != nil {
 		if ctx.Err() != nil {

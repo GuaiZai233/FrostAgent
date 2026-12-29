@@ -88,8 +88,8 @@ var controlledFixtureDigests = map[string]string{
 	"extension-storage":        "0a9852fbad0ed43170cb38e4f4655b7b64dbd9b7b51986523de0f9a6a779d814",
 	"extension-storage-fail":   "20bc8d42d1b4cb25d1c1b8a04502c0127711f1c47d365cecf0bb63cd3028c9b1",
 	"extension-resources":      "d009def51349a09f15165b61f45f25f12ac638329e9d4bf6285243c593b0c5fe",
-	"extension-model-consumer": "aa3024ef3694c692596e23fb238be04511dc59756031a634e15ec21b3a259fd8",
-	"extension-model":          "df00224d6c017d0d35c2f8c604806ce5fb3e6d101c3619cf3223fc0763b0e206",
+	"extension-model-consumer": "b823fd9b1356c76ebe9cfe3645c013060ad73695195296740ccf17053485d58f",
+	"extension-model":          "0b03a0147dd2f1b5671cb5bd03357267fdff275c94fa4c5e4261a456c4af9e70",
 }
 
 // LoadControlledExtension returns a ControlledScript only for bytes matching
@@ -149,7 +149,13 @@ type ExtensionSpec struct {
 
 // ExtensionClient translates a declared dependency's wire values for a single
 // guest dispatch. Its context is canceled when that dispatch leaves the VM.
-type ExtensionClient func(context.Context, string, any) (any, error)
+type ExtensionClient interface {
+	Call(context.Context, string, any) (any, error)
+	// Scheduling and payload size are independent host decisions. Even a
+	// small metadata request may queue behind a provider's network call.
+	WaitsForProvider(operation string) bool
+	AllowsLargePayload(operation string) bool
+}
 
 // ExtensionConfig supplies the Host-owned identity, spec, controlled script and
 // explicit capability grants. OnStart is a host insertion seam (for example to
@@ -385,6 +391,7 @@ type Extension struct {
 	session        *extensionSession
 	run            *pluginlife.Run
 	access         *CapabilityAccess
+	boundServices  []string
 	bindDependency func(*pluginlife.Run, string) ExtensionClient
 	authorizeCall  func(context.Context, string) error
 	tools          map[string]core.Tool
@@ -505,7 +512,7 @@ func (e *Extension) CallService(ctx context.Context, service, operation string, 
 	if !declared {
 		return nil, ErrDenied
 	}
-	return e.callProvided(ctx, service, operation, input)
+	return e.callProvided(ctx, service, operation, input, slices.Contains(e.boundServices, service))
 }
 
 func (e *Extension) Close() error {
@@ -599,6 +606,7 @@ func activateExtension(ctx context.Context, run *pluginlife.Run, cfg ExtensionCo
 				return err
 			}
 			if bound {
+				ext.boundServices = append(ext.boundServices, service.Name)
 				continue
 			}
 		}
@@ -607,7 +615,7 @@ func activateExtension(ctx context.Context, run *pluginlife.Run, cfg ExtensionCo
 		for _, operation := range service.Operations {
 			operationName := operation
 			operations[operationName] = func(ctx context.Context, input any) (any, error) {
-				return ext.callProvided(ctx, serviceName, operationName, input)
+				return ext.callProvided(ctx, serviceName, operationName, input, false)
 			}
 		}
 		if err := run.ProvideService(serviceName, operations); err != nil {
@@ -900,7 +908,7 @@ type extensionNextPayload struct {
 	Value json.RawMessage `json:"value"`
 }
 
-func (e *Extension) callProvided(ctx context.Context, service, operation string, input any) (any, error) {
+func (e *Extension) callProvided(ctx context.Context, service, operation string, input any, typed bool) (any, error) {
 	if e == nil || e.session == nil {
 		return nil, ErrDenied
 	}
@@ -912,15 +920,14 @@ func (e *Extension) callProvided(ctx context.Context, service, operation string,
 		return nil, ErrInvalid
 	}
 	payload := encode(extensionServicePayload{Service: service, Operation: operation, Input: string(raw)})
-	out, err := e.callWithBridge(ctx, "service", payload, &extensionBridge{ext: e}, "service:"+service)
+	out, err := e.callWithBridge(ctx, "service", payload, &extensionBridge{ext: e, typed: typed}, "service:"+service)
 	if err != nil {
 		return nil, err
 	}
-	value, err := decodeExtensionJSON(out)
-	if err != nil {
-		return nil, err
+	if typed {
+		return decodeExtensionValue(out, serviceResultLimit)
 	}
-	return value, nil
+	return decodeExtensionJSON(out)
 }
 
 func (e *Extension) eventListener(event ExtensionEventSpec) events.Handler {
@@ -965,7 +972,11 @@ func (e *Extension) callWithBridge(ctx context.Context, method, payload string, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(payload) > maxDispatchPayload {
+	limit := maxDispatchPayload
+	if bridge.typed {
+		limit = serviceInputLimit
+	}
+	if len(payload) > limit {
 		return "", ErrQuota
 	}
 	if err := ctx.Err(); err != nil {
@@ -1015,7 +1026,7 @@ func (e *Extension) callWithBridge(ctx context.Context, method, payload string, 
 		admit:    func(context.Context) error { return guard() },
 		complete: func(context.Context) error { return guard() },
 	}
-	out, err := e.session.dispatch(callCtx, method, payload, checks, wait, bridge.serve, bridge.serveBytes)
+	out, err := e.session.dispatch(callCtx, method, payload, checks, wait, bridge)
 	if rejected := bridge.rejection(); rejected != nil {
 		if safe, ok := safeBridgeRejection(rejected); ok && (err == nil || errors.Is(err, ErrRuntime)) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1056,6 +1067,8 @@ func linkedExtensionContext(parent, run context.Context) (context.Context, func(
 }
 
 type extensionBridge struct {
+	typed     bool // host-only provider invocation, never set from guest JSON
+	budget    *executionBudget
 	clients   map[string]ExtensionClient
 	ext       *Extension
 	event     *events.Call
@@ -1106,6 +1119,8 @@ func (b *extensionBridge) serve(ctx context.Context, req request) (string, error
 	case "host.call":
 		return b.serveHost(ctx, req.ID, req.Payload)
 	case "event.next":
+		ctx, finish := b.budget.scope(ctx, false)
+		defer finish()
 		return b.serveNext(ctx, req.Payload)
 	default:
 		return b.fail(ErrDenied)
@@ -1114,6 +1129,8 @@ func (b *extensionBridge) serve(ctx context.Context, req request) (string, error
 
 type extensionServiceCall struct {
 	service         pluginlife.Service
+	client          ExtensionClient
+	large           bool
 	name, operation string
 	input           any
 }
@@ -1122,11 +1139,14 @@ func (b *extensionBridge) serviceCall(payload string) (extensionServiceCall, err
 	if b.ext == nil || b.ext.run == nil {
 		return extensionServiceCall{}, ErrDenied
 	}
+	limit := maxText
+	if b.ext.bindDependency != nil {
+		limit = serviceInputLimit
+	}
 	var request extensionServicePayload
-	if !decodeBounded(payload, &request, maxText) ||
+	if !decodeBounded(payload, &request, limit) ||
 		!extensionServiceName.MatchString(request.Service) ||
-		!extensionOperationName.MatchString(request.Operation) ||
-		len(request.Input) > maxText || !json.Valid([]byte(request.Input)) {
+		!extensionOperationName.MatchString(request.Operation) {
 		return extensionServiceCall{}, ErrInvalid
 	}
 	if request.Service == pluginstorage.ServiceName && request.Operation == "declare" {
@@ -1143,11 +1163,31 @@ func (b *extensionBridge) serviceCall(payload string) (extensionServiceCall, err
 	if !service.Available() {
 		return extensionServiceCall{}, ErrDenied
 	}
-	input, err := decodeExtensionJSON(request.Input)
+	call := extensionServiceCall{service: service, name: request.Service, operation: request.Operation}
+	if bind := b.ext.bindDependency; bind != nil {
+		client, ok := b.clients[call.name]
+		if !ok {
+			client = bind(b.ext.run, call.name)
+			if b.clients == nil {
+				b.clients = make(map[string]ExtensionClient)
+			}
+			b.clients[call.name] = client
+		}
+		call.client = client
+		call.large = client != nil && client.AllowsLargePayload(call.operation)
+	}
+	if !call.large {
+		limit = maxText
+	}
+	if len(payload) > limit {
+		return extensionServiceCall{}, ErrQuota
+	}
+	input, err := decodeExtensionValue(request.Input, limit)
 	if err != nil {
 		return extensionServiceCall{}, ErrInvalid
 	}
-	return extensionServiceCall{service: service, name: request.Service, operation: request.Operation, input: input}, nil
+	call.input = input
+	return call, nil
 }
 
 func extensionByteOperation(service, operation string) (upload, ok bool) {
@@ -1167,20 +1207,15 @@ func (b *extensionBridge) serveService(ctx context.Context, payload string) (str
 		return b.fail(err)
 	}
 	invoke := call.service.CallOperation
-	if bind := b.ext.bindDependency; bind != nil {
-		client, ok := b.clients[call.name]
-		if !ok {
-			client = bind(b.ext.run, call.name)
-			if b.clients == nil {
-				b.clients = make(map[string]ExtensionClient)
-			}
-			b.clients[call.name] = client
-		}
-		if client != nil {
-			invoke = client
-		}
+	if call.client != nil {
+		invoke = call.client.Call
 	}
-	value, err := invoke(ctx, call.operation, call.input)
+	value, err := func() (any, error) {
+		wait := call.client != nil && call.client.WaitsForProvider(call.operation)
+		live, finish := b.budget.scope(ctx, wait)
+		defer finish()
+		return invoke(live, call.operation, call.input)
+	}()
 	if err != nil {
 		return b.fail(extensionServiceError(err))
 	}
@@ -1188,7 +1223,11 @@ func (b *extensionBridge) serveService(ctx context.Context, payload string) (str
 	if err != nil {
 		return b.fail(ErrRuntime)
 	}
-	if len(raw) > sessionLimits.result {
+	limit := sessionLimits.result
+	if call.large {
+		limit = serviceResultLimit
+	}
+	if len(raw) > limit {
 		return b.fail(ErrQuota)
 	}
 	return string(raw), nil
@@ -1224,6 +1263,8 @@ func (b *extensionBridge) serveBytes(ctx context.Context, req request, data []by
 			return fail(ErrDenied)
 		}
 	}
+	ctx, finish := b.budget.scope(ctx, false)
+	defer finish()
 	if upload != hasData {
 		return fail(ErrInvalid)
 	}
@@ -1296,8 +1337,12 @@ func (b *extensionBridge) serveHost(ctx context.Context, requestID, payload stri
 		return b.fail(ErrDenied)
 	}
 	bound := fmt.Sprintf("ext:%s:%d:%s", b.ext.identity.PluginID, b.ext.identity.Generation, requestID)
+	wait := b.typed && request.Capability == "network.http" &&
+		(request.Operation == "request" || request.Operation == "open" || request.Operation == "read")
+	live, finish := b.budget.scope(ctx, wait)
+	defer finish()
 	output, err := b.ext.access.CallRaw(
-		WithCapabilityRequestID(ctx, bound), request.Capability, request.Operation, request.Input,
+		WithCapabilityRequestID(live, bound), request.Capability, request.Operation, request.Input,
 	)
 	if err != nil {
 		return b.fail(extensionBridgeError(err))
@@ -1390,7 +1435,11 @@ func extensionBridgeError(err error) error {
 }
 
 func decodeExtensionJSON(raw string) (any, error) {
-	if len(raw) > maxDispatchPayload || !utf8.ValidString(raw) || !json.Valid([]byte(raw)) {
+	return decodeExtensionValue(raw, maxDispatchPayload)
+}
+
+func decodeExtensionValue(raw string, limit int) (any, error) {
+	if len(raw) > limit || !utf8.ValidString(raw) || !json.Valid([]byte(raw)) {
 		return nil, ErrInvalid
 	}
 	var value any
@@ -1440,7 +1489,7 @@ func openExtensionSession(ctx context.Context, script ControlledScript) (*extens
 		gate: make(chan struct{}, 1), stopped: make(chan struct{}),
 		limits: sessionLimits,
 	}
-	out, err := session.dispatch(ctx, "start", "", dispatchChecks{}, extensionCallWait{}, nil, nil)
+	out, err := session.dispatch(ctx, "start", "", dispatchChecks{}, extensionCallWait{}, nil)
 	if err != nil {
 		_ = session.close(nil)
 		return nil, "", err
@@ -1448,7 +1497,7 @@ func openExtensionSession(ctx context.Context, script ControlledScript) (*extens
 	return session, out, nil
 }
 
-func (s *extensionSession) dispatch(parent context.Context, method, payload string, checks dispatchChecks, wait extensionCallWait, serve service, bytes byteService) (string, error) {
+func (s *extensionSession) dispatch(parent context.Context, method, payload string, checks dispatchChecks, wait extensionCallWait, bridge *extensionBridge) (string, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -1556,7 +1605,7 @@ func (s *extensionSession) dispatch(parent context.Context, method, payload stri
 		s.next++
 		id = strconv.FormatUint(s.next, 10)
 	}
-	out, err := s.vm.callBoundedWithBytes(ctx, request{1, id, method, payload}, serve, bytes, s.limits.wire, s.limits.result)
+	out, err := bridge.dispatch(ctx, s.vm, request{1, id, method, payload}, s.limits)
 	if shouldCheck && s.check != nil {
 		if checkErr := s.check(); checkErr != nil {
 			return "", checkErr

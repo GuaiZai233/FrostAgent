@@ -24,15 +24,17 @@ type HTTPCall struct {
 	// Neither the error body nor the original error crosses the VM bridge.
 	ObserveFailure func(status int, body io.Reader, cause error)
 
-	base      *url.URL
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	body      io.ReadCloser
-	reader    *bufio.Reader
-	crBytes   int // size of the previous CR-terminated line, pending an optional LF
-	upload    strings.Builder
-	remaining string
+	maxUpload, maxResponse int
+	timeout                time.Duration
+	base                   *url.URL
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	mu                     sync.Mutex
+	body                   io.ReadCloser
+	reader                 *bufio.Reader
+	crBytes                int // size of the previous CR-terminated line, pending an optional LF
+	upload                 strings.Builder
+	remaining              string
 }
 
 func NewHTTPCall(parent context.Context, approvedBase string) (*HTTPCall, error) {
@@ -42,7 +44,25 @@ func NewHTTPCall(parent context.Context, approvedBase string) (*HTTPCall, error)
 		return nil, ErrDenied
 	}
 	ctx, cancel := detachedCallContext(parent)
-	return &HTTPCall{base: base, ctx: ctx, cancel: cancel}, nil
+	return &HTTPCall{base: base, ctx: ctx, cancel: cancel,
+		maxUpload: maxDispatchPayload, maxResponse: sessionLimits.result, timeout: 10 * time.Second}, nil
+}
+
+// NewServiceHTTPCall is only used by trusted, typed service bindings. The
+// enclosing request must have a deadline covering headers and all body reads.
+func NewServiceHTTPCall(parent context.Context, approvedBase string) (*HTTPCall, error) {
+	if parent == nil {
+		return nil, ErrInvalid
+	}
+	if _, ok := parent.Deadline(); !ok {
+		return nil, ErrInvalid
+	}
+	call, err := NewHTTPCall(parent, approvedBase)
+	if err != nil {
+		return nil, err
+	}
+	call.maxUpload, call.maxResponse, call.timeout = serviceInputLimit, serviceResultLimit, 0
+	return call, nil
 }
 
 func safeHTTPPath(u *url.URL) bool {
@@ -97,7 +117,7 @@ func (c *HTTPCall) Call(ctx context.Context, request CapabilityRequest) (string,
 		if !decodeBounded(request.Input, &input, maxText) || input.Token == "" || input.Chunk == "" || c.body != nil || c.remaining != "" {
 			return "", ErrInvalid
 		}
-		if c.upload.Len()+len(input.Chunk) > maxDispatchPayload {
+		if c.upload.Len()+len(input.Chunk) > c.maxUpload {
 			return "", ErrQuota
 		}
 		c.upload.WriteString(input.Chunk)
@@ -209,7 +229,7 @@ func (c *HTTPCall) send(request CapabilityRequest) (string, error) {
 		u.Fragment != "" || !safeHTTPPath(u) || (u.Path != basePath && !strings.HasPrefix(u.Path, basePath+"/")) {
 		return "", ErrDenied
 	}
-	if c.upload.Len()+len(input.Body) > maxDispatchPayload {
+	if c.upload.Len()+len(input.Body) > c.maxUpload {
 		return "", ErrQuota
 	}
 	c.upload.WriteString(input.Body)
@@ -229,7 +249,7 @@ func (c *HTTPCall) send(request CapabilityRequest) (string, error) {
 		}
 		req.Header.Set(name, value)
 	}
-	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Timeout: c.timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", c.transportFailure(err)
@@ -245,11 +265,11 @@ func (c *HTTPCall) send(request CapabilityRequest) (string, error) {
 		}
 		return encode(map[string]any{"status": resp.StatusCode, "body": ""}), nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(sessionLimits.result)+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(c.maxResponse)+1))
 	if err != nil {
 		return "", c.transportFailure(err)
 	}
-	if len(raw) > sessionLimits.result {
+	if len(raw) > c.maxResponse {
 		return "", ErrQuota
 	}
 	if !utf8.Valid(raw) {

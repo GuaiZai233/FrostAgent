@@ -217,6 +217,9 @@ jobs:
           go test -race -tags plugins,purego -count=1 -timeout 180s ./internal/modelservice/...
           go test -race -tags plugins,purego -count=1 -timeout 180s -run 'Sticker|Steal|Summarizer|PluginPolicy|SendMsgToolReplacesOnlyActivePolicyGuidance' ./internal/adapter/onebot ./internal/llm ./internal/tools ./internal/service/sticker
 
+      - name: Check model provider timeouts and large payloads
+        run: go test -race -tags plugins,purego -count=1 -timeout 120s -run '^TestModelAcceptance' ./internal/instance
+
       - name: Upload Go coverage to Codecov
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

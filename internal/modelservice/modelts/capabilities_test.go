@@ -32,7 +32,9 @@ func scopedCalls(t *testing.T, endpoint string, emit func(context.Context, strin
 		t.Fatal(err)
 	}
 	t.Cleanup(access.Revoke)
-	call, release, err := h.begin(t.Context(), id, h.snapshot(), emit)
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	t.Cleanup(cancel)
+	call, release, err := h.begin(ctx, id, h.snapshot(), emit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,13 +155,25 @@ func TestModelExtensionConfigAndNetworkGrantsAreIndependent(t *testing.T) {
 	}
 }
 
+func TestModelExtensionDependencyBudgets(t *testing.T) {
+	c := &consumer{}
+	for _, op := range []string{"snapshot", "resolve"} {
+		if !c.WaitsForProvider(op) || c.AllowsLargePayload(op) {
+			t.Fatalf("%s must wait for the provider without gaining a large envelope", op)
+		}
+	}
+	if c.WaitsForProvider("unknown") || c.AllowsLargePayload("unknown") {
+		t.Fatal("unrecognized operations must not opt into service budgets")
+	}
+}
+
 func TestModelExtensionHTTPChunkLimits(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch r.URL.Path {
 		case "/long":
-			_, _ = io.WriteString(w, strings.Repeat("a", (32<<10)+1))
+			_, _ = io.WriteString(w, strings.Repeat("a", (512<<10)+1))
 		case "/line":
 			_, _ = io.WriteString(w, strings.Repeat("a", 2049))
 		default:
@@ -181,9 +195,11 @@ func TestModelExtensionHTTPChunkLimits(t *testing.T) {
 	call("read", `{"token":"`+token+`"}`, pluginpoc.ErrQuota)
 	chunk := func(size int) string { return `{"token":"` + token + `","chunk":"` + strings.Repeat("a", size) + `"}` }
 	call("write", chunk(4096), pluginpoc.ErrQuota)
-	for range 32 {
-		call("write", chunk(3<<10), nil)
+	const uploadLimit, block = 1 << 20, 3 << 10
+	for range uploadLimit / block {
+		call("write", chunk(block), nil)
 	}
+	call("write", chunk(uploadLimit%block), nil)
 	call("write", chunk(1), pluginpoc.ErrQuota)
 	call("request", httpInput(token, server.URL, nil), pluginpoc.ErrQuota)
 	if calls.Load() != 2 {
