@@ -45,8 +45,8 @@ export const consumer = defineExtension((core) => {
 - 官方 OpenAI 路径和受控示例都拒绝 `finish_reason: "error"` 的回复，即使 HTTP 状态为 200。流中同一选择结束后可以接收用量，但不能再追加文本、工具或改写结束原因。同一帧也不能重复该选择。
 - Azure 异步过滤可在结束原因和 `[DONE]` 之间发送通过注解。该选择只能包含 `index: 0`、`finish_reason: null`、`content_filter_results`（非空且各项 `filtered: false`）和 `content_filter_offsets`（检查、开始、结束位置）。注解不产生增量，不改变截断标记或工具，也不替代 `[DONE]`。
 - `content_filter` 不交付最终回复、工具或该帧文本。更早的正常增量无法撤回。受控示例遇到 `length` 会标记截断并丢弃工具调用。调用方不能从流式片段执行工具。
-- 每次 VM 调度累计执行最多 3 秒。提供方等待 `network.http` 的 `request`、`open`、`read`，或 TS 消费者等待已绑定的 `model.chat`、`stream`、`embed` 时暂停计时。分块不会重置余额；序列化、`write`、`receive`、`model.emit` 和同步回调仍计时。请求截止、取消、撤权一直有效。模型 HTTP 不再另设 10 秒上限；未指定超时时默认 120 秒，调用方更短的期限优先。
-- 模型提供方调度和上述三个模型依赖调用的输入上限为 1 MiB，返回值上限为 512 KiB，包含各自的 JSON 序列化开销。模型 HTTP 请求正文和成功的非流式响应正文分别独立限制为 1 MiB 和 512 KiB，单条能力报文仍限 4096 字节。Base64、JSON 转义和 VM 的 32 MiB 分配预算都会影响实际可传大小。
+- 每次 VM 调度累计执行最多 3 秒。提供方等待 `network.http` 的 `request`、`open`、`read`，或 TS 消费者等待已绑定的 `model` 服务时暂停计时，包括 `snapshot`、`resolve` 在提供方队列中的等待。分块不会重置余额；序列化、`write`、`receive`、`model.emit` 和同步回调仍计时。请求截止、取消、撤权一直有效。模型 HTTP 不再另设 10 秒上限；未指定超时时默认 120 秒，调用方更短的期限优先。
+- 模型提供方调度和消费者的 `chat`、`stream`、`embed` 调用的输入上限为 1 MiB，返回值上限为 512 KiB，包含各自的 JSON 序列化开销。模型 HTTP 请求正文和成功的非流式响应正文分别独立限制为 1 MiB 和 512 KiB，单条能力报文仍限 4096 字节。Base64、JSON 转义和 VM 的 32 MiB 分配预算都会影响实际可传大小。
 - 普通插件仍限制调度输入 96 KiB、结果 32 KiB、`service.call` 请求 4096 字节。声明模型依赖不会扩大插件自身服务的限额。超限不会自动重试或改用官方插件。
 - `model.emit` 通过本次操作令牌交付增量。令牌绑定实例、插件、制品及运行代。回调使用请求和 VM 中更早的截止时间。请求结束或单独撤权会取消正在等待的回调并回收流。通用扩展入口可声明对 `model` 的依赖。发布 `model` 必须经过专用类型绑定，缺少任何必需授权都会拒绝注册。
 

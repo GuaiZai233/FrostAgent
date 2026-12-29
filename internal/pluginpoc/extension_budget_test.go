@@ -129,6 +129,44 @@ func TestExtensionExecutionInterrupt(t *testing.T) {
 	}
 }
 
+func TestExtensionHostStringBudget(t *testing.T) {
+	for _, mode := range []string{"replies", "transient", "inputs"} {
+		t.Run(mode, func(t *testing.T) {
+			v, err := newVM(t.Context(), `(() => {
+				const kept = [];
+				return async (raw, send) => {
+					if (raw.length > 4096) kept.push(raw);
+					else for (let i = 0; i < 70; i++) {
+						const reply = send(raw);
+						if (raw.includes('replies')) kept.push(reply);
+					}
+					return JSON.stringify({protocolVersion:1, requestId:'1', ok:true, data:'done'});
+				};
+			})()`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := strings.Repeat("x", 500<<10)
+			serve := func(context.Context, request) (string, error) { return text, nil }
+			payload, attempts := mode, 1
+			if mode == "inputs" {
+				// One non-ASCII character makes the entire string wide in JS.
+				payload, attempts = text+"雨", 35
+			}
+			for range attempts {
+				out, err := v.call(t.Context(), request{1, "1", "service.call", payload}, serve)
+				if errors.Is(err, ErrQuota) && out == "" {
+					return
+				}
+				if err != nil || out != "done" {
+					t.Fatalf("unexpected VM failure: %v", err)
+				}
+			}
+			t.Fatalf("host strings escaped the VM budget: allocated=%d live=%d", v.rt.Stats().AllocatedBytes, v.rt.Realm().MeasureLive(nil))
+		})
+	}
+}
+
 func TestServiceHTTPBudgetIsolation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/error" {

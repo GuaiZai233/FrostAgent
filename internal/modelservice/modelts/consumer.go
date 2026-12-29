@@ -45,7 +45,15 @@ func decodeRequest(value, dst any) bool {
 	return d.Decode(dst) == nil
 }
 
-func (*consumer) AllowsIO(operation string) bool {
+func (*consumer) WaitsForProvider(operation string) bool {
+	switch operation {
+	case "snapshot", "resolve", "chat", "stream", "embed":
+		return true
+	}
+	return false
+}
+
+func (*consumer) AllowsLargePayload(operation string) bool {
 	return operation == "chat" || operation == "stream" || operation == "embed"
 }
 

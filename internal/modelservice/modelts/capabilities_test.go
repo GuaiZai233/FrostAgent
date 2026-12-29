@@ -155,6 +155,18 @@ func TestModelExtensionConfigAndNetworkGrantsAreIndependent(t *testing.T) {
 	}
 }
 
+func TestModelExtensionDependencyBudgets(t *testing.T) {
+	c := &consumer{}
+	for _, op := range []string{"snapshot", "resolve"} {
+		if !c.WaitsForProvider(op) || c.AllowsLargePayload(op) {
+			t.Fatalf("%s must wait for the provider without gaining a large envelope", op)
+		}
+	}
+	if c.WaitsForProvider("unknown") || c.AllowsLargePayload("unknown") {
+		t.Fatal("unrecognized operations must not opt into service budgets")
+	}
+}
+
 func TestModelExtensionHTTPChunkLimits(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

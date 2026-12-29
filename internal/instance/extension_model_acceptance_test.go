@@ -250,6 +250,43 @@ func TestModelAcceptanceLargePayload(t *testing.T) {
 	})
 }
 
+func TestModelAcceptanceQueuedConsumer(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	rt := modelHTTPRuntime(t, testManager(t), func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(4 * time.Second):
+			io.WriteString(w, `{"choices":[{"message":{"content":"ready"},"finish_reason":"stop"}]}`)
+		}
+	})
+	probe := registerModelProbe(t, rt).Load().ServiceByName("modelprobe")
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, err := rt.Engine.Models.Dialogue(12*time.Second).Chat(ctx, core.ChatRequest{
+			Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "first"}},
+		})
+		first <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("first request never reached the provider")
+	}
+	// The probe snapshots and resolves the model before chat. Its first
+	// metadata call must wait for the busy provider without spending JS time.
+	value, err := probe.CallOperation(ctx, "chat", nil)
+	if firstErr := <-first; firstErr != nil || err != nil || !strings.Contains(fmt.Sprint(value), "ready") || calls.Load() != 2 {
+		t.Fatalf("queued consumer: first=%v second=%v requests=%d", firstErr, err, calls.Load())
+	}
+}
+
 func TestModelAcceptanceRequestDeadline(t *testing.T) {
 	canceled := make(chan struct{})
 	rt := modelHTTPRuntime(t, testManager(t), func(w http.ResponseWriter, r *http.Request) {

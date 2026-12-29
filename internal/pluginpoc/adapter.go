@@ -85,6 +85,21 @@ func boundedWireValue(v moejs.Value, limit int) string {
 	return v.String()
 }
 
+// moejs.String retains host text without charging the realm. A non-ASCII
+// wire also needs UTF-16 storage when read. Account for both before handing
+// the value to JS, including when a guest keeps the raw wire without parsing.
+func hostWireString(realm *moejs.Realm, wire string) (moejs.Value, error) {
+	value := moejs.String(wire)
+	charge := len(wire)
+	if units := value.AsString().Len(); units != len(wire) {
+		charge += 2 * units
+	}
+	if err := realm.ChargeMemory(charge); err != nil {
+		return moejs.Undefined(), err
+	}
+	return value, nil
+}
+
 func typedArrayBytes(v moejs.Value) ([]byte, bool) {
 	if !v.IsObject() {
 		return nil, false
@@ -206,7 +221,7 @@ func (v *vm) runDispatch(ctx context.Context, req request, serve service, bytes 
 					outBytes, binary, handled, e = bytes(ctx, r, input, hasInput)
 					if handled {
 						if !binary {
-							return moejs.String(reply(req.ID, string(outBytes), e)), nil
+							return hostWireString(realm, reply(req.ID, string(outBytes), e))
 						}
 						if e != nil {
 							return moejs.Undefined(), errByteBridge
@@ -235,9 +250,13 @@ func (v *vm) runDispatch(ctx context.Context, req request, serve service, bytes 
 					data, e = serve(ctx, r)
 				}
 			}
-			return moejs.String(reply(req.ID, data, e)), nil
+			return hostWireString(realm, reply(req.ID, data, e))
 		})
-		result, e := rt.CallFunction(v.dispatch, moejs.Undefined(), moejs.String(encode(req)), send)
+		input, e := hostWireString(rt.Realm(), encode(req))
+		if e != nil {
+			return e
+		}
+		result, e := rt.CallFunction(v.dispatch, moejs.Undefined(), input, send)
 		if e != nil {
 			return e
 		}

@@ -151,9 +151,10 @@ type ExtensionSpec struct {
 // guest dispatch. Its context is canceled when that dispatch leaves the VM.
 type ExtensionClient interface {
 	Call(context.Context, string, any) (any, error)
-	// Only the trusted binding can opt an operation into the larger service
-	// envelopes and an I/O wait outside the calling VM's execution budget.
-	AllowsIO(operation string) bool
+	// Scheduling and payload size are independent host decisions. Even a
+	// small metadata request may queue behind a provider's network call.
+	WaitsForProvider(operation string) bool
+	AllowsLargePayload(operation string) bool
 }
 
 // ExtensionConfig supplies the Host-owned identity, spec, controlled script and
@@ -1129,7 +1130,7 @@ func (b *extensionBridge) serve(ctx context.Context, req request) (string, error
 type extensionServiceCall struct {
 	service         pluginlife.Service
 	client          ExtensionClient
-	io              bool
+	large           bool
 	name, operation string
 	input           any
 }
@@ -1173,9 +1174,9 @@ func (b *extensionBridge) serviceCall(payload string) (extensionServiceCall, err
 			b.clients[call.name] = client
 		}
 		call.client = client
-		call.io = client != nil && client.AllowsIO(call.operation)
+		call.large = client != nil && client.AllowsLargePayload(call.operation)
 	}
-	if !call.io {
+	if !call.large {
 		limit = maxText
 	}
 	if len(payload) > limit {
@@ -1210,7 +1211,8 @@ func (b *extensionBridge) serveService(ctx context.Context, payload string) (str
 		invoke = call.client.Call
 	}
 	value, err := func() (any, error) {
-		live, finish := b.budget.scope(ctx, call.io)
+		wait := call.client != nil && call.client.WaitsForProvider(call.operation)
+		live, finish := b.budget.scope(ctx, wait)
 		defer finish()
 		return invoke(live, call.operation, call.input)
 	}()
@@ -1222,7 +1224,7 @@ func (b *extensionBridge) serveService(ctx context.Context, payload string) (str
 		return b.fail(ErrRuntime)
 	}
 	limit := sessionLimits.result
-	if call.io {
+	if call.large {
 		limit = serviceResultLimit
 	}
 	if len(raw) > limit {
