@@ -141,7 +141,7 @@ func (h *Capabilities) begin(ctx context.Context, id pluginpoc.CapabilityIdentit
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	network, err := pluginpoc.NewHTTPCall(ctx, config.Endpoint)
+	network, err := pluginpoc.NewServiceHTTPCall(ctx, config.Endpoint)
 	if err != nil {
 		return nil, nil, err
 	}

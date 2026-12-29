@@ -125,6 +125,10 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 		sessionAllowed: cfg.SessionAllowed,
 	}
 	modelVisible := cfg.ModelVisible
+	var bindDependency func(*pluginlife.Run, string) pluginpoc.ExtensionClient
+	if slices.Contains(cfg.Spec.RequiresServices, modelservice.Name) || slices.Contains(cfg.Spec.OptionalServices, modelservice.Name) {
+		bindDependency = modelts.BindDependency
+	}
 	def, err := pluginpoc.NewExtensionDefinition(pluginpoc.ExtensionConfig{
 		Identity:            cfg.Identity,
 		Version:             cfg.Version,
@@ -136,7 +140,7 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 		GrantedCapabilities: slices.Clone(cfg.GrantedCapabilities),
 		OnStart:             cfg.OnStart,
 		AuthorizeCall:       state.authorizeCall,
-		BindDependency:      modelts.BindDependency,
+		BindDependency:      bindDependency,
 		PrepareHost: func(_ context.Context, run *pluginlife.Run, ext *pluginpoc.Extension) (func(context.Context, *pluginlife.Run) error, error) {
 			return state.prepareHost(run, ext, modelVisible)
 		},

@@ -170,13 +170,13 @@ function requestHTTP(call: HostCall, config: ModelConfig, path: string, body: un
   let part = sendBody(call, config, path, body);
   const status = part.status;
   if (typeof status !== 'number' || typeof part.body !== 'string') throw Error();
-  let text = part.body;
+  const chunks = [part.body];
   while (part.more === true) {
     part = record(call.capability('network.http', 'receive', { token: config.token }));
     if (typeof part.body !== 'string') throw Error();
-    text += part.body;
+    chunks.push(part.body);
   }
-  return { status, body: text };
+  return { status, body: chunks.join('') };
 }
 
 function readLine(call: HostCall, token: string) {

@@ -21,8 +21,12 @@ export const modelConsumer = defineExtension((core) => {
       }, (text) => parts.push(text));
       return { parts, reply };
     },
-    embed() {
-      return models.embed(['a', 'b']);
+    embed(input) {
+      if (typeof input !== 'string') return models.embed(['a', 'b']);
+      // Exercise a large model batch but keep the ordinary probe reply small.
+      const { Vectors } = models.embed([input, input, input]);
+      if (!Array.isArray(Vectors)) throw Error();
+      return Vectors.map((v: number[]) => [v.length, v[0], v[v.length - 1]]);
     },
   });
   return () => service();
