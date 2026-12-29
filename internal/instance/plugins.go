@@ -226,9 +226,16 @@ func (p *pluginSet) runDeferredCleanups(r *Runtime, retired, closes []func() err
 	}
 }
 
-func (p *pluginSet) initialize(r *Runtime) {
+func (p *pluginSet) initialize(r *Runtime, managed bool) {
+	if !managed && r.Engine == nil && r.stickers == nil {
+		return
+	}
+	// Native sticker mode follows durable intent even without a package VM.
+	// Only an explicitly selected package runtime may register generations.
 	p.runtime = r
-	p.lifecycle = r.assembly.lifecycle
+	if managed {
+		p.lifecycle = r.assembly.lifecycle
+	}
 	p.initializeSticker(r)
 }
 
@@ -663,6 +670,7 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 		}},
 		GrantsForPackage: s.Grants,
 		RuntimeFault:     run.Fail,
+		ToolEnabled:      assembly.toolEnabled,
 		Allowed:          func(s pluginpoc.Scope) bool { return (ready == nil || ready.Load()) && entry.Allows(s.Session) },
 		Count: func(ctx context.Context, s pluginpoc.Scope) (string, error) {
 			commit, cancel := context.WithCancel(ctx)
@@ -773,7 +781,7 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		// Sticker activation must wait until the opt-in is durable.
 		var ready atomic.Bool
 		var preflight *managedPlugin
-		if cmd.Action == "enable" && !stickerProvider && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
+		if cmd.Action == "enable" && !stickerProvider && p.lifecycle != nil && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
 			// A replacement must not race its own retired generation's tombstone.
 			p.flushRetiredLocked(r)
 			if _, err := p.activate(ctx, r, &next, &ready); err != nil {
@@ -860,6 +868,9 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 			if cmd.Action == "enable" {
 				p.flushRetiredLocked(r)
 				disableStickers(r)
+				if p.lifecycle == nil {
+					return nil
+				}
 				var ready atomic.Bool
 				if failure, err := p.activate(ctx, r, &next, &ready); err != nil {
 					p.failures[plugins.Sticker] = failure

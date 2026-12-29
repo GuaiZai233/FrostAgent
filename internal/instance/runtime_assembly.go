@@ -197,7 +197,7 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 		a.tools.SetExtensionAccessPolicy(toolruntime.ExtensionAccessPolicy{
 			Foreground: foreground,
 			Execute: func(ctx context.Context, name string) bool {
-				return foreground(ctx) && llm.ToolEnabledForScope(a.scope, name)
+				return foreground(ctx) && a.toolEnabled(name)
 			},
 		})
 	}
@@ -210,6 +210,10 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 	b.Handler = mux
 	complete = true
 	return nil
+}
+
+func (a *runtimeAssembly) toolEnabled(name string) bool {
+	return llm.ToolEnabledForScope(a.scope, name)
 }
 
 func (a *runtimeAssembly) foregroundTurn(ctx context.Context) (foregroundIdentity, bool) {

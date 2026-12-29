@@ -19,6 +19,7 @@ type Managed struct {
 	GrantsForPackage []string
 	RuntimeFault     func(error)
 	Allowed          func(Scope) bool
+	ToolEnabled      func(string) bool // live host policy for the complete registered name
 	Count            func(context.Context, Scope) (string, error)
 }
 
@@ -53,7 +54,8 @@ func PrepareVerified(ctx context.Context, registry *toolruntime.Registry, pkg pl
 	cfg.Grants = nil
 	r := &Runtime{
 		session: s, config: cfg.Config, fault: cfg.RuntimeFault, allowed: cfg.Allowed, count: count,
-		owner: toolruntime.Owner{Source: toolruntime.Plugin, ID: pkg.ID(), Generation: cfg.Generation},
+		toolEnabled: cfg.ToolEnabled,
+		owner:       toolruntime.Owner{Source: toolruntime.Plugin, ID: pkg.ID(), Generation: cfg.Generation},
 	}
 	return r.prepare(registry, d.Tools)
 }

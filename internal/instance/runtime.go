@@ -105,9 +105,7 @@ func buildRuntime(host runtimeHost, configure func(*runtimeBuild) error) (_ *Run
 	if err := b.prepare(configure); err != nil {
 		return nil, err
 	}
-	if b.managedPlugins {
-		r.plugins.initialize(r)
-	}
+	r.plugins.initialize(r, b.managedPlugins)
 	complete = true
 	return r, nil
 }

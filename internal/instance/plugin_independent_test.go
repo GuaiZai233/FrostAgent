@@ -29,8 +29,8 @@ func TestPluginManagedWithoutEngine(t *testing.T) {
 	})
 	id := create(t, m, "managed-tools").ID
 	a := pluginAdmin{t, m, id, plugins.Local}
-	a.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local")}, http.StatusOK)
-	a.grant(plugins.Echo)
+	a.do(map[string]any{"action": "install", "artifact": localArtifact(t, "local-upgrade")}, http.StatusOK)
+	a.grant(plugins.Echo, plugins.Count)
 	if s := a.action("enable"); !s.Enabled || s.Active {
 		t.Fatalf("passive runtime started the VM: %+v", s)
 	}
@@ -55,10 +55,10 @@ func TestPluginManagedWithoutEngine(t *testing.T) {
 		}
 		return ctx, inv
 	}
-	check := func() {
+	check := func(want string) {
 		t.Helper()
 		ctx, inv := bind()
-		if out, err := inv.Execute(ctx); err != nil || out.Content != "from-guest" {
+		if out, err := inv.Execute(ctx); err != nil || out.Content != want {
 			t.Fatalf("managed tool: %+v, %v", out, err)
 		}
 	}
@@ -80,7 +80,32 @@ func TestPluginManagedWithoutEngine(t *testing.T) {
 	if _, err := before.Execute(ctx); !errors.Is(err, toolruntime.ErrUnavailable) {
 		t.Fatalf("expired turn: %v", err)
 	}
-	check()
+	check("from-guest #1")
+	ctx, before = bind()
+	if err := rt.Scope.Config.Update("DISABLED_TOOLS", `["plugin__localdemo__echo"]`, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := before.Execute(ctx); !errors.Is(err, toolruntime.ErrUnavailable) {
+		t.Errorf("disabled legacy tool executed through a prior snapshot: %v", err)
+	}
+	checkDisabled := func() {
+		t.Helper()
+		if _, view := rt.assembly.tools.Snapshot(request(id, "allowed", "fixture-actor"), nil); view.Has(name) {
+			t.Error("disabled legacy tool remained visible")
+		}
+		if s := a.do(nil, http.StatusOK); !s.Active || s.Count != 1 {
+			t.Fatalf("tool switch stopped the VM or allowed a count commit: %+v", s)
+		}
+	}
+	checkDisabled()
+	if err := m.Restart(id); err != nil {
+		t.Fatal(err)
+	}
+	rt = m.instances[id].runtime
+	checkDisabled()
+	if err := rt.Scope.Config.Update("DISABLED_TOOLS", `[]`, false); err != nil {
+		t.Fatal(err)
+	}
 	ctx, before = bind()
 	if s := a.do(map[string]any{"action": "reload", "confirm": true}, http.StatusOK); !s.Active {
 		t.Fatal("reload lost the approved generation")
@@ -88,7 +113,7 @@ func TestPluginManagedWithoutEngine(t *testing.T) {
 	if _, err := before.Execute(ctx); !errors.Is(err, toolruntime.ErrUnavailable) {
 		t.Fatalf("stale invocation after reload: %v", err)
 	}
-	check()
+	check("from-guest #2")
 	ctx, before = bind()
 	if err := m.Restart(id); err != nil {
 		t.Fatal(err)
@@ -103,14 +128,14 @@ func TestPluginManagedWithoutEngine(t *testing.T) {
 	if _, view := rt.assembly.tools.Snapshot(ctx, nil); view.Has(name) {
 		t.Fatal("previous runtime authorized the new generation")
 	}
-	check()
+	check("from-guest #3")
 	ctx, before = bind()
 	a.action("disable")
 	if _, err := before.Execute(ctx); !errors.Is(err, toolruntime.ErrUnavailable) {
 		t.Fatalf("disabled invocation: %v", err)
 	}
 	a.action("enable")
-	check()
+	check("from-guest #4")
 }
 
 func TestPluginManagedWithoutStickerBackend(t *testing.T) {
