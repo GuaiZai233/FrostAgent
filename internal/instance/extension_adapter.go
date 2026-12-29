@@ -12,10 +12,12 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/events"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
-	"github.com/GuaiZai233/FrostAgent/internal/modelservice/modelts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
+
+	// Typed bindings for TS consumers.
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice/modelts"
 )
 
 // ExtensionAdapterConfig is the host-owned input for one controlled

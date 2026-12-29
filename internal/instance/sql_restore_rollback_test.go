@@ -188,7 +188,7 @@ func TestPostgresRestoreFailureRollsBackSharedCatalog(t *testing.T) {
 	assertRestoreFailureLeavesCatalog(t, postgresRestoreManager(t))
 }
 
-func postgresRestoreManager(t *testing.T) *Manager {
+func postgresRestoreConfig(t *testing.T) storage.Config {
 	t.Helper()
 	base := os.Getenv("FROSTAGENT_TEST_POSTGRES_DSN")
 	if base == "" {
@@ -216,8 +216,13 @@ func postgresRestoreManager(t *testing.T) *Manager {
 	query := parsed.Query()
 	query.Set("search_path", schema)
 	parsed.RawQuery = query.Encode()
+	return storage.Config{Backend: storage.Postgres, DSN: parsed.String()}
+}
+
+func postgresRestoreManager(t *testing.T) *Manager {
+	t.Helper()
 	root := t.TempDir()
-	db, err := storage.OpenWithConfig(context.Background(), root, storage.Config{Backend: storage.Postgres, DSN: parsed.String()})
+	db, err := storage.OpenWithConfig(context.Background(), root, postgresRestoreConfig(t))
 	if err != nil {
 		t.Fatal(err)
 	}

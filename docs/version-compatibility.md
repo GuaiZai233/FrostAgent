@@ -28,7 +28,14 @@ Maintainer 已明确选择**不归档这些退休值**。因此不能称这次�
 
 首次切换 `model-router` 或 `model-consumers` 前，先备份数据库，并升级所有会读取该实例的程序。这两个开关沿用[原生插件的启停规则](../.frostagent/whitepaper/general.md#内置插件显式启停意图)。旧实例缺少记录时默认启用；仅启动新版不会写入这两个默认值。
 
-显式停用后再启用也会留下记录。旧版（如 `c3318656`）认识 `frostagent.plugins.native` 模块，但无法解释这两个记录 ID，因而拒绝加载该实例。这和透传未知模块不同。不要删除记录来强行降级，否则可能恢复已经停用的模型调用。
+**可直接回退到 4B 原生兼容版。** 先部署包含原生模型装配的 `refactor/plugin-model-compat-4b` 版本，再部署支持受控 TS 替换的完整版。保留兼容版二进制。两个版本均使用 `frostagent.plugins.native` 的格式 1，识别两个开关的显式启用和停用，不改变数据库格式。
+
+回退时先停止完整版，再用兼容版打开同一 SQLite 数据目录或 PostgreSQL 数据库。无需用升级前的备份覆盖新数据。兼容版可以继续保存消息、配置和开关，再升级时仍使用原库。不要同时运行两个版本写同一实例。
+
+- 兼容版没有受控 TS 模型提供方。若官方路由器已停用，它不会自动恢复联网。实例和插件管理仍可用；依赖 `model` 的消费者等待，显式停用的消费者保持停用。只有需要恢复官方调用时才手动启用对应插件。
+- 重新升级后，若要继续使用 TS 提供方，须重新注册并授权。启停记录不携带网络授权或社区凭据。
+
+显式停用后再启用也会留下记录。原始 `c3318656` 和仅包含模型契约的 `78d4ee23` **不是兼容版**：它们认识 `frostagent.plugins.native` 模块，但无法解释这两个记录 ID，因而拒绝加载该实例。这和透传未知模块不同。不要删除记录来强行降级，否则可能恢复已经停用的模型调用。
 
 如果旧版尝试启动该实例并失败，可能把实例写成停用。停止旧版、切回能识别这些记录的版本后，先核对插件开关和模型提供方，再按需要显式启用实例。启用插件不会自动启动实例。
 
@@ -66,3 +73,16 @@ Maintainer 已明确选择**不归档这些退休值**。因此不能称这次�
 - [迁移回归](../internal/storage/schema_v1_test.go)、[模块回归](../internal/storage/module_payloads_test.go)、[快照回归](../internal/storage/snapshot_test.go)、[实例生命周期](../internal/instance/module_payloads_test.go)覆盖现用数据、条件写、绑定状态和清理。PostgreSQL 测试在 Linux CI 的真实数据库运行；未设置测试 DSN 时仅为跳过。
 
 采用本协议的程序之间才有这些保证；不承诺任意未来 SQL 结构、未知固定 JSON 语义或多进程混合写库。
+
+### 复验 4B 模型插件回退
+
+原生兼容版固定为 `c0fde07929d0a2d7f554b9f271aea4d66b969867`。在该提交的独立检出目录生成 Go 协议代码，编译测试二进制。不要用完整版关闭构建标签来代替旧程序。下面的命令从完整版仓库执行，`COMPAT` 指向兼容版目录；先按 CI 准备好完整版的 Go 协议和插件制品，并将 `FROSTAGENT_TEST_POSTGRES_DSN` 指向隔离测试库。
+
+```sh
+make -C "$COMPAT" proto-generate-go
+export FROSTAGENT_MODEL_COMPAT_BIN="$(mktemp -d)/model-compat.test"
+go test -C "$COMPAT" -race -c -o "$FROSTAGENT_MODEL_COMPAT_BIN" ./internal/instance
+go test -race -tags plugins,purego -count=1 -timeout 5m -v -run '^Test(Postgres)?ModelReleaseRoundTrip$' ./internal/instance
+```
+
+[跨版本测试](../internal/instance/extension_model_release_test.go)先用兼容版创建实例，再由完整版写入两种开关并接入受控 TS。兼容版重开同库、追加历史并修改一个开关，完整版再次打开核对。每个后端各有六个实例，覆盖缺省、两个插件各自显式停用或重新启用、同时停用。检查两个测试均为 `PASS`，未设置对应环境变量的 `SKIP` 不算通过。

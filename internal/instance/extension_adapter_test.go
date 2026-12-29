@@ -112,6 +112,30 @@ func adapterWaitState(t *testing.T, graph *pluginlife.Manager, id string, want p
 	}
 }
 
+func TestPluginExtensionAdapterRejectsGenericModelService(t *testing.T) {
+	rt, graph, engine := adapterBaseRuntime(t)
+	if err := graph.Disable("model-router"); err != nil {
+		t.Fatal(err)
+	}
+	script := adapterLoadFixture(t, "extension-provider")
+	spec := adapterProviderSpec()
+	spec.ProvidesServices = append(spec.ProvidesServices, pluginpoc.ExtensionServiceSpec{
+		Name: "model", Operations: []string{"snapshot", "resolve", "chat", "stream", "embed"},
+	})
+	_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
+		Runtime: rt, Engine: engine, Hub: rt.assembly.eventHub,
+		Identity: pluginpoc.ExtensionIdentity{
+			Instance: engine.InstanceID, PluginID: "fixture-ts-provider",
+			ArtifactID: script.Fixture(), ArtifactDigest: script.Digest(),
+		},
+		Spec: spec, Script: script, SessionAllowed: adapterSessionPolicy(adapterFixtureSession),
+	})
+	if !errors.Is(err, pluginpoc.ErrDenied) {
+		t.Fatalf("generic provider claimed model: %v", err)
+	}
+	adapterWaitState(t, graph, "model-consumers", pluginlife.Waiting)
+}
+
 func adapterRegisterProvider(t *testing.T, rt *Runtime, graph *pluginlife.Manager, engine *llm.Engine) pluginpoc.ControlledScript {
 	t.Helper()
 	script := adapterLoadFixture(t, "extension-provider")
