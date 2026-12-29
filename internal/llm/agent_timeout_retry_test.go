@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
 )
 
-func TestDialogueTimeoutRetryActivation(t *testing.T) {
+func TestDialogueRetryActivation(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		run        RunContext
@@ -39,10 +43,57 @@ func TestDialogueTimeoutRetryActivation(t *testing.T) {
 			if result.Error != nil {
 				t.Fatal(result.Error)
 			}
-			if got := provider.lastRequest.RetryPreHeaderTimeout; got != tc.want {
-				t.Errorf("RetryPreHeaderTimeout = %v, want %v", got, tc.want)
+			if got := provider.lastRequest.RetryDialogue; got != tc.want {
+				t.Errorf("RetryDialogue = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDialogueRetryDoesNotRepeatBillingOrTool(t *testing.T) {
+	var attempts, reserves, commits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/chat/completions":
+			switch attempts.Add(1) {
+			case 1:
+				w.Header().Set("Retry-After", "0.001")
+				w.WriteHeader(http.StatusTooManyRequests)
+			case 2:
+				io.WriteString(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"fixture-call","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+			case 3:
+				w.Header().Set("Retry-After", "0.001")
+				w.WriteHeader(http.StatusBadGateway)
+			case 4:
+				io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}`)
+			default:
+				t.Error("unexpected model attempt")
+				http.NotFound(w, r)
+			}
+		case "/v1/billing/llm/reservations":
+			fmt.Fprintf(w, `{"data":{"reservation_id":"hold-%d","decision":"reserved","status":"reserved","balance_minor":5000}}`, reserves.Add(1))
+		case "/v1/billing/llm/reservations/hold-1/commit", "/v1/billing/llm/reservations/hold-2/commit":
+			fmt.Fprintf(w, `{"data":{"reservation_id":"hold-%d","status":"committed","balance_minor":4900}}`, commits.Add(1))
+		case "/v1/balance":
+			io.WriteString(w, `{"data":{"balance_minor":4900}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	tool := newToggleTool("lookup")
+	engine := &Engine{
+		MaxIterations: 2, ModelName: "test-model", Provider: openai.NewClient(server.URL, ""),
+		ToolRegistry:  map[string]ToolExecutor{tool.Name(): tool},
+		BillingClient: billing.NewClient(server.URL, "fixture-token", 2*time.Second),
+		BillingConfig: billing.Config{Enabled: true, Timeout: 2 * time.Second, MaxOutputTokens: 128, SafetyMultiplier: 1.2},
+	}
+	state := &BillingRunState{Platform: "fixture", ExternalID: "fixture-user", TaskID: "fixture-turn", BillingActive: true}
+	result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "hello"}}, RunContext{Billing: state})
+	if result.Error != nil || result.Content != "done" || result.Usage.TotalTokens != 40 || attempts.Load() != 4 || reserves.Load() != 2 || commits.Load() != 2 || tool.runs.Load() != 1 {
+		t.Fatalf("result=%+v attempts=%d reserves=%d commits=%d tool runs=%d", result, attempts.Load(), reserves.Load(), commits.Load(), tool.runs.Load())
 	}
 }
 

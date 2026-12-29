@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -240,35 +239,16 @@ func (c *Client) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResp
 		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
 
-	resp, err := c.DoChatRequest(httpReq, req)
+	var openAIResp chatResponse
+	respBody, err := c.doChatRequest(httpReq, req, &openAIResp)
 	if err != nil {
-		c.log().Error(logs.HTTP, fmt.Sprintf("HTTP request failed: %v", err), req.TraceID)
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		c.log().Error(logs.HTTP, fmt.Sprintf("API error (status %d): %s", resp.StatusCode, string(body)), req.TraceID)
-		return nil, &HTTPError{Status: resp.Status, StatusCode: resp.StatusCode, Body: string(body)}
-	}
-
-	var openAIResp chatResponse
 	if c.Stream {
-		openAIResp, err = decodeChatStream(resp.Body)
-		if err != nil {
-			c.log().Error(logs.LLM_RESPONSE, err.Error(), req.TraceID)
-			return nil, err
-		}
 		if aggregated, err := json.Marshal(openAIResp); err == nil {
 			c.log().LLMResponse(string(aggregated), req.TraceID)
 		}
 	} else {
-		respBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			c.log().Error(logs.HTTP, fmt.Sprintf("failed to read response body: %v", err), req.TraceID)
-			return nil, fmt.Errorf("failed to read response: %w", err)
-		}
 		if err := json.Unmarshal(respBody, &openAIResp); err != nil {
 			c.log().LLMResponse(fmt.Sprintf("[malformed response body: len=%d]", len(respBody)), req.TraceID)
 			return nil, fmt.Errorf("failed to decode response: %w", err)

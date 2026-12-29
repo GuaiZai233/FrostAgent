@@ -1231,11 +1231,11 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 
 		// 调用 internal/llm 包向大模型发送 HTTP 请求
 		chatReq := core.ChatRequest{
-			Model:                 modelName,
-			Messages:              coreMsgs,
-			Tools:                 modelTools,
-			MaxTokens:             e.BillingConfig.MaxOutputTokens,
-			RetryPreHeaderTimeout: foreground,
+			Model:         modelName,
+			Messages:      coreMsgs,
+			Tools:         modelTools,
+			MaxTokens:     e.BillingConfig.MaxOutputTokens,
+			RetryDialogue: foreground,
 			Route: core.RouteContext{
 				Platform: runCtx.RouteScope.Platform,
 				GroupID:  runCtx.RouteScope.GroupID,
