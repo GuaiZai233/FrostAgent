@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -12,9 +13,22 @@ import (
 
 // ForRun never selects a concrete plugin. The run must declare a dependency
 // on model. A new turn may see a new provider; an old one must not switch.
-func ForRun(run *pluginlife.Run) *Client { return &Client{run: run} }
+func ForRun(run *pluginlife.Run) *Client {
+	client := &Client{}
+	client.run.Store(run)
+	return client
+}
 
-type Client struct{ run *pluginlife.Run }
+type Client struct {
+	run atomic.Pointer[pluginlife.Run]
+}
+
+func (c *Client) consumer() *pluginlife.Run {
+	if c == nil {
+		return nil
+	}
+	return c.run.Load()
+}
 
 type Snapshot struct {
 	consumer *pluginlife.Run
@@ -24,10 +38,11 @@ type Snapshot struct {
 }
 
 func (c *Client) Snapshot(ctx context.Context) *Snapshot {
-	if c == nil || c.run == nil {
+	run := c.consumer()
+	if run == nil {
 		return &Snapshot{err: pluginlife.ErrRetired}
 	}
-	s := &Snapshot{consumer: c.run, service: c.run.ServiceByName(Name)}
+	s := &Snapshot{consumer: run, service: run.ServiceByName(Name)}
 	value, err := s.service.CallOperation(ctx, "snapshot", nil)
 	s.err = err
 	if err == nil {
@@ -37,6 +52,15 @@ func (c *Client) Snapshot(ctx context.Context) *Snapshot {
 		}
 	}
 	return s
+}
+
+// ProviderGeneration distinguishes repairs by replacement from catalog edits.
+// It is local to the runtime and must not be persisted as model identity.
+func (s *Snapshot) ProviderGeneration() uint64 {
+	if s == nil || s.ticket == nil {
+		return 0
+	}
+	return s.ticket.caller.ProviderGeneration
 }
 
 func (s *Snapshot) CatalogRevision() int64 {
@@ -69,7 +93,7 @@ func (c *Client) snapshot(ctx context.Context) *Snapshot {
 	if s == nil {
 		return c.Snapshot(ctx)
 	}
-	if c == nil || s.consumer == nil || s.consumer != c.run {
+	if s.consumer == nil || s.consumer != c.consumer() {
 		return &Snapshot{err: pluginlife.ErrRetired}
 	}
 	return s
@@ -111,7 +135,10 @@ func (c *Client) Provider(w Workload, timeout time.Duration) *Provider {
 func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	return invoke[*core.ChatResponse](ctx, p.client.snapshot(ctx), "chat", chat{workload: p.workload, request: req, timeout: p.timeout})
+	settlement, _ := ctx.Value(settlementKey{}).(*Settlement)
+	return invoke[*core.ChatResponse](ctx, p.client.snapshot(ctx), "chat", chat{
+		workload: p.workload, request: req, timeout: p.timeout, settlement: settlement,
+	})
 }
 
 // Stream does not publish to an IM adapter or authorize executing a tool.
@@ -151,7 +178,7 @@ var errSinkStopped = errors.New("model stream sink stopped")
 
 // bind is called inside CallOperation. Only cancellation crosses back into the
 // consumer; its private callback error is never handed to the provider.
-func (s *streamSink) bind(call context.Context) (func(string) error, func()) {
+func (s *streamSink) bind(call context.Context) (func(context.Context, string) error, func()) {
 	deadline, _ := call.Deadline() // Stream always supplies a request deadline.
 	ctx, cancel := context.WithDeadline(s.parent, deadline)
 	stop := context.AfterFunc(call, func() {
@@ -162,7 +189,7 @@ func (s *streamSink) bind(call context.Context) (func(string) error, func()) {
 	})
 	var mu sync.Mutex
 	closed := false
-	yield := func(text string) (err error) {
+	yield := func(live context.Context, text string) (err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if closed || !s.service.Available() {
@@ -180,10 +207,31 @@ func (s *streamSink) bind(call context.Context) (func(string) error, func()) {
 				err = errSinkStopped
 			}
 		}()
-		if s.err = s.emit(ctx, text); s.err != nil {
+		if live == nil {
+			return pluginlife.ErrOperation
+		}
+		// Keep the consumer's values and carry only the provider's cancellation,
+		// deadline and recursion markers. A VM capability can expire or be
+		// revoked well before the enclosing model request ends.
+		until, ok := live.Deadline()
+		if !ok || deadline.Before(until) {
+			until = deadline
+		}
+		callback, finish := context.WithDeadline(ctx, until)
+		defer finish()
+		unlink := context.AfterFunc(live, func() {
+			if live.Err() != context.DeadlineExceeded {
+				finish()
+			}
+		})
+		defer unlink()
+		if err := live.Err(); err != nil {
+			return err
+		}
+		if s.err = s.emit(pluginlife.CarryCallPathMarkers(callback, live), text); s.err != nil {
 			return errSinkStopped
 		}
-		return nil
+		return callback.Err()
 	}
 	closeSink := func() {
 		stop()

@@ -1,6 +1,7 @@
 package onebot
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -9,7 +10,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 // historyMessageText renders a message for compact display. Forward segments stay
@@ -179,11 +180,11 @@ func (c *wsConnection) attachHistoryImageDescription(id string, event model.OneB
 // dialogueArchiveModel names the dialogue model of the route snapshot pinned
 // when the turn started, so a route switch during generation cannot rewrite
 // which model produced an already generated reply.
-func dialogueArchiveModel(snapshot *modelrouter.Snapshot, scope modelrouter.Scope) string {
+func dialogueArchiveModel(ctx context.Context, snapshot *modelservice.Snapshot, scope modelservice.Scope) string {
 	if snapshot == nil {
 		return ""
 	}
-	target, err := snapshot.Resolve(modelrouter.WorkloadDialogue, scope)
+	target, err := snapshot.Resolve(ctx, modelservice.WorkloadDialogue, scope)
 	if err != nil {
 		return ""
 	}
@@ -200,7 +201,3 @@ func (c *wsConnection) attachQuotedHistoryImageDescription(event model.OneBotEve
 	}
 	c.attachHistoryImageDescription(chathistory.RecordID(historyEventScope(event), "user", quotedMessageID), event, description)
 }
-
-// finalReplyArchiveModel resolves the model recorded for a final reply; tests
-// replace it to observe which sends carry a model.
-var finalReplyArchiveModel = dialogueArchiveModel

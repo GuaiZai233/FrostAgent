@@ -11,6 +11,8 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 func fixedFrostInfoSource() FrostAgentInfoSource {
@@ -155,8 +157,9 @@ func TestFrostAgentInfoUsesSelectedModelFromRunSnapshot(t *testing.T) {
 		}
 	}
 	publish(cfg)
+	models := modeltest.Client(t, router)
 	group := llm.WithRunContext(ctx, llm.RunContext{
-		RouteSnapshot: router.Snapshot(), RouteScope: modelrouter.Scope{Platform: "onebot", GroupID: groupID},
+		RouteSnapshot: models.Snapshot(ctx), RouteScope: modelservice.Scope{Platform: "onebot", GroupID: groupID},
 	})
 	cfg = router.Draft()
 	cfg.GroupOverrides = nil
@@ -164,7 +167,7 @@ func TestFrostAgentInfoUsesSelectedModelFromRunSnapshot(t *testing.T) {
 
 	tool := FrostAgentInfoTool(FrostAgentInfoSource{
 		DialogueModel: func(ctx context.Context) (string, string, error) {
-			return llm.DialogueModelForRun(ctx, router)
+			return llm.DialogueModelForRun(ctx, models)
 		},
 	})
 	for _, tc := range []struct {

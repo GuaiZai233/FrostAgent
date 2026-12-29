@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"strings"
 	"time"
@@ -183,11 +183,11 @@ func (w *Writer) ExtractByOwnerWithRouteContext(
 
 	resp, err := w.provider.Chat(ctx, req)
 	if err != nil {
-		if modelrouter.InputTooLong(err) {
+		if modelservice.InputTooLong(err) {
 			w.Log().Warn(logs.SYSTEM, "记忆提取输入超出模型窗口，跳过本次正文处理")
 			return nil
 		}
-		if errors.Is(err, modelrouter.ErrDisabled) {
+		if errors.Is(err, modelservice.ErrDisabled) {
 			return nil
 		}
 		if errors.Is(err, context.Canceled) {
@@ -432,11 +432,11 @@ func (w *Writer) ExtractGroupMemories(
 
 	resp, err := w.provider.Chat(ctx, req)
 	if err != nil {
-		if modelrouter.InputTooLong(err) {
+		if modelservice.InputTooLong(err) {
 			w.Log().Warn(logs.SYSTEM, "记忆提取输入超出模型窗口，跳过本次正文处理")
 			return nil
 		}
-		if errors.Is(err, modelrouter.ErrDisabled) {
+		if errors.Is(err, modelservice.ErrDisabled) {
 			return nil
 		}
 		if errors.Is(err, context.Canceled) {

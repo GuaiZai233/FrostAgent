@@ -19,6 +19,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox/codeinterpreter"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
@@ -215,7 +216,7 @@ func newManager(root string, global *instanceconfig.Store, db *storage.DB, build
 	}
 	m.billing.Store(billing.NewClient(base, cfg.ServiceToken, cfg.Timeout))
 	mux := http.NewServeMux()
-	path, handler := pbconnect.NewModelRouterServiceHandler(routersvc.New(modelrouter.NewSQL(db, "")))
+	path, handler := routersvc.SharedHandler(db, m.serveInstance)
 	mux.Handle(path, handler)
 	p, h := pbconnect.NewLogServiceHandler(logsvc.New(logs.General))
 	mux.Handle(p, h)
@@ -852,12 +853,16 @@ func (m *Manager) serveInstance(w http.ResponseWriter, r *http.Request, id, path
 	urlCopy.Path = path
 	req.URL = &urlCopy
 	if scheduledExecution {
-		// Preview and resend are admitted against the selected runtime by
-		// its handler. They must not hold the instance operation lock while
-		// waiting for a model, connector, or platform acknowledgement.
 		opUnlock()
 		opUnlock = nil
 		rt.Handler.ServeHTTP(w, req)
+		return
+	}
+	if opUnlock != nil && readOnly && rt.releaseOperationLock != nil && rt.releaseOperationLock(r.Method, path) {
+		// A network handler may drop the read lock after pinning its own run.
+		// Validation failures and requests without a run keep it until return.
+		opUnlock = sync.OnceFunc(opUnlock)
+		rt.Handler.ServeHTTP(w, req.WithContext(runtimescope.WithOperationRelease(req.Context(), opUnlock)))
 		return
 	}
 	var before, globalBefore map[string]string

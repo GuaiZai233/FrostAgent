@@ -63,7 +63,7 @@ func newEmbeddingPostgresDBAt(t *testing.T, base string) (*storage.DB, storage.C
 }
 
 func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
-	db := newEmbeddingPostgresDB(t)
+	db, config := newEmbeddingPostgresDBWithConfig(t)
 	for _, id := range []string{"instance-a", "instance-b"} {
 		if _, err := db.SQL.Exec(db.Bind(`INSERT INTO instances(id,name,created_at)VALUES(?,?,'now')`), id, id); err != nil {
 			t.Fatal(err)
@@ -139,7 +139,7 @@ func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
 	// Exercise the real index/query lifecycle, not only SQL helpers.
 	f := newEmbeddingFixture(t, embeddingHandler)
 	f.store = NewSQLStore(db, "instance-a")
-	f.manager, err = NewEmbeddings(f.manager.Scope, f.store, NewSQLGroupManager(db, "instance-a", f.manager.Scope), f.router, nil)
+	f.manager, err = NewEmbeddings(f.manager.Scope, f.store, NewSQLGroupManager(db, "instance-a", f.manager.Scope), f.models, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,9 +151,47 @@ func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
 	}
 	scope := runtimescope.New(nil, nil, nil)
 	defer func() { scope.Cancel(); scope.Wait() }()
-	fresh, err := NewEmbeddings(scope, f.store, NewSQLGroupManager(db, "instance-a", scope), f.router, nil)
+	fresh, err := NewEmbeddings(scope, f.store, NewSQLGroupManager(db, "instance-a", scope), f.models, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The application pool has one connection. Hold it to block the initial
+	// entry read, then use a separate connection to block just the vector hashes.
+	locker, err := sql.Open("pgx", config.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	for _, phase := range []string{"entries", "hashes"} {
+		t.Run("cancel-"+phase, func(t *testing.T) {
+			lockCtx, release := context.WithTimeout(t.Context(), 4*time.Second)
+			defer release()
+			var tx *sql.Tx
+			var err error
+			if phase == "entries" {
+				tx, err = db.SQL.BeginTx(lockCtx, nil)
+			} else {
+				tx, err = locker.BeginTx(lockCtx, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if phase == "hashes" {
+				if _, err := tx.ExecContext(lockCtx, `LOCK TABLE memory_embeddings IN ACCESS EXCLUSIVE MODE`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lookup, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			defer cancel()
+			_, err = fresh.Search(lookup, s, "beverage", 20)
+			fresh.mu.Lock()
+			cached := fresh.states[s] != nil
+			fresh.mu.Unlock()
+			if err == nil || lookup.Err() != context.DeadlineExceeded || lockCtx.Err() != nil || cached {
+				t.Fatalf("lookup=%v lock=%v cached=%t: %v", lookup.Err(), lockCtx.Err(), cached, err)
+			}
+		})
 	}
 	if _, err := fresh.ensure(s); err != nil {
 		t.Fatalf("compatible persisted index not reused: %v", err)
@@ -175,6 +213,59 @@ func TestPostgresEmbeddingPersistenceAndIsolation(t *testing.T) {
 	}
 	if fp, _ := fresh.persistedFingerprint(context.Background(), s); fp != "" {
 		t.Fatal("restoration retained derived index marker")
+	}
+}
+
+func TestPostgresEmbeddingSearchDuringPublication(t *testing.T) {
+	db, config := newEmbeddingPostgresDBWithConfig(t)
+	f := newSQLEmbeddingFixture(t, db, embeddingHandler)
+	s := SearchScope{Type: ScopePrivate, Owner: "fixture-owner"}
+	seedEmbeddingMemory(t, f.store, "note", s.Owner, "tea")
+	rebuildFixture(t, f, s)
+	m := f.manager
+	fp, generation := m.states[s].Fingerprint, m.states[s].Generation
+
+	locker, err := sql.Open("pgx", config.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	guard, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	tx, err := locker.BeginTx(guard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Allow reads but block the worker's DELETE inside the publication lock.
+	if _, err := tx.ExecContext(guard, `LOCK TABLE memory_embedding_scopes IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	m.Update(s)
+	for {
+		var waiting bool
+		if err := tx.QueryRowContext(guard, `SELECT EXISTS (SELECT 1 FROM pg_locks
+			WHERE relation = 'memory_embedding_scopes'::regclass AND mode = 'RowExclusiveLock' AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Enter after the initial SQL read: the publisher holds the entire pool.
+	lookup, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	_, err = m.searchScores(lookup, s, fp, []float32{1, 0}, generation)
+	if !errors.Is(err, context.DeadlineExceeded) || guard.Err() != nil {
+		t.Fatalf("search waited for publication: %v (guard=%v)", err, guard.Err())
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	m.Wait()
+	if state := m.states[s]; !state.Ready || state.Generation <= generation || state.LastError != nil {
+		t.Fatalf("canceled lookup disrupted publication: %+v", state)
 	}
 }
 

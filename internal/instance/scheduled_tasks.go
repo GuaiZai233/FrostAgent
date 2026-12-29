@@ -14,7 +14,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -33,7 +33,7 @@ func newScheduledTasks(db *storage.DB, instanceID string, engine *llm.Engine, mc
 			input := llm.ScheduledAgentInput{
 				TaskID: task.ID, Instruction: task.Content, Timezone: task.Timezone, Preview: scheduledtasks.IsPreview(ctx),
 				LocalTime: scheduledAt.In(location).Format(time.RFC3339),
-				Scope:     modelrouter.Scope{Platform: "qq"},
+				Scope:     modelservice.Scope{Platform: "qq"},
 			}
 			if task.MessageType == "group" {
 				input.Scope.GroupID = task.TargetID

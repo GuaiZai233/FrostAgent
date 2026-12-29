@@ -74,6 +74,10 @@ func (m *GroupManager) GetGroupStore(groupID string) (*GroupStore, error) {
 }
 
 func (m *GroupManager) GetGroupStoreForPlatform(platform, groupID string) (*GroupStore, error) {
+	return m.getGroupStoreForPlatform(context.Background(), platform, groupID)
+}
+
+func (m *GroupManager) getGroupStoreForPlatform(ctx context.Context, platform, groupID string) (*GroupStore, error) {
 	if groupID == "" {
 		return nil, fmt.Errorf("group_id cannot be empty")
 	}
@@ -83,21 +87,25 @@ func (m *GroupManager) GetGroupStoreForPlatform(platform, groupID string) (*Grou
 	if canon == "" {
 		return nil, fmt.Errorf("canonical group_id cannot be empty")
 	}
-	return m.getCanonicalGroupStore(platform, canon)
+	return m.getCanonicalGroupStore(ctx, platform, canon)
 }
 
 // getCanonicalGroupStore keeps persisted canonical IDs intact when listing stores.
-func (m *GroupManager) getCanonicalGroupStore(platform, canon string) (*GroupStore, error) {
+func (m *GroupManager) getCanonicalGroupStore(ctx context.Context, platform, canon string) (*GroupStore, error) {
 	safeKey := platform + ":" + SafeGroupKey(canon)
 
-	m.mu.RLock()
+	if err := lockForSearch(ctx, m.mu.RLocker(), m.mu.TryRLock); err != nil {
+		return nil, err
+	}
 	store, exists := m.groups[safeKey]
 	m.mu.RUnlock()
 	if exists {
 		return store, nil
 	}
 
-	m.mu.Lock()
+	if err := lockForSearch(ctx, &m.mu, m.mu.TryLock); err != nil {
+		return nil, err
+	}
 	defer m.mu.Unlock()
 
 	// Double-check under write lock
@@ -212,7 +220,7 @@ func (m *GroupManager) ListGroups() ([]GroupSummary, error) {
 			continue
 		}
 
-		store, err := m.getCanonicalGroupStore(platform, resolvedGroupID)
+		store, err := m.getCanonicalGroupStore(context.Background(), platform, resolvedGroupID)
 		if err != nil {
 			continue
 		}

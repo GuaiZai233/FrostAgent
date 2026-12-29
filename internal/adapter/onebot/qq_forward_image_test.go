@@ -15,6 +15,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/qqextend"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
@@ -250,7 +251,7 @@ func TestQQForwardImageToolLoop(t *testing.T) {
 			engine := newTestEngine(provider)
 			engine.Scope = c.Scope
 			engine.VisionProvider = vision
-			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, tc.mode, false)
+			engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, tc.mode, false))
 			engine.ToolRegistry[qqextend.ToolName] = tools.QQTool()
 			engine.ToolRegistry[tools.InspectMessageImageToolName] = tools.InspectMessageImageTool(engine)
 			result := engine.RunMessagesWithContext([]llm.ChatMessage{{Role: "user", Content: "fixture request"}}, llm.RunContext{

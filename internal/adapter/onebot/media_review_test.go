@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"sync/atomic"
 )
@@ -48,7 +49,8 @@ func TestQuotedMediaUsesConfiguredRoute(t *testing.T) {
 			}})
 			media := &mockLLMProvider{responses: []*core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, Content: description}}}}
 			engine.MediaProvider = media
-			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadMedia, tc.mode, false)
+			router := newMultimodalTestRouter(t, modelrouter.WorkloadMedia, tc.mode, false)
+			engine.Models = modeltest.Client(t, router)
 			recordFile := "base64://" + wav
 			if tc.unreadable {
 				recordFile = "base64://bad!!"
@@ -60,12 +62,12 @@ func TestQuotedMediaUsesConfiguredRoute(t *testing.T) {
 			// The quote uses CQ string transport with both audio source fields.
 			quoteText += " [CQ:record,file=" + recordFile + ",url=" + url + "]"
 			if tc.quotedImage {
-				cfg := engine.ModelRouter.Active()
+				cfg := router.Active()
 				cfg.GlobalBindings[modelrouter.WorkloadVision] = modelrouter.Binding{Mode: modelrouter.BindingFollowDialogue}
-				if err := engine.ModelRouter.SaveDraft(cfg); err != nil {
+				if err := router.SaveDraft(cfg); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := engine.ModelRouter.PublishExpectedRoutes(cfg); err != nil {
+				if _, err := router.PublishExpectedRoutes(cfg); err != nil {
 					t.Fatal(err)
 				}
 				quoteText += " [CQ:image,base64=" + testImageData + ",url=" + testImageURL + "]"

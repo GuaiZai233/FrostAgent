@@ -23,7 +23,7 @@ let saved = structuredClone(active);
 let stop: (() => void) | undefined;
 try {
   stop = mountModelRouterPage(root, {
-    hasInstance: false,
+    hasInstance: true,
     async getModelRouterState() { return { active, draft: active, hasDraftSecretChanges: false, loadError: '' }; },
     async saveModelRouterDraft(config: typeof active) { saved = structuredClone(config); return { success: true, draft: saved, error: '' }; },
   } as unknown as NonNullable<Parameters<typeof mountModelRouterPage>[1]>);

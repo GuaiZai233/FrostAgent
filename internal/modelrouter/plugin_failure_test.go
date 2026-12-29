@@ -58,7 +58,7 @@ func TestModelServicePrivateErrors(t *testing.T) {
 		t.Error("input-length or HTTP classification lost")
 	}
 	// The privileged diagnostic retains the original error, unlike the public service.
-	_, _, err = catalog.TestActiveModel(ctx, "model-a", "shared")
+	_, _, err = catalog.testModel(ctx, "model-a", "shared", ActiveConfigurationOwner)
 	var diagnostic *openai.HTTPError
 	if !errors.As(err, &diagnostic) || !strings.Contains(diagnostic.Body, "synthetic-private-body") {
 		t.Error("administrator diagnostic lost its upstream response")

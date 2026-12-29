@@ -13,6 +13,7 @@ Object.assign(globalThis, {
 const calls: string[] = [];
 const logSources: string[] = [];
 const catalogDraftOwners: string[] = [];
+const catalogInstances: string[] = [];
 const catalogDraftResets: string[] = [];
 const publishPayloads: Record<string, unknown>[] = [];
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -22,6 +23,8 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   logSources.push(
     new Headers(init?.headers).get('X-FrostAgent-Log-Source') ?? '',
   );
+  catalogInstances.push(new Headers(input instanceof Request ? input.headers : init?.headers)
+    .get('X-Instance-ID') ?? '');
   catalogDraftOwners.push(new Headers(input instanceof Request ? input.headers : init?.headers)
     .get('X-FrostAgent-Catalog-Draft') ?? '');
   catalogDraftResets.push(new Headers(input instanceof Request ? input.headers : init?.headers)
@@ -204,9 +207,20 @@ await createInstanceAPI({ globalModelCatalog: true, catalogDraftOwner: 'syntheti
 assert.equal(catalogDraftResets.at(-1), 'true', 'explicit shared draft reset lost its request marker');
 console.log('PASS: shared providers use the root API and instance routes require a selected instance');
 
-const oldCatalogPage = createInstanceAPI({ globalModelCatalog: true });
+assert.equal(catalogInstances.at(-1), '', 'draft edits must use only the shared catalog');
+const oldCatalogPage = createInstanceAPI({ globalModelCatalog: true, catalogDraftOwner: 'synthetic-page-a' });
+await oldCatalogPage.listUpstreamModels('shared');
+await oldCatalogPage.testModel('model-a');
+assert.deepEqual(calls.slice(-2).map(url => new URL(url).pathname), [
+  '/frostagent.v1.ModelRouterService/ListUpstreamModels',
+  '/frostagent.v1.ModelRouterService/TestModel',
+]);
+assert.deepEqual(catalogInstances.slice(-2), [a.id, a.id]);
+assert.deepEqual(catalogDraftOwners.slice(-2), ['synthetic-page-a', 'synthetic-page-a']);
 instanceState.select(b);
 const catalogCallsBeforeSwitch = calls.length;
+await assert.rejects(oldCatalogPage.listUpstreamModels('shared'));
+await assert.rejects(oldCatalogPage.testModel('model-a'));
 await assert.rejects(oldCatalogPage.publishModelRouter());
 await assert.rejects(oldCatalogPage.setDraftEndpointSecret('synthetic-provider', 'synthetic-key'));
 assert.equal(calls.length, catalogCallsBeforeSwitch, 'stale model editor mutated the shared catalog after switching instances');

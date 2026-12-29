@@ -39,6 +39,42 @@ type streamedToolCall struct {
 	arguments strings.Builder
 }
 
+// Azure asynchronous filtering may annotate a completed choice before [DONE].
+// Check the original fields only on this cold path: normal delta decoding
+// cannot distinguish absent fields from empty ones, and ignores unknown keys.
+func passingFilterAnnotation(data []byte, selected int) bool {
+	var frame struct {
+		Choices []map[string]json.RawMessage `json:"choices"`
+	}
+	if json.Unmarshal(data, &frame) != nil || selected >= len(frame.Choices) {
+		return false
+	}
+	fields := frame.Choices[selected]
+	// Only index, a null finish reason, results and offsets. No delta.
+	if len(fields) != 4 || string(fields["index"]) != "0" || string(fields["finish_reason"]) != "null" {
+		return false
+	}
+	var offsets map[string]*uint64
+	if json.Unmarshal(fields["content_filter_offsets"], &offsets) != nil || len(offsets) != 3 {
+		return false
+	}
+	for _, key := range []string{"check_offset", "start_offset", "end_offset"} {
+		if n := offsets[key]; n == nil || *n > 1<<53-1 {
+			return false
+		}
+	}
+	var results map[string]map[string]json.RawMessage
+	if json.Unmarshal(fields["content_filter_results"], &results) != nil || len(results) == 0 {
+		return false
+	}
+	for _, result := range results {
+		if string(result["filtered"]) != "false" {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeChatStream(body io.Reader, emit func(string) error) (chatResponse, error) {
 	reader := chatEventReader{reader: bufio.NewReader(body)}
 	var usage *apiUsage
@@ -55,7 +91,8 @@ func decodeChatStream(body io.Reader, emit func(string) error) (chatResponse, er
 			break
 		}
 		var chunk chatChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		payload := []byte(data)
+		if err := json.Unmarshal(payload, &chunk); err != nil {
 			return chatResponse{}, fmt.Errorf("decode Chat Completions stream event: %w", err)
 		}
 		if chunk.Error != nil {
@@ -67,45 +104,65 @@ func decodeChatStream(body io.Reader, emit func(string) error) (chatResponse, er
 		if chunk.Usage != nil {
 			usage = chunk.Usage
 		}
-		for _, update := range chunk.Choices {
-			// The request uses the default of one choice, and Chat returns choice zero.
-			if update.Index != 0 {
+		if choice.FinishReason == "content_filter" {
+			// The result is already unusable. Drain only for usage and [DONE].
+			continue
+		}
+		// Check for duplicate choices before processing even a passing annotation.
+		selected := -1
+		for i := range chunk.Choices {
+			if chunk.Choices[i].Index != 0 {
 				continue
 			}
-			if update.FinishReason == "error" {
-				return chatResponse{}, fmt.Errorf("Chat Completions stream finished with an error")
+			if selected >= 0 {
+				return chatResponse{}, fmt.Errorf("duplicate choice in Chat Completions stream")
 			}
-			if update.FinishReason != "" {
-				choice.FinishReason = update.FinishReason
+			selected = i
+		}
+		if selected < 0 {
+			continue
+		}
+		if choice.FinishReason != "" {
+			if passingFilterAnnotation(payload, selected) {
+				continue
 			}
-			delta := update.Delta
-			if delta.Role != "" {
-				choice.Message.Role = delta.Role
-			}
-			if delta.Content != nil {
-				hasContent = true
-				content.WriteString(*delta.Content)
-				if emit != nil && *delta.Content != "" {
-					if err := emit(*delta.Content); err != nil {
-						return chatResponse{}, err
-					}
+			return chatResponse{}, fmt.Errorf("late choice in Chat Completions stream")
+		}
+		update := chunk.Choices[selected]
+		choice.FinishReason = update.FinishReason
+		switch choice.FinishReason {
+		case "error":
+			return chatResponse{}, fmt.Errorf("Chat Completions stream finished with an error")
+		case "content_filter":
+			continue
+		}
+		delta := update.Delta
+		if delta.Role != "" {
+			choice.Message.Role = delta.Role
+		}
+		if delta.Content != nil {
+			hasContent = true
+			content.WriteString(*delta.Content)
+			if emit != nil && *delta.Content != "" {
+				if err := emit(*delta.Content); err != nil {
+					return chatResponse{}, err
 				}
 			}
-			if delta.ReasoningContent != nil {
-				hasReasoning = true
-				reasoning.WriteString(*delta.ReasoningContent)
+		}
+		if delta.ReasoningContent != nil {
+			hasReasoning = true
+			reasoning.WriteString(*delta.ReasoningContent)
+		}
+		for _, tool := range delta.ToolCalls {
+			if tool.Index == nil || *tool.Index < 0 {
+				return chatResponse{}, fmt.Errorf("invalid tool call index in Chat Completions stream")
 			}
-			for _, tool := range delta.ToolCalls {
-				if tool.Index == nil || *tool.Index < 0 {
-					return chatResponse{}, fmt.Errorf("invalid tool call index in Chat Completions stream")
-				}
-				call := tools[*tool.Index]
-				if call == nil {
-					call = &streamedToolCall{}
-					tools[*tool.Index] = call
-				}
-				call.append(tool.toolCall)
+			call := tools[*tool.Index]
+			if call == nil {
+				call = &streamedToolCall{}
+				tools[*tool.Index] = call
 			}
+			call.append(tool.toolCall)
 		}
 	}
 	if choice.FinishReason == "" {

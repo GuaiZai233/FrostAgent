@@ -53,11 +53,7 @@ func TestRuntimeSandboxAdapterAndArchiveIsolation(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			models, err := newRuntimeModels(b)
-			if err != nil {
-				return err
-			}
-			return configureLegacyAgent(b, connection, models, func(config sandbox.Config) sandbox.Backend {
+			return configureLegacyAgent(b, connection, newRuntimeModels(b), func(config sandbox.Config) sandbox.Backend {
 				if config.Owner() != "fixture" {
 					t.Errorf("policy owner changed: %s", config.Owner())
 				}
@@ -68,7 +64,7 @@ func TestRuntimeSandboxAdapterAndArchiveIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(rt.Stop)
-		rt.Engine.ModelRouter = nil
+		rt.Engine.Models = nil
 		rt.Engine.Provider = &stepSecurityLLMProvider{onCall: func(n int, req core.ChatRequest) (*core.ChatResponse, error) {
 			if n == 1 {
 				call := core.ToolCall{ID: "command", Type: "function", Function: core.ToolCallFunction{Name: "execute_command", Arguments: `{"command":"fixture","session_id":"forged","instance_id":"forged"}`}}

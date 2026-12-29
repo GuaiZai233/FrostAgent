@@ -2,7 +2,6 @@ package instance
 
 import (
 	"context"
-	"errors"
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -79,14 +78,17 @@ func (m *Manager) serveDiagnostics(w http.ResponseWriter, r *http.Request) {
 				d.Reason = "storage unavailable or incompatible"
 			}
 		default:
-			d = m.instanceDiagnostic(id, name)
+			d = m.instanceDiagnostic(r.Context(), id, name)
 		}
 		results = append(results, d)
 	}
 	writeJSON(w, map[string]any{"checks": results})
 }
-func (m *Manager) instanceDiagnostic(id, name string) diagnostic {
+func (m *Manager) instanceDiagnostic(ctx context.Context, id, name string) diagnostic {
 	d := diagnostic{Name: name, Status: "ok", Reason: "observed configuration"}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	i, err := m.lookup(id)
 	if err != nil {
 		d.Status = "unavailable"
@@ -151,44 +153,13 @@ func (m *Manager) instanceDiagnostic(id, name string) diagnostic {
 			d.Reason = "no real OneBot connection"
 		}
 	case "model-router":
-		if rt.Engine == nil || rt.Engine.ModelRouter == nil {
+		if rt.Engine == nil || rt.Engine.Models == nil {
 			d.Status = "unavailable"
 			d.Reason = "model configuration unavailable"
 			return d
 		}
-		router := rt.Engine.ModelRouter
-		active, err := router.ActiveChecked()
-		if err != nil {
-			d.Status = "unavailable"
-			d.Reason = "model configuration unavailable"
-			return d
-		}
-		routes := []map[string]any{}
-		for _, workload := range modelrouter.Workloads {
-			target, err := router.Snapshot().Resolve(workload, modelrouter.Scope{})
-			route := map[string]any{"name": string(workload), "status": "ok"}
-			if errors.Is(err, modelrouter.ErrDisabled) {
-				route["status"] = "disabled"
-			} else if err != nil {
-				route["status"] = "failed"
-				route["reason"] = err.Error()
-				d.Status = "failed"
-			} else {
-				route["model_id"] = target.ModelID
-				route["endpoint_id"] = target.EndpointID
-				for _, endpoint := range active.Endpoints {
-					if endpoint.ID == target.EndpointID {
-						route["credential_configured"] = endpoint.APIKeyConfigured
-						if !endpoint.APIKeyConfigured {
-							route["status"] = "failed"
-							d.Status = "failed"
-						}
-					}
-				}
-			}
-			routes = append(routes, route)
-		}
-		d.Evidence = routes
+		observed := modelrouter.DiagnoseRouter(ctx, m.db, id)
+		d.Status, d.Reason, d.Evidence = observed.Status, observed.Reason, observed.Evidence
 	case "dependencies":
 		items := []map[string]any{}
 		sandboxCfg := sandbox.LoadConfig(get)

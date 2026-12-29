@@ -19,16 +19,12 @@ func configureLegacy(b *runtimeBuild) error {
 	if b.enabled && err != nil {
 		return fmt.Errorf("OneBot connection: %w", err)
 	}
-	models, err := newRuntimeModels(b)
-	if err != nil {
-		return fmt.Errorf("models: %w", err)
-	}
-	return configureLegacyAgent(b, connection, models, newRuntimeSandbox(b))
+	return configureLegacyAgent(b, connection, newRuntimeModels(b), newRuntimeSandbox(b))
 }
 
 func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, models *runtimeModels, factory sandbox.BackendFactory) error {
 	r, scope := b.Runtime, b.Scope
-	mem, err := newRuntimeMemory(b, models.router)
+	mem, err := newRuntimeMemory(b, models.client)
 	if err != nil {
 		return fmt.Errorf("memory: %w", err)
 	}

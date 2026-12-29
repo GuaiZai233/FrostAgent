@@ -18,14 +18,15 @@ func BalancePlugins(version string, get func(string) string, engine *llm.Engine)
 	if engine == nil {
 		return provider, consumer, nil
 	}
-	router := engine.ModelRouter
-	resolve := func(endpointID string) (balancequery.ProviderCredential, error) {
-		credential, err := router.EndpointCredential(endpointID)
-		return balancequery.ProviderCredential{APIKey: credential.APIKey, BaseURL: credential.BaseURL}, err
-	}
-	configured := func(context.Context, any) (any, error) { return balancequery.Configured(get, resolve), nil }
-	query := func(ctx context.Context, _ any) (any, error) { return balancequery.Query(ctx, get, resolve) }
+	provider.OptionalServices = []string{balancequery.ReferenceService}
 	provider.Activate = func(_ context.Context, r *pluginlife.Run) error {
+		configured := func(ctx context.Context, _ any) (any, error) {
+			_, err := balancequery.ConfiguredRequest(ctx, r, get, false)
+			return err == nil, nil
+		}
+		query := func(ctx context.Context, _ any) (any, error) {
+			return balancequery.ConfiguredRequest(ctx, r, get, true)
+		}
 		// Retain phase 1 private exports for existing native consumers.
 		if err := r.Provide("configured", configured); err != nil {
 			return err

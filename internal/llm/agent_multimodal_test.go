@@ -12,6 +12,8 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sticker"
 )
@@ -80,7 +82,7 @@ func TestEngineMultimodalRecallAndStickerNotice(t *testing.T) {
 			if group {
 				searchScope = memory.SearchScope{Type: memory.ScopeGroup, Platform: "synthetic-platform", GroupID: "synthetic-group"}
 				runCtx.Owner, runCtx.OwnerType = "group:synthetic-group", memory.OwnerGroup
-				runCtx.RouteScope = modelrouter.Scope{Platform: searchScope.Platform, GroupID: searchScope.GroupID}
+				runCtx.RouteScope = modelservice.Scope{Platform: searchScope.Platform, GroupID: searchScope.GroupID}
 				groupStore, err := groups.GetGroupStoreForPlatform(searchScope.Platform, searchScope.GroupID)
 				if err != nil {
 					t.Fatal(err)
@@ -91,7 +93,7 @@ func TestEngineMultimodalRecallAndStickerNotice(t *testing.T) {
 			} else if err := store.Save(entry); err != nil {
 				t.Fatal(err)
 			}
-			embeddings, err := memory.NewEmbeddings(scope, store, groups, router, nil)
+			embeddings, err := memory.NewEmbeddings(scope, store, groups, modeltest.Client(t, router), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

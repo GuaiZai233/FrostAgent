@@ -11,7 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
@@ -22,40 +22,29 @@ import (
 )
 
 type runtimeModels struct {
-	router     *modelrouter.Manager
+	client     *modelservice.Client
 	usage      *tokenusage.Store
 	vision     core.LLMProvider
 	classifier *security.LLMClassifier
 }
 
-func newRuntimeModels(d *runtimeBuild) (*runtimeModels, error) {
-	db, instanceID, scope, enabled := d.db, d.instanceID, d.Scope, d.enabled
-	routerManager := modelrouter.NewSQL(db, instanceID, scope)
-	routerManager.EnableRuntimeFallback()
-	if err := routerManager.LoadError(); err != nil {
-		if enabled {
-			return nil, err
-		}
-		scope.Log().Error(logs.SYSTEM, fmt.Sprintf("模型路由配置不可用，已进入未配置状态: %v", err))
+func newRuntimeModels(d *runtimeBuild) *runtimeModels {
+	usage, err := tokenusage.New(d.db, d.instanceID, "")
+	if err != nil {
+		d.Scope.Log().Error(logs.SYSTEM, fmt.Sprintf("Token 用量无法读取，统计暂不可用: %v", err))
 	}
-	tokenUsage, usageErr := tokenusage.New(db, instanceID, "")
-	if usageErr != nil {
-		scope.Log().Error(logs.SYSTEM, fmt.Sprintf("Token 用量无法读取，统计暂不可用: %v", usageErr))
+	client := &modelservice.Client{}
+	models := &runtimeModels{client: client, usage: usage, vision: client.Vision()}
+	if d.enabled && d.securityController != nil {
+		// Always install the classifier. Missing model service must fail closed.
+		timeout := resolveSecurityGatewayTimeout(d.Scope, security.DefaultClassifierTimeout)
+		models.classifier = security.NewLLMClassifier(client.Dialogue(timeout), modelservice.Name, timeout)
 	}
-	routerManager.SetUsageStore(tokenUsage)
-	models := &runtimeModels{router: routerManager, usage: tokenUsage,
-		vision: routerManager.Provider(modelrouter.WorkloadVision, false, 120*time.Second)}
-	if enabled && d.securityController != nil {
-		timeout := resolveSecurityGatewayTimeout(scope, security.DefaultClassifierTimeout)
-		provider := routerManager.Provider(modelrouter.WorkloadDialogue, false, timeout)
-		models.classifier = security.NewLLMClassifier(provider, "model-router-security-gateway", timeout)
-	}
-	return models, nil
+	return models
 }
 
 func newRuntimeAgent(d *runtimeBuild, models *runtimeModels, mem *runtimeMemory, skills *skills.Module, backend sandbox.Backend, dispatcher *core.DefaultDispatcher) *llm.Engine {
 	scope, db, instanceID := d.Scope, d.db, d.instanceID
-	router := models.router
 	billingCfg := billing.LoadConfig(scope.Getenv)
 
 	dialoguePrompt, err := dialogue.LoadPromptSQL(db, instanceID)
@@ -71,12 +60,12 @@ func newRuntimeAgent(d *runtimeBuild, models *runtimeModels, mem *runtimeMemory,
 	}
 	engine := &llm.Engine{Scope: scope,
 		MaxIterations:  maxIterations,
-		Provider:       router.Provider(modelrouter.WorkloadDialogue, false, 120*time.Second),
+		Provider:       models.client.Dialogue(120 * time.Second),
 		VisionProvider: models.vision,
-		MediaProvider:  router.Provider(modelrouter.WorkloadMedia, false, 180*time.Second),
+		MediaProvider:  models.client.Media(),
 		TokenUsage:     models.usage,
-		ModelRouter:    router,
-		ModelName:      "model-router",
+		Models:         models.client,
+		ModelName:      modelservice.Name,
 		SessionManager: mem.sessions,
 		Dispatcher:     dispatcher,
 		StartedAt:      startedAt,
@@ -85,7 +74,7 @@ func newRuntimeAgent(d *runtimeBuild, models *runtimeModels, mem *runtimeMemory,
 		SkillPolicy:    skills,
 		SandboxBackend: backend,
 		// Subagent components
-		SubagentProvider:      router.Provider(modelrouter.WorkloadSubagent, false, 120*time.Second),
+		SubagentProvider:      models.client.Subagent(),
 		SubagentMaxIterations: positiveIntFromEnv(scope, "SUBAGENT_MAX_ITERATIONS", 0),
 		SubagentRunTimeout:    durationFromEnv(scope, "SUBAGENT_RUN_TIMEOUT", llm.DefaultSubagentRunTimeout),
 		Security:              d.securityController,

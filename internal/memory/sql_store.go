@@ -20,7 +20,10 @@ type sqlBrainStore struct {
 }
 
 func (b sqlBrainStore) load() (*BrainData, error) {
-	ctx := context.Background()
+	return b.loadContext(context.Background())
+}
+
+func (b sqlBrainStore) loadContext(ctx context.Context) (*BrainData, error) {
 	rows, err := b.db.SQL.QueryContext(ctx, b.db.Bind(`SELECT id, owner, owner_type, content, summary, evidence,
 		source_message_id, source_sender_id, source_media, source, created_at, updated_at,
 		access_count, merged_from_json, summary_dirty FROM memory_entries

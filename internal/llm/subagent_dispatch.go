@@ -98,10 +98,13 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 	if engineCtx.Err() != nil || subagentScopeCanceled(run.SubagentScope) {
 		return nil, context.Canceled
 	}
-	if run.RouteSnapshot == nil && e.ModelRouter != nil {
-		run.RouteSnapshot = e.ModelRouter.Snapshot()
+	if run.RouteSnapshot == nil && e.Models != nil {
+		run.RouteSnapshot = e.Models.Snapshot(ctx)
 	}
-	if err := e.SubagentRouteError(run); err != nil {
+	if _, err := e.resolveSubagentTarget(ctx, run); err != nil {
+		if runCanceled(ctx) {
+			return nil, context.Canceled
+		}
 		return nil, err
 	}
 
@@ -241,9 +244,6 @@ func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}
 			stop := context.AfterFunc(lifetime, cancel)
 			defer stop()
 		}
-	}
-	if e.ModelRouter != nil {
-		ctx = e.ModelRouter.WithSnapshot(ctx, child.RouteSnapshot)
 	}
 	ctx = withRunContext(ctx, child)
 	select {

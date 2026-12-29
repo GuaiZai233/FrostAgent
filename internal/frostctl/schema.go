@@ -58,7 +58,12 @@ func definition(name, description, scope, effect string, args []string, flags ..
 	case "instance":
 		constraints = append(constraints, Constraint{Any: []Condition{{Flag: "instance"}}, Message: "--instance is required"})
 	case "global":
-		constraints = append(constraints, Constraint{Any: []Condition{{Flag: "scope", Value: "global"}}, Message: "--scope global is required"})
+		if name == "model list" {
+			// Discovery reads the shared catalog even when an instance authorizes the request.
+			constraints = append(constraints, Constraint{Any: []Condition{{Flag: "instance"}, {Flag: "scope", Value: "global"}}, ExactlyOne: true, Message: "select --instance or --scope global"})
+		} else {
+			constraints = append(constraints, Constraint{Any: []Condition{{Flag: "scope", Value: "global"}}, Message: "--scope global is required"})
+		}
 	case "config":
 		constraints = append(constraints, Constraint{Any: []Condition{{Flag: "instance"}, {Flag: "scope", Value: "global"}}, Message: "select --instance or --scope global"})
 	case "logs":
@@ -174,8 +179,10 @@ func Commands() []Command {
 		definition("model endpoint remove", "Remove an unused shared endpoint", "global", "write", []string{"id"}),
 		definition("model endpoint secret set", "Set an active endpoint secret from stdin", "global", "write", []string{"id"}, requiredFlag("stdin", "bool", "read secret from standard input")),
 		definition("model endpoint secret unset", "Remove an active endpoint secret", "global", "write", []string{"id"}),
-		definition("model list", "List models from an active endpoint", "global", "none", nil, requiredFlag("endpoint", "string", "endpoint ID")),
-		definition("model test", "Test a registered active model", "deployment", "external-call", []string{"model"}, requiredFlag("endpoint", "string", "endpoint ID")),
+		definition("model list", "List models from an active endpoint", "global", "none", nil,
+			requiredFlag("endpoint", "string", "endpoint ID"), flag("instance", "string", "instance whose model router authorizes discovery")),
+		definition("model test", "Test a registered active model", "deployment", "external-call", []string{"model"},
+			requiredFlag("endpoint", "string", "endpoint ID"), flag("instance", "string", "instance whose model router authorizes the test")),
 		definition("model route list", "List active instance model routes", "instance", "none", nil),
 		definition("model route show", "Explain one active model route", "instance", "none", []string{"name"}),
 		definition("model route set", "Set an active instance model route", "instance", "write", []string{"name"}, requiredFlag("file", "string", "route JSON file")),

@@ -17,6 +17,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
@@ -872,8 +873,7 @@ func TestOneBotFinalStickerRespectsActivityAndResetsQuota(t *testing.T) {
 			provider := &mockLLMProvider{responses: []*core.ChatResponse{{Message: core.ChatMessage{Role: core.RoleAssistant, Content: rawSticker}}}}
 			engine := newTestEngine(provider)
 			engine.ToolRegistry["send_sticker"] = tools.SendStickerTool(nil)
-			finalReplyArchiveModel = func(*modelrouter.Snapshot, modelrouter.Scope) string { return "stub-model" }
-			t.Cleanup(func() { finalReplyArchiveModel = dialogueArchiveModel })
+			engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false))
 			historyDB := enableHistoryTest(t, engine)
 			if tc.wantSticker {
 				for range 4 {
@@ -916,7 +916,7 @@ func TestOneBotFinalStickerRespectsActivityAndResetsQuota(t *testing.T) {
 			}
 			{
 				// A disabled-sticker text is a local notice, not model output.
-				wantModel := "stub-model"
+				wantModel := "dialogue"
 				if !tc.wantSticker {
 					wantModel = ""
 				}

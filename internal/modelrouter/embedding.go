@@ -1,7 +1,6 @@
 package modelrouter
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -18,43 +17,12 @@ import (
 
 var ErrInputTooLong = modelservice.ErrInputTooLong
 
-func limitMemoryChat(req core.ChatRequest, maxInput int) (core.ChatRequest, error) {
-	if maxInput <= 0 {
-		return req, nil
-	}
-	if req.MaxTokens < 0 || req.MaxTokens >= maxInput-128 {
-		return req, ErrInputTooLong
-	}
-	budget := maxInput - req.MaxTokens - 128
-	messages := append([]core.ChatMessage(nil), req.Messages...)
-	for i := range messages {
-		text, ok := messages[i].Content.(string)
-		// LimitInput treats a zero limit as unbounded, not exhausted.
-		if !ok || budget <= 0 {
-			return req, ErrInputTooLong
-		}
-		text = core.LimitInput(text, budget)
-		if text == "" {
-			return req, ErrInputTooLong
-		}
-		messages[i].Content = text
-		budget -= len(text)
-	}
-	req.Messages = messages
-	return req, nil
-}
-
 func InputTooLong(err error) bool {
 	return errors.Is(err, ErrInputTooLong) || openai.IsInputTooLong(err)
 }
 
-// EmbeddingSession captures the same target and credentials for index or query
-// generation, so a concurrent route publication cannot mix vector spaces.
-func (m *Manager) EmbeddingSession(ctx context.Context, scope Scope) (Target, core.EmbeddingProvider, error) {
-	snapshot := snapshotFromContext(ctx)
-	if snapshot == nil {
-		snapshot = m.Snapshot()
-	}
+func (s session) embeddingSession(scope Scope) (Target, core.EmbeddingProvider, error) {
+	m, snapshot := s.manager, s.snapshot
 	target, err := snapshot.Resolve(WorkloadEmbedding, scope)
 	if err != nil {
 		return Target{}, nil, fmt.Errorf("Embedding 模型未配置或不可用: %w", err)
@@ -76,11 +44,6 @@ func snapshotAPIKey(m *Manager, snapshot *Snapshot, target Target) (string, erro
 	}
 	return resolveEndpointAPIKey(m.secrets, Endpoint{ID: target.EndpointID, DisplayName: target.EndpointDisplayName,
 		APIKeySource: target.APIKeySource, APIKeyRef: target.APIKeyRef})
-}
-
-func (m *Manager) MemoryChat(ctx context.Context, route core.RouteContext, req core.ChatRequest) (*core.ChatResponse, error) {
-	req.Route = route
-	return m.Provider(WorkloadReflection, false, 120*time.Second).Chat(ctx, req)
 }
 
 func EmbeddingFingerprint(target Target) string {

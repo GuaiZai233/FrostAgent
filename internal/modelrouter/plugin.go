@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 
+	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
@@ -18,16 +20,18 @@ const PluginID = "model-router"
 // Plugin is the compiled provider. Enumerating definitions and starting with
 // the plugin disabled must not open its catalog or resolve any credentials.
 type Plugin struct {
-	DB         *storage.DB
-	InstanceID string
-	Scope      *runtimescope.Scope
-	Usage      *tokenusage.Store
+	DB             *storage.DB
+	InstanceID     string
+	Scope          *runtimescope.Scope
+	Usage          *tokenusage.Store
+	Administration *Administration
+	ManagementOnly bool
 }
 
 func (p Plugin) Definition(version string) pluginlife.Definition {
 	return pluginlife.Definition{
 		ID: PluginID, Version: version, Source: pluginlife.Native,
-		ProvidesServices: []string{modelservice.Name},
+		ProvidesServices: []string{modelservice.Name, balancequery.ReferenceService},
 		Activate: func(ctx context.Context, run *pluginlife.Run) error {
 			if p.DB == nil || p.InstanceID == "" {
 				return errors.New("model router requires an instance")
@@ -38,21 +42,38 @@ func (p Plugin) Definition(version string) pluginlife.Definition {
 				return err
 			}
 			if err := manager.LoadError(); err != nil {
-				return err
+				if !p.ManagementOnly {
+					return err
+				}
+				manager.Log().Error(logs.SYSTEM, "模型路由配置不可用，已进入未配置状态: "+err.Error())
 			}
 			manager.SetUsageStore(p.Usage)
-			return modelservice.Provide(run, func(ctx context.Context) (modelservice.Session, error) {
-				snapshot := manager.snapshot(ctx)
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				if snapshot.LoadError() != nil {
-					return nil, modelservice.ErrStorage
-				}
-				return session{manager, snapshot}, nil
-			})
+			return manager.Provide(run, p.Administration)
 		},
 	}
+}
+
+// Provide registers this catalog on a model provider run. The session never
+// leaves the provider; consumers use the same lifecycle checks for every call.
+func (m *Manager) Provide(run *pluginlife.Run, admin *Administration) error {
+	if err := balancequery.ProvideReferences(run, m.endpointCredential); err != nil {
+		return err
+	}
+	if admin != nil {
+		if err := admin.bind(run, m); err != nil {
+			return err
+		}
+	}
+	return modelservice.Provide(run, func(ctx context.Context) (modelservice.Session, error) {
+		snapshot := m.snapshot(ctx)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if snapshot.LoadError() != nil {
+			return nil, modelservice.ErrStorage
+		}
+		return session{m, snapshot}, nil
+	})
 }
 
 type session struct {
@@ -93,7 +114,7 @@ func (s session) Resolve(_ context.Context, workload Workload, scope Scope) (mod
 }
 
 func (s session) Embed(ctx context.Context, req core.EmbeddingRequest) (*core.EmbeddingResponse, error) {
-	target, client, err := s.manager.EmbeddingSession(s.manager.WithSnapshot(ctx, s.snapshot), Scope(req.Route))
+	target, client, err := s.embeddingSession(Scope(req.Route))
 	if err != nil {
 		return nil, err
 	}

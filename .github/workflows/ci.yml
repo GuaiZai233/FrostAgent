@@ -82,10 +82,10 @@ jobs:
         env:
           FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
         run: go test ./internal/service/dialogue -run '^TestPostgresDialogueCompatibility' -count=1 -v
-      - name: Test PostgreSQL restore rollback
+      - name: Test PostgreSQL restore rollback and model plugin intent
         env:
           FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
-        run: go test ./internal/instance -run '^TestPostgresRestoreFailureRollsBackSharedCatalog$' -count=1 -v
+        run: go test ./internal/instance -run '^TestPostgres(RestoreFailureRollsBackSharedCatalog|ModelManagementBackupRetainsPluginIntent)$' -count=1 -v
       - name: Test Skills on PostgreSQL
         env:
           FROSTAGENT_TEST_POSTGRES_DSN: postgres://frostagent:synthetic-test-password@localhost:5432/frostagent_test?sslmode=disable
@@ -193,7 +193,8 @@ jobs:
           go vet -tags plugins,purego ./internal/plugins/... ./internal/pluginpoc ./internal/instance ./internal/llm ./internal/toolruntime ./internal/sticker ./internal/adapter/onebot ./internal/tools
           go test -tags plugins,purego -count=1 -timeout 180s ./internal/plugins/...
           go test -race -short -tags plugins,purego -count=1 -timeout 180s ./internal/plugins/... ./internal/pluginpoc ./internal/toolruntime ./internal/sticker
-          go test -race -tags plugins,purego -count=1 -timeout 180s -run '^TestPlugin' ./internal/instance
+          go test -race -tags plugins,purego -count=1 -timeout 180s -run '^Test(Plugin|ModelExtension|ControlledModelExtension)' ./internal/instance
+          go test -race -tags plugins,purego -count=1 -timeout 180s ./internal/modelservice/...
           go test -race -tags plugins,purego -count=1 -timeout 180s -run 'Sticker|Steal|Summarizer|PluginPolicy|SendMsgToolReplacesOnlyActivePolicyGuidance' ./internal/adapter/onebot ./internal/llm ./internal/tools ./internal/service/sticker
 
       - name: Upload Go coverage to Codecov

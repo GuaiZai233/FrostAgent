@@ -646,6 +646,11 @@ export function createInstanceAPI(options: { globalModelCatalog?: boolean; catal
     transport,
   );
 
+  // Only network previews need the selected instance's plugin. The shared
+  // catalog editor and its draft remain on the control plane.
+  const catalogPreviewOptions = options.globalModelCatalog && instanceID
+    ? { headers: { 'X-Instance-ID': instanceID } }
+    : undefined;
   const modelRouterClient: Client<typeof ModelRouterService> = createClient(
     ModelRouterService,
     options.globalModelCatalog
@@ -876,11 +881,11 @@ export function createInstanceAPI(options: { globalModelCatalog?: boolean; catal
     },
 
     listUpstreamModels(endpointId: string): Promise<ListUpstreamModelsResponse> {
-      return modelRouterClient.listUpstreamModels({ endpointId });
+      return modelRouterClient.listUpstreamModels({ endpointId }, catalogPreviewOptions);
     },
 
     testModel(modelId: string): Promise<TestModelResponse> {
-      return modelRouterClient.testModel({ modelId });
+      return modelRouterClient.testModel({ modelId }, catalogPreviewOptions);
     },
     inferModelCapabilities(
       modelName: string,

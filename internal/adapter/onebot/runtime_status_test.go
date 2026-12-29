@@ -10,6 +10,7 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimeinfo"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/gorilla/websocket"
@@ -79,7 +80,7 @@ func TestWSRuntimeStatusBypassesConversationAndHotToggles(t *testing.T) {
 		"BOT_LOOP_USER_IDS": "202", "BOT_LOOP_MAX_TURNS": "1", "BOT_LOOP_MODE": "hard",
 	})
 	defer engine.Cancel()
-	engine.ModelRouter = modelrouter.New(filepath.Join(t.TempDir(), "router.json"))
+	engine.Models = modeltest.Client(t, modelrouter.New(filepath.Join(t.TempDir(), "router.json")))
 	engine.Version = "a1b2c3d"
 	engine.StartedAt = time.Now().Add(-(233*24*time.Hour + 21*time.Hour + 16*time.Minute))
 	engine.Security = security.NewController(t.TempDir())

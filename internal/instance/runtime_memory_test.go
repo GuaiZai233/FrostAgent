@@ -27,7 +27,7 @@ func TestNativeMemoryGenerationAndIsolation(t *testing.T) {
 		if item.id == b.ID {
 			label = "beta"
 		}
-		rt.Engine.ModelRouter = nil
+		rt.Engine.Models = nil
 		rt.Engine.Provider = &stepSecurityLLMProvider{onCall: func(n int, req core.ChatRequest) (*core.ChatResponse, error) {
 			if n == 1 {
 				call := core.ToolCall{ID: "save", Type: "function", Function: core.ToolCallFunction{Name: "memory", Arguments: fmt.Sprintf(`{"action":"write","content":"probe-%s"}`, label)}}

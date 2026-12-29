@@ -11,7 +11,8 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 )
 
 const privateCompactPrompt = `你是当前私聊上下文压缩器，而不是聊天历史记录器。
@@ -32,7 +33,11 @@ func isPrivateConversation(id string) bool {
 
 // CompactPrivateSnapshot shares the model route and commit path between manual
 // and automatic private compaction. Private summaries remain session-local.
-func (e *Engine) CompactPrivateSnapshot(session *SessionContext, snapshot PrivateCompactSnapshot, route modelrouter.Scope) error {
+func (e *Engine) CompactPrivateSnapshot(session *SessionContext, snapshot PrivateCompactSnapshot, route modelservice.Scope) error {
+	return e.compactPrivateSnapshot(session, snapshot, route, nil)
+}
+
+func (e *Engine) compactPrivateSnapshot(session *SessionContext, snapshot PrivateCompactSnapshot, route modelservice.Scope, routeSnapshot *modelservice.Snapshot) error {
 	defer session.CancelPrivateCompact(snapshot)
 	session.mu.Lock()
 	valid := session.privateCompacting && session.privateCompactID == snapshot.id && session.epoch == snapshot.Epoch
@@ -40,17 +45,23 @@ func (e *Engine) CompactPrivateSnapshot(session *SessionContext, snapshot Privat
 	if !valid {
 		return errors.New("私聊压缩快照已失效")
 	}
+	ctx, cancel := context.WithTimeout(e.Context(), 120*time.Second)
+	defer cancel()
 	provider, model := e.Provider, e.ModelName
 	if e.GroupCompactor != nil && e.GroupCompactor.Provider() != nil {
 		provider = e.GroupCompactor.Provider()
 		if name := e.GroupCompactor.Model(); name != "" {
 			model = name
 		}
-	} else if e.ModelRouter != nil {
-		provider = e.ModelRouter.Provider(modelrouter.WorkloadGroupCompact, false, 120*time.Second)
+	} else if e.Models != nil {
+		provider = e.Models.Provider(modelservice.WorkloadGroupCompact, 120*time.Second)
 	}
-	if e.ModelRouter != nil {
-		target, err := e.ModelRouter.Snapshot().Resolve(modelrouter.WorkloadGroupCompact, route)
+	if e.Models != nil {
+		if routeSnapshot == nil {
+			routeSnapshot = e.Models.Snapshot(ctx)
+		}
+		ctx = e.Models.WithSnapshot(ctx, routeSnapshot)
+		target, err := routeSnapshot.Resolve(ctx, modelservice.WorkloadGroupCompact, route)
 		if err != nil {
 			return err
 		}
@@ -63,8 +74,6 @@ func (e *Engine) CompactPrivateSnapshot(session *SessionContext, snapshot Privat
 	for _, msg := range snapshot.Messages {
 		messages = append(messages, GroupCompactMessage{Role: msg.Role, Content: contentToText(msg.Content)})
 	}
-	ctx, cancel := context.WithTimeout(e.Context(), 120*time.Second)
-	defer cancel()
 	response, err := provider.Chat(ctx, core.ChatRequest{
 		Model: model,
 		Messages: []core.ChatMessage{
@@ -129,11 +138,18 @@ func (s *SessionContext) privateCompactReadyLocked(threshold int) bool {
 
 // triggerPrivateCompact uses the group compactor's scheduler and configuration,
 // while private history, summaries and manual-compaction exclusion stay on the session.
-func (e *Engine) triggerPrivateCompact(session *SessionContext, route modelrouter.Scope, threshold int) {
+func (e *Engine) triggerPrivateCompact(session *SessionContext, route modelservice.Scope, threshold int) {
 	c := e.GroupCompactor
-	if c == nil || c.provider == nil || session.IsMock() || !isPrivateConversation(session.ConversationID) ||
-		(e.ModelRouter != nil && e.ModelRouter.Snapshot().IsUnavailable(modelrouter.WorkloadGroupCompact, route)) {
+	if c == nil || c.provider == nil || session.IsMock() || !isPrivateConversation(session.ConversationID) {
 		return
+	}
+	var routeSnapshot *modelservice.Snapshot
+	if e.Models != nil {
+		ctx := e.Context()
+		routeSnapshot = e.Models.Snapshot(ctx)
+		if routeSnapshot.IsUnavailable(ctx, modelservice.WorkloadGroupCompact, route) {
+			return
+		}
 	}
 	key := session.ConversationID
 	var immediate func()
@@ -176,7 +192,7 @@ func (e *Engine) triggerPrivateCompact(session *SessionContext, route modelroute
 		c.mu.Unlock()
 		if !e.Go(func() {
 			defer stopCancel()
-			err := e.CompactPrivateSnapshot(session, snapshot, route)
+			err := e.compactPrivateSnapshot(session, snapshot, route, routeSnapshot)
 			if err != nil {
 				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("私聊 running compact 失败 (%s): %v", key, err))
 			} else {
@@ -187,7 +203,7 @@ func (e *Engine) triggerPrivateCompact(session *SessionContext, route modelroute
 			session.mu.Lock()
 			// Recheck current state even if a reset invalidated this result: new
 			// turns may have reached the threshold while the old call was exiting.
-			if session.privateCompactReadyLocked(threshold) {
+			if !errors.Is(err, pluginlife.ErrRetired) && session.privateCompactReadyLocked(threshold) {
 				delay := max(c.retryDelay, c.minInterval-time.Since(c.lastRun[key]))
 				c.scheduleCompactLocked(key, delay, func() { e.triggerPrivateCompact(session, route, threshold) })
 			}

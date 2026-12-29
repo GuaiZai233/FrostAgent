@@ -14,15 +14,13 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 	actionscatsvc "github.com/GuaiZai233/FrostAgent/internal/service/actionscat"
-	"github.com/GuaiZai233/FrostAgent/internal/service/botstatus"
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
 	logsvc "github.com/GuaiZai233/FrostAgent/internal/service/logs"
 	mcpsvc "github.com/GuaiZai233/FrostAgent/internal/service/mcp"
 	"github.com/GuaiZai233/FrostAgent/internal/service/messages"
-	routersvc "github.com/GuaiZai233/FrostAgent/internal/service/modelrouter"
 	"github.com/GuaiZai233/FrostAgent/internal/service/settings"
 	stickersvc "github.com/GuaiZai233/FrostAgent/internal/service/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
@@ -35,24 +33,24 @@ func (d *runtimeBuild) hostManagement() {
 	backend := string(db.Backend)
 	logger := d.logger
 	var sessionManager *llm.SessionManager
-	var routerManager *modelrouter.Manager
+	var models *modelservice.Client
 	if d.Engine != nil {
-		sessionManager, routerManager = d.Engine.SessionManager, d.Engine.ModelRouter
+		sessionManager, models = d.Engine.SessionManager, d.Engine.Models
 	}
 	settingsService.SetEmbeddingStorage(backend, func(ctx context.Context) error {
-		if routerManager == nil {
+		if models == nil {
 			return fmt.Errorf("embedding route is unavailable")
 		}
-		if _, err := routerManager.Snapshot().Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{}); err != nil {
+		if err := models.CheckEmbedding(ctx); err != nil {
 			return fmt.Errorf("请先配置可用的 Embedding 模型路由: %w", err)
 		}
 		_, err := db.EnsureEmbeddingStorage(ctx)
 		return err
 	}, func(ctx context.Context) error {
-		if routerManager == nil {
+		if models == nil {
 			return fmt.Errorf("embedding route is unavailable")
 		}
-		if _, err := routerManager.Snapshot().Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{}); err != nil {
+		if err := models.CheckEmbedding(ctx); err != nil {
 			return fmt.Errorf("embedding route is unavailable: %w", err)
 		}
 		return db.CheckEmbeddingPrerequisites(ctx)
@@ -83,12 +81,6 @@ func initManagement(d *runtimeBuild, actions *actionscat.Client, dispatcher *cor
 	mcpGetenv := d.mcpGetenv
 	stickerStore, summarizer := d.stickers.store, d.stickers.summarizer
 	// ConnectRPC 服务注册
-	botPath, botHandler := pbconnect.NewBotStatusServiceHandler(botstatus.New(engine, engine.Version, d.wsListenAddr))
-	d.handle(botPath, botHandler)
-
-	routerPath, routerHandler := pbconnect.NewModelRouterServiceHandler(routersvc.New(engine.ModelRouter))
-	d.handle(routerPath, routerHandler)
-
 	mcpPath, mcpHandler := pbconnect.NewMCPServiceHandler(mcpsvc.NewScoped(d.mcpManager, mcpGetenv))
 	d.handle(mcpPath, mcpHandler)
 

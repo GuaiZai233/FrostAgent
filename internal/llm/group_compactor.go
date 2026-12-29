@@ -8,7 +8,8 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/groupsummary"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"strings"
 	"sync"
@@ -325,10 +326,10 @@ func (c *GroupCompactor) DrainPersistence(owner string, timeout time.Duration) e
 // Trigger starts compaction when a full batch is ready. Failures are logged and
 // never block OneBot event processing.
 func (c *GroupCompactor) Trigger(session *SessionContext, owner string) {
-	c.TriggerWithScope(session, owner, modelrouter.Scope{})
+	c.TriggerWithScope(session, owner, modelservice.Scope{})
 }
 
-func (c *GroupCompactor) TriggerWithScope(session *SessionContext, owner string, routeScope modelrouter.Scope) {
+func (c *GroupCompactor) TriggerWithScope(session *SessionContext, owner string, routeScope modelservice.Scope) {
 	if c == nil || session == nil || c.provider == nil || c.model == "" || owner == "" {
 		return
 	}
@@ -382,7 +383,7 @@ func (c *GroupCompactor) TriggerWithScope(session *SessionContext, owner string,
 func (c *GroupCompactor) ForceCompact(
 	session *SessionContext,
 	owner string,
-	routeScope modelrouter.Scope,
+	routeScope modelservice.Scope,
 	onComplete ...func(err error),
 ) error {
 	if c == nil || session == nil || c.provider == nil || c.model == "" || owner == "" {
@@ -455,7 +456,7 @@ func (c *GroupCompactor) Close() {
 		c.Wait()
 	}
 }
-func (c *GroupCompactor) scheduleTriggerLocked(session *SessionContext, owner string, routeScope modelrouter.Scope, delay time.Duration) {
+func (c *GroupCompactor) scheduleTriggerLocked(session *SessionContext, owner string, routeScope modelservice.Scope, delay time.Duration) {
 	key := session.ConversationID
 	c.scheduleCompactLocked(key, delay, func() { c.TriggerWithScope(session, owner, routeScope) })
 }
@@ -496,7 +497,7 @@ func (c *GroupCompactor) cancelScheduledLocked(key string) {
 func (c *GroupCompactor) compact(
 	session *SessionContext,
 	owner string,
-	routeScope modelrouter.Scope,
+	routeScope modelservice.Scope,
 	snapshot GroupCompactSnapshot,
 	storeGeneration uint64,
 	onComplete ...func(err error),
@@ -563,8 +564,8 @@ func (c *GroupCompactor) compact(
 	}
 	response, err := c.provider.Chat(c.Context(), request)
 	if err != nil {
-		if errors.Is(err, modelrouter.ErrDisabled) {
-			// Leave the batch for a future trigger after the route is re-enabled.
+		if errors.Is(err, modelservice.ErrDisabled) || errors.Is(err, pluginlife.ErrRetired) {
+			// Leave the batch for a future trigger when the model route is available.
 			retryOnFailure = false
 		} else {
 			c.Log().Error(logs.LLM_RESPONSE, fmt.Sprintf("群聊 running compact LLM调用失败 (%s): %v", owner, err))
@@ -644,7 +645,7 @@ func (c *GroupCompactor) compact(
 func (c *GroupCompactor) distillGroupMemories(
 	session *SessionContext,
 	owner string,
-	routeScope modelrouter.Scope,
+	routeScope modelservice.Scope,
 	snapshot GroupCompactSnapshot,
 ) {
 	if c == nil || len(snapshot.Messages) == 0 {
@@ -717,7 +718,7 @@ func (c *GroupCompactor) distillGroupMemories(
 	}
 }
 
-func (c *GroupCompactor) bindGroupStore(session *SessionContext, routeScope modelrouter.Scope, groupID string) error {
+func (c *GroupCompactor) bindGroupStore(session *SessionContext, routeScope modelservice.Scope, groupID string) error {
 	if session == nil || c.groupManager == nil || groupID == "" {
 		return nil
 	}

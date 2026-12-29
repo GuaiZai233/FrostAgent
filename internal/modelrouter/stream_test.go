@@ -69,13 +69,13 @@ func TestStreamCapabilityRoutesChatCompletions(t *testing.T) {
 			if err := manager.SaveDraft(cfg); err != nil {
 				t.Fatal(err)
 			}
-			if got, _, err := manager.TestModel("fixture-model"); err != nil || got != "done" {
+			if got, _, err := manager.testModel(context.Background(), "fixture-model", "", ""); err != nil || got != "done" {
 				t.Fatalf("connectivity test = %q, %v", got, err)
 			}
 			if _, err := manager.Publish(); err != nil {
 				t.Fatal(err)
 			}
-			resp, err := manager.Provider(WorkloadDialogue, false, 0).Chat(context.Background(), core.ChatRequest{
+			resp, err := modelClient(t, manager).Provider(WorkloadDialogue, 0).Chat(context.Background(), core.ChatRequest{
 				Messages: []core.ChatMessage{{Role: core.RoleUser, Content: prompt}},
 			})
 			if err != nil || resp.Message.Content != "done" || calls.Load() != 2 {
@@ -129,7 +129,7 @@ func TestRoutedResponsesAggregatesAndPropagatesCancellation(t *testing.T) {
 	if _, err := manager.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	provider := manager.Provider(WorkloadDialogue, false, 10*time.Second)
+	provider := modelClient(t, manager).Provider(WorkloadDialogue, 10*time.Second)
 	req := core.ChatRequest{Model: "not-a-route", Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "fixture"}}, Tools: []core.Tool{{Name: "read", Parameters: map[string]any{"type": "object"}}}}
 	resp, err := provider.Chat(ctx, req)
 	if err != nil || resp == nil || resp.Usage == nil || resp.Usage.TotalTokens != 7 || len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].ID != "fixture" || resp.Message.ToolCalls[0].Function.Name != "read" {

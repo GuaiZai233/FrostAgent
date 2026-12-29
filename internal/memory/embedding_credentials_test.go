@@ -3,7 +3,6 @@ package memory
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -12,7 +11,8 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
-	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
 
 func TestEmbeddingSQLiteCredentialRecovery(t *testing.T) {
@@ -80,16 +80,18 @@ func exerciseEmbeddingCredentialRecovery(t *testing.T, makeFixture func(http.Han
 	if _, err := f.router.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	f.manager.router = f.router
+	models := modeltest.Client(t, f.router)
+	f.manager.models = models
 	f.manager.reflector = NewReflector(f.store, NewCatalogStore(filepath.Join(t.TempDir(), "catalog.json")),
-		f.router.Provider(modelrouter.WorkloadReflection, false, time.Second), "embed", DefaultConfig())
+		models.Provider(modelservice.WorkloadReflection, time.Second), "embed", DefaultConfig())
 	f.manager.reflector.Scope = f.manager.Scope
-	before := f.router.Snapshot()
-	target, err := before.Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{})
+	ctx := t.Context()
+	before := models.Snapshot(ctx)
+	target, err := before.Resolve(ctx, modelservice.WorkloadEmbedding, modelservice.Scope{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fingerprint := modelrouter.EmbeddingFingerprint(target)
+	fingerprint := target.EmbeddingFingerprint
 	routeRevision := f.router.Active().Revision
 	s := SearchScope{Type: ScopePrivate, Owner: "synthetic-owner"}
 	seedEmbeddingMemory(t, f.store, "only", s.Owner, "warm tea")
@@ -104,8 +106,8 @@ func exerciseEmbeddingCredentialRecovery(t *testing.T, makeFixture func(http.Han
 		f.manager.Wait()
 		f.manager.mu.Lock()
 		state := f.manager.states[s]
-		var httpErr *openai.HTTPError
-		failed := !state.Ready && state.RetryAt.IsZero() && errors.As(state.LastError, &httpErr) && httpErr.StatusCode == http.StatusUnauthorized
+		status, ok := modelservice.HTTPStatus(state.LastError)
+		failed := !state.Ready && state.RetryAt.IsZero() && ok && status == http.StatusUnauthorized
 		f.manager.mu.Unlock()
 		if !failed {
 			t.Fatal("initial unauthorized request did not leave a permanent failure")
@@ -140,9 +142,9 @@ func exerciseEmbeddingCredentialRecovery(t *testing.T, makeFixture func(http.Han
 	if _, err := catalog.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	after := f.router.Snapshot()
-	target, err = after.Resolve(modelrouter.WorkloadEmbedding, modelrouter.Scope{})
-	if err != nil || modelrouter.EmbeddingFingerprint(target) != fingerprint ||
+	after := models.Snapshot(ctx)
+	target, err = after.Resolve(ctx, modelservice.WorkloadEmbedding, modelservice.Scope{})
+	if err != nil || target.EmbeddingFingerprint != fingerprint ||
 		f.router.Active().Revision != routeRevision || after.CatalogRevision() == before.CatalogRevision() {
 		t.Fatal("credential-only publication changed vector identity or missed shared revision")
 	}

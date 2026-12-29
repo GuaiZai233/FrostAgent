@@ -11,7 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
@@ -385,7 +385,7 @@ func TestToolHistoryGroupAwarenessArchivesSystemOriginSend(t *testing.T) {
 				t.Fatalf("system-origin archive lost scope, identity or result: %+v", r)
 			}
 			// A regular member in this group can recover the same archived result.
-			scope, allowed := ToolHistoryScope(RunContext{ActorPlatform: platform, ActorUserID: "fixture-member", RouteScope: modelrouter.Scope{Platform: platform, GroupID: target.ID}})
+			scope, allowed := ToolHistoryScope(RunContext{ActorPlatform: platform, ActorUserID: "fixture-member", RouteScope: modelservice.Scope{Platform: platform, GroupID: target.ID}})
 			if !allowed {
 				t.Fatal("member group scope was rejected")
 			}
@@ -398,7 +398,7 @@ func TestToolHistoryGroupAwarenessArchivesSystemOriginSend(t *testing.T) {
 
 func TestToolHistorySystemOriginRequiresTrustedAwarenessGroup(t *testing.T) {
 	base := RunContext{ActorPlatform: "system", ActorUserID: "group:fixture-group", SessionID: "group:fixture-group",
-		RouteScope: modelrouter.Scope{Platform: "qq", GroupID: "fixture-group"}, Awareness: true, Proactive: true}
+		RouteScope: modelservice.Scope{Platform: "qq", GroupID: "fixture-group"}, Awareness: true, Proactive: true}
 	for _, test := range []struct {
 		name   string
 		change func(*RunContext)

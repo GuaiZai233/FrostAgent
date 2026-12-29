@@ -13,6 +13,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
@@ -66,13 +67,14 @@ func TestInboundCardsExposeReadableFieldsWithoutPreviewSources(t *testing.T) {
 	const arkSource = "https://preview@synthetic.invalid/quoted-article"
 	dialogue := &mockLLMProvider{}
 	engine := newTestEngine(dialogue)
-	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false)
-	routes := engine.ModelRouter.Active()
+	router := newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false)
+	engine.Models = modeltest.Client(t, router)
+	routes := router.Active()
 	routes.GlobalBindings[modelrouter.WorkloadMedia] = modelrouter.Binding{Mode: modelrouter.BindingDisabled}
-	if err := engine.ModelRouter.SaveDraft(routes); err != nil {
+	if err := router.SaveDraft(routes); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := engine.ModelRouter.PublishExpectedRoutes(routes); err != nil {
+	if _, err := router.PublishExpectedRoutes(routes); err != nil {
 		t.Fatal(err)
 	}
 	conn := openMultimodalWS(t, engine)
@@ -170,7 +172,7 @@ func TestInboundCardCaptionKeepsTextAroundAttachmentURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dialogue := &mockLLMProvider{}
 			engine := newTestEngine(dialogue)
-			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false)
+			engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false))
 			conn := openMultimodalWS(t, engine)
 			message, err := json.Marshal([]map[string]any{{"type": "share", "data": map[string]string{
 				"content": tc.caption,
@@ -272,7 +274,7 @@ func TestLegacyAttachmentsAreScrubbedBeforeFirstRestoredDialogue(t *testing.T) {
 			if messageType == "group" {
 				mode = modelrouter.BindingModel
 			}
-			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, mode, false)
+			engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, mode, false))
 			if err := engine.SessionManager.EnablePersistence(newStore()); err != nil {
 				t.Fatal(err)
 			}
@@ -348,7 +350,7 @@ func TestNewTextOnlyCQExampleSurvivesCheckpointReload(t *testing.T) {
 		dialogue := &mockLLMProvider{}
 		engine := newTestEngine(dialogue)
 		engine.Scope = newTestScopeWithEnv(t, nil)
-		engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false)
+		engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingDisabled, false))
 		if err := engine.SessionManager.EnablePersistence(sessionstate.New(nil, "synthetic", checkpointDir, nil)); err != nil {
 			t.Fatal(err)
 		}
@@ -400,7 +402,7 @@ func TestWatchdogRewritePreservesCQImageAndReply(t *testing.T) {
 	engine.Security = security.NewController(t.TempDir())
 	engine.Security.SetMode(security.ControlModeAggressive)
 	engine.Security.SetClassifier(&stubSecurityClassifier{})
-	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false)
+	engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false))
 	conn := openMultimodalWS(t, engine)
 	event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 2,
 		Message: json.RawMessage(`"[CQ:reply,id=1][CQ:share,title=` + original + `,content=` + caption + `] [CQ:image,base64=` + testImageData + `,url=` + testImageURL + `]"`)}
@@ -425,15 +427,16 @@ func TestMixedNativeAttachmentsKeepOrderAndIdentifyFailures(t *testing.T) {
 	dialogue, vision, media := &mockLLMProvider{}, &mockLLMProvider{}, &mockLLMProvider{}
 	engine := newTestEngine(dialogue)
 	engine.VisionProvider, engine.MediaProvider = vision, media
-	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false, func(cfg *modelrouter.Configuration) {
+	router := newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false, func(cfg *modelrouter.Configuration) {
 		cfg.Models[0].Capabilities = []string{"text", "vision", "audio"}
 	})
-	cfg := engine.ModelRouter.Active()
+	engine.Models = modeltest.Client(t, router)
+	cfg := router.Active()
 	cfg.GlobalBindings[modelrouter.WorkloadMedia] = modelrouter.Binding{Mode: modelrouter.BindingFollowDialogue}
-	if err := engine.ModelRouter.SaveDraft(cfg); err != nil {
+	if err := router.SaveDraft(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := engine.ModelRouter.PublishExpectedRoutes(cfg); err != nil {
+	if _, err := router.PublishExpectedRoutes(cfg); err != nil {
 		t.Fatal(err)
 	}
 	conn := openMultimodalWS(t, engine)
@@ -474,7 +477,7 @@ func TestUnreadableDedicatedImageDoesNotTranscribeCaption(t *testing.T) {
 	dialogue, vision := &mockLLMProvider{}, &mockLLMProvider{}
 	engine := newTestEngine(dialogue)
 	engine.VisionProvider = vision
-	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingModel, false)
+	engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingModel, false))
 	conn := openMultimodalWS(t, engine)
 	event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 2,
 		Message: json.RawMessage(`[{"type":"text","data":{"text":"` + caption + `"}},{"type":"image","data":{"base64":"invalid!!"}}]`)}
@@ -510,7 +513,7 @@ func TestImageLoadFailureWarningRedactsSignedSource(t *testing.T) {
 			t.Cleanup(logger.StopPersistence)
 			engine.Scope.Logger = logger
 			t.Cleanup(engine.Scope.Wait)
-			engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, mode, false)
+			engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, mode, false))
 			conn := openMultimodalWS(t, engine)
 			event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 2,
 				Message: json.RawMessage(`[ {"type":"file","data":{"name":"notes.txt"}}, {"type":"image","data":{"url":"` + source + `"}} ]`)}
@@ -557,7 +560,7 @@ func TestTruncatedToolRetryKeepsNativePartsOnOriginalMessage(t *testing.T) {
 		}}},
 	}}}
 	engine := newTestEngine(dialogue)
-	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false)
+	engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false))
 	conn := openMultimodalWS(t, engine)
 	event := model.OneBotEvent{PostType: "message", MessageType: "private", SelfID: 11, UserID: 12, MessageID: 2,
 		Message: json.RawMessage(`"original question [CQ:image,base64=` + testImageData + `]"`)}
@@ -594,7 +597,7 @@ func TestTruncatedToolRetryKeepsNativePartsOnOriginalMessage(t *testing.T) {
 func TestTempChatCQEligibilityAndNativePrompt(t *testing.T) {
 	dialogue := &mockLLMProvider{}
 	engine := newTestEngine(dialogue)
-	engine.ModelRouter = newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false)
+	engine.Models = modeltest.Client(t, newMultimodalTestRouter(t, modelrouter.WorkloadVision, modelrouter.BindingFollowDialogue, false))
 	conn := openMultimodalWS(t, engine)
 
 	ordinary := tempChatEvent("private", `"[CQ:reply,id=1] /tempchat ordinary caption"`)

@@ -15,12 +15,27 @@ import (
 // SQL managers with an empty instance ID manage the shared catalog. Instance
 // managers expose that catalog read-only and only publish their own bindings.
 func (m *Manager) sqlSnapshot() (Configuration, error) {
-	m.db.ModelRouterMu.RLock()
+	return m.published(context.Background())
+}
+
+func (m *Manager) published(ctx context.Context) (Configuration, error) {
+	if m.db == nil {
+		return m.ActiveChecked()
+	}
+	if err := lockSnapshot(ctx, m.db.ModelRouterMu.RLock, m.db.ModelRouterMu.TryRLock); err != nil {
+		return Configuration{}, err
+	}
 	defer m.db.ModelRouterMu.RUnlock()
-	m.mu.Lock()
+	if err := lockSnapshot(ctx, m.mu.Lock, m.mu.TryLock); err != nil {
+		return Configuration{}, err
+	}
 	defer m.mu.Unlock()
-	m.loadErr = m.loadSQL()
-	return cloneConfiguration(m.active), m.loadErr
+	err := m.loadSQLContext(ctx)
+	if ctx.Err() != nil {
+		return Configuration{}, ctx.Err()
+	}
+	m.loadErr = err
+	return cloneConfiguration(m.active), err
 }
 
 // Publication can itself be waiting on storage. Do not strand a canceled

@@ -13,6 +13,7 @@ import (
 	v1 "github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1"
 	"github.com/GuaiZai233/FrostAgent/gen/proto/frostagent/v1/frostagentv1connect"
 	router "github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 	"google.golang.org/protobuf/proto"
 )
@@ -28,7 +29,8 @@ func TestListUpstreamModelsIncludesDisplayNamesWithoutChangingIDs(t *testing.T) 
 	if err := manager.SaveDraft(cfg); err != nil {
 		t.Fatal(err)
 	}
-	_, handler := frostagentv1connect.NewModelRouterServiceHandler(New(manager))
+	_, admin := modeltest.Bind(t, manager)
+	_, handler := frostagentv1connect.NewModelRouterServiceHandler(&Service{catalog: func(context.Context) *router.Manager { return manager }, admin: admin})
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	client := frostagentv1connect.NewModelRouterServiceClient(server.Client(), server.URL)
@@ -62,7 +64,8 @@ func TestPublishRejectsReplacedRouteDraftOverRPC(t *testing.T) {
 				}
 				manager = router.NewSQL(db, "synthetic-instance")
 			}
-			_, handler := frostagentv1connect.NewModelRouterServiceHandler(New(manager))
+			_, admin := modeltest.Bind(t, manager)
+			_, handler := frostagentv1connect.NewModelRouterServiceHandler(&Service{catalog: func(context.Context) *router.Manager { return manager }, admin: admin})
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			clientA := frostagentv1connect.NewModelRouterServiceClient(server.Client(), server.URL)

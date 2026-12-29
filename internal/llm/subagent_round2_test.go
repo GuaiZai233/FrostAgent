@@ -15,6 +15,8 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelrouter/modeltest"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/subagent"
@@ -254,23 +256,47 @@ func TestRunSubagentResumesLatestAfterInterruption(t *testing.T) {
 }
 
 func TestRunSubagentTextOnlyRouteGetsNoTools(t *testing.T) {
+	type chatInput struct {
+		Model string
+		Tools []json.RawMessage
+	}
+	requests := make(chan chatInput, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatInput
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		select {
+		case requests <- req:
+		default:
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"代码如下"}}]}`))
+	}))
+	t.Cleanup(server.Close)
 	router := newRoutedRouter(t, func(cfg *modelrouter.Configuration) {
+		cfg.Endpoints[0].BaseURL = server.URL
 		cfg.Models[0].Capabilities = []string{"text"}
 		cfg.GlobalBindings[modelrouter.WorkloadSubagent] = modelrouter.Binding{Mode: modelrouter.BindingModel, ModelID: "global"}
 	})
-	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
-		return textResponse("代码如下"), nil
-	}}
+	models := modeltest.Client(t, router)
 	box := &recordingSandbox{}
-	engine, _ := newSubagentTestEngine(provider, box)
-	engine.ModelRouter = router
-	ctx := WithRunContext(context.Background(), RunContext{SessionID: "s1", ActorUserID: "u1", RouteSnapshot: router.Snapshot()})
+	engine, _ := newSubagentTestEngine(models.Provider(modelservice.WorkloadSubagent, 2*time.Second), box)
+	engine.Models = models
+	ctx := WithRunContext(t.Context(), RunContext{SessionID: "fixture-session", ActorUserID: "fixture-actor", RouteSnapshot: models.Snapshot(t.Context())})
 	report, err := engine.RunSubagent(ctx, subagent.Coder, SubagentTask{Task: "x"})
 	if err != nil || report.Status != SubagentStatusOK || report.WorkDir != "" {
 		t.Fatalf("report = %+v err = %v", report, err)
 	}
-	req := provider.requestAt(0)
-	if len(req.Tools) != 0 || len(box.commands) != 0 || req.Model != "global-upstream" {
-		t.Fatalf("text-only route got tools %v, sandbox calls %d, model %q", subagentToolNames(req.Tools), len(box.commands), req.Model)
+	select {
+	case req := <-requests:
+		if len(req.Tools) != 0 || len(box.commands) != 0 || req.Model != "global-upstream" {
+			t.Fatalf("text-only route got %d tools, %d sandbox calls, model %q", len(req.Tools), len(box.commands), req.Model)
+		}
+	default:
+		t.Fatal("subagent did not send a model request")
 	}
 }

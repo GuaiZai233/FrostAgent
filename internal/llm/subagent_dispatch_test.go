@@ -15,7 +15,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
-	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/subagent"
@@ -43,7 +43,7 @@ func dispatchFixture(t *testing.T, provider core.LLMProvider) (*Engine, *Session
 	reports := make(chan dispatchedReport, subagentDispatchMaxPending)
 	run := RunContext{
 		SessionID: session.ID(), Epoch: session.Epoch(), Owner: "group:dispatch-fixture", OwnerType: memory.OwnerGroup,
-		ActorPlatform: "onebot", ActorUserID: "fixture-sender", RouteScope: modelrouter.Scope{Platform: "onebot", GroupID: "dispatch-fixture"},
+		ActorPlatform: "onebot", ActorUserID: "fixture-sender", RouteScope: modelservice.Scope{Platform: "onebot", GroupID: "dispatch-fixture"},
 		SubagentCompletion: func(_ context.Context, ticket SubagentTicket, report SubagentReport, ledger *BillingRunState) {
 			reports <- dispatchedReport{ticket, report, ledger}
 		},

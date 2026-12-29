@@ -17,8 +17,12 @@ type nativeSession struct {
 }
 
 func (s nativeSession) CatalogRevision() int64 { return 1 }
-func (s nativeSession) Chat(ctx context.Context, _ Workload, req core.ChatRequest, _ time.Duration, emit func(string) error) (*core.ChatResponse, error) {
-	return s.chat(ctx, req, emit)
+func (s nativeSession) Chat(ctx context.Context, _ Workload, req core.ChatRequest, _ time.Duration, emit func(context.Context, string) error) (*core.ChatResponse, error) {
+	var send func(string) error
+	if emit != nil {
+		send = func(text string) error { return emit(ctx, text) }
+	}
+	return s.chat(ctx, req, send)
 }
 
 func attach(t *testing.T, s Session) (*pluginlife.Manager, *Client) {
@@ -110,7 +114,7 @@ func TestNativeModelSameRunAndSinkFailure(t *testing.T) {
 	if _, err := second.Provider(WorkloadDialogue, 0).Chat(ctx, core.ChatRequest{}); !errors.Is(err, pluginlife.ErrRetired) {
 		t.Errorf("sibling reused consumer snapshot: %v", err)
 	}
-	if _, err := ForRun(a.run).Provider(WorkloadDialogue, 0).Chat(ctx, core.ChatRequest{}); err != nil {
+	if _, err := ForRun(a.run.Load()).Provider(WorkloadDialogue, 0).Chat(ctx, core.ChatRequest{}); err != nil {
 		t.Errorf("second client of same generation: %v", err)
 	}
 	p := a.Provider(WorkloadDialogue, 0)
