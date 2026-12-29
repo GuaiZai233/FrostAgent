@@ -11,24 +11,26 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/openai"
 )
 
-var ErrInputTooLong = errors.New("memory input exceeds model window")
+var ErrInputTooLong = modelservice.ErrInputTooLong
 
 func limitMemoryChat(req core.ChatRequest, maxInput int) (core.ChatRequest, error) {
 	if maxInput <= 0 {
 		return req, nil
 	}
-	budget := maxInput - req.MaxTokens - 128
-	if budget <= 0 {
+	if req.MaxTokens < 0 || req.MaxTokens >= maxInput-128 {
 		return req, ErrInputTooLong
 	}
+	budget := maxInput - req.MaxTokens - 128
 	messages := append([]core.ChatMessage(nil), req.Messages...)
 	for i := range messages {
 		text, ok := messages[i].Content.(string)
-		if !ok {
+		// LimitInput treats a zero limit as unbounded, not exhausted.
+		if !ok || budget <= 0 {
 			return req, ErrInputTooLong
 		}
 		text = core.LimitInput(text, budget)

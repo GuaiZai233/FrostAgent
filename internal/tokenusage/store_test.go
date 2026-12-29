@@ -38,6 +38,21 @@ func row(t *testing.T, s *Store, module string) Module {
 	t.Fatal("missing module")
 	return Module{}
 }
+
+func TestUsageZeroStore(t *testing.T) {
+	var s Store
+	initial, err := s.Snapshot(t.Context())
+	if err != nil || initial.Version != 1 || len(initial.Modules) != len(Modules) || initial.Incomplete {
+		t.Fatalf("empty snapshot: %+v %v", initial, err)
+	}
+	if err := s.Restore(t.Context(), initial); err == nil || err.Error() != "token usage restore requires SQL" {
+		t.Fatalf("restore: %v", err)
+	}
+	if err := s.Record("dialogue", nil); err != nil || row(t, &s, "dialogue").Requests != 1 {
+		t.Fatalf("zero store record: %v", err)
+	}
+}
+
 func TestUsagePersistenceIsolationAndMissingValues(t *testing.T) {
 	db := testDB(t)
 	s, _ := New(db, "synthetic-a", "")

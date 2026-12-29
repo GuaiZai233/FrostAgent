@@ -2,6 +2,7 @@ package modelrouter
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const configurationVersion = 1
@@ -43,7 +45,7 @@ type Manager struct {
 	draft               Configuration
 	secrets             *SecretBackend
 	loadErr             error
-	usage               *tokenusage.Store
+	usage               atomic.Pointer[tokenusage.Store]
 	ReserveEndpoints    func([]Endpoint) error
 	db                  *storage.DB
 	instanceID          string
@@ -57,22 +59,30 @@ type Manager struct {
 // its last coherent route/credential snapshot during a connection outage.
 // Configuration management continues to report SQL errors.
 func (m *Manager) EnableRuntimeFallback() {
+	m.enableRuntimeFallback(context.Background())
+}
+
+func (m *Manager) enableRuntimeFallback(ctx context.Context) {
 	m.mu.Lock()
 	m.runtimeFallback = true
 	m.mu.Unlock()
-	_ = m.Snapshot()
+	_ = m.snapshot(ctx)
 }
 
 func NewSQL(db *storage.DB, instanceID string, scopes ...*runtimescope.Scope) *Manager {
-	db.ModelRouterMu.RLock()
-	defer db.ModelRouterMu.RUnlock()
-	secrets, secretErr := newSQLSecretBackend(db, instanceID)
-	m := &Manager{Scope: runtimescope.First(scopes), db: db, instanceID: instanceID,
-		active: defaultConfiguration(), secrets: secrets}
-	if secretErr != nil {
-		m.loadErr = secretErr
-	} else if err := m.loadSQL(); err != nil {
+	return newSQL(context.Background(), db, instanceID, runtimescope.First(scopes))
+}
+
+func newSQL(ctx context.Context, db *storage.DB, instanceID string, scope *runtimescope.Scope) *Manager {
+	m := &Manager{Scope: scope, db: db, instanceID: instanceID, active: defaultConfiguration()}
+	if err := lockSnapshot(ctx, db.ModelRouterMu.RLock, db.ModelRouterMu.TryRLock); err != nil {
 		m.loadErr = err
+		return m
+	}
+	defer db.ModelRouterMu.RUnlock()
+	m.secrets, m.loadErr = newSQLSecretBackendContext(ctx, db, instanceID)
+	if m.loadErr == nil {
+		m.loadErr = m.loadSQLContext(ctx)
 	}
 	m.draft = cloneConfiguration(m.active)
 	return m
@@ -248,9 +258,11 @@ func (m *Manager) Draft() Configuration {
 	return cloneConfiguration(m.draft)
 }
 
-func (m *Manager) Snapshot() *Snapshot {
+func (m *Manager) Snapshot() *Snapshot { return m.snapshot(context.Background()) }
+
+func (m *Manager) snapshot(ctx context.Context) *Snapshot {
 	if m.db != nil {
-		return m.sqlRuntimeSnapshot()
+		return m.sqlRuntimeSnapshot(ctx)
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()

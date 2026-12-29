@@ -6,12 +6,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/provider/llm/api"
+	"github.com/GuaiZai233/FrostAgent/internal/tokenusage"
 )
 
 type snapshotContextKey struct{}
@@ -50,30 +54,25 @@ func (p *routedProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.
 	if snapshot == nil {
 		snapshot = p.manager.Snapshot()
 	}
-	scope := Scope{Platform: req.Route.Platform, GroupID: req.Route.GroupID}
 	if p.globalOnly {
-		scope = Scope{}
+		req.Route = core.RouteContext{}
 	}
-	target, err := snapshot.Resolve(p.workload, scope)
+	return session{p.manager, snapshot}.Chat(ctx, p.workload, req, p.timeout, nil)
+}
+
+func (s session) Chat(ctx context.Context, workload Workload, req core.ChatRequest, timeout time.Duration, emit func(string) error) (*core.ChatResponse, error) {
+	target, err := s.snapshot.Resolve(workload, Scope(req.Route))
 	if err != nil {
 		return nil, err
 	}
-	var apiKey string
-	if snapshot.credentials != nil {
-		credential := snapshot.credentials[target.EndpointID]
-		apiKey, err = credential.value, credential.err
-	} else {
-		apiKey, err = resolveEndpointAPIKey(p.manager.secrets, Endpoint{
-			ID:           target.EndpointID,
-			DisplayName:  target.EndpointDisplayName,
-			APIKeySource: target.APIKeySource,
-			APIKeyRef:    target.APIKeyRef,
-		})
+	if emit != nil && !target.streaming() {
+		return nil, modelservice.ErrNoStream
 	}
+	apiKey, err := snapshotAPIKey(s.manager, s.snapshot, target)
 	if err != nil {
 		return nil, fmt.Errorf("读取 Endpoint %q 的 API Key 失败: %w", target.EndpointDisplayName, err)
 	}
-	if p.workload == WorkloadMemoryExtract || p.workload == WorkloadReflection {
+	if workload == WorkloadMemoryExtract || workload == WorkloadReflection {
 		var limitErr error
 		req, limitErr = limitMemoryChat(req, target.MaxInputTokens)
 		if limitErr != nil {
@@ -81,15 +80,22 @@ func (p *routedProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.
 		}
 	}
 	req.Model = target.UpstreamModel
-	client := api.NewClient(target.BaseURL, apiKey, api.Format(target.APIFormat), p.timeout)
+	client := api.NewClient(target.BaseURL, apiKey, api.Format(target.APIFormat), timeout)
 	client.EndpointID = target.EndpointID
-	client.Stream = target.HasCapability("stream")
-	client.Logger = p.manager.Log()
-	module := string(p.workload)
-	if req.UsageModule != "" {
-		module = req.UsageModule
+	client.Stream = target.streaming()
+	client.EmitText = emit
+	client.Logger = s.manager.Log()
+	module := req.UsageModule
+	if module == "" {
+		module = string(workload)
 	}
-	client.ObserveUsage = p.manager.usageObserver(module)
+	if module == string(WorkloadMedia) {
+		module = string(WorkloadVision)
+	}
+	if !slices.Contains(tokenusage.Modules, module) {
+		return nil, pluginlife.ErrOperation
+	}
+	client.ObserveUsage = s.manager.usageObserver(module)
 	return client.Chat(ctx, req)
 }
 

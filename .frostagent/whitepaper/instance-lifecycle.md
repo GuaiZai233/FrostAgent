@@ -28,6 +28,22 @@
 
 真实替换验证中，停用原生 `balance` 后 `balance-query` 进入 `waiting`。注册受控 TS provider 后，`balance` 由该 provider 提供，`balance-query` 以新运行代恢复 `active`，真实 `balance_query` 工具返回 provider 结果 `{"balance":777}`。停用该 provider 并重新启用原生 `balance` 后，`balance-query` 恢复原提供方与工具。
 
+### 公共模型服务（Phase 4B）
+
+业务契约在 `internal/modelservice`，不在 `pluginlife`。Go 消费者声明依赖 `model`，在运行代内用 `modelservice.ForRun(run)` 取得客户端；提供方以 `modelservice.Provide` 一次发布 `snapshot`、`resolve`、`chat`、`stream`、`embed`。官方 `model-router` 定义只在激活时打开实例的 SQL 路由器。协议、凭据、目录发布、群组覆盖和记忆输入窗口限制仍由提供方处理。这个单元提供原生定义和契约，实例装配切换与受控 TS 桥接另行接入。
+
+`snapshot` 捕获一次路由及凭据版本。业务轮次用 `WithSnapshot` 固定它；跨服务时不复制调用者的上下文，而是通过原生不透明引用回到同一运行代。每次解析、聊天和每批向量请求都重新经过 `CallOperation`。换代使旧引用失效，不把旧请求重放给新提供方。`resolve` 只投影有效模型、能力、窗口、跟随模式和向量空间标识，不含 Endpoint、密钥引用和供应商协议。官方向量指纹算法不变，目录版本独立用于凭据修复后的重试。
+
+`Provider.Stream` 在上游事件抵达时同步交付可见文本增量。接收方阻塞时必须监听回调传入的 `ctx.Done()`：它随请求取消、流式请求超时（默认 120 秒）、任一运行代撤销或流结束而关闭。`Chat` 和 `Stream` 的调用期限覆盖自动取快照与上游请求，流式接收方也共享同一期限；调用方更早的截止时间仍然有效。回调返回错误或 panic 只中止该请求，不撤销共享服务。该通道不是用户投递口；原有安全检查不变。仅成功终态交付工具调用、截断标记与用量，不把思考内容、工具片段当作文本，不按片段累计请求。显式要求流式但路由不支持时返回 `ErrNoStream`，普通 `Chat` 仍按原协议聚合。
+
+消息正文和工具参数只接受数据，调用方的自定义编码方法不会进入提供方。原生消息保留 Go 类型。兼容旧 JSON 的多模态正文先还原为 `[]core.ContentPart`，让协议检查和日志脱敏识别音视频。无法解析的正文在调用前拒绝。`secret_file` 仅读取普通文件，管道和设备不可用。向量路由保留模型声明的能力，当前操作的 `Streaming` 和 `InlineMedia` 均为假。
+
+官方提供方只接受已有的 `tokenusage.Modules` 统计模块，未指定时按 workload 归属；无论默认还是显式指定，`media` 都计入 `vision`。无效模块在发送前拒绝。已付费响应的统计独立于请求取消，写入预算 5 秒，失败后尽力持久化不完整标记的预算 1 秒，均含等待统计锁的时间。统计失败不重放模型请求。
+
+SQL 快照、目录版本和凭据读取都使用调用上下文；取消不是数据库故障，不会触发缓存回退。服务只返回业务错误、HTTP 状态码、输入上限和可重试分类，不保留私有 URL、上游正文或原始错误链。`Retryable` 是分类，不是自动重试授权。管理员诊断与公共调用分离。
+
+验证：`go test -race ./internal/modelservice ./internal/modelrouter ./internal/provider/llm/openai`。设置独立的 `FROSTAGENT_TEST_POSTGRES_DSN` 后，`TestModelServiceSnapshotAndWorkloads` 同时覆盖 SQLite 和 PostgreSQL。
+
 ### 历史检索工具的启停（Phase 4A）
 
 `history-tools` 使用同一个 `pluginlife.Run` 发布 `search_chat_history` 和 `read_tool_history`。原生工具按所有者和运行代成组校验、发布、替换与撤销。名称冲突或候选中止时保留原工具组。模型请求只持有本次目录中的注册，重新启用后旧请求也不能借用新一代。管理页保留两个工具的独立开关，插件停用时两项均不可用。

@@ -8,14 +8,13 @@ import (
 
 // SetUsageStore is called before any runtime background workers are started.
 func (m *Manager) SetUsageStore(store *tokenusage.Store) {
-	m.mu.Lock()
-	m.usage = store
-	m.mu.Unlock()
+	m.usage.Store(store)
 }
+
 func (m *Manager) usageObserver(module string) func(*core.Usage) {
-	m.mu.RLock()
-	store := m.usage
-	m.mu.RUnlock()
+	// Requests with a pinned snapshot must not wait for another caller's
+	// catalog read. Recording a completed request still uses its own budget.
+	store := m.usage.Load()
 	if store == nil {
 		return nil
 	}

@@ -23,37 +23,72 @@ func (m *Manager) sqlSnapshot() (Configuration, error) {
 	return cloneConfiguration(m.active), m.loadErr
 }
 
-// Credentials and URLs are captured together; a published key change cannot
-// pair a new credential with an old endpoint in a turn already in progress.
-func (m *Manager) sqlRuntimeSnapshot() *Snapshot {
-	m.db.ModelRouterMu.RLock()
-	defer m.db.ModelRouterMu.RUnlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.loadErr = m.loadSQL()
-	snapshot := &Snapshot{config: cloneConfiguration(m.active), err: m.loadErr, credentials: make(map[string]snapshotCredential)}
-	if snapshot.err == nil {
-		snapshot.err = m.db.SQL.QueryRow(`SELECT revision FROM provider_revision WHERE id = 1`).Scan(&snapshot.catalogRevision)
-		m.loadErr = snapshot.err
+// Publication can itself be waiting on storage. Do not strand a canceled
+// caller behind it or leave a goroutine acquiring locks after teardown.
+func lockSnapshot(ctx context.Context, lock func(), try func() bool) error {
+	if ctx.Done() == nil {
+		lock()
+		return nil
 	}
-	if m.loadErr == nil {
-		for _, endpoint := range m.active.Endpoints {
-			value, err := m.secrets.Resolve(endpoint)
-			snapshot.credentials[endpoint.ID] = snapshotCredential{value, err}
-			if err != nil && endpoint.APIKeySource == APIKeyStorageManual {
-				snapshot.err = err
-				m.loadErr = err
+	if err := ctx.Err(); err != nil || try() {
+		return err
+	}
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if try() {
+				return nil
 			}
 		}
 	}
+}
+
+// Credentials and URLs are captured together; a published key change cannot
+// pair a new credential with an old endpoint in a turn already in progress.
+func (m *Manager) sqlRuntimeSnapshot(ctx context.Context) *Snapshot {
+	if err := lockSnapshot(ctx, m.db.ModelRouterMu.RLock, m.db.ModelRouterMu.TryRLock); err != nil {
+		return &Snapshot{err: err}
+	}
+	defer m.db.ModelRouterMu.RUnlock()
+	if err := lockSnapshot(ctx, m.mu.Lock, m.mu.TryLock); err != nil {
+		return &Snapshot{err: err}
+	}
+	defer m.mu.Unlock()
+	snapshot := &Snapshot{err: m.loadSQLContext(ctx), credentials: make(map[string]snapshotCredential)}
+	snapshot.config = cloneConfiguration(m.active)
+	if snapshot.err == nil {
+		snapshot.err = m.db.SQL.QueryRowContext(ctx, `SELECT revision FROM provider_revision WHERE id = 1`).Scan(&snapshot.catalogRevision)
+	}
+	if snapshot.err == nil {
+		for _, endpoint := range m.active.Endpoints {
+			value, err := m.secrets.resolve(ctx, endpoint)
+			snapshot.credentials[endpoint.ID] = snapshotCredential{value, err}
+			if err != nil && endpoint.APIKeySource == APIKeyStorageManual {
+				snapshot.err = err
+				break
+			}
+		}
+	}
+	// A canceled read is not a storage failure or a reason to use the cache.
+	if err := ctx.Err(); err != nil {
+		return &Snapshot{err: err}
+	}
+	m.loadErr = snapshot.err
 	if snapshot.err == nil {
 		m.lastRuntimeSnapshot = snapshot
 	} else if m.runtimeFallback && m.lastRuntimeSnapshot != nil && !strings.Contains(snapshot.err.Error(), "another FrostAgent process") {
 		// A reachable database containing invalid configuration must still fail
 		// closed. Fallback applies only while the connection itself is unusable.
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		connectionErr := m.db.SQL.PingContext(ctx)
+		probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		connectionErr := m.db.SQL.PingContext(probe)
 		cancel()
+		if err := ctx.Err(); err != nil {
+			return &Snapshot{err: err}
+		}
 		if connectionErr != nil {
 			return m.lastRuntimeSnapshot
 		}

@@ -75,13 +75,22 @@ func TestRoutedWorkloadsRecordUsageOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var requests int64
 	for _, row := range snap.Modules {
-		want := int64(15)
-		if row.Module == "embedding" {
-			want = 6
+		count, tokens := int64(1), int64(15)
+		switch row.Module {
+		case "vision":
+			// One vision and one media request share this bucket.
+			count, tokens = 2, 30
+		case "embedding":
+			tokens = 6
 		}
-		if row.Requests != 1 || row.Total.Value != want {
+		if row.Requests != count || row.Total.Value != tokens {
 			t.Errorf("incorrect attribution: %+v", row)
 		}
+		requests += row.Requests
+	}
+	if snap.Incomplete || requests != int64(len(modelrouter.Workloads)+2) {
+		t.Fatalf("usage count %d, incomplete=%v", requests, snap.Incomplete)
 	}
 }

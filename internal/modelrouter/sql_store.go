@@ -8,8 +8,9 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
-func (m *Manager) loadSQL() error {
-	ctx := context.Background()
+func (m *Manager) loadSQL() error { return m.loadSQLContext(context.Background()) }
+
+func (m *Manager) loadSQLContext(ctx context.Context) error {
 	cfg := defaultConfiguration()
 	var err error
 	if m.instanceID == "" {
@@ -46,7 +47,7 @@ func (m *Manager) loadSQL() error {
 	for i := range cfg.Endpoints {
 		e := &cfg.Endpoints[i]
 		if e.APIKeySource == APIKeyStorageManual {
-			value, err := m.secrets.Resolve(*e)
+			value, err := m.secrets.resolve(ctx, *e)
 			if err != nil {
 				return err
 			}
@@ -54,7 +55,7 @@ func (m *Manager) loadSQL() error {
 		} else if e.APIKeySource == APIKeyStorageWindowsCredentialManager {
 			// An unused Windows provider must not prevent other instances from
 			// loading on hosts without Windows Credential Manager.
-			value, err := m.secrets.Resolve(*e)
+			value, err := m.secrets.resolve(ctx, *e)
 			e.APIKeyConfigured = err == nil && value != ""
 		} else {
 			e.APIKeyConfigured = e.APIKeyRef != ""
