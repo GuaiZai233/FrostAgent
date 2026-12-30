@@ -23,12 +23,24 @@ type selection struct {
 	scope    Scope
 }
 
+type resolvedChatKey struct{}
+
+// ResolvedChatTarget is available only inside the current provider operation.
+// A guest adapter can reuse the verified selection without another VM call
+// between final admission and forwarding the request.
+func ResolvedChatTarget(ctx context.Context) (Target, bool) {
+	target, ok := ctx.Value(resolvedChatKey{}).(Target)
+	return target, ok
+}
+
 type chat struct {
+	target     *Target
 	workload   Workload
 	request    core.ChatRequest
 	timeout    time.Duration
 	sink       *streamSink
 	settlement *Settlement
+	admit      func(context.Context) error
 }
 
 type invocation struct {
@@ -70,6 +82,16 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 				var closeSink func()
 				emit, closeSink = c.sink.bind(ctx)
 				defer closeSink()
+			}
+			if c.target != nil {
+				ctx = context.WithValue(ctx, resolvedChatKey{}, *c.target)
+			}
+			// Check access after route resolution and request validation, while
+			// both generations are pinned and can cancel a blocked check.
+			if c.admit != nil {
+				if err := c.admit(ctx); err != nil {
+					return nil, err
+				}
 			}
 			out, err := s.Chat(ctx, c.workload, c.request, c.timeout, emit)
 			if err != nil {

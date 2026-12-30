@@ -186,6 +186,54 @@ func TestBillingReservationOwnership(t *testing.T) {
 	}
 }
 
+func TestBillingBoundedOutputReservation(t *testing.T) {
+	var reserved, charged atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var result billing.LLMReservationResult
+		switch r.URL.Path {
+		case "/v1/billing/llm/reservations":
+			var req billing.LLMReserveRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			reserved.Store(req.AmountMinor)
+			result.Decision, result.ReservationID = billing.DecisionReserved, "hold"
+		case "/v1/billing/llm/reservations/hold/commit":
+			var body map[string]int64
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			charged.Store(body["actual_minor"])
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": result})
+	}))
+	defer server.Close()
+	prompt, completion := int64(0), int64(1_000_000)
+	meter := NewBilling(billing.NewClient(server.URL, "fixture-token", time.Second), billing.Config{
+		Enabled: true, Timeout: time.Second, MaxOutputTokens: 100,
+		CustomPromptPricePerMillion: &prompt, CustomCompletionPricePerMillion: &completion,
+	}, nil)
+	state := &BillingRunState{TaskID: "turn", BillingActive: true}
+	for _, limit := range []int{8192, 64} {
+		provider := billingProvider(func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+			if !req.BoundedOutput || req.MaxTokens != limit {
+				t.Error("changed the provider's output limit")
+			}
+			return &core.ChatResponse{Usage: &core.Usage{CompletionTokens: req.MaxTokens, TotalTokens: req.MaxTokens}}, nil
+		})
+		call, err := meter.Prepare(t.Context(), state, provider, core.ChatRequest{Model: "fixture", BoundedOutput: true, MaxTokens: limit}, "bounded")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err, commitErr := call.Chat(nil)
+		if err != nil || commitErr != nil || charged.Load() != int64(limit) || reserved.Load() != charged.Load() {
+			t.Fatalf("limit=%d reserved=%d charged=%d errors=%v %v", limit, reserved.Load(), charged.Load(), err, commitErr)
+		}
+	}
+}
+
 func TestBillingUsesReservedPrice(t *testing.T) {
 	const path = "/v1/billing/llm/reservations"
 	var charged atomic.Int64

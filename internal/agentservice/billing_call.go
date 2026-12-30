@@ -22,6 +22,8 @@ type PreparedCall struct {
 
 type pendingCall struct {
 	claimed     atomic.Bool
+	finished    chan struct{}
+	holdClosed  bool // read only after finished closes
 	ctx         context.Context
 	billing     Billing
 	state       *BillingRunState
@@ -58,16 +60,16 @@ func (b Billing) Prepare(ctx context.Context, state *BillingRunState, provider c
 		return PreparedCall{}, err
 	}
 	// Track the entire interval from reservation through settlement.
-	state.beginCall()
+	prior := state.beginCall(call)
 	done := make(chan error)
 	go func() {
 		// Don't abort a reservation whose ID we still need to release. The
 		// billing timeout still applies. The unbuffered handoff gives the
 		// waiting turn or the release worker sole ownership of the result.
-		id, err := b.reserve(ctx, state, reserveReq, label)
+		id, err := call.reserve(reserveReq, label, prior)
 		call.reservation = id
 		if err != nil {
-			state.endCall()
+			call.endCall()
 		}
 		select {
 		case done <- err:
@@ -88,6 +90,38 @@ func (b Billing) Prepare(ctx context.Context, state *BillingRunState, provider c
 	}
 }
 
+func (c *pendingCall) reserve(req billing.LLMReserveRequest, label string, prior []*pendingCall) (string, error) {
+	if c.available != nil && !c.available() {
+		return "", pluginlife.ErrRetired
+	}
+	id, err := c.billing.reserve(c.ctx, c.state, req, label)
+	if !errors.Is(err, billing.ErrInsufficientFunds) || len(prior) == 0 {
+		return id, err
+	}
+	// A canceled turn may still have a hold at the billing service. Only
+	// retry an explicit refusal, once, after a real hold has been closed.
+	closed := false
+	for _, old := range prior {
+		select {
+		case <-old.finished:
+			closed = closed || old.holdClosed
+		case <-c.ctx.Done():
+			return "", c.ctx.Err()
+		}
+	}
+	if !closed {
+		return "", err
+	}
+	if c.available != nil && !c.available() {
+		return "", pluginlife.ErrRetired
+	}
+	if err := c.ctx.Err(); err != nil {
+		return "", err
+	}
+	c.state.numberReservation(&req)
+	return c.billing.reserve(c.ctx, c.state, req, label)
+}
+
 // Cancel releases an unused hold. Once Chat claims it, the worker alone is
 // responsible for settlement, even if the caller has already returned.
 func (p PreparedCall) Cancel() {
@@ -104,11 +138,11 @@ func (c *pendingCall) cancel() {
 		return
 	}
 	if c.reservation == "" {
-		c.state.endCall()
+		c.endCall()
 		return
 	}
 	go func() {
-		defer c.state.endCall()
+		defer c.endCall()
 		c.release(billing.ReasonRequestCancelled)
 	}()
 }
@@ -120,6 +154,7 @@ func (c *pendingCall) release(reason string) {
 	if released, err := b.client.ReleaseLLM(ctx, c.reservation, reason); err != nil {
 		b.log.Error(logs.SYSTEM, fmt.Sprintf("释放预扣款失败 (%s): %v", c.reservation, err))
 	} else if released != nil {
+		c.holdClosed = true
 		c.state.setBalance(released.BalanceMinor, false)
 	}
 }
@@ -155,6 +190,7 @@ func (c *pendingCall) settle(ctx context.Context, settlement *modelservice.Settl
 		return err
 	}
 	if committed != nil {
+		c.holdClosed = true
 		state.mu.Lock()
 		state.TotalBilledMinor += amount
 		state.LastBalanceMinor = committed.BalanceMinor
@@ -164,10 +200,54 @@ func (c *pendingCall) settle(ctx context.Context, settlement *modelservice.Settl
 	return nil
 }
 
+type admissionDenied struct{ error }
+
+// The service strips caller context values and links its own cancellation.
+// Keep direct checks of the original request before admitting either path.
+func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Context) bool, admit func(context.Context) error) (resp *core.ChatResponse, err error) {
+	defer recoverProvider(&resp, &err)
+	check := func(call context.Context) (err error) {
+		// A caller-side guard must not fail the model plugin on panic.
+		defer func() {
+			if v := recover(); v != nil {
+				err = fmt.Errorf("model admission panic: %v", v)
+			}
+			if err != nil {
+				err = &admissionDenied{err}
+			}
+		}()
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		if interrupted != nil && interrupted(c.ctx) {
+			return context.Canceled
+		}
+		if c.available != nil && !c.available() {
+			return pluginlife.ErrRetired
+		}
+		if admit != nil {
+			return admit(call)
+		}
+		return call.Err()
+	}
+	if c.available != nil {
+		ctx = modelservice.WithChatAdmission(ctx, check)
+	} else if err := check(ctx); err != nil {
+		return nil, err
+	}
+	return c.provider.Chat(ctx, c.request)
+}
+
 // Chat returns model and settlement errors separately. The loop must check
 // settlement before dispatching tools. interrupted covers trusted turn guards
 // that can expire before ctx observes their cancellation.
 func (p PreparedCall) Chat(interrupted func(context.Context) bool) (*core.ChatResponse, error, error) {
+	return p.ChatWithAdmission(interrupted, nil)
+}
+
+// ChatWithAdmission runs the final access and checkpoint check immediately
+// before provider dispatch, including after a service's route verification.
+func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, admit func(context.Context) error) (*core.ChatResponse, error, error) {
 	c := p.call
 	if p.stop != nil {
 		p.stop()
@@ -186,7 +266,7 @@ func (p PreparedCall) Chat(interrupted func(context.Context) bool) (*core.ChatRe
 	done := make(chan result, 1)
 	go func() {
 		if c.state != nil {
-			defer c.state.endCall()
+			defer c.endCall()
 		}
 		var resp *core.ChatResponse
 		err := ctx.Err()
@@ -199,7 +279,17 @@ func (p PreparedCall) Chat(interrupted func(context.Context) bool) (*core.ChatRe
 			if c.state != nil {
 				call = settlement.WithContext(call)
 			}
-			resp, err = ChatRecovered(call, c.provider, c.request)
+			resp, err = c.dispatch(call, interrupted, admit)
+		}
+		var denied *admissionDenied
+		if errors.As(err, &denied) {
+			// No model was invoked. Release in this worker without holding a
+			// subagent slot. Wait still covers the outstanding reservation.
+			done <- result{err: denied.error}
+			if c.reservation != "" {
+				c.release(billing.ReasonRequestCancelled)
+			}
+			return
 		}
 		if err == nil && resp == nil {
 			err = errors.New("provider returned no response")
@@ -232,10 +322,12 @@ func (p PreparedCall) Chat(interrupted func(context.Context) bool) (*core.ChatRe
 // ChatRecovered turns a provider panic into an error so the caller's worker
 // still settles or releases its reservation.
 func ChatRecovered(ctx context.Context, provider core.LLMProvider, request core.ChatRequest) (resp *core.ChatResponse, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			resp, err = nil, fmt.Errorf("provider panic: %v", recovered)
-		}
-	}()
+	defer recoverProvider(&resp, &err)
 	return provider.Chat(ctx, request)
+}
+
+func recoverProvider(resp **core.ChatResponse, err *error) {
+	if recovered := recover(); recovered != nil {
+		*resp, *err = nil, fmt.Errorf("provider panic: %v", recovered)
+	}
 }

@@ -29,7 +29,7 @@ func NewBilling(client *billing.Client, config billing.Config, log *logs.Store) 
 type BillingRunState struct {
 	mu               sync.Mutex
 	nextCall         uint64
-	pending          int
+	pending          map[*pendingCall]struct{}
 	idle             chan struct{}
 	usage            core.Usage
 	Platform         string `json:"-"`
@@ -58,20 +58,33 @@ func (b *BillingRunState) setBalance(balance int64, welcome bool) {
 	b.WelcomeGranted = b.WelcomeGranted || welcome
 }
 
-func (b *BillingRunState) beginCall() {
+// Only a refusal can require waiting for superseded calls. Capture those
+// calls at registration so a retry never waits on itself or a newer turn.
+func (b *BillingRunState) beginCall(c *pendingCall) []*pendingCall {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.pending == 0 {
+	if len(b.pending) == 0 {
 		b.idle = make(chan struct{})
+		b.pending = make(map[*pendingCall]struct{})
 	}
-	b.pending++
+	var prior []*pendingCall
+	for old := range b.pending {
+		if old.ctx.Err() != nil {
+			prior = append(prior, old)
+		}
+	}
+	c.finished = make(chan struct{})
+	b.pending[c] = struct{}{}
+	return prior
 }
 
-func (b *BillingRunState) endCall() {
+func (c *pendingCall) endCall() {
+	b := c.state
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.pending--
-	if b.pending == 0 {
+	delete(b.pending, c)
+	close(c.finished)
+	if len(b.pending) == 0 {
 		close(b.idle)
 	}
 }
@@ -80,7 +93,7 @@ func (b *BillingRunState) endCall() {
 // An interrupted owner leaves all unsettled usage to its successor.
 func (b *BillingRunState) Wait(ctx context.Context) bool {
 	b.mu.Lock()
-	idle, pending := b.idle, b.pending
+	idle, pending := b.idle, len(b.pending)
 	b.mu.Unlock()
 	if pending == 0 {
 		return ctx.Err() == nil

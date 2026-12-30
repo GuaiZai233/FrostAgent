@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,7 +20,15 @@ import (
 )
 
 func TestInjectionBillingDuringReservation(t *testing.T) {
+	for _, mode := range []string{"sufficient", "held funds", "still insufficient", "interrupted again"} {
+		t.Run(mode, func(t *testing.T) { injectionBillingDuringReservation(t, mode) })
+	}
+}
+
+func injectionBillingDuringReservation(t *testing.T, mode string) {
+	heldFunds := mode != "sufficient"
 	pending, proceed, committed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	refused := make(chan struct{})
 	resume := sync.OnceFunc(func() { close(proceed) })
 	var calls, commits, releases, refreshes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +48,21 @@ func TestInjectionBillingDuringReservation(t *testing.T) {
 				<-proceed
 				result.ReservationID = "old"
 			case "call_fixture_1":
-				result.ReservationID = "current"
+				if heldFunds {
+					result.Decision, result.BalanceMinor = billing.DecisionInsufficient, 20
+					close(refused)
+				} else {
+					result.ReservationID = "current"
+				}
+			case "call_fixture_2":
+				if !heldFunds || releases.Load() != 1 || r.Header.Get("Idempotency-Key") != "res_fixture_fixture_2" {
+					t.Error("retry did not wait for release or reused an idempotency key")
+				}
+				if mode == "still insufficient" {
+					result.Decision, result.BalanceMinor = billing.DecisionInsufficient, 99
+				} else {
+					result.ReservationID = "current"
+				}
 			default:
 				t.Errorf("unexpected call %q", req.CallID)
 			}
@@ -88,9 +111,33 @@ func TestInjectionBillingDuringReservation(t *testing.T) {
 		t.Fatal("interrupted turn returned a reply")
 	}
 	go func() { results <- injectionRun(engine, s, next, "second", nil) }()
-	receiveInjection(t, committed)
+	if heldFunds {
+		receiveInjection(t, refused)
+	} else {
+		receiveInjection(t, committed)
+	}
+	if mode == "interrupted again" {
+		third := s.ReserveSequenceTurn("sender", true, false)
+		defer third.Done()
+		if current := receiveInjection(t, results); !current.Silent || !errors.Is(current.Error, context.Canceled) {
+			t.Fatalf("canceled successor: %+v", current)
+		}
+		resume()
+		wait, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if !state.Wait(wait) || releases.Load() != 1 || calls.Load() != 0 || commits.Load() != 0 || state.NextCall() != 2 {
+			t.Error("canceled successor retried or leaked a reservation")
+		}
+		return
+	}
 	resume()
 	current := receiveInjection(t, results)
+	if mode == "still insufficient" {
+		if !errors.Is(current.Error, billing.ErrInsufficientFunds) || !strings.Contains(current.Content, billing.FormatInsufficientFundsMessage(99)) || calls.Load() != 0 || commits.Load() != 0 || releases.Load() != 1 || state.NextCall() != 3 {
+			t.Fatalf("unexpected final refusal: %+v", current)
+		}
+		return
+	}
 	if current.Content != "done" || current.Usage.TotalTokens != 3 || calls.Load() != 1 || commits.Load() != 1 || releases.Load() != 1 || refreshes.Load() != 1 || state.Receipt().LastBalanceMinor != 99 {
 		t.Fatalf("calls=%d commits=%d releases=%d refreshes=%d receipt=%+v", calls.Load(), commits.Load(), releases.Load(), refreshes.Load(), state.Receipt())
 	}

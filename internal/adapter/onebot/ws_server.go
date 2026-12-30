@@ -1486,7 +1486,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				if inputID != 0 {
 					session.DropMessage(inputID)
 				}
-				if wake == nil && conn.allowLLMErrorReply(runResult) {
+				if !runResult.Silent && strings.TrimSpace(runResult.Content) != "" && conn.allowLLMErrorReply(runResult) {
 					sendDirectReply(action, type1, id, echo, event, conn, runResult.Content, turn)
 				}
 				return

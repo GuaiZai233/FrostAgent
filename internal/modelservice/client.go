@@ -135,72 +135,102 @@ func (c *Client) Provider(w Workload, timeout time.Duration) *Provider {
 type preparedChatKey struct{}
 
 type preparedChat struct {
-	snapshot *Snapshot
-	model    string
-	route    core.RouteContext
+	snapshot  *Snapshot
+	model     string
+	route     core.RouteContext
+	bounded   bool
+	maxTokens int
+	used      atomic.Bool
 }
 
-// BindChat fixes the selection before external work such as a reservation.
-// A caller that already selected a model must supply its original snapshot.
-// Only an unselected request can start a new snapshot here.
+func (s *Snapshot) Available() bool {
+	return s != nil && s.err == nil && s.ticket != nil && s.service.Available()
+}
+
+// BindChat checks the selection before any external charge, including a
+// non-refundable welcome grant. Only an unselected request can start a new
+// snapshot. A wrapper still needs the original snapshot to forward a call.
 func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequest) (context.Context, func() bool, error) {
 	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
+	if s != nil && !s.Available() {
+		return ctx, nil, pluginlife.ErrRetired
+	}
 	if p, ok := provider.(*Provider); ok && p != nil {
 		if s == nil && req.Model != "" {
 			return ctx, nil, pluginlife.ErrRetired
 		}
-		if req.Model == "" {
-			capture, cancel := context.WithTimeout(ctx, p.timeout)
-			defer cancel()
-			s = p.client.snapshot(capture)
-			target, err := s.Resolve(capture, p.workload, Scope(req.Route))
-			if err != nil {
-				return ctx, nil, err
-			}
-			req.Model = target.UpstreamModel
-			ctx = p.client.WithSnapshot(ctx, s)
+		capture, cancel := context.WithTimeout(ctx, p.timeout)
+		defer cancel()
+		s = p.client.snapshot(capture)
+		target, err := s.Resolve(capture, p.workload, Scope(req.Route))
+		if err != nil {
+			return ctx, nil, err
 		}
+		if req.Model != "" && req.Model != target.UpstreamModel {
+			return ctx, nil, pluginlife.ErrRetired
+		}
+		req.Model = target.UpstreamModel
+		ctx = p.client.WithSnapshot(ctx, s)
 	}
-	// Even a standalone provider may delegate to a service. Preserve the
-	// absence of a snapshot so a wrapper cannot silently select a new run.
-	ctx = context.WithValue(ctx, preparedChatKey{}, preparedChat{s, req.Model, req.Route})
+	bound := &preparedChat{snapshot: s, model: req.Model, route: req.Route, bounded: req.BoundedOutput, maxTokens: req.MaxTokens}
+	ctx = context.WithValue(ctx, preparedChatKey{}, bound)
 	if s == nil {
 		return ctx, nil, nil
 	}
-	return ctx, s.service.Available, nil
+	return ctx, s.Available, nil
 }
 
-func (p *Provider) chatSnapshot(ctx context.Context, req core.ChatRequest) (*Snapshot, error) {
-	bound, ok := ctx.Value(preparedChatKey{}).(preparedChat)
+type admissionKey struct{}
+
+// WithChatAdmission carries a trusted, single-call check to the native
+// adapter. The provider session receives neither the check nor caller values.
+func WithChatAdmission(ctx context.Context, admit func(context.Context) error) context.Context {
+	return context.WithValue(ctx, admissionKey{}, admit)
+}
+
+func (p *Provider) chatSnapshot(ctx context.Context, req core.ChatRequest) (*Snapshot, *Target, error) {
+	bound, ok := ctx.Value(preparedChatKey{}).(*preparedChat)
 	if !ok {
-		return p.client.snapshot(ctx), nil
+		return p.client.snapshot(ctx), nil, nil
 	}
 	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
-	if s == nil || s != bound.snapshot || s.consumer == nil || s.consumer != p.client.consumer() || req.Model != bound.model || req.Route != bound.route {
-		return nil, pluginlife.ErrRetired
+	if s == nil || s != bound.snapshot || s.consumer == nil || s.consumer != p.client.consumer() ||
+		req.Model != bound.model || req.Route != bound.route || req.BoundedOutput != bound.bounded || req.MaxTokens != bound.maxTokens ||
+		!bound.used.CompareAndSwap(false, true) {
+		return nil, nil, pluginlife.ErrRetired
 	}
 	// The effective workload belongs to the actual provider, including when
 	// a wrapper hid it during preparation. Never trust a price key alone.
 	target, err := s.Resolve(ctx, p.workload, Scope(req.Route))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if target.UpstreamModel != bound.model {
-		return nil, pluginlife.ErrRetired
+		return nil, nil, pluginlife.ErrRetired
 	}
-	return s, nil
+	return s, &target, nil
 }
 
 func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	s, err := p.chatSnapshot(ctx, req)
+	return p.invokeChat(ctx, req, nil)
+}
+
+func (p *Provider) invokeChat(ctx context.Context, req core.ChatRequest, sink *streamSink) (*core.ChatResponse, error) {
+	s, target, err := p.chatSnapshot(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	operation := "chat"
+	if sink != nil {
+		operation = "stream"
+		sink.service = s.service
+	}
 	settlement, _ := ctx.Value(settlementKey{}).(*Settlement)
-	return invoke[*core.ChatResponse](ctx, s, "chat", chat{
-		workload: p.workload, request: req, timeout: p.timeout, settlement: settlement,
+	admit, _ := ctx.Value(admissionKey{}).(func(context.Context) error)
+	return invoke[*core.ChatResponse](ctx, s, operation, chat{
+		workload: p.workload, request: req, timeout: p.timeout, sink: sink, settlement: settlement, admit: admit, target: target,
 	})
 }
 
@@ -215,13 +245,8 @@ func (p *Provider) Stream(ctx context.Context, req core.ChatRequest, emit func(c
 	// or a synchronous callback. All three share the request deadline.
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	s, err := p.chatSnapshot(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	sink := &streamSink{parent: ctx, service: s.service, emit: emit}
-	settlement, _ := ctx.Value(settlementKey{}).(*Settlement)
-	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{workload: p.workload, request: req, timeout: p.timeout, sink: sink, settlement: settlement})
+	sink := &streamSink{parent: ctx, emit: emit}
+	result, err := p.invokeChat(ctx, req, sink)
 	if err != nil && (errors.Is(err, pluginlife.ErrRetired) || ctx.Err() != nil) {
 		return nil, err
 	}

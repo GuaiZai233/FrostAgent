@@ -16,6 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 	"github.com/gorilla/websocket"
 )
@@ -166,6 +167,77 @@ func TestOneBotQueuedPokeStartsIndependentTask(t *testing.T) {
 			defer billingState.mu.Unlock()
 			if len(taskIDs) != 3 || taskIDs[0] != taskIDs[1] || taskIDs[1] == taskIDs[2] || billingState.commitCount != 3 || billingState.releaseCount != 0 {
 				t.Fatalf("tasks were not billed independently: tasks=%v commit=%d release=%d", taskIDs, billingState.commitCount, billingState.releaseCount)
+			}
+		})
+	}
+}
+
+func TestOneBotBillingLockDuringFirstReserveIsSilent(t *testing.T) {
+	for _, event := range []model.OneBotEvent{privateEvent(11, 1), groupEvent(20, "fixture")} {
+		t.Run(event.MessageType, func(t *testing.T) {
+			server, state := mockAlcyoneBillingServer(t)
+			defer server.Close()
+			var calls atomic.Int32
+			engine := newTestEngine(runtimeInjectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+				calls.Add(1)
+				return &core.ChatResponse{}, nil
+			}))
+			engine.Scope = newTestScopeWithEnv(t, map[string]string{"ENABLE_AT_IN_GROUP_MSG": "true"})
+			engine.Security = security.NewController(t.TempDir())
+			enableBilling(server.URL)(engine)
+			reserved := make(chan struct{})
+			state.reserveHandler = func(w http.ResponseWriter, _ *http.Request) {
+				principal, err := security.NewPrincipal("onebot", fmt.Sprint(event.UserID))
+				if err != nil || engine.Security.Lock(principal, "locked during reserve") != nil {
+					t.Error("failed to lock sender")
+				}
+				close(reserved)
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{ReservationID: "hold", Decision: billing.DecisionReserved}})
+			}
+			srv, url := startReplyWSTestServer(t, engine)
+			defer srv.Close()
+			conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			event.PostType = "message"
+			if err := conn.WriteJSON(event); err != nil {
+				t.Fatal(err)
+			}
+			var sends int
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				for {
+					var a model.OneBotAction
+					if conn.ReadJSON(&a) != nil {
+						return
+					}
+					if strings.HasPrefix(a.Action, "send_") {
+						sends++
+					}
+					if conn.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": a.Echo, "data": map[string]any{"group_id": event.GroupID, "group_name": "fixture"}}) != nil {
+						return
+					}
+				}
+			}()
+			select {
+			case <-reserved:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no reservation")
+			}
+			key := fmt.Sprintf("private:%d", event.UserID)
+			if event.MessageType == "group" {
+				key = fmt.Sprintf("group:%d", event.GroupID)
+			}
+			waitTurnEnd(t, engine.SessionManager.GetOrCreate(key), event.UserID)
+			_ = conn.Close()
+			<-stopped
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if sends != 0 || state.releaseCount != 1 || calls.Load() != 0 || state.commitCount != 0 {
+				t.Fatalf("sends=%d releases=%d models=%d commits=%d", sends, state.releaseCount, calls.Load(), state.commitCount)
 			}
 		})
 	}

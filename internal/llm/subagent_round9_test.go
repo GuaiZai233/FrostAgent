@@ -301,15 +301,22 @@ func TestProviderAdmissionFencesLateStart(t *testing.T) {
 		return textResponse("x"), nil
 	}}
 	admission := &providerAdmission{}
-	wrapped := calledProvider{LLMProvider: provider, admission: admission}
+	run := func(a *providerAdmission) error {
+		call, err := (&Engine{}).Billing().Prepare(t.Context(), nil, provider, core.ChatRequest{}, "fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err, _ = call.ChatWithAdmission(nil, a.admit)
+		return err
+	}
 	if admission.close() {
 		t.Fatal("no provider call had started")
 	}
-	if _, err := wrapped.Chat(context.Background(), core.ChatRequest{}); err == nil || provider.calls() != 0 {
+	if err := run(admission); err == nil || provider.calls() != 0 {
 		t.Fatalf("a late worker invoked the provider after the checkpoint was given back: err = %v calls = %d", err, provider.calls())
 	}
 	open := &providerAdmission{}
-	if _, err := (calledProvider{LLMProvider: provider, admission: open}).Chat(context.Background(), core.ChatRequest{}); err != nil || !open.close() {
+	if err := run(open); err != nil || !open.close() {
 		t.Fatalf("an admitted call must be recorded: err = %v", err)
 	}
 }

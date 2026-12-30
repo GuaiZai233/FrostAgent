@@ -180,20 +180,6 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 	return true
 }
 
-// calledProvider records that the provider was actually invoked: the settle
-// worker may decline to call it (for example after cancellation).
-type calledProvider struct {
-	core.LLMProvider
-	admission *providerAdmission
-}
-
-func (p calledProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
-	if !p.admission.admit() {
-		return nil, context.Canceled
-	}
-	return p.LLMProvider.Chat(ctx, req)
-}
-
 // providerAdmission makes "the provider was invoked" and "the claimed
 // checkpoint was given back" mutually exclusive: once the run closes it, a
 // late worker can no longer start a provider call with the abandoned
@@ -204,14 +190,14 @@ type providerAdmission struct {
 	closed bool
 }
 
-func (a *providerAdmission) admit() bool {
+func (a *providerAdmission) admit(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed {
-		return false
+	if a.closed || ctx.Err() != nil {
+		return context.Canceled
 	}
 	a.called = true
-	return true
+	return nil
 }
 
 // close stops further admissions and reports whether the provider was invoked.
@@ -640,8 +626,24 @@ loop:
 			TraceID:       runCtx.SessionID,
 			UsageModule:   string(modelservice.WorkloadSubagent),
 		}
-		provider := calledProvider{LLMProvider: e.SubagentProvider, admission: admission}
-		call, err := e.Billing().Prepare(ctx, callBilling, provider, chatReq, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
+		call, err := e.Billing().Prepare(ctx, callBilling, e.SubagentProvider, chatReq, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
+		denied := errors.New("安全控制已阻止本次子Agent运行。")
+		var resp *core.ChatResponse
+		var commitErr error
+		if err == nil {
+			resp, err, commitErr = call.ChatWithAdmission(runCanceled, func(check context.Context) error {
+				if err := e.subagentAccess(check, runCtx); err != nil {
+					return denied
+				}
+				if runCanceled(ctx) || e.subagentEpochStale(runCtx) {
+					return context.Canceled
+				}
+				return admission.admit(check)
+			})
+			if err != denied {
+				report.Iterations = i + 1
+			}
+		}
 		if err != nil {
 			if runCanceled(parent) {
 				return report, context.Canceled
@@ -651,50 +653,24 @@ loop:
 				break
 			}
 			var refusal *agentservice.InsufficientFunds
-			if errors.As(err, &refusal) {
+			_, billingFailed := agentservice.BillingCause(err)
+			switch {
+			case err == denied:
+				keep = false
+				report.Report = denied.Error()
+			case errors.As(err, &refusal):
 				report.Report = "余额不足，子Agent已停止：" + billing.FormatInsufficientFundsMessage(refusal.BalanceMinor)
-			} else {
+			case billingFailed:
 				e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID)
 				report.Report = "计费服务暂时不可用，子Agent已停止。"
+			default:
+				report.Report = "子Agent模型调用失败：" + llmErrorType(err)
+				e.Log().ReportError(logs.LLM_RESPONSE, report.Report, err, runCtx.SessionID)
+				if lastText != "" {
+					report.Report += "\n\n此前的进展：\n" + lastText
+				}
 			}
 			report.Status = SubagentStatusFailed
-			finished = true
-			break
-		}
-		// The principal may have been locked while the reservation was pending.
-		if billingActive {
-			if err := e.subagentAccess(ctx, runCtx); err != nil {
-				call.Cancel()
-				if runCanceled(parent) {
-					return report, context.Canceled
-				}
-				if ctx.Err() != nil {
-					timedOut = true
-					break
-				}
-				keep = false
-				report.Status = SubagentStatusFailed
-				report.Report = "安全控制已阻止本次子Agent运行。"
-				finished = true
-				break
-			}
-		}
-		resp, err, commitErr := call.Chat(runCanceled)
-		report.Iterations = i + 1
-		if err != nil {
-			if runCanceled(parent) {
-				return report, context.Canceled
-			}
-			if ctx.Err() != nil {
-				timedOut = true
-				break
-			}
-			e.Log().ReportError(logs.LLM_RESPONSE, "子Agent模型调用失败："+llmErrorType(err), err, runCtx.SessionID)
-			report.Status = SubagentStatusFailed
-			report.Report = "子Agent模型调用失败：" + llmErrorType(err)
-			if lastText != "" {
-				report.Report += "\n\n此前的进展：\n" + lastText
-			}
 			finished = true
 			break
 		}

@@ -22,13 +22,14 @@ type billingReserveError struct {
 func (e *billingReserveError) Error() string { return fmt.Sprintf("%s: %v", e.msg, e.cause) }
 func (e *billingReserveError) Unwrap() error { return e.cause }
 
-// BillingCause returns the original error behind a reservation failure.
-func BillingCause(err error) error {
+// BillingCause distinguishes a failed reservation from a model selection
+// failure that happened before (or instead of) a charge.
+func BillingCause(err error) (error, bool) {
 	var reserveErr *billingReserveError
 	if errors.As(err, &reserveErr) {
-		return reserveErr.cause
+		return reserveErr.cause, true
 	}
-	return err
+	return nil, false
 }
 
 // InsufficientFunds is a refusal with the actual balance for the caller's
@@ -40,13 +41,17 @@ func (*InsufficientFunds) Unwrap() error { return billing.ErrInsufficientFunds }
 
 func (b Billing) reservationRequest(ctx context.Context, state *BillingRunState, request core.ChatRequest, price billing.ModelPrice, label string) (billing.LLMReserveRequest, error) {
 	if !state.BillingActive || b.client == nil || !b.config.Enabled {
-		return billing.LLMReserveRequest{}, errors.New("billing unavailable for charged request")
+		return billing.LLMReserveRequest{}, &billingReserveError{msg: label, cause: errors.New("billing unavailable for charged request")}
+	}
+	outputTokens := b.config.MaxOutputTokens
+	if request.BoundedOutput && request.MaxTokens > 0 {
+		outputTokens = request.MaxTokens
 	}
 	amountMinor, err := billing.EstimateReservationAmount(
 		request.Model,
 		request.Messages,
 		request.Tools,
-		b.config.MaxOutputTokens,
+		outputTokens,
 		b.config.SafetyMultiplier,
 		price,
 	)
@@ -72,19 +77,18 @@ func (b Billing) reservationRequest(ctx context.Context, state *BillingRunState,
 			taskID = fmt.Sprintf("%s_anon_%d", platform, time.Now().UnixNano())
 		}
 	}
-	callIndex := state.NextCall()
-	callID := fmt.Sprintf("call_%s_%d", taskID, callIndex)
-	idempotencyKey := fmt.Sprintf("res_%s_%s_%d", platform, taskID, callIndex)
+	req := billing.LLMReserveRequest{
+		Platform: platform, ExternalID: state.ExternalID, DisplayName: state.DisplayName,
+		TaskID: taskID, AmountMinor: amountMinor,
+	}
+	state.numberReservation(&req)
+	return req, nil
+}
 
-	return billing.LLMReserveRequest{
-		Platform:       platform,
-		ExternalID:     state.ExternalID,
-		DisplayName:    state.DisplayName,
-		TaskID:         taskID,
-		CallID:         callID,
-		AmountMinor:    amountMinor,
-		IdempotencyKey: idempotencyKey,
-	}, nil
+func (state *BillingRunState) numberReservation(req *billing.LLMReserveRequest) {
+	index := state.NextCall()
+	req.CallID = fmt.Sprintf("call_%s_%d", req.TaskID, index)
+	req.IdempotencyKey = fmt.Sprintf("res_%s_%s_%d", req.Platform, req.TaskID, index)
 }
 
 func (b Billing) reserve(ctx context.Context, state *BillingRunState, reserveReq billing.LLMReserveRequest, label string) (string, error) {

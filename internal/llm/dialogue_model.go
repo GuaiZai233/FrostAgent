@@ -12,6 +12,10 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 )
 
+type deniedIteration struct{ stop agent.Control }
+
+func (d *deniedIteration) Error() string { return d.stop.Reason }
+
 // callModel uses the existing provider and settlement worker. The worker owns
 // the reservation even if this run stops waiting for an in-flight request.
 func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatRequest) agent.ModelResult {
@@ -38,22 +42,40 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 			}
 			return fail(e.Log().ReportError(logs.SYSTEM, msg, billing.ErrInsufficientFunds, runCtx.SessionID), billing.ErrInsufficientFunds)
 		}
-		return fail(e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID), agentservice.BillingCause(err))
+		if cause, ok := agentservice.BillingCause(err); ok {
+			return fail(e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID), cause)
+		}
+		return agent.ModelResult{Control: agent.Control{Decision: agent.ModelFailure, Error: err}}
 	}
 	defer call.Cancel()
 	if r.billingActive {
-		// A slow reservation can outlive the actor's access or session epoch.
 		if stop := r.validateIteration(ctx); stop.Decision != agent.Continue {
 			return agent.ModelResult{Control: stop}
 		}
 	}
-
 	if sess := e.promptTraceSession(ctx); sess != nil && !(r.hasRunCtx && (runCtx.Mock || runCtx.TempChat != nil)) {
 		sess.SetLastActualRequest(runCtx.Epoch, modelName, chatReq)
 	}
-
-	resp, err, commitErr := call.Chat(runCanceled)
+	// Public model operations can wait for the actual workload resolution
+	// after the hold. Check the actor again at the service boundary.
+	var admit func(context.Context) error
+	if runCtx.RouteSnapshot != nil {
+		admit = func(check context.Context) error {
+			if stop := r.validateIteration(check); stop.Decision != agent.Continue {
+				return &deniedIteration{stop}
+			}
+			if runCanceled(ctx) {
+				return context.Canceled
+			}
+			return check.Err()
+		}
+	}
+	resp, err, commitErr := call.ChatWithAdmission(runCanceled, admit)
 	if err != nil {
+		var denied *deniedIteration
+		if errors.As(err, &denied) {
+			return agent.ModelResult{Control: denied.stop}
+		}
 		return agent.ModelResult{Control: agent.Control{Decision: agent.ModelFailure, Error: err}}
 	}
 	return agent.ModelResult{Response: resp, SettlementError: commitErr}

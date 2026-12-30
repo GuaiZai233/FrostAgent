@@ -51,7 +51,11 @@ func TestPluginAgentBillingRejectsStaleSelection(t *testing.T) {
 				switch r.URL.Path {
 				case path:
 					reserved.Add(1)
-					result.Decision, result.ReservationID = billing.DecisionReserved, "hold"
+					if mode == "explicit retired" || mode == "wrong model" {
+						result.Decision = billing.DecisionWelcome
+					} else {
+						result.Decision, result.ReservationID = billing.DecisionReserved, "hold"
+					}
 				case path + "/hold/release":
 					released.Add(1)
 				case path + "/hold/commit":
@@ -111,7 +115,7 @@ func TestPluginAgentBillingRejectsStaleSelection(t *testing.T) {
 					t.Errorf("unexpected reply or settlement: reply=%t commitErr=%v", response != nil, commitErr)
 				}
 			}
-			if !state.Wait(ctx) || !errors.Is(err, pluginlife.ErrRetired) || reserved.Load() != released.Load() || committed.Load() != 0 || state.Receipt().TotalBilledMinor != 0 || state.Usage().TotalTokens != 0 || official.calls.Load() != 0 || guest.calls.Load() != 0 {
+			if !state.Wait(ctx) || !errors.Is(err, pluginlife.ErrRetired) || state.Receipt().WelcomeGranted || reserved.Load() != released.Load() || committed.Load() != 0 || state.Receipt().TotalBilledMinor != 0 || state.Usage().TotalTokens != 0 || official.calls.Load() != 0 || guest.calls.Load() != 0 {
 				t.Fatalf("stale model=%q err=%v Go=%d TS=%d reserved=%d released=%d committed=%d tokens=%d", target.UpstreamModel, err, official.calls.Load(), guest.calls.Load(), reserved.Load(), released.Load(), committed.Load(), state.Usage().TotalTokens)
 			}
 		})

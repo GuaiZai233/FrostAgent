@@ -9,6 +9,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
 )
 
@@ -49,6 +50,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		target, err := runCtx.RouteSnapshot.Resolve(ctx, modelservice.WorkloadDialogue, runCtx.RouteScope)
 		if err != nil {
 			if runCanceled(ctx) {
+				e.retainInterruptedSkillInput(runCtx, messages)
 				return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
 			}
 			if errors.Is(err, modelservice.ErrDisabled) {
@@ -161,6 +163,15 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		result.SilenceReason = "canceled"
 		result.Error = context.Canceled
 		result.LLMFailed = false
+	} else if result.finalMessage != nil && runCtx.RouteSnapshot != nil && !runCtx.RouteSnapshot.Available() {
+		// The receipt refresh can outlive the model generation. Its settled
+		// usage is still valid, but its draft and continuation are not.
+		result.Content, result.finalMessage = "", nil
+		if n := len(result.Transcript); n > 0 && result.Transcript[n-1].Role == "assistant" && len(result.Transcript[n-1].ToolCalls) == 0 {
+			result.Transcript = result.Transcript[:n-1]
+		}
+		result.Silent, result.SilenceReason = true, "model_retired"
+		result.Error = pluginlife.ErrRetired
 	}
 	if !runCtx.Mock {
 		result.deliveryRef = r.events.DeliveryRef()
