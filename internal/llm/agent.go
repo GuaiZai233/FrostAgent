@@ -375,6 +375,9 @@ func (e *Engine) RunMessagesWithContext(
 	}
 	accessErr := e.securityAccessContext(ctx, runContext)
 	if ctx.Err() != nil || runContext.Turn.Interrupted() {
+		if accessErr == nil || errors.Is(accessErr, context.Canceled) {
+			e.retainInterruptedSkillInput(runContext, messages)
+		}
 		return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
 	}
 	if accessErr != nil {

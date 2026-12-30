@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
@@ -223,6 +225,50 @@ func TestManualSkillUsesCurrentRawMessageInsteadOfTransportContext(t *testing.T)
 	}
 	failing.saveTranscript(nil) // Defensively retain checkpoint for malformed callers.
 	failing.Done()
+}
+
+func TestInterruptedSkillInputRequiresSuccessorAccess(t *testing.T) {
+	for _, locked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("locked=%t", locked), func(t *testing.T) {
+			e, s, _, _ := skillConcurrencyFixture(t)
+			e.Security = security.NewController(t.TempDir())
+			calls := 0
+			e.Provider = injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+				calls++
+				return finalInjection("done"), nil
+			})
+			run := RunContext{SessionID: s.ID(), ActorPlatform: "fixture", ActorUserID: "fixture-actor"}
+			first := s.ReserveSequenceTurn("sender", true, false)
+			next := s.ReserveSequenceTurn("sender", true, false)
+			defer next.Done()
+			first.Wait()
+			run.Turn, run.Epoch = first, first.Epoch()
+			run.MemorySource.Content = "/echo queued-argument"
+			messages, _, _ := s.PrepareTurnMessages(first, run.MemorySource.Content, "wrapped", nil)
+			old := e.RunMessagesWithContext(messages, run)
+			first.Done()
+			if !old.Silent || old.SilenceReason != "canceled" || calls != 0 || len(first.SkillSession().skillSnapshot()) != 0 {
+				t.Fatal("interrupted input ran before authorization")
+			}
+			if locked {
+				if err := e.Security.Access.Lock(runActor(run), "locked before successor"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next.Wait()
+			run.Turn, run.Epoch, run.MemorySource.Content = next, next.Epoch(), "next"
+			messages, _, _ = s.PrepareTurnMessages(next, "next", "next", nil)
+			out := e.RunMessagesWithContext(messages, run)
+			active := next.SkillSession().skillSnapshot()
+			if locked {
+				if !out.Silent || out.SilenceReason != "security_block" || calls != 0 || len(active) != 0 {
+					t.Fatal("blocked successor consumed queued input")
+				}
+			} else if out.Error != nil || calls != 1 || active["echo"].Arguments != "queued-argument" {
+				t.Fatalf("authorized successor lost queued input: calls=%d skills=%v err=%v", calls, active, out.Error)
+			}
+		})
+	}
 }
 
 func TestManualSkillActivationReclaimsInvalidSlotsBeforeCapacityCheck(t *testing.T) {
