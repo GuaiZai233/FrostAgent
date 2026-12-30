@@ -34,7 +34,7 @@
 
 平台确认的最终正文必须完整且与模型原文一致，才能在会话中保留对应的模型续接状态。工具消息的确认只证明工具投递成功，即使归档文本恰好与最终答案相同，也不能代替最终正文的确认。脱敏、拦截、改写或部分确认均不能将原文的状态附给另一条消息。迟到确认仍遵循原会话版本及历史提交规则。`MessageSent` 由实际的平台确认触发，复制投递结果无法触发该事件。模型的流式增量也不代表平台已经确认投递。
 
-普通对话和子任务通过可信的 `agentservice.Billing` 处理[预扣与结算](count.md)。`TestPluginAgentBillingWithoutEngine` 在未装配官方 Agent 的实例里验证官方模型与受控 TS 模型之间的切换，覆盖预扣后换代、余额不足和合并回执。该测试直接使用公共模型服务，不涉及普通对话的 TS Agent 提供方或平台投递。
+普通对话和子任务通过可信的 `agentservice.Billing` 处理[预扣与结算](count.md)。`TestPluginAgentBillingWithoutEngine` 在未装配官方 Agent 的实例里验证官方模型与受控 TS 模型之间的切换，覆盖预扣后换代、余额不足和合并回执。`TestPluginAgentBillingRejectsStaleSelection` 验证路由解析后换代、同名模型重启、快照与模型不符、包装器缺少快照时均不会发起旧请求或扣费。两项测试直接使用公共模型服务，不涉及普通对话的 TS Agent 提供方或平台投递。
 
 ### 公共模型服务（Phase 4B）
 

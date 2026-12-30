@@ -25,11 +25,100 @@ import (
 // A trusted caller prices the actual model target. An already prepared call
 // cannot follow a replacement provider even when the client is reused.
 func TestPluginAgentBillingWithoutEngine(t *testing.T) {
-	t.Run("turn snapshot", func(t *testing.T) { agentBillingSwitch(t, true) })
-	t.Run("automatic snapshot", func(t *testing.T) { agentBillingSwitch(t, false) })
+	for _, mode := range []string{"turn snapshot", "automatic snapshot", "wrapped provider"} {
+		t.Run(mode, func(t *testing.T) { agentBillingSwitch(t, mode) })
+	}
 }
 
-func agentBillingSwitch(t *testing.T, pinned bool) {
+// A model name cannot identify the snapshot that selected it. Exercise both
+// sides of the reservation, including a new run with the same model name.
+func TestPluginAgentBillingRejectsStaleSelection(t *testing.T) {
+	for _, mode := range []string{"missing snapshot", "wrapped after prepare", "same name", "wrong model", "explicit retired"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			m := testManager(t)
+			m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error { initRuntimeModels(b); return nil })
+			id := create(t, m, "stale-route").ID
+			official, guest := newOfficialModelMock(t), newTSModelMock(t)
+			seedInstanceOfficialCatalog(t, m, id, official.server.URL)
+			rt := enabledRuntime(t, m, id)
+			graph := rt.assembly.lifecycle
+			var reserved, released, committed atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				const path = "/v1/billing/llm/reservations"
+				var result billing.LLMReservationResult
+				switch r.URL.Path {
+				case path:
+					reserved.Add(1)
+					result.Decision, result.ReservationID = billing.DecisionReserved, "hold"
+				case path + "/hold/release":
+					released.Add(1)
+				case path + "/hold/commit":
+					committed.Add(1)
+				default:
+					t.Errorf("unexpected billing endpoint %q", r.URL.Path)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": result})
+			}))
+			defer server.Close()
+			charges := agentservice.NewBilling(billing.NewClient(server.URL, "fixture-billing", time.Second), billing.Config{Enabled: true, Timeout: time.Second}, rt.Scope.Log())
+			state := &agentservice.BillingRunState{Platform: "fixture", ExternalID: "fixture-payer", TaskID: "chain", BillingActive: true}
+			client := rt.models.client
+			var provider core.LLMProvider = client.Dialogue(3 * time.Second)
+			adapterWaitState(t, graph, "model-consumers", pluginlife.Active)
+			snapshot := client.Snapshot(ctx)
+			target, err := snapshot.Resolve(ctx, modelservice.WorkloadDialogue, modelservice.Scope{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := core.ChatRequest{Model: target.UpstreamModel, Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hello"}}}
+			replace := func() {
+				t.Helper()
+				if err := graph.Disable(modelrouter.PluginID); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "same name" {
+					if err := graph.Enable(ctx, modelrouter.PluginID); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					modelFixtureDefinition(t, m, rt, graph, guest.server.URL, modelFixturePluginID)
+				}
+				adapterWaitState(t, graph, "model-consumers", pluginlife.Active)
+			}
+			callCtx := ctx
+			if mode == "wrapped after prepare" {
+				provider = struct{ core.LLMProvider }{provider}
+			} else {
+				replace()
+				if mode == "explicit retired" {
+					callCtx = client.WithSnapshot(ctx, snapshot)
+				} else if mode == "wrong model" {
+					callCtx = client.WithSnapshot(ctx, client.Snapshot(ctx))
+				}
+			}
+			call, err := charges.Prepare(callCtx, state, provider, request, "stale selection")
+			if err == nil {
+				defer call.Cancel()
+				if mode == "wrapped after prepare" {
+					replace()
+				}
+				var response *core.ChatResponse
+				var commitErr error
+				response, err, commitErr = call.Chat(nil)
+				if response != nil || commitErr != nil {
+					t.Errorf("unexpected reply or settlement: reply=%t commitErr=%v", response != nil, commitErr)
+				}
+			}
+			if !state.Wait(ctx) || !errors.Is(err, pluginlife.ErrRetired) || reserved.Load() != released.Load() || committed.Load() != 0 || state.Receipt().TotalBilledMinor != 0 || state.Usage().TotalTokens != 0 || official.calls.Load() != 0 || guest.calls.Load() != 0 {
+				t.Fatalf("stale model=%q err=%v Go=%d TS=%d reserved=%d released=%d committed=%d tokens=%d", target.UpstreamModel, err, official.calls.Load(), guest.calls.Load(), reserved.Load(), released.Load(), committed.Load(), state.Usage().TotalTokens)
+			}
+		})
+	}
+}
+
+func agentBillingSwitch(t *testing.T, mode string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	m := testManager(t)
@@ -86,7 +175,10 @@ func agentBillingSwitch(t *testing.T, pinned bool) {
 	}, rt.Scope.Log())
 	state := &agentservice.BillingRunState{Platform: "fixture", ExternalID: "fixture-payer", TaskID: "chain", BillingActive: true}
 	client := rt.models.client
-	provider := client.Dialogue(3 * time.Second)
+	var provider core.LLMProvider = client.Dialogue(3 * time.Second)
+	if mode == "wrapped provider" {
+		provider = struct{ core.LLMProvider }{provider}
+	}
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -96,14 +188,16 @@ func agentBillingSwitch(t *testing.T, pinned bool) {
 	prepare := func() (agentservice.PreparedCall, error) {
 		t.Helper()
 		adapterWaitState(t, graph, "model-consumers", pluginlife.Active)
-		snapshot := client.Snapshot(ctx)
-		target, err := snapshot.Resolve(ctx, modelservice.WorkloadDialogue, modelservice.Scope{})
-		must(err)
+		request := core.ChatRequest{Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hello"}}}
 		callCtx := ctx
-		if pinned {
+		if mode != "automatic snapshot" {
+			snapshot := client.Snapshot(ctx)
+			target, err := snapshot.Resolve(ctx, modelservice.WorkloadDialogue, modelservice.Scope{})
+			must(err)
+			request.Model = target.UpstreamModel
 			callCtx = client.WithSnapshot(ctx, snapshot)
 		}
-		return charges.Prepare(callCtx, state, provider, core.ChatRequest{Model: target.UpstreamModel, Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "hello"}}}, "test turn")
+		return charges.Prepare(callCtx, state, provider, request, "test turn")
 	}
 	chat := func(want string) {
 		t.Helper()

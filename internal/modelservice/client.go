@@ -132,29 +132,74 @@ func (c *Client) Provider(w Workload, timeout time.Duration) *Provider {
 	return &Provider{client: c, workload: w, timeout: timeout}
 }
 
-// PinSnapshot captures the current model generation across work outside Chat,
-// e.g. a billing reservation before the call and its settlement afterwards.
-// Keep explicit snapshots (including stale ones) even for wrapped providers.
-// A standalone provider without a service snapshot has no generation to check.
-func PinSnapshot(ctx context.Context, provider core.LLMProvider) (context.Context, func() bool) {
+type preparedChatKey struct{}
+
+type preparedChat struct {
+	snapshot *Snapshot
+	model    string
+	route    core.RouteContext
+}
+
+// BindChat fixes the selection before external work such as a reservation.
+// A caller that already selected a model must supply its original snapshot.
+// Only an unselected request can start a new snapshot here.
+func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequest) (context.Context, func() bool, error) {
 	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
-	if p, ok := provider.(*Provider); ok && p != nil && s == nil {
-		capture, cancel := context.WithTimeout(ctx, p.timeout)
-		defer cancel()
-		s = p.client.Snapshot(capture)
-		ctx = p.client.WithSnapshot(ctx, s)
+	if p, ok := provider.(*Provider); ok && p != nil {
+		if s == nil && req.Model != "" {
+			return ctx, nil, pluginlife.ErrRetired
+		}
+		if req.Model == "" {
+			capture, cancel := context.WithTimeout(ctx, p.timeout)
+			defer cancel()
+			s = p.client.snapshot(capture)
+			target, err := s.Resolve(capture, p.workload, Scope(req.Route))
+			if err != nil {
+				return ctx, nil, err
+			}
+			req.Model = target.UpstreamModel
+			ctx = p.client.WithSnapshot(ctx, s)
+		}
 	}
+	// Even a standalone provider may delegate to a service. Preserve the
+	// absence of a snapshot so a wrapper cannot silently select a new run.
+	ctx = context.WithValue(ctx, preparedChatKey{}, preparedChat{s, req.Model, req.Route})
 	if s == nil {
-		return ctx, nil
+		return ctx, nil, nil
 	}
-	return ctx, s.service.Available
+	return ctx, s.service.Available, nil
+}
+
+func (p *Provider) chatSnapshot(ctx context.Context, req core.ChatRequest) (*Snapshot, error) {
+	bound, ok := ctx.Value(preparedChatKey{}).(preparedChat)
+	if !ok {
+		return p.client.snapshot(ctx), nil
+	}
+	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
+	if s == nil || s != bound.snapshot || s.consumer == nil || s.consumer != p.client.consumer() || req.Model != bound.model || req.Route != bound.route {
+		return nil, pluginlife.ErrRetired
+	}
+	// The effective workload belongs to the actual provider, including when
+	// a wrapper hid it during preparation. Never trust a price key alone.
+	target, err := s.Resolve(ctx, p.workload, Scope(req.Route))
+	if err != nil {
+		return nil, err
+	}
+	if target.UpstreamModel != bound.model {
+		return nil, pluginlife.ErrRetired
+	}
+	return s, nil
 }
 
 func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
+	s, err := p.chatSnapshot(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	settlement, _ := ctx.Value(settlementKey{}).(*Settlement)
-	return invoke[*core.ChatResponse](ctx, p.client.snapshot(ctx), "chat", chat{
+	return invoke[*core.ChatResponse](ctx, s, "chat", chat{
 		workload: p.workload, request: req, timeout: p.timeout, settlement: settlement,
 	})
 }
@@ -170,9 +215,13 @@ func (p *Provider) Stream(ctx context.Context, req core.ChatRequest, emit func(c
 	// or a synchronous callback. All three share the request deadline.
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	s := p.client.snapshot(ctx)
+	s, err := p.chatSnapshot(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	sink := &streamSink{parent: ctx, service: s.service, emit: emit}
-	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{workload: p.workload, request: req, timeout: p.timeout, sink: sink})
+	settlement, _ := ctx.Value(settlementKey{}).(*Settlement)
+	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{workload: p.workload, request: req, timeout: p.timeout, sink: sink, settlement: settlement})
 	if err != nil && (errors.Is(err, pluginlife.ErrRetired) || ctx.Err() != nil) {
 		return nil, err
 	}

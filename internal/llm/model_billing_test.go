@@ -26,6 +26,10 @@ type interruptedSession struct {
 
 func (*interruptedSession) CatalogRevision() int64 { return 1 }
 
+func (*interruptedSession) Resolve(context.Context, modelservice.Workload, modelservice.Scope) (modelservice.Target, error) {
+	return modelservice.Target{UpstreamModel: "synthetic-model"}, nil
+}
+
 func (s *interruptedSession) Chat(ctx context.Context, _ modelservice.Workload, _ core.ChatRequest, _ time.Duration, _ func(context.Context, string) error) (*core.ChatResponse, error) {
 	if s.started != nil {
 		close(s.started)
@@ -42,7 +46,7 @@ func (s *interruptedSession) Chat(ctx context.Context, _ modelservice.Workload, 
 }
 
 func TestModelServiceSettlesWithoutReturningLateResult(t *testing.T) {
-	for _, reason := range []string{"caller", "provider", "consumer", "failed", "during commit"} {
+	for _, reason := range []string{"caller", "provider", "consumer", "failed", "during commit", "wrapped stream"} {
 		t.Run(reason, func(t *testing.T) {
 			var commits, releases atomic.Int32
 			committing, proceed := make(chan struct{}), make(chan struct{})
@@ -98,7 +102,22 @@ func TestModelServiceSettlesWithoutReturningLateResult(t *testing.T) {
 				Enabled: true, Timeout: time.Second, CustomPromptPricePerMillion: &prompt, CustomCompletionPricePerMillion: &completion,
 			}}
 			state := &BillingRunState{BillingActive: true}
-			call, err := e.Billing().Prepare(ctx, state, client.Provider(modelservice.WorkloadDialogue, time.Second), core.ChatRequest{Model: "synthetic-model"}, "test")
+			model := client.Dialogue(time.Second)
+			var delegate core.LLMProvider = model
+			var request core.ChatRequest
+			if reason == "wrapped stream" {
+				snapshot := client.Snapshot(ctx)
+				target, err := snapshot.Resolve(ctx, modelservice.WorkloadDialogue, modelservice.Scope{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx = client.WithSnapshot(ctx, snapshot)
+				request.Model = target.UpstreamModel
+				delegate = injectionProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+					return model.Stream(ctx, req, func(context.Context, string) error { return nil })
+				})
+			}
+			call, err := e.Billing().Prepare(ctx, state, delegate, request, "test")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -352,13 +352,6 @@ func (e *Engine) RunMessagesWithContext(
 	if !runContext.Mock {
 		e.RecordBotTurn()
 	}
-	if err := e.securityAccess(runContext); err != nil {
-		return AgentRunResult{Silent: true, SilenceReason: "security_block", Error: err}
-	}
-	owner := runContext.Owner
-	tempChat := runContext.TempChat
-	policy, turn := e.memoryPolicy(), runContext.MemoryTurn()
-	policy.RememberRoute(turn)
 	ctx := e.Context()
 	if runContext.Context != nil {
 		var cancel context.CancelFunc
@@ -380,6 +373,17 @@ func (e *Engine) RunMessagesWithContext(
 			cancel()
 		}
 	}
+	accessErr := e.securityAccessContext(ctx, runContext)
+	if ctx.Err() != nil || runContext.Turn.Interrupted() {
+		return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
+	}
+	if accessErr != nil {
+		return AgentRunResult{Silent: true, SilenceReason: "security_block", Error: accessErr}
+	}
+	owner := runContext.Owner
+	tempChat := runContext.TempChat
+	policy, turn := e.memoryPolicy(), runContext.MemoryTurn()
+	policy.RememberRoute(turn)
 	ctx = e.pinModelSnapshot(ctx, &runContext)
 	ctx = withRunContext(ctx, runContext)
 	if runContext.Proactive && runContext.ProactiveStickerOnly {

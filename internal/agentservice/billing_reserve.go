@@ -38,18 +38,17 @@ type InsufficientFunds struct{ BalanceMinor int64 }
 func (*InsufficientFunds) Error() string { return billing.ErrInsufficientFunds.Error() }
 func (*InsufficientFunds) Unwrap() error { return billing.ErrInsufficientFunds }
 
-func (b Billing) reservationRequest(ctx context.Context, state *BillingRunState, request core.ChatRequest, label string) (billing.LLMReserveRequest, error) {
+func (b Billing) reservationRequest(ctx context.Context, state *BillingRunState, request core.ChatRequest, price billing.ModelPrice, label string) (billing.LLMReserveRequest, error) {
 	if !state.BillingActive || b.client == nil || !b.config.Enabled {
 		return billing.LLMReserveRequest{}, errors.New("billing unavailable for charged request")
 	}
-	modelName := request.Model
 	amountMinor, err := billing.EstimateReservationAmount(
-		modelName,
+		request.Model,
 		request.Messages,
 		request.Tools,
 		b.config.MaxOutputTokens,
 		b.config.SafetyMultiplier,
-		b.config.Price(modelName),
+		price,
 	)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return billing.LLMReserveRequest{}, ctxErr

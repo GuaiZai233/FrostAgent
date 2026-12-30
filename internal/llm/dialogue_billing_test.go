@@ -2,7 +2,9 @@ package llm
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,6 +15,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
 func TestInjectionBillingDuringReservation(t *testing.T) {
@@ -90,6 +93,108 @@ func TestInjectionBillingDuringReservation(t *testing.T) {
 	current := receiveInjection(t, results)
 	if current.Content != "done" || current.Usage.TotalTokens != 3 || calls.Load() != 1 || commits.Load() != 1 || releases.Load() != 1 || refreshes.Load() != 1 || state.Receipt().LastBalanceMinor != 99 {
 		t.Fatalf("calls=%d commits=%d releases=%d refreshes=%d receipt=%+v", calls.Load(), commits.Load(), releases.Load(), refreshes.Load(), state.Receipt())
+	}
+}
+
+func TestInjectionBillingCancelsAccess(t *testing.T) {
+	t.Run("at entry", func(t *testing.T) { cancelBlockedAccess(t, false) })
+	t.Run("after reserve", func(t *testing.T) { cancelBlockedAccess(t, true) })
+}
+
+func cancelBlockedAccess(t *testing.T, afterReserve bool) {
+	t.Helper()
+	db, err := storage.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pool := db.SQL.(*sql.DB)
+	pool.SetMaxOpenConns(1)
+	occupied := make(chan *sql.Conn, 1)
+	var releases, calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const path = "/v1/billing/llm/reservations"
+		var result billing.LLMReservationResult
+		switch r.URL.Path {
+		case path:
+			if !afterReserve {
+				t.Error("reserved before entering the turn")
+				return
+			}
+			conn, err := pool.Conn(r.Context())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			occupied <- conn
+			result.Decision, result.ReservationID = billing.DecisionReserved, "hold"
+		case path + "/hold/release":
+			releases.Add(1)
+			result.Status = billing.StatusReleased
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": result})
+	}))
+	defer server.Close()
+	e := &Engine{
+		Security: security.NewControllerSQL(db), MaxIterations: 1, SessionManager: NewInactiveSessionManager(nil),
+		BillingClient: billing.NewClient(server.URL, "fixture-token", time.Second),
+		BillingConfig: billing.Config{Enabled: true, Timeout: time.Second},
+		Provider: injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+			calls.Add(1)
+			return textResponse("unexpected"), nil
+		}),
+	}
+	state := &BillingRunState{Platform: "fixture", ExternalID: "fixture-actor", TaskID: "turn", BillingActive: true}
+	s := e.SessionManager.GetOrCreate("private:fixture")
+	first := s.ReserveSequenceTurn("sender", true, false)
+	done := make(chan AgentRunResult, 1)
+	var wantReleases int32
+	if afterReserve {
+		wantReleases = 1
+	} else {
+		conn, err := pool.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		occupied <- conn
+	}
+	waits := pool.Stats().WaitCount
+	go func() {
+		first.Wait()
+		messages, _, _ := s.PrepareTurnMessages(first, "question", "question", state)
+		result := e.RunMessagesWithContext(messages, RunContext{
+			SessionID: s.ID(), Epoch: first.Epoch(), Turn: first, Billing: state,
+			ActorPlatform: state.Platform, ActorUserID: state.ExternalID,
+		})
+		first.Done()
+		done <- result
+	}()
+	conn := receiveInjection(t, occupied)
+	defer conn.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for pool.Stats().WaitCount == waits {
+		if time.Now().After(deadline) {
+			t.Fatal("access check did not wait for the connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	next := s.ReserveSequenceTurn("sender", true, false)
+	acquired := make(chan struct{})
+	go func() { next.Wait(); close(acquired); next.Done() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if !state.Wait(ctx) || releases.Load() != wantReleases || calls.Load() != 0 || state.Usage().TotalTokens != 0 || state.Receipt().IterationsBilled != 0 {
+		t.Fatalf("releases=%d models=%d receipt=%+v", releases.Load(), calls.Load(), state.Receipt())
+	}
+	select {
+	case <-acquired:
+	case <-ctx.Done():
+		t.Fatal("interrupted access check still holds the sender queue")
+	}
+	if old := receiveInjection(t, done); !old.Silent || old.Content != "" || old.SilenceReason != "canceled" || !errors.Is(old.Error, context.Canceled) {
+		t.Fatalf("interrupted turn returned content or a non-cancellation result: %+v", old)
 	}
 }
 

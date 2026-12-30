@@ -35,17 +35,6 @@ func (e *Engine) securityGate(run RunContext) (agentservice.Gate, bool) {
 	return agentservice.NewGate(e.Security, e.Log(), runActor(run), instance, run.SessionID, run.Mock), true
 }
 
-func (e *Engine) securityAccess(run RunContext) error {
-	if e.Security == nil {
-		return nil
-	}
-	p, err := runPrincipal(run)
-	if err != nil {
-		return err
-	}
-	return e.Security.CheckAccess(p)
-}
-
 func (e *Engine) securityAccessContext(ctx context.Context, run RunContext) error {
 	gate, ok := e.securityGate(run)
 	if !ok {

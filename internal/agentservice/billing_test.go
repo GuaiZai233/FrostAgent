@@ -186,6 +186,49 @@ func TestBillingReservationOwnership(t *testing.T) {
 	}
 }
 
+func TestBillingUsesReservedPrice(t *testing.T) {
+	const path = "/v1/billing/llm/reservations"
+	var charged atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var result billing.LLMReservationResult
+		switch r.URL.Path {
+		case path:
+			result.Decision, result.ReservationID = billing.DecisionReserved, "hold"
+		case path + "/hold/commit":
+			var payload struct {
+				Actual int64 `json:"actual_minor"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			}
+			charged.Add(payload.Actual)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": result})
+	}))
+	defer server.Close()
+	price := int64(1_000_000)
+	meter := NewBilling(billing.NewClient(server.URL, "fixture-token", time.Second), billing.Config{
+		Enabled: true, Timeout: time.Second, CustomPromptPricePerMillion: &price, CustomCompletionPricePerMillion: &price,
+	}, nil)
+	state := &BillingRunState{TaskID: "turn", BillingActive: true}
+	provider := billingProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+		return &core.ChatResponse{Usage: &core.Usage{PromptTokens: 2, CompletionTokens: 3, TotalTokens: 5}}, nil
+	})
+	for _, want := range []int64{5, 15} {
+		call, err := meter.Prepare(t.Context(), state, provider, core.ChatRequest{Model: "fixture"}, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		price = 2_000_000
+		_, modelErr, commitErr := call.Chat(nil)
+		if modelErr != nil || commitErr != nil || charged.Load() != want || state.Receipt().TotalBilledMinor != want {
+			t.Fatalf("model=%v commit=%v charged=%d receipt=%+v want=%d", modelErr, commitErr, charged.Load(), state.Receipt(), want)
+		}
+	}
+}
+
 // Cancel at the point where the estimator counts the tool schema, before
 // there is any HTTP request or reservation to settle.
 type cancelDuringEstimate struct{ cancel context.CancelFunc }

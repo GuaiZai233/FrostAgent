@@ -26,6 +26,7 @@ type pendingCall struct {
 	billing     Billing
 	state       *BillingRunState
 	reservation string
+	price       billing.ModelPrice
 	provider    core.LLMProvider
 	available   func() bool
 	request     core.ChatRequest
@@ -38,7 +39,10 @@ func (b Billing) Prepare(ctx context.Context, state *BillingRunState, provider c
 	if err := ctx.Err(); err != nil {
 		return PreparedCall{}, err
 	}
-	ctx, available := modelservice.PinSnapshot(ctx, provider)
+	ctx, available, err := modelservice.BindChat(ctx, provider, &request)
+	if err != nil {
+		return PreparedCall{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return PreparedCall{}, err
 	}
@@ -48,7 +52,8 @@ func (b Billing) Prepare(ctx context.Context, state *BillingRunState, provider c
 	}
 	// Finish reading the prompt and assigning the idempotency key before
 	// a canceled caller can return and let its successor take over.
-	reserveReq, err := b.reservationRequest(ctx, state, request, label)
+	call.price = b.config.Price(request.Model)
+	reserveReq, err := b.reservationRequest(ctx, state, request, call.price, label)
 	if err != nil {
 		return PreparedCall{}, err
 	}
@@ -141,7 +146,7 @@ func (c *pendingCall) settle(ctx context.Context, settlement *modelservice.Settl
 		return nil // Welcome grants record usage without a hold.
 	}
 	b := c.billing
-	amount := billing.CalculateMinorUnits(usage.PromptTokens, usage.CompletionTokens, b.config.Price(c.request.Model))
+	amount := billing.CalculateMinorUnits(usage.PromptTokens, usage.CompletionTokens, c.price)
 	commit, cancel := context.WithTimeout(context.Background(), b.config.Timeout)
 	defer cancel()
 	committed, err := b.client.CommitLLM(commit, c.reservation, amount)

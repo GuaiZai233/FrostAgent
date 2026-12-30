@@ -185,11 +185,12 @@ func (r *dialogueRun) validateIteration(ctx context.Context) agent.Control {
 	if runCanceled(ctx) {
 		return agent.Canceled()
 	}
-	if err := r.engine.securityAccess(r.runCtx); err != nil {
-		return agent.Control{Decision: agent.Silent, Reason: "security_block", Error: err}
-	}
+	err := r.engine.securityAccessContext(ctx, r.runCtx)
 	if runCanceled(ctx) {
 		return agent.Canceled()
+	}
+	if err != nil {
+		return agent.Control{Decision: agent.Silent, Reason: "security_block", Error: err}
 	}
 	if r.epochChanged() {
 		return agent.Control{Decision: agent.Cancel, Reason: "epoch_changed", Error: errors.New("session epoch invalidated"), OmitUsage: true}
