@@ -70,11 +70,11 @@ func TestChatStreamSettlesReservation(t *testing.T) {
 			ctx := context.Background()
 			state := &BillingRunState{Platform: "synthetic", ExternalID: "sender-test", TaskID: "task-test", BillingActive: true}
 			req := core.ChatRequest{Model: "test-model", Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "test"}}}
-			reservation, err := engine.reserveLLMCall(ctx, RunContext{Billing: state}, req.Model, req.Messages, req.Tools, "test stream")
-			if err != nil || reservation.ID != "test-reservation" {
-				t.Fatalf("reserve: %+v, %v", reservation, err)
+			call, err := engine.Billing().Prepare(ctx, state, provider, req, "test stream")
+			if err != nil {
+				t.Fatal(err)
 			}
-			response, modelErr, commitErr := engine.chatAndSettle(ctx, provider, req, reservation.ID, state)
+			response, modelErr, commitErr := call.Chat(runCanceled)
 			if commitErr != nil || settlements.Load() != 1 {
 				t.Fatalf("expected one %s, got %d with commit error %v", tc.settlement, settlements.Load(), commitErr)
 			}

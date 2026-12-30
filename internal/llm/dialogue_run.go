@@ -150,7 +150,7 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		runCtx.Turn.saveTranscript(result.Transcript)
 	}
 	if r.billingActive {
-		if e.waitBilling(ctx, runCtx.Billing) {
+		if e.Billing().Wait(ctx, runCtx.Billing) {
 			result.Usage = runCtx.Billing.Usage()
 		}
 	}

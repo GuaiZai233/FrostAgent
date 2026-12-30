@@ -442,7 +442,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 	}()
 	// Temporary and completion runs own their billing, never a sender-lane ledger.
-	var independentBilling *llm.BillingRunState
+	var independentBilling *agentservice.BillingRunState
 	validDelivery := func() bool {
 		return wake == nil || (wake.ctx.Err() == nil && wake.destination.allowed(turn.Context()))
 	}
@@ -468,10 +468,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		var receipt string
 		if wake != nil {
 			if wake.destination.allowed(turn.Context()) {
-				receipt = engine.UnreportedBillingReceipt(wake.ctx, independentBilling)
+				receipt = engine.Billing().UnreportedReceipt(wake.ctx, independentBilling)
 			}
 		} else if tempChat != nil {
-			receipt = engine.UnreportedBillingReceipt(engine.Context(), independentBilling)
+			receipt = engine.Billing().UnreportedReceipt(engine.Context(), independentBilling)
 		} else {
 			receipt = turn.UnreportedReceipt(engine)
 		}
@@ -1122,7 +1122,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 
 	if engine != nil {
-		var billingState *llm.BillingRunState
+		var billingState *agentservice.BillingRunState
 		if wake != nil {
 			billingState = wake.billing
 			independentBilling = billingState
@@ -1131,7 +1131,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if event.PokeID != "" {
 				taskID = fmt.Sprintf("qq_%d_%s", event.UserID, event.PokeID)
 			}
-			billingState = &llm.BillingRunState{
+			billingState = &agentservice.BillingRunState{
 				Platform:      "qq",
 				ExternalID:    strconv.FormatInt(event.UserID, 10),
 				DisplayName:   senderDisplayName(event),
@@ -1478,7 +1478,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			replyText = wake.failureNotice(runResult.Error)
 			replyParts = []string{replyText}
 			deliveries.SetFinalMessage(nil)
-			receiptText = engine.UnreportedBillingReceipt(wake.ctx, billingState)
+			receiptText = engine.Billing().UnreportedReceipt(wake.ctx, billingState)
 		} else if billingState != nil && billingState.BillingActive {
 			receipt := billingState.Receipt()
 			if wake == nil && runResult.Error != nil && receipt.IterationsBilled == 0 {

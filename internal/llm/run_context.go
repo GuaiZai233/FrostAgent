@@ -3,7 +3,6 @@ package llm
 import (
 	"context"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -11,24 +10,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
-
-// BillingRunState tracks request-level billing context and accumulates consumption across tool loop iterations.
-type BillingRunState struct {
-	mu               sync.Mutex
-	nextCall         uint64
-	pending          int
-	idle             chan struct{}
-	usage            core.Usage
-	Platform         string
-	ExternalID       string
-	DisplayName      string
-	TaskID           string
-	WelcomeGranted   bool
-	TotalBilledMinor int64
-	LastBalanceMinor int64
-	BillingActive    bool
-	IterationsBilled int
-}
 
 // RunContext contains request-local state that tools must not read from the
 // shared Engine, otherwise concurrent sessions can cross-send or mix owners.

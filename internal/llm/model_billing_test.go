@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,8 +27,10 @@ type interruptedSession struct {
 func (*interruptedSession) CatalogRevision() int64 { return 1 }
 
 func (s *interruptedSession) Chat(ctx context.Context, _ modelservice.Workload, _ core.ChatRequest, _ time.Duration, _ func(context.Context, string) error) (*core.ChatResponse, error) {
-	close(s.started)
-	<-ctx.Done()
+	if s.started != nil {
+		close(s.started)
+		<-ctx.Done()
+	}
 	out := &core.ChatResponse{
 		Message: core.ChatMessage{Content: "late", ToolCalls: []core.ToolCall{{ID: "late"}}},
 		Usage:   &core.Usage{PromptTokens: 12, CompletionTokens: 6, TotalTokens: 18},
@@ -39,13 +42,22 @@ func (s *interruptedSession) Chat(ctx context.Context, _ modelservice.Workload, 
 }
 
 func TestModelServiceSettlesWithoutReturningLateResult(t *testing.T) {
-	for _, reason := range []string{"caller", "provider", "consumer", "failed"} {
+	for _, reason := range []string{"caller", "provider", "consumer", "failed", "during commit"} {
 		t.Run(reason, func(t *testing.T) {
 			var commits, releases atomic.Int32
+			committing, proceed := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(proceed) })
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
+				case r.URL.Path == "/v1/billing/llm/reservations":
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{Decision: billing.DecisionReserved, ReservationID: "reservation"}})
+					return
 				case strings.HasSuffix(r.URL.Path, "/commit"):
 					commits.Add(1)
+					if reason == "during commit" {
+						close(committing)
+						<-proceed
+					}
 					var payload map[string]int64
 					if json.NewDecoder(r.Body).Decode(&payload) != nil || payload["actual_minor"] != 24 {
 						t.Error("wrong settlement amount")
@@ -58,11 +70,16 @@ func TestModelServiceSettlesWithoutReturningLateResult(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{BalanceMinor: 100}})
 			}))
 			defer server.Close()
+			defer resume()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			life := pluginlife.New(t.Context(), nil)
 			defer life.Close()
 			s := &interruptedSession{started: make(chan struct{}), fail: reason == "failed"}
+			started := s.started
+			if reason == "during commit" {
+				started, s.started = committing, nil
+			}
 			var client modelservice.Client
 			consumer := modelservice.LegacyConsumer("test", &client)
 			provider := pluginlife.Definition{
@@ -81,12 +98,20 @@ func TestModelServiceSettlesWithoutReturningLateResult(t *testing.T) {
 				Enabled: true, Timeout: time.Second, CustomPromptPricePerMillion: &prompt, CustomCompletionPricePerMillion: &completion,
 			}}
 			state := &BillingRunState{BillingActive: true}
+			call, err := e.Billing().Prepare(ctx, state, client.Provider(modelservice.WorkloadDialogue, time.Second), core.ChatRequest{Model: "synthetic-model"}, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			type settledResponse struct {
+				response       *core.ChatResponse
+				err, commitErr error
+			}
 			done := make(chan settledResponse, 1)
 			go func() {
-				out, err, commitErr := e.chatAndSettle(ctx, client.Provider(modelservice.WorkloadDialogue, time.Second), core.ChatRequest{Model: "synthetic-model"}, "reservation", state)
+				out, err, commitErr := call.Chat(runCanceled)
 				done <- settledResponse{out, err, commitErr}
 			}()
-			receiveInjection(t, s.started)
+			receiveInjection(t, started)
 			wantErr := pluginlife.ErrRetired
 			if reason == "caller" {
 				cancel()
@@ -100,6 +125,7 @@ func TestModelServiceSettlesWithoutReturningLateResult(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			resume()
 			got := receiveInjection(t, done)
 			wait, stop := context.WithTimeout(t.Context(), 3*time.Second)
 			defer stop()

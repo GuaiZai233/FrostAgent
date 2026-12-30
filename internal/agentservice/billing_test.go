@@ -1,0 +1,237 @@
+package agentservice
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/GuaiZai233/FrostAgent/internal/billing"
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+)
+
+type billingProvider func(context.Context, core.ChatRequest) (*core.ChatResponse, error)
+
+func (f billingProvider) Chat(ctx context.Context, request core.ChatRequest) (*core.ChatResponse, error) {
+	return f(ctx, request)
+}
+
+func TestBillingReservationOwnership(t *testing.T) {
+	for _, mode := range []string{"pending", "reserved", "guard", "parallel", "committing", "guard during commit", "panic", "welcome", "invalid"} {
+		t.Run(mode, func(t *testing.T) {
+			wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancel(wait)
+			defer cancel()
+			started, proceed := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(proceed) })
+			var revoked atomic.Bool
+			var reserves, calls, commits, releases atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				const base = "/v1/billing/llm/reservations"
+				result := billing.LLMReservationResult{BalanceMinor: 20}
+				switch r.URL.Path {
+				case base:
+					reserves.Add(1)
+					if mode == "pending" {
+						close(started)
+						<-proceed
+					}
+					result.Decision, result.ReservationID = billing.DecisionReserved, "fixture-hold"
+					if mode == "invalid" {
+						result.ReservationID = ""
+					}
+					if mode == "welcome" {
+						result.Decision, result.ReservationID = billing.DecisionWelcome, ""
+					}
+				case base + "/fixture-hold/commit":
+					if commits.Add(1) == 1 && (mode == "committing" || mode == "guard during commit") {
+						close(started)
+						<-proceed
+					}
+				case base + "/fixture-hold/release":
+					releases.Add(1)
+					want := billing.ReasonRequestCancelled
+					if mode == "panic" {
+						want = billing.ReasonModelFailed
+					}
+					var body struct {
+						Reason string `json:"reason"`
+					}
+					if json.NewDecoder(r.Body).Decode(&body) != nil || body.Reason != want {
+						t.Errorf("release reason %q", body.Reason)
+					}
+				default:
+					t.Errorf("unexpected operation %s", r.URL.Path)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": result})
+			}))
+			defer server.Close()
+			defer resume()
+			meter := NewBilling(billing.NewClient(server.URL, "fixture-token", 3*time.Second), billing.Config{Enabled: true, Timeout: 3 * time.Second}, nil)
+			state := &BillingRunState{Platform: "fixture", ExternalID: "private-payer", TaskID: "fixture-turn", BillingActive: true}
+			provider := billingProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+				calls.Add(1)
+				if mode == "panic" {
+					panic("provider unavailable")
+				}
+				return &core.ChatResponse{Message: core.ChatMessage{Content: "answer"}, Usage: &core.Usage{PromptTokens: 2, CompletionTokens: 4, TotalTokens: 6}}, nil
+			})
+			request := core.ChatRequest{Model: "fixture", Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "private-prompt"}}}
+			var call PreparedCall
+			var err error
+			prepared := make(chan struct{})
+			go func() {
+				call, err = meter.Prepare(ctx, state, provider, request, "fixture")
+				close(prepared)
+			}()
+			await := func(done <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-done:
+				case <-wait.Done():
+					t.Fatal("billing worker stalled")
+				}
+			}
+			if mode == "pending" {
+				await(started)
+				cancel()
+			}
+			await(prepared)
+			if mode == "pending" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("pending charge: %v", err)
+				}
+				resume()
+			} else if mode == "invalid" {
+				if err == nil {
+					t.Fatal("empty reservation accepted")
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			defer call.Cancel()
+			if raw, err := json.Marshal([]any{meter, state, call}); err != nil || string(raw) != "[{},{},{}]" {
+				t.Fatal("exposed billing or request data")
+			}
+			if mode == "reserved" {
+				cancel()
+			}
+			if mode == "guard" {
+				revoked.Store(true)
+			}
+			var replies atomic.Int32
+			invoke := func() {
+				out, modelErr, commitErr := call.Chat(func(context.Context) bool { return revoked.Load() })
+				if commitErr != nil {
+					t.Error(commitErr)
+				}
+				if out != nil || modelErr == nil {
+					replies.Add(1)
+				}
+			}
+			if mode == "parallel" {
+				var wg sync.WaitGroup
+				for range 8 {
+					wg.Go(invoke)
+				}
+				wg.Wait()
+			} else if mode == "committing" || mode == "guard during commit" {
+				finished := make(chan struct{})
+				go func() { invoke(); close(finished) }()
+				await(started)
+				if mode == "committing" {
+					cancel()
+					await(finished)
+				} else {
+					revoked.Store(true)
+				}
+				resume()
+				await(finished)
+			} else if mode != "reserved" {
+				invoke()
+			}
+			// An abandoned prepared call must release its hold without relying
+			// on a later invocation or the defer above.
+			if !state.Wait(wait) {
+				t.Fatal("reservation still pending")
+			}
+			copyOfCall := call
+			copyOfCall.Cancel()
+			invoke()
+			var wantCalls, wantReplies, wantCommits, wantReleases, wantTokens int32
+			switch mode {
+			case "pending", "reserved", "guard":
+				wantReleases = 1
+			case "panic":
+				wantCalls, wantReleases = 1, 1
+			case "committing", "guard during commit":
+				wantCalls, wantCommits, wantTokens = 1, 1, 6
+			case "parallel":
+				wantCalls, wantReplies, wantCommits, wantTokens = 1, 1, 1, 6
+			case "welcome":
+				wantCalls, wantReplies, wantTokens = 1, 1, 6
+			}
+			receipt := state.Receipt()
+			if reserves.Load() != 1 || calls.Load() != wantCalls || replies.Load() != wantReplies || commits.Load() != wantCommits || releases.Load() != wantReleases || receipt.IterationsBilled != int(wantCommits) || state.Usage().TotalTokens != int(wantTokens) || receipt.WelcomeGranted != (mode == "welcome") {
+				t.Fatalf("calls=%d replies=%d commits=%d releases=%d receipt=%+v usage=%+v", calls.Load(), replies.Load(), commits.Load(), releases.Load(), receipt, state.Usage())
+			}
+		})
+	}
+}
+
+// Cancel at the point where the estimator counts the tool schema, before
+// there is any HTTP request or reservation to settle.
+type cancelDuringEstimate struct{ cancel context.CancelFunc }
+
+func (v cancelDuringEstimate) MarshalJSON() ([]byte, error) {
+	v.cancel()
+	return []byte(`"string"`), nil
+}
+
+func TestBillingCanceledDuringEstimate(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{Decision: billing.DecisionWelcome}})
+	}))
+	defer server.Close()
+	meter := NewBilling(billing.NewClient(server.URL, "fixture-token", time.Second), billing.Config{Enabled: true, Timeout: time.Second}, nil)
+	state := &BillingRunState{BillingActive: true, TaskID: "fixture-turn"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	request := core.ChatRequest{Tools: []core.Tool{{Name: "fixture", Parameters: map[string]any{"type": cancelDuringEstimate{cancel}}}}}
+	call, err := meter.Prepare(ctx, state, nil, request, "fixture")
+	call.Cancel()
+	wait, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	if !state.Wait(wait) || !errors.Is(err, context.Canceled) || requests.Load() != 0 || state.Receipt().WelcomeGranted || state.NextCall() != 0 {
+		t.Fatalf("canceled estimate: err=%v requests=%d receipt=%+v", err, requests.Load(), state.Receipt())
+	}
+}
+
+func TestChargedCallWithoutClientFailsClosed(t *testing.T) {
+	var calls int
+	provider := billingProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+		calls++
+		return &core.ChatResponse{}, nil
+	})
+	var meter Billing
+	state := &BillingRunState{BillingActive: true}
+	if _, err := meter.Prepare(t.Context(), state, provider, core.ChatRequest{}, "fixture"); err == nil || !strings.Contains(err.Error(), "billing") || calls != 0 {
+		t.Fatalf("unexpected charged call: %v", err)
+	}
+	call, err := meter.Prepare(t.Context(), nil, provider, core.ChatRequest{}, "exempt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err, commitErr := call.Chat(nil); err != nil || commitErr != nil || calls != 1 {
+		t.Fatalf("exempt call: %v, %v", err, commitErr)
+	}
+}

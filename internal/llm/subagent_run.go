@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -629,39 +629,42 @@ loop:
 			break
 		}
 
-		var reservationID string
-		holdDone := func() {}
-		if billingActive {
-			var reservation llmReservation
-			var err error
-			reservation, holdDone, err = e.reserveSubagentCall(ctx, runCtx, model, reqMsgs, reqTools, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
-			if err != nil {
-				holdDone()
-				if runCanceled(parent) {
-					return report, context.Canceled
-				}
-				if ctx.Err() != nil {
-					timedOut = true
-					break
-				}
+		chatReq := core.ChatRequest{
+			Model:         model,
+			Messages:      reqMsgs,
+			Tools:         reqTools,
+			ToolChoice:    toolChoice,
+			BoundedOutput: true,
+			MaxTokens:     e.BillingConfig.MaxOutputTokens,
+			Route:         core.RouteContext{Platform: runCtx.RouteScope.Platform, GroupID: runCtx.RouteScope.GroupID},
+			TraceID:       runCtx.SessionID,
+			UsageModule:   string(modelservice.WorkloadSubagent),
+		}
+		provider := calledProvider{LLMProvider: e.SubagentProvider, admission: admission}
+		call, err := e.Billing().Prepare(ctx, callBilling, provider, chatReq, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
+		if err != nil {
+			if runCanceled(parent) {
+				return report, context.Canceled
+			}
+			if ctx.Err() != nil {
+				timedOut = true
+				break
+			}
+			var refusal *agentservice.InsufficientFunds
+			if errors.As(err, &refusal) {
+				report.Report = "余额不足，子Agent已停止：" + billing.FormatInsufficientFundsMessage(refusal.BalanceMinor)
+			} else {
 				e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID)
-				report.Status, report.Report = SubagentStatusFailed, "计费服务暂时不可用，子Agent已停止。"
-				finished = true
-				break
+				report.Report = "计费服务暂时不可用，子Agent已停止。"
 			}
-			if reservation.Insufficient {
-				holdDone()
-				report.Status = SubagentStatusFailed
-				report.Report = "余额不足，子Agent已停止：" + billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
-				finished = true
-				break
-			}
-			reservationID = reservation.ID
-			// The principal may have been locked while the reservation was
-			// pending; no model call (and no charge) happens after that.
+			report.Status = SubagentStatusFailed
+			finished = true
+			break
+		}
+		// The principal may have been locked while the reservation was pending.
+		if billingActive {
 			if err := e.subagentAccess(ctx, runCtx); err != nil {
-				e.releaseReservationAsync(reservationID, runCtx.Billing, billing.ReasonRequestCancelled)
-				holdDone()
+				call.Cancel()
 				if runCanceled(parent) {
 					return report, context.Canceled
 				}
@@ -676,20 +679,7 @@ loop:
 				break
 			}
 		}
-
-		chatReq := core.ChatRequest{
-			Model:         model,
-			Messages:      reqMsgs,
-			Tools:         reqTools,
-			ToolChoice:    toolChoice,
-			BoundedOutput: true,
-			MaxTokens:     e.BillingConfig.MaxOutputTokens,
-			Route:         core.RouteContext{Platform: runCtx.RouteScope.Platform, GroupID: runCtx.RouteScope.GroupID},
-			TraceID:       runCtx.SessionID,
-			UsageModule:   string(modelservice.WorkloadSubagent),
-		}
-		resp, err, commitErr := e.chatAndSettle(ctx, calledProvider{LLMProvider: e.SubagentProvider, admission: admission}, chatReq, reservationID, callBilling)
-		holdDone()
+		resp, err, commitErr := call.Chat(runCanceled)
 		report.Iterations = i + 1
 		if err != nil {
 			if runCanceled(parent) {
@@ -878,83 +868,6 @@ loop:
 		fmt.Sprintf("【子Agent结束】agent=%s run=%s status=%s iterations=%d steps=%d tokens=%d", def.Name, report.RunID, report.Status, report.Iterations, len(report.Steps), report.TotalTokens),
 		"【子Agent结束】"+def.Name+" "+report.Status, runCtx.SessionID)
 	return report, nil
-}
-
-// reserveSubagentCall reserves one billed subagent call without stranding a
-// hold on cancellation. The reservation request itself is not canceled (it is
-// bounded by the billing timeout), so the billing service never creates a hold
-// whose ID the run did not see. The run stops waiting when ctx ends; a
-// reservation that arrives after that is released in the background.
-func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, model string, msgs []core.ChatMessage, tools []core.Tool, label string) (llmReservation, func(), error) {
-	type reserved struct {
-		reservation llmReservation
-		err         error
-	}
-	state := runCtx.Billing
-	state.beginCall()
-	done := make(chan reserved, 1)
-	// claimed decides once who owns the result: the waiting run, or the
-	// background release after the run gave up.
-	var claimed atomic.Bool
-	go func() {
-		defer state.endCall()
-		reservation, err := e.reserveLLMCall(context.WithoutCancel(ctx), runCtx, model, msgs, tools, label)
-		if claimed.CompareAndSwap(false, true) {
-			// The receiver owns a second count until it has registered the
-			// hold with a release or settlement worker, so the ledger is never
-			// idle while a known hold is outstanding.
-			state.beginCall()
-			done <- reserved{reservation, err}
-			return
-		}
-		if err != nil || reservation.ID == "" {
-			return
-		}
-		e.releaseReservation(reservation.ID, state, billing.ReasonRequestCancelled)
-	}()
-	handoff := func() func() {
-		var once sync.Once
-		return func() { once.Do(state.endCall) }
-	}
-	select {
-	case value := <-done:
-		return value.reservation, handoff(), value.err
-	case <-ctx.Done():
-		if claimed.CompareAndSwap(false, true) {
-			return llmReservation{}, func() {}, ctx.Err()
-		}
-		// The result was already handed over; chatAndSettle releases it if
-		// the run is canceled.
-		value := <-done
-		return value.reservation, handoff(), value.err
-	}
-}
-
-// releaseReservationAsync returns an unused hold without keeping the caller
-// (and its parallel slot) waiting. The release is tracked in the run's billing
-// ledger, so the turn still waits for it before settling. A welcome grant has
-// no hold to release.
-func (e *Engine) releaseReservationAsync(reservationID string, state *BillingRunState, reason string) {
-	if reservationID == "" {
-		return
-	}
-	state.beginCall()
-	go func() {
-		defer state.endCall()
-		e.releaseReservation(reservationID, state, reason)
-	}()
-}
-
-// releaseReservation returns an unused hold to the user. The request is not
-// bound to the run, which may already be canceled.
-func (e *Engine) releaseReservation(reservationID string, state *BillingRunState, reason string) {
-	bctx, cancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout)
-	defer cancel()
-	if released, err := e.BillingClient.ReleaseLLM(bctx, reservationID, reason); err != nil {
-		e.Log().Error(logs.SYSTEM, fmt.Sprintf("释放预扣款失败 (%s): %v", reservationID, err))
-	} else if released != nil {
-		state.setBalance(released.BalanceMinor, false)
-	}
 }
 
 // gateSubagentReport runs the final report through the tool result security

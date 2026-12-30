@@ -91,7 +91,7 @@ func (e *Engine) runScheduled(ctx context.Context, task agentservice.ScheduledTa
 			return result, err
 		}
 		var settlement modelservice.Settlement
-		response, callErr := chatRecovered(settlement.WithContext(ctx), e.Provider, core.ChatRequest{
+		response, callErr := agentservice.ChatRecovered(settlement.WithContext(ctx), e.Provider, core.ChatRequest{
 			Model: model, Messages: withSecurityNotice(messages, warning), Tools: definitions,
 			// Attribute to the existing dialogue route in global usage; the
 			// scheduler stores per-run accounting separately.

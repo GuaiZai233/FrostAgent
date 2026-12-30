@@ -132,6 +132,24 @@ func (c *Client) Provider(w Workload, timeout time.Duration) *Provider {
 	return &Provider{client: c, workload: w, timeout: timeout}
 }
 
+// PinSnapshot captures the current model generation across work outside Chat,
+// e.g. a billing reservation before the call and its settlement afterwards.
+// Keep explicit snapshots (including stale ones) even for wrapped providers.
+// A standalone provider without a service snapshot has no generation to check.
+func PinSnapshot(ctx context.Context, provider core.LLMProvider) (context.Context, func() bool) {
+	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
+	if p, ok := provider.(*Provider); ok && p != nil && s == nil {
+		capture, cancel := context.WithTimeout(ctx, p.timeout)
+		defer cancel()
+		s = p.client.Snapshot(capture)
+		ctx = p.client.WithSnapshot(ctx, s)
+	}
+	if s == nil {
+		return ctx, nil
+	}
+	return ctx, s.service.Available
+}
+
 func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
