@@ -136,7 +136,7 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 		sessionAllowed: cfg.SessionAllowed,
 	}
 	modelVisible := cfg.ModelVisible
-	var bindDependency func(*pluginlife.Run, string) pluginpoc.ExtensionClient
+	var bindDependency pluginpoc.DependencyBinder
 	if slices.Contains(cfg.Spec.RequiresServices, modelservice.Name) || slices.Contains(cfg.Spec.OptionalServices, modelservice.Name) {
 		bindDependency = modelts.BindDependency
 	}

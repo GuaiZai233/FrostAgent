@@ -39,7 +39,7 @@ func TestServiceBudgetRequiresBinding(t *testing.T) {
 	// The presence of the binder alone must not raise their limits.
 	b := &extensionBridge{ext: &Extension{
 		run: run.Load(), spec: ExtensionSpec{RequiresServices: consumer.RequiresServices},
-		bindDependency: func(*pluginlife.Run, string) ExtensionClient { return nil },
+		bindDependency: func(context.Context, *pluginlife.Run, string) (ExtensionClient, error) { return nil, nil },
 	}}
 	payload := encode(extensionServicePayload{Service: "balance", Operation: "query", Input: encode(strings.Repeat("x", maxText))})
 	if _, err := b.serveService(t.Context(), payload); !errors.Is(err, ErrQuota) || calls.Load() != 0 {

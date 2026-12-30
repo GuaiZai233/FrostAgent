@@ -41,11 +41,69 @@ test('controlled fixture bundles rebuild deterministically from TypeScript', () 
     'extension-resources',
     'extension-model',
     'extension-model-consumer',
+    'extension-agent',
   ]);
   for (const pkg of Object.values(packages)) {
     assert.equal(typeof pkg.script, 'string');
     assert(pkg.script.length > 0);
     assert(!pkg.script.includes('\r'));
+  }
+});
+
+test('scheduled agent carries only its own transcript across reviewed queries', async () => {
+  const run = load('extension-agent');
+  const started = JSON.parse((await run('start')).result.data);
+  assert.deepEqual(started.services, [{ name: 'agent', operations: ['scheduled'] }]);
+  assert.deepEqual(started.requires, [{ name: 'model', optional: false }]);
+  assert.deepEqual(started.capabilities, ['agent.query']);
+  const task = {
+    instruction: 'check the forecast', localTime: '08:00', timezone: 'UTC',
+    tools: [{ Name: 'forecast' }], warning: 'temporary notice',
+  };
+  const calls = [1, 2].map((i) => ({
+    ID: `call-${i}`, Type: 'function',
+    Function: { Name: 'forecast', Arguments: JSON.stringify({ day: i }) },
+  }));
+  async function step(input, response) {
+    const { result, calls } = await run('service', JSON.stringify({
+      service: 'agent', operation: 'scheduled', input: JSON.stringify(input),
+    }), () => success(JSON.stringify(response)));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'service.call');
+    const request = JSON.parse(calls[0].payload);
+    assert.equal(request.service, 'model');
+    assert.equal(request.operation, 'chat');
+    const chat = JSON.parse(request.input);
+    assert.equal(chat.workload, 'dialogue');
+    assert.deepEqual(Object.keys(chat.request).sort(), ['BoundedOutput', 'MaxTokens', 'Messages', 'Tools']);
+    assert.deepEqual(chat.request.Tools, task.tools);
+    return { result, messages: chat.request.Messages };
+  }
+  const first = await step(task, { Message: { Content: null, ToolCalls: calls } });
+  assert.equal(first.messages[1].Content, task.warning);
+  assert.match(first.messages[2].Content, /check the forecast/);
+  const action = JSON.parse(first.result.data);
+  assert.deepEqual(action.query, calls);
+  const second = await step({
+    ...task, warning: '', continuation: { state: action.state, results: ['rain', 'sun'] },
+  }, { Message: { Content: 'take an umbrella' }, Usage: { TotalTokens: 13 } });
+  assert.deepEqual(second.messages.slice(-3), [
+    { Role: 'assistant', Content: null, ToolCalls: calls },
+    { Role: 'tool', Content: 'rain', ToolCallID: 'call-1' },
+    { Role: 'tool', Content: 'sun', ToolCallID: 'call-2' },
+  ]);
+  assert.equal(second.messages.length, 5);
+  assert.deepEqual(JSON.parse(second.result.data), { output: 'take an umbrella' });
+  const silent = { ID: 'finish', Function: { Name: 'stay_silent', Arguments: '{}' } };
+  const fresh = await step(task, { Message: { ToolCalls: [silent] } });
+  assert.equal(fresh.messages.length, 3);
+  assert.deepEqual(JSON.parse(fresh.result.data), { silent: true });
+  for (const response of [
+    { Message: { Content: 'partial' }, OutputTruncated: true },
+    { Message: { ToolCalls: [silent, ...calls] } },
+    { error: 'unavailable' },
+  ]) {
+    assert.deepEqual((await step(task, response)).result, failure);
   }
 });
 

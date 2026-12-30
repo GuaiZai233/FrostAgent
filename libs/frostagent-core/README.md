@@ -4,7 +4,7 @@
 
 ## 受控扩展实验入口（非稳定第三方 SDK）
 
-仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，访问 Phase 3B 资源服务的 `extension-resources`，以及 Phase 4B 的模型提供方 `extension-model` 与消费者 `extension-model-consumer`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
+仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，访问 Phase 3B 资源服务的 `extension-resources`，Phase 4B 的模型提供方 `extension-model` 与消费者 `extension-model-consumer`，以及 Phase 4C 的定时 Agent `extension-agent`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
 
 宿主能力由 `CapabilityGate` 的 `Stage` 与 `Commit` 管理。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只收到宿主签发的 `CapabilityScope`，包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。
 
@@ -14,7 +14,23 @@
 
 `agentservice.Delivery` 仅供可信 Go 适配器处理审核后的回复和投递状态。SDK 不接收官方 Agent 的原始模型消息、内部对话记录、模型续接状态或平台确认标识。收到模型文本或流式增量不代表消息已投递，受控扩展也不能据此确认平台发送成功。
 
-`agent` 服务的 `scheduled` 操作目前只有可信 Go 绑定。`TestPluginScheduledAgentService` 用同一个定时任务调度器验证 Go Agent 替换，以及官方 Agent 对 Go 和 TS 模型服务的依赖恢复。普通 JSON 扩展不能声明这个服务，也不能通过序列化输入指定任务身份、授予工具权限或确认投递。TypeScript Agent 注册入口尚未开放。
+### 用 TypeScript 提供定时 Agent
+
+[extension-agent](examples/extension-fixture/agent.ts) 调用 [provideScheduledAgent](src/agent.ts) 注册 `agent` 的 `scheduled` 操作，并用 `requireModel(core)` 声明对 `model` 的依赖。启用 `plugins` 构建后，可信 Go 调用方通过 `Manager.RegisterControlledAgent` 为当前运行实例注册固定摘要制品。显式授予 `agent.query` 后，授权处理器还须对 `authorize` 收到的工具名数组返回 JSON 布尔值 `true`。调度器独立核验任务授权、只读声明和版本。实例重建需要重新注册和授权。普通 JSON 扩展不能声明 `agent`。
+
+每一步接收任务指令、计划时间、时区、可用工具和临时安全提醒。脚本选择一种结果。
+
+| 返回值 | 后续处理 |
+| --- | --- |
+| `{ query, state }` | 按批审核并执行查询。下一步通过 `continuation.state` 取回本轮 JSON 状态，`continuation.results` 按请求顺序返回已审核的结果。 |
+| `{ output }` | 可信层检查完整正文，调度器负责投递或返回预览。 |
+| `{ silent: true }` | 正常结束，不投递。 |
+
+示例每步最多调用一次 `model.chat`，使用 `dialogue` 和同一份任务路由快照，输出上限为 2048 tokens。查询累计最多四次，单次参数、单次结果和最终正文各限 8192 字节。工具返回值通过受控服务传递，普通能力的 4096 字节限制保持不变。模型计量、路由、任务身份和预览权限由可信代码决定。取消、撤权或依赖停用会丢弃迟到的正文，已完成的模型请求仍计入用量。
+
+`TestPluginScheduledTypeScriptAgent` 验证同一调度器切换 Go 和 TS Agent，并分别使用 Go 和 TS 模型。`TestPluginScheduledTypeScriptColdStart` 在从未注册官方 Agent 的实例里运行双 TS 组合。当前范围仅为隔离装配的定时任务，普通对话和默认发行版仍沿用原入口。
+
+### 其他受控扩展
 
 `balance-query` 通过公共服务 `balance` 的 `configured` 和 `query` 操作探测可用性和查询余额。`configured` 表示提供方是否已配置，不授予执行权限。替换提供方不会重置 `balance_query` 的单项开关，也不会把内置提供方的凭据交给 TS。
 
@@ -79,7 +95,7 @@ pnpm --filter frostagent_core test
 go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'
 go test -tags plugins,purego ./internal/pluginstorage
 go test -tags plugins,purego ./internal/modelservice/modelts
-go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension|TestPluginAgentGateWithoutEngine'
+go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension|TestPluginAgentGateWithoutEngine|TestPluginScheduled'
 go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 ```
 

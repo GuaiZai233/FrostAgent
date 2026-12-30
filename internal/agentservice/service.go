@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
@@ -103,7 +104,21 @@ func (c *Client) RunScheduledAgent(ctx context.Context, in ScheduledInput) (Sche
 // Provide is the trusted Go binding, not the implementation of the agent.
 // It owns review and connector grants even when the handler is replaced.
 func Provide(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, prepare PrepareScheduled) error {
-	if run == nil || strings.TrimSpace(instance) == "" || controller == nil || prepare == nil {
+	if prepare == nil {
+		return pluginlife.ErrOperation
+	}
+	return ProvideGuarded(run, instance, controller, logger, func(ctx context.Context, scope modelservice.Scope, _ func() error) (string, ScheduledHandler, error) {
+		return prepare(ctx, scope)
+	}, func() bool { return true }, nil)
+}
+
+// A guarded binding also checks the original request before nested calls.
+// The provider and VM each have detached, asynchronously canceled contexts.
+type GuardedPrepare func(context.Context, modelservice.Scope, func() error) (string, ScheduledHandler, error)
+
+// ProvideGuarded additionally bounds calls by a revocable provider grant.
+func ProvideGuarded(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, prepare GuardedPrepare, valid func() bool, revoked <-chan struct{}) error {
+	if run == nil || strings.TrimSpace(instance) == "" || controller == nil || prepare == nil || valid == nil {
 		return pluginlife.ErrOperation
 	}
 	return run.ProvideService(Name, map[string]pluginlife.Handler{
@@ -115,10 +130,28 @@ func Provide(run *pluginlife.Run, instance string, controller *security.Controll
 			if !req.service.MatchesCall(ctx, run) || !req.used.CompareAndSwap(false, true) {
 				return nil, pluginlife.ErrRetired
 			}
-			if err := req.live(); err != nil {
+			live := func() error {
+				if !valid() {
+					return pluginlife.ErrRetired
+				}
+				return req.live()
+			}
+			if err := live(); err != nil {
 				return nil, err
 			}
-			model, handle, err := prepare(ctx, req.input.Scope)
+			if revoked != nil {
+				call, cancel := context.WithCancel(ctx)
+				defer cancel()
+				go func() {
+					select {
+					case <-call.Done():
+					case <-revoked:
+						cancel()
+					}
+				}()
+				ctx = call
+			}
+			model, handle, err := prepare(ctx, req.input.Scope, live)
 			req.model = model
 			if err != nil {
 				return nil, err
@@ -126,7 +159,7 @@ func Provide(run *pluginlife.Run, instance string, controller *security.Controll
 			// Restored tasks keep their IDs but must not share an access record.
 			actor := security.Principal{Platform: "system", UserID: instance + "/" + req.input.TaskID}
 			gate := NewGate(controller, logger, actor, instance, "", req.input.Preview)
-			out, err := runScheduled(ctx, req.input, &gate, model, handle, req.live)
+			out, err := runScheduled(ctx, req.input, &gate, model, handle, live)
 			req.usage = out.Usage
 			return scheduledReply{out.Output, out.Silent}, err
 		},
