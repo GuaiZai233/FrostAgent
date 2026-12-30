@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 
+	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
@@ -87,6 +89,75 @@ func TestScheduledBindingRejectsForeignRun(t *testing.T) {
 	deny(ctx, owner)
 }
 
+func TestScheduledPrivateToolContinuation(t *testing.T) {
+	base := []core.ChatMessage{{Role: core.RoleSystem, Content: "forecast"}, {Role: core.RoleUser, Content: "weather"}}
+	calls := []core.ToolCall{{ID: "same", Type: "function", Function: core.ToolCallFunction{Name: "forecast", Arguments: "{}"}}}
+	result := core.ChatMessage{Role: core.RoleTool, ToolCallID: "same", Content: "rain"}
+	signed := func(value string) *core.ChatResponse {
+		return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "", ToolCalls: slices.Clone(calls),
+			ProviderState: &core.ProviderState{Content: json.RawMessage(value)}}}
+	}
+	one, two := signed(`"private-one"`), signed(`"private-two"`)
+	client := turn{called: true}
+	client.prepareMessages(base)
+	first := client.publicResponse(one)
+	if first.Message.ProviderState != nil || one.Message.ProviderState == nil {
+		t.Fatal("private state exposed or erased")
+	}
+	client.reviewedQuery(calls, []string{"rain"})
+	transcript := append(slices.Clone(base), first.Message, result)
+	for _, change := range []string{"prompt", "text", "arguments", "call ID", "result", "duplicate", "different query", "other task"} {
+		t.Run(change, func(t *testing.T) {
+			other := client
+			messages := slices.Clone(transcript)
+			messages[2].ToolCalls = slices.Clone(calls)
+			switch change {
+			case "prompt":
+				messages[0].Content = "other"
+			case "text":
+				messages[2].Content = "edited"
+			case "arguments":
+				messages[2].ToolCalls[0].Function.Arguments = `{"day":"tomorrow"}`
+			case "call ID":
+				messages[2].ToolCalls[0].ID = "other"
+			case "result":
+				messages[3].Content = "sun"
+			case "duplicate":
+				messages = append(messages, messages[2:]...)
+			case "different query":
+				other = turn{called: true}
+				other.prepareMessages(base)
+				other.publicResponse(one)
+				other.reviewedQuery([]core.ToolCall{{ID: "other"}}, []string{"rain"})
+			case "other task":
+				other = turn{}
+			}
+			other.prepareMessages(messages)
+			for _, m := range messages {
+				if m.ProviderState != nil {
+					t.Fatal("reused private state")
+				}
+			}
+		})
+	}
+	// A temporary warning can come and go. Repeating a public call ID in a
+	// later batch must not swap the two distinct native signatures.
+	client.warning = "temporary"
+	warned := slices.Insert(slices.Clone(transcript), 1, core.ChatMessage{Role: core.RoleSystem, Content: client.warning})
+	client.prepareMessages(warned)
+	if warned[1].Content != client.warning || warned[3].ProviderState != one.Message.ProviderState {
+		t.Fatal("warning displaced tool continuation")
+	}
+	second := client.publicResponse(two)
+	client.reviewedQuery(calls, []string{"rain"})
+	client.warning = ""
+	messages := append(transcript, second.Message, result)
+	client.prepareMessages(messages)
+	if messages[2].ProviderState != one.Message.ProviderState || messages[4].ProviderState != two.Message.ProviderState {
+		t.Fatal("native states did not follow their original positions")
+	}
+}
+
 func TestScheduledModelRejectsGuestAuthority(t *testing.T) {
 	for _, raw := range []string{
 		`{"workload":"vision","request":{}}`,
@@ -96,12 +167,14 @@ func TestScheduledModelRejectsGuestAuthority(t *testing.T) {
 		`{"workload":"dialogue","request":{"Route":{"GroupID":"other"}}}`,
 		`{"workload":"dialogue","request":{"Messages":[{"provider_state":{}}]}}`,
 		`{"workload":"dialogue","request":{"Endpoint":"untrusted"}}`,
+		`{"workload":"dialogue","request":{"Tools":[{"Name":"unlisted"}]}}`,
+		`{"workload":"dialogue","request":{"Tools":[{"Name":"forecast"},{"Name":"forecast"}]}}`,
 	} {
 		var value any
 		if err := json.Unmarshal([]byte(raw), &value); err != nil {
 			t.Fatal(err)
 		}
-		client := turn{snapshot: &modelservice.Snapshot{}, live: func() error { return nil }}
+		client := turn{snapshot: &modelservice.Snapshot{}, live: func() error { return nil }, tools: map[string]core.Tool{"forecast": {Name: "forecast"}}}
 		if _, err := client.Call(t.Context(), "chat", value); !errors.Is(err, pluginpoc.ErrInvalid) || client.called {
 			t.Errorf("accepted %s: %v", raw, err)
 		}

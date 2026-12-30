@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"reflect"
+	"slices"
 
 	"github.com/GuaiZai233/FrostAgent/internal/agent"
 	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
@@ -86,6 +88,68 @@ type turn struct {
 	model    string
 	usage    int
 	called   bool
+	warning  string
+	tools    map[string]core.Tool
+	history  []core.ChatMessage
+}
+
+// The fixture inserts the current safety notice after its system prompt only
+// for this request. Keep it in the model input but out of the turn history.
+// Reattach private state only after the entire prior exchange matches, including
+// the reviewed tool results. The native provider still checks the route and model.
+func (t *turn) prepareMessages(messages []core.ChatMessage) {
+	current := slices.Clone(messages)
+	notice := t.warning != "" && len(current) > 1 && reflect.DeepEqual(current[1], core.ChatMessage{Role: core.RoleSystem, Content: t.warning})
+	if notice {
+		current = slices.Delete(current, 1, 2)
+	}
+	if slices.EqualFunc(current, t.history, func(got, want core.ChatMessage) bool {
+		want.ProviderState = nil
+		return reflect.DeepEqual(got, want)
+	}) {
+		for i, previous := range t.history {
+			if previous.ProviderState != nil {
+				index := i
+				if notice && i > 0 {
+					index++
+				}
+				current[i].ProviderState = previous.ProviderState
+				messages[index].ProviderState = previous.ProviderState
+			}
+		}
+	}
+	t.history = current
+}
+
+func (t *turn) publicResponse(resp *core.ChatResponse) core.ChatResponse {
+	out := *resp
+	out.Message.ProviderState = nil
+	if resp.Message.Role != core.RoleAssistant || len(resp.Message.ToolCalls) == 0 {
+		t.history = nil
+		return out
+	}
+	// DecodeChat receives JSON arrays as []any. Compare against that same
+	// public shape even when the native response contained typed media parts.
+	previous := resp.Message
+	if parts, ok := previous.Content.([]core.ContentPart); ok {
+		raw, err := json.Marshal(parts)
+		if err != nil || json.Unmarshal(raw, &previous.Content) != nil {
+			t.history = nil
+			return out
+		}
+	}
+	t.history = append(t.history, previous)
+	return out
+}
+
+func (t *turn) reviewedQuery(calls []core.ToolCall, values []string) {
+	if !t.called || len(t.history) == 0 || !slices.Equal(t.history[len(t.history)-1].ToolCalls, calls) {
+		t.history = nil
+		return
+	}
+	for i, call := range calls {
+		t.history = append(t.history, core.ChatMessage{Role: core.RoleTool, ToolCallID: call.ID, Content: values[i]})
+	}
 }
 
 func (t *turn) WaitsForProvider(op string) bool   { return op == "chat" }
@@ -99,6 +163,17 @@ func (t *turn) Call(ctx context.Context, op string, input any) (any, error) {
 	if err != nil || workload != modelservice.WorkloadDialogue || req.Route != (core.RouteContext{}) {
 		return nil, pluginpoc.ErrInvalid
 	}
+	// The script selects tools by name. Forward the trusted definitions so
+	// JSON numbers outside JavaScript's safe integer range survive intact.
+	selected := make(map[string]bool, len(req.Tools))
+	for i, tool := range req.Tools {
+		definition, ok := t.tools[tool.Name]
+		if !ok || selected[tool.Name] {
+			return nil, pluginpoc.ErrInvalid
+		}
+		selected[tool.Name] = true
+		req.Tools[i] = definition
+	}
 	t.called = true
 	req.Route = core.RouteContext{Platform: t.route.Platform, GroupID: t.route.GroupID}
 	req.Model, req.UsageModule = t.model, string(workload)
@@ -106,6 +181,7 @@ func (t *turn) Call(ctx context.Context, op string, input any) (any, error) {
 	if req.MaxTokens <= 0 || req.MaxTokens > 2048 {
 		req.MaxTokens = 2048
 	}
+	t.prepareMessages(req.Messages)
 	var settlement modelservice.Settlement
 	ctx = settlement.WithContext(t.models.WithSnapshot(ctx, t.snapshot))
 	resp, err := t.models.Dialogue(0).Chat(ctx, req)
@@ -122,15 +198,17 @@ func (t *turn) Call(ctx context.Context, op string, input any) (any, error) {
 	if ctx.Err() != nil || t.live() != nil || resp == nil || resp.OutputTruncated {
 		return nil, pluginpoc.ErrDenied
 	}
-	out := *resp
-	out.Message.ProviderState = nil
-	return out, nil
+	return t.publicResponse(resp), nil
 }
 
 func (t *turn) handle(ctx context.Context, task agentservice.ScheduledTask) (result agentservice.ScheduledResult, err error) {
 	defer func() { result.Usage = t.usage }()
 	tools := []core.Tool{{Name: agent.StaySilentToolName, Description: "Finish without a notification", Parameters: map[string]any{"type": "object", "properties": map[string]any{}}}}
 	input := step{Instruction: task.Instruction, LocalTime: task.LocalTime, Timezone: task.Timezone, Warning: task.Warning, Tools: append(tools, task.Tools...)}
+	t.tools = make(map[string]core.Tool, len(input.Tools))
+	for _, tool := range input.Tools {
+		t.tools[tool.Name] = tool
+	}
 	ctx = context.WithValue(ctx, turnKey{}, t)
 	// Every continuation consumes at least one of the trusted task's four
 	// queries. There is no guest-controlled request identifier or global state.
@@ -139,6 +217,7 @@ func (t *turn) handle(ctx context.Context, task agentservice.ScheduledTask) (res
 			return result, err
 		}
 		t.called = false
+		t.warning = input.Warning
 		value, err := t.ext.CallService(ctx, agentservice.Name, "scheduled", input)
 		if err != nil {
 			return result, err
@@ -172,6 +251,7 @@ func (t *turn) handle(ctx context.Context, task agentservice.ScheduledTask) (res
 		if err != nil {
 			return result, err
 		}
+		t.reviewedQuery(a.Query, values)
 		input.Warning = notice
 		input.Continuation = &continuation{State: a.State, Results: values}
 	}

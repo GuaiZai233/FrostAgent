@@ -38,7 +38,12 @@ export const agent = defineExtension((core) => {
       messages.push({ Role: 'assistant', Content: reply.Content, ToolCalls: reply.ToolCalls });
       return { query: calls, state: { messages, ids: calls.map((c) => c.ID) } };
     }
-    if (typeof reply.Content !== 'string') throw Error();
-    return { output: reply.Content };
+    if (typeof reply.Content === 'string') return { output: reply.Content };
+    if (!Array.isArray(reply.Content)) throw Error();
+    const parts: string[] = [];
+    for (const part of reply.Content) {
+      if (typeof part?.text === 'string' && part.text !== '') parts.push(part.text);
+    }
+    return { output: parts.join('\n') };
   });
 });

@@ -98,6 +98,11 @@ test('scheduled agent carries only its own transcript across reviewed queries', 
   const fresh = await step(task, { Message: { ToolCalls: [silent] } });
   assert.equal(fresh.messages.length, 3);
   assert.deepEqual(JSON.parse(fresh.result.data), { silent: true });
+  const segmented = await step(task, { Message: { Content: [
+    { type: 'text', text: 'rain' }, { type: 'text' }, { type: 'image_url', image_url: { url: 'private' } },
+    { type: 'text', text: 'umbrella' },
+  ] } });
+  assert.deepEqual(JSON.parse(segmented.result.data), { output: 'rain\numbrella' });
   for (const response of [
     { Message: { Content: 'partial' }, OutputTruncated: true },
     { Message: { ToolCalls: [silent, ...calls] } },

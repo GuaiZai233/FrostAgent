@@ -89,7 +89,7 @@ var controlledFixtureDigests = map[string]string{
 	"extension-storage-fail":   "20bc8d42d1b4cb25d1c1b8a04502c0127711f1c47d365cecf0bb63cd3028c9b1",
 	"extension-resources":      "d009def51349a09f15165b61f45f25f12ac638329e9d4bf6285243c593b0c5fe",
 	"extension-model-consumer": "b823fd9b1356c76ebe9cfe3645c013060ad73695195296740ccf17053485d58f",
-	"extension-agent":          "05e6182302a12e347104b7f595ecd51b82d9b960f24963caf918b8c178b51900",
+	"extension-agent":          "824569bb1c1e326189e1b9a2204ae4a8e0dff68e61506de45bab04be839e35de",
 	"extension-model":          "0b03a0147dd2f1b5671cb5bd03357267fdff275c94fa4c5e4261a456c4af9e70",
 }
 

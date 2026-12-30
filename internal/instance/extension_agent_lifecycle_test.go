@@ -4,6 +4,7 @@ package instance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -92,10 +93,13 @@ func TestPluginScheduledTypeScriptConcurrent(t *testing.T) {
 					t.Error("mixed task or repeated first call")
 				}
 				first = group
-				return taskQuery(group)
+				reply := taskQuery("shared-id")
+				reply.Message.ProviderState = &core.ProviderState{Content: json.RawMessage(`"private-` + group + `"`)}
+				return reply
 			}
-			if first != group || len(req.Messages) != 4 || req.Messages[3].ToolCallID != group || req.Messages[3].Content != "result-"+group {
-				t.Error("crossed transcripts or snapshots")
+			if first != group || len(req.Messages) != 4 || req.Messages[3].ToolCallID != "shared-id" || req.Messages[3].Content != "result-"+group ||
+				req.Messages[2].ProviderState == nil || string(req.Messages[2].ProviderState.Content) != `"private-`+group+`"` {
+				t.Error("crossed transcripts, native continuation states or snapshots")
 			}
 			return taskAnswer("answer-" + group)
 		}}
@@ -153,6 +157,10 @@ func TestPluginScheduledTypeScriptFailure(t *testing.T) {
 				resp := taskQuery("q")
 				resp.Message.ToolCalls[0].Function.Name = "stay_silent"
 				return resp
+			case "unsafe-parts":
+				resp := taskAnswer("")
+				resp.Message.Content = []core.ContentPart{{Type: "text", Text: "part"}, {Type: "text", Text: "two"}}
+				return resp
 			case "truncated":
 				resp := taskAnswer("partial")
 				resp.OutputTruncated = true
@@ -168,7 +176,7 @@ func TestPluginScheduledTypeScriptFailure(t *testing.T) {
 		calls, queries int32
 		tokens         int
 	}{
-		{"invalid", 1, 0, 5}, {"silent", 1, 0, 5}, {"limit", 5, 4, 25}, {"unsafe", 1, 0, 7}, {"truncated", 1, 0, 7},
+		{"invalid", 1, 0, 5}, {"silent", 1, 0, 5}, {"limit", 5, 4, 25}, {"unsafe", 1, 0, 7}, {"unsafe-parts", 1, 0, 7}, {"truncated", 1, 0, 7},
 	} {
 		calls.Store(0)
 		queries.Store(0)
@@ -177,7 +185,7 @@ func TestPluginScheduledTypeScriptFailure(t *testing.T) {
 		}}}
 		out, err := client.RunScheduledAgent(t.Context(), input)
 		silent := tc.mode == "silent"
-		if (err == nil) != silent || out.Silent != silent || out.Output != "" || out.Usage != tc.tokens || calls.Load() != tc.calls || queries.Load() != tc.queries || (tc.mode == "unsafe" && !strings.Contains(fmt.Sprint(err), string(security.StageModelOutput))) {
+		if (err == nil) != silent || out.Silent != silent || out.Output != "" || out.Usage != tc.tokens || calls.Load() != tc.calls || queries.Load() != tc.queries || (strings.HasPrefix(tc.mode, "unsafe") && !strings.Contains(fmt.Sprint(err), string(security.StageModelOutput))) {
 			t.Fatalf("%s: %+v err=%v calls=%d queries=%d", tc.mode, out, err, calls.Load(), queries.Load())
 		}
 	}
