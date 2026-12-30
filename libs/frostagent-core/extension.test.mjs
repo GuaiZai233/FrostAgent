@@ -54,7 +54,9 @@ test('scheduled agent carries only its own transcript across reviewed queries', 
   const run = load('extension-agent');
   const started = JSON.parse((await run('start')).result.data);
   assert.deepEqual(started.services, [{ name: 'agent', operations: ['scheduled'] }]);
-  assert.deepEqual(started.requires, [{ name: 'model', optional: false }]);
+  assert.deepEqual(started.requires, [
+    { name: 'model', optional: false }, { name: 'storage', optional: false },
+  ]);
   assert.deepEqual(started.capabilities, ['agent.query']);
   const task = {
     instruction: 'check the forecast', localTime: '08:00', timezone: 'UTC',
@@ -64,10 +66,17 @@ test('scheduled agent carries only its own transcript across reviewed queries', 
     ID: `call-${i}`, Type: 'function',
     Function: { Name: 'forecast', Arguments: JSON.stringify({ day: i }) },
   }));
-  async function step(input, response) {
+  async function step(input, response, units = null) {
     const { result, calls } = await run('service', JSON.stringify({
       service: 'agent', operation: 'scheduled', input: JSON.stringify(input),
-    }), () => success(JSON.stringify(response)));
+    }), (call) => success(JSON.stringify(JSON.parse(call.payload).service === 'storage' ? units : response)));
+    if (!input.continuation) {
+      const read = calls.shift();
+      assert.equal(read.method, 'service.call');
+      assert.deepEqual(JSON.parse(read.payload), {
+        service: 'storage', operation: 'kv_get', input: JSON.stringify({ key: 'forecast.units' }),
+      });
+    }
     assert.equal(calls.length, 1);
     assert.equal(calls[0].method, 'service.call');
     const request = JSON.parse(calls[0].payload);
@@ -79,7 +88,8 @@ test('scheduled agent carries only its own transcript across reviewed queries', 
     assert.deepEqual(chat.request.Tools, task.tools);
     return { result, messages: chat.request.Messages };
   }
-  const first = await step(task, { Message: { Content: null, ToolCalls: calls } });
+  const first = await step(task, { Message: { Content: null, ToolCalls: calls } }, 'metric');
+  assert.match(first.messages[0].Content, /Use Celsius\.$/);
   assert.equal(first.messages[1].Content, task.warning);
   assert.match(first.messages[2].Content, /check the forecast/);
   const action = JSON.parse(first.result.data);
@@ -93,9 +103,15 @@ test('scheduled agent carries only its own transcript across reviewed queries', 
     { Role: 'tool', Content: 'sun', ToolCallID: 'call-2' },
   ]);
   assert.equal(second.messages.length, 5);
+  assert.deepEqual(second.messages[0], first.messages[0]);
   assert.deepEqual(JSON.parse(second.result.data), { output: 'take an umbrella' });
   const silent = { ID: 'finish', Function: { Name: 'stay_silent', Arguments: '{}' } };
-  const fresh = await step(task, { Message: { ToolCalls: [silent] } });
+  const fresh = await step(task, { Message: { ToolCalls: [silent] } }, 'imperial');
+  assert.match(fresh.messages[0].Content, /Use Fahrenheit\.$/);
+  const answer = { Message: { Content: 'sun' } };
+  const defaults = await step(task, answer);
+  assert.doesNotMatch(defaults.messages[0].Content, /Celsius|Fahrenheit/);
+  assert.deepEqual((await step(task, answer, 'untrusted text')).messages, defaults.messages);
   assert.equal(fresh.messages.length, 3);
   assert.deepEqual(JSON.parse(fresh.result.data), { silent: true });
   const segmented = await step(task, { Message: { Content: [

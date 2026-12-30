@@ -18,6 +18,10 @@
 
 [extension-agent](examples/extension-fixture/agent.ts) 调用 [provideScheduledAgent](src/agent.ts) 注册 `agent` 的 `scheduled` 操作，并用 `requireModel(core)` 声明对 `model` 的依赖。启用 `plugins` 构建后，可信 Go 调用方通过 `Manager.RegisterControlledAgent` 为当前运行实例注册固定摘要制品。显式授予 `agent.query` 后，授权处理器还须对 `authorize` 收到的工具名数组返回 JSON 布尔值 `true`。调度器独立核验任务授权、只读声明和版本。实例重建需要重新注册和授权。普通 JSON 扩展不能声明 `agent`。
 
+示例在注册时访问 `core.storage.kv`，因此还要在 `RequiresServices` 中声明 `storage`。每轮首次调用模型前，示例读取自己名下的 `forecast.units`。`metric` 和 `imperial` 分别选择摄氏和华氏提示，缺失或未知值沿用默认提示。查询续接复用本轮提示。示例不会将任意 KV 文本拼进提示词，也不会保存指令、工具结果或对话记录。
+
+实例和插件 ID 共同确定 KV 的归属。提供同名 `agent` 服务不会获得其他插件的数据。停用 `storage` 时示例进入等待状态，恢复后重新激活。`TestPluginScheduledTypeScriptStorage` 和 `TestPostgresScheduledTypeScriptStorage` 验证重开原库和恢复实例 ZIP 后的偏好隔离与重新授权。
+
 每一步接收任务指令、计划时间、时区、可用工具和临时安全提醒。脚本选择一种结果。
 
 | 返回值 | 后续处理 |

@@ -20,6 +20,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginstorage"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
 )
 
@@ -31,7 +32,7 @@ func agentFixture(t *testing.T, rt *Runtime, authorize func(context.Context, plu
 	return AgentExtensionAdapterConfig{Runtime: rt, Script: script,
 		Identity: pluginpoc.ExtensionIdentity{Instance: rt.Scope.InstanceID(), PluginID: "community-agent", ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()},
 		Spec: pluginpoc.ExtensionSpec{ProvidesServices: []pluginpoc.ExtensionServiceSpec{{Name: agentservice.Name, Operations: []string{"scheduled"}}},
-			RequiresServices: []string{modelservice.Name}, Capabilities: []string{"agent.query"}},
+			RequiresServices: []string{modelservice.Name, pluginstorage.ServiceName}, Capabilities: []string{"agent.query"}},
 		GrantedCapabilities: []string{"agent.query"}, Gate: pluginpoc.NewCapabilityGate(pluginpoc.CapabilityHandlerFunc(authorize))}
 }
 
