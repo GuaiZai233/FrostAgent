@@ -94,21 +94,34 @@ func TestFinalACKRefIsPrivateAndGenerationBound(t *testing.T) {
 	old, next := &Engine{Provider: provider}, &Engine{Provider: provider}
 	first, second := observeDialogue(t, old), observeDialogue(t, next)
 	messages := []ChatMessage{{Role: "user", Content: "fixture prompt"}}
-	result := old.RunMessagesWithContext(messages, RunContext{})
+	log := NewTransientReplyLog()
+	result := old.RunForDelivery(messages, RunContext{}, log)
 	events := first.check(t, 0, 0, false)
-	wire, err := json.Marshal(result)
-	if err != nil || strings.Contains(string(wire), events[0].RequestID) {
-		t.Fatalf("serialized private ref: %s (%v)", wire, err)
+	for _, value := range []any{result, log} {
+		wire, err := json.Marshal(value)
+		if err != nil || strings.Contains(string(wire), events[0].RequestID) {
+			t.Fatalf("serialized private ref: %s (%v)", wire, err)
+		}
+		var copy PublicReplyLog
+		if err := json.Unmarshal(wire, &copy); err != nil {
+			t.Fatal(err)
+		}
+		old.ObserveFinalACK(&copy)
 	}
-	var copy AgentRunResult
-	if err := json.Unmarshal(wire, &copy); err != nil {
-		t.Fatal(err)
-	}
-	old.ObserveFinalACK(&copy)
-	next.ObserveFinalACK(&result)
-	mock := old.RunMessagesWithContext(messages, RunContext{Mock: true})
+	next.ObserveFinalACK(log)
+	mock := NewTransientReplyLog()
+	old.RunForDelivery(messages, RunContext{Mock: true}, mock)
 	first.check(t, 0, 0, false)
-	old.ObserveFinalACK(&mock)
+	old.ObserveFinalACK(mock)
+	old.ObserveFinalACK(log)
+	select {
+	case ev := <-first:
+		if ev.Type != observation.MessageSent || ev.RequestID != events[0].RequestID {
+			t.Fatalf("wrong final ACK: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lost valid final ACK")
+	}
 	// Each following Run is a FIFO barrier against a forged or misrouted ACK.
 	old.RunMessagesWithContext(messages, RunContext{})
 	next.RunMessagesWithContext(messages, RunContext{})

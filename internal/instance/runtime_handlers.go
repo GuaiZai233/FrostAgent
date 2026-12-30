@@ -35,7 +35,10 @@ func (d *runtimeBuild) hostManagement() {
 	var sessionManager *llm.SessionManager
 	var models *modelservice.Client
 	if d.Engine != nil {
-		sessionManager, models = d.Engine.SessionManager, d.Engine.Models
+		sessionManager = d.Engine.SessionManager
+	}
+	if d.models != nil {
+		models = d.models.client
 	}
 	settingsService.SetEmbeddingStorage(backend, func(ctx context.Context) error {
 		if models == nil {
@@ -114,7 +117,9 @@ func initPlatform(d *runtimeBuild, connection wsclient.Config, actions *actionsc
 	ob.ConfigureConnection(connection)
 	ob.SetIncomingDispatcher(actions)
 	ob.SetStealer(d.stickers.stealer)
-	scheduled := newScheduledTasks(d.db, d.instanceID, engine, d.mcpManager, dispatcher, scope)
+	// The default distribution still owns one legacy engine. This binding is
+	// selected at assembly, never as a fallback after an agent service error.
+	scheduled := newScheduledTasks(d.db, d.instanceID, engine.RunScheduledAgent, d.mcpManager, dispatcher, scope)
 	scheduledHandler := scheduledTasksHandler(scheduled, scope, d.mcpGetenv, d.stopping)
 	d.handle(scheduledtasks.Path, scheduledHandler)
 	d.handle(scheduledtasks.Path+"/", scheduledHandler)

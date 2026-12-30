@@ -3,28 +3,30 @@ package tools
 import (
 	"context"
 
+	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/toolhistory"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 // HistoryPlugin owns retrieval only. The recorders and their existing storage
 // remain available independently of the tool generation.
-func HistoryPlugin(version string, engine *llm.Engine) (pluginlife.Definition, []llm.ToolExecutor) {
+func HistoryPlugin(version string, host *NativeToolHost, recorder *chathistory.Recorder, store *toolhistory.Store) (pluginlife.Definition, []llm.ToolExecutor) {
 	def := pluginlife.Definition{ID: "history-tools", Source: pluginlife.Native, Version: version}
-	if engine == nil {
+	if host == nil {
 		return def, nil // offline owner discovery
 	}
-	chat, calls := nativeHistoryTools(engine.ChatHistory, engine.ToolHistory)
+	chat, calls := nativeHistoryTools(recorder, store)
 	var published nativeTools
 	def.Activate = func(_ context.Context, r *pluginlife.Run) error {
 		load := func() *pluginlife.Run { return r }
-		return published.stage(engine, r, historyBinding(engine, chat, load), historyBinding(engine, calls, load))
+		return published.stage(host, r, historyBinding(host, chat, load), historyBinding(host, calls, load))
 	}
 	// The live registry already publishes and removes both model tools under
 	// one lock. Only the permanent management entries need a visibility probe.
 	view := func(tool Tool) Tool {
-		t := historyBinding(engine, tool, published.run)
+		t := historyBinding(host, tool, published.run)
 		t.enabled = func() bool {
 			r := published.run()
 			return r != nil && r.Active()
@@ -37,7 +39,7 @@ func HistoryPlugin(version string, engine *llm.Engine) (pluginlife.Definition, [
 
 // Preserve the request's trusted actor and route while honoring retirement.
 // A query which finishes after revocation must not return an archive result.
-func historyBinding(engine *llm.Engine, tool Tool, load func() *pluginlife.Run) Tool {
+func historyBinding(host *NativeToolHost, tool Tool, load func() *pluginlife.Run) Tool {
 	query := tool.executeContext
 	name := tool.Name()
 	tool.executeContext = func(ctx context.Context, args string) (string, error) {
@@ -45,8 +47,7 @@ func historyBinding(engine *llm.Engine, tool Tool, load func() *pluginlife.Run) 
 		// Enforce the same switch and session restrictions at the reader too.
 		r := load()
 		run, _ := llm.RunContextFromContext(ctx)
-		if r == nil || !engine.ToolEnabled(name) || (run.TempChat != nil && run.TempChat.NoMemory) ||
-			(run.InstanceID != "" && run.InstanceID != engine.InstanceID) {
+		if r == nil || !host.allowed(ctx, name) || (run.TempChat != nil && run.TempChat.NoMemory) {
 			return "", toolruntime.ErrUnavailable
 		}
 		leave, ok := r.Enter()
@@ -62,7 +63,7 @@ func historyBinding(engine *llm.Engine, tool Tool, load func() *pluginlife.Run) 
 			return "", err
 		}
 		result, err := query(ctx, args)
-		if !r.Active() {
+		if !host.allowed(ctx, name) || !r.Active() {
 			return "", toolruntime.ErrUnavailable
 		}
 		if canceled := ctx.Err(); canceled != nil {

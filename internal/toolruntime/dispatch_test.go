@@ -29,6 +29,63 @@ func bind(t *testing.T, s *Snapshot, name string) *Invocation {
 	return i
 }
 
+func TestSnapshotBindsOriginalRequestPolicy(t *testing.T) {
+	type key struct{}
+	var captures, executions int
+	r := NewRegistryWithRequestPolicy(func(ctx context.Context) Policy {
+		captures++
+		id, ok := ctx.Value(key{}).(int)
+		if !ok {
+			return nil
+		}
+		return func(current context.Context, _ string) bool { return current.Value(key{}) == id }
+	})
+	reg := fixture("read")
+	reg.Tool.Execute = func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+		executions++
+		return core.ToolExecutionResult{Content: "ok"}, nil
+	}
+	mustRegister(t, r, reg)
+	if _, s := r.Snapshot(t.Context(), func(context.Context, string) bool { return true }); s.Has("read") {
+		t.Fatal("missing request policy granted access")
+	}
+	base := context.WithValue(t.Context(), key{}, 1)
+	allowed := true
+	ctx, view := r.Snapshot(base, func(context.Context, string) bool { return allowed })
+	changed := context.WithValue(ctx, key{}, 2)
+	if view.Available(changed, "read") || !view.Available(ctx, "read") {
+		t.Fatal("request binding lost")
+	}
+	if _, err := bind(t, view, "read").Execute(changed); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("caller policy replaced the captured request")
+	}
+	allowed = false
+	if _, err := bind(t, view, "read").Execute(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("captured request bypassed caller restriction")
+	}
+	fresh, next := r.Snapshot(changed, nil)
+	if _, err := bind(t, next, "read").Execute(fresh); err != nil || executions != 1 || captures != 3 {
+		t.Fatalf("fresh call: %v executions=%d captures=%d", err, executions, captures)
+	}
+}
+
+func TestSnapshotDropsResultAfterRequestRevocation(t *testing.T) {
+	live := true
+	r := NewRegistryWithRequestPolicy(func(context.Context) Policy {
+		return func(context.Context, string) bool { return live }
+	})
+	reg := fixture("read")
+	reg.Tool.Execute = func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+		live = false
+		return core.ToolExecutionResult{Content: "late"}, nil
+	}
+	mustRegister(t, r, reg)
+	ctx, view := r.Snapshot(t.Context(), nil)
+	if out, err := bind(t, view, "read").Execute(ctx); !errors.Is(err, ErrUnavailable) || out.Content != "" {
+		t.Fatalf("delivered after request revocation: %+v %v", out, err)
+	}
+}
+
 func TestSnapshotOwnsSchemaAndRegistration(t *testing.T) {
 	var r Registry
 	reg := fixture("read")

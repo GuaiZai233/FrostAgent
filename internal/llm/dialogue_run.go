@@ -110,7 +110,7 @@ func (r *dialogueRun) appendMessage(msg core.ChatMessage, historyRef string) {
 // result maps terminal control decisions to the historical facade. In
 // particular a normal iteration limit is an error reply, not an Error value.
 func (r *dialogueRun) result(out agent.Result) AgentRunResult {
-	result := AgentRunResult{Content: out.Content, Error: out.Error, FinalMessage: out.FinalMessage,
+	result := AgentRunResult{Content: out.Content, Error: out.Error, finalMessage: out.FinalMessage,
 		OutputBlocked: out.OutputBlocked, MemoryWritten: out.MemoryWritten, Usage: out.Usage}
 	log, session := r.engine.Log(), r.runCtx.SessionID
 	switch out.Decision {
@@ -156,7 +156,7 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 	}
 	if runCanceled(ctx) {
 		result.Content = ""
-		result.FinalMessage = nil
+		result.finalMessage = nil
 		result.Silent = true
 		result.SilenceReason = "canceled"
 		result.Error = context.Canceled
@@ -166,12 +166,6 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		result.deliveryRef = r.events.DeliveryRef()
 	}
 	r.events.Complete(result.Error != nil)
-}
-
-// ObserveFinalACK is called once per confirmed final platform action, not per
-// content segment. Tool ACKs belong to deliverToolResult instead.
-func (e *Engine) ObserveFinalACK(result *AgentRunResult) {
-	e.observations.Confirm(result.deliveryRef)
 }
 
 func (r *dialogueRun) epochChanged() bool {

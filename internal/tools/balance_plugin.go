@@ -12,10 +12,10 @@ const balanceService = "balance"
 
 // BalancePlugins keeps credential resolution on the provider. The tool only
 // receives revocable operations and depends on the public service name.
-func BalancePlugins(version string, get func(string) string, engine *llm.Engine) (pluginlife.Definition, pluginlife.Definition, llm.ToolExecutor) {
+func BalancePlugins(version string, get func(string) string, host *NativeToolHost) (pluginlife.Definition, pluginlife.Definition, llm.ToolExecutor) {
 	provider := pluginlife.Definition{ID: "balance", Source: pluginlife.Native, Version: version, ProvidesServices: []string{balanceService}}
 	consumer := pluginlife.Definition{ID: "balance-query", Source: pluginlife.Native, Version: version, RequiresServices: []string{balanceService}}
-	if engine == nil {
+	if host == nil {
 		return provider, consumer, nil
 	}
 	provider.OptionalServices = []string{balancequery.ReferenceService}
@@ -38,7 +38,7 @@ func BalancePlugins(version string, get func(string) string, engine *llm.Engine)
 	}
 	var published nativeTools
 	consumer.Activate = func(_ context.Context, r *pluginlife.Run) error {
-		return published.stage(engine, r, balanceQueryBinding(engine, func() *pluginlife.Run { return r }))
+		return published.stage(host, r, balanceQueryBinding(host, func() *pluginlife.Run { return r }))
 	}
-	return provider, consumer, balanceQueryBinding(engine, published.run)
+	return provider, consumer, balanceQueryBinding(host, published.run)
 }

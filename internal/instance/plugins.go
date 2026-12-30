@@ -226,7 +226,30 @@ func (p *pluginSet) runDeferredCleanups(r *Runtime, retired, closes []func() err
 	}
 }
 
+func (p *pluginSet) initialize(r *Runtime, managed bool) {
+	if !managed && r.Engine == nil && r.stickers == nil {
+		return
+	}
+	// Native sticker mode follows durable intent even without a package VM.
+	// Only an explicitly selected package runtime may register generations.
+	p.runtime = r
+	if managed {
+		p.lifecycle = r.assembly.lifecycle
+	}
+	p.initializeSticker(r)
+}
+
+// These bindings are immutable after assembly. A host-only runtime never
+// initializes its package set; offline administration can still revoke grants.
+func (p *pluginSet) boundTo(r *Runtime) bool {
+	return r != nil && p.runtime == r && r.Scope != nil && p.instance == r.Scope.InstanceID() &&
+		r.assembly != nil && r.assembly.scope == r.Scope && p.lifecycle != nil && p.lifecycle == r.assembly.lifecycle
+}
+
 func (p *pluginSet) start(r *Runtime) {
+	if !p.boundTo(r) {
+		return
+	}
 	p.mu.Lock()
 	defer p.unlockStarts(r, nil)
 	if p.stopped || p.db == nil {
@@ -610,6 +633,9 @@ func (p *pluginSet) activate(ctx context.Context, r *Runtime, entry *plugins.Ent
 }
 
 func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry, counter *plugins.Entry, ready *atomic.Bool, run *pluginlife.Run) (pluginCandidate, error) {
+	if !p.boundTo(r) || !p.lifecycle.OwnsRun(run) {
+		return pluginCandidate{}, pluginpoc.ErrDenied
+	}
 	s := entry.Status()
 	pkg, err := entry.Activation()
 	if s.ID == plugins.Sticker {
@@ -636,15 +662,15 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 	if err != nil {
 		return pluginCandidate{}, err
 	}
-	registry, resolve := r.Engine.PluginHost()
-	life := run.Context()
+	assembly, life := r.assembly, run.Context()
 	cfg := pluginpoc.Managed{
 		Config: pluginpoc.Config{Instance: p.instance, Generation: run.Generation, Resolve: func(ctx context.Context) (pluginpoc.Scope, bool) {
-			run, ok := resolve(ctx)
-			return pluginpoc.Scope{Instance: run.InstanceID, Actor: run.ActorUserID, Session: run.SessionID, Epoch: run.Epoch}, ok && life.Err() == nil
+			turn, ok := assembly.foregroundTurn(ctx)
+			return pluginpoc.Scope{Instance: turn.instance, Actor: turn.actor, Session: turn.session, Epoch: turn.epoch}, ok && life.Err() == nil
 		}},
 		GrantsForPackage: s.Grants,
 		RuntimeFault:     run.Fail,
+		ToolEnabled:      assembly.toolEnabled,
 		Allowed:          func(s pluginpoc.Scope) bool { return (ready == nil || ready.Load()) && entry.Allows(s.Session) },
 		Count: func(ctx context.Context, s pluginpoc.Scope) (string, error) {
 			commit, cancel := context.WithCancel(ctx)
@@ -672,7 +698,7 @@ func (p *pluginSet) prepare(ctx context.Context, r *Runtime, entry plugins.Entry
 			return value, nil
 		},
 	}
-	adapter, err := pluginpoc.PrepareVerified(ctx, registry, pkg, cfg)
+	adapter, err := pluginpoc.PrepareVerified(ctx, assembly.tools, pkg, cfg)
 	if err != nil {
 		return pluginCandidate{}, err
 	}
@@ -755,7 +781,7 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 		// Sticker activation must wait until the opt-in is durable.
 		var ready atomic.Bool
 		var preflight *managedPlugin
-		if cmd.Action == "enable" && !stickerProvider && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
+		if cmd.Action == "enable" && !stickerProvider && p.lifecycle != nil && r != nil && !p.stopped && r.Scope.Context().Err() == nil {
 			// A replacement must not race its own retired generation's tombstone.
 			p.flushRetiredLocked(r)
 			if _, err := p.activate(ctx, r, &next, &ready); err != nil {
@@ -842,6 +868,9 @@ func (p *pluginSet) change(ctx context.Context, r *Runtime, entries []plugins.En
 			if cmd.Action == "enable" {
 				p.flushRetiredLocked(r)
 				disableStickers(r)
+				if p.lifecycle == nil {
+					return nil
+				}
 				var ready atomic.Bool
 				if failure, err := p.activate(ctx, r, &next, &ready); err != nil {
 					p.failures[plugins.Sticker] = failure
@@ -938,10 +967,12 @@ func (m *Manager) servePlugins(w http.ResponseWriter, r *http.Request, id string
 	rt := i.runtime
 	i.mu.RUnlock()
 	var p *pluginSet
-	if rt != nil && rt.Engine != nil {
+	// A storage pause may prevent reservation. Keep the initialized set for
+	// status and durable intent, including errors from a failed approval save.
+	if rt != nil && rt.plugins.runtime == rt && rt.plugins.instance == id {
 		p = &rt.plugins
 	} else {
-		// P7 needs the legacy tool host. Revocation and removal work offline.
+		// Revocation and removal work even without a managed package runtime.
 		rt = nil
 		offline := newPluginSet(runtimeHost{dir: m.dir(id), instanceID: id, db: m.db})
 		p = &offline
@@ -1070,7 +1101,7 @@ func (m *Manager) checkReload(r *http.Request, i *managed, rt *Runtime) error {
 			if info.Deleting {
 				return ErrDeleting
 			}
-			if !info.Enabled || rt == nil || rt.Engine == nil || rt.Engine.InstanceID != i.id || rt.plugins.db != m.db {
+			if !info.Enabled || rt == nil || !rt.plugins.boundTo(rt) || rt.plugins.instance != i.id || rt.plugins.db != m.db {
 				return plugins.ErrCommand
 			}
 			return nil

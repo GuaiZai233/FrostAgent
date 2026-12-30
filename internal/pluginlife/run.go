@@ -27,6 +27,16 @@ func (s Service) Available() bool {
 	return s.provider != nil && s.provider.Active() && (s.consumer == nil || s.consumer.ctx.Err() == nil)
 }
 
+// MatchesCall checks whether a native handle belongs to this provider run and
+// the caller of the current operation. IDs and generation counters alone may
+// repeat across managers. This is not a liveness check or a grant to execute.
+func (s Service) MatchesCall(ctx context.Context, provider *Run) bool {
+	caller, ok := ServiceCallerFromContext(ctx)
+	return ok && provider != nil && s.provider == provider && s.consumer != nil &&
+		caller.ConsumerID == s.consumer.ID() && caller.ConsumerGeneration == s.consumer.Generation &&
+		caller.ProviderID == provider.ID() && caller.ProviderGeneration == provider.Generation
+}
+
 // callable is the execution boundary. A held consumer awaiting host approval
 // may probe its dependency but must not invoke public service operations, and
 // a sealed candidate that was never published has no execution authority.

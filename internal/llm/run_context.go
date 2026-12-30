@@ -173,6 +173,19 @@ func WithRunContext(ctx context.Context, runContext RunContext) context.Context 
 	return withRunContext(ctx, runContext)
 }
 
+// SameToolRequest checks attachment identity without exposing the authority.
+// An independent caller may have no RunContext at all. It cannot add one to
+// an already captured request, or remove one to escape cancellation.
+func SameToolRequest(original, current context.Context) bool {
+	before, had := RunContextFromContext(original)
+	now, has := RunContextFromContext(current)
+	if !had || !has {
+		return had == has
+	}
+	return before.authority != nil && before.authority == now.authority &&
+		(before.Context == nil || before.Context.Err() == nil) && !runCanceled(original)
+}
+
 // RunContextFromContext returns the request-local tool state, if the current
 // agent entry point supplied one.
 func RunContextFromContext(ctx context.Context) (RunContext, bool) {
