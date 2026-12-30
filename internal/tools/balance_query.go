@@ -6,19 +6,27 @@ import (
 	"errors"
 
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
-func balanceQueryBinding(engine *llm.Engine, load func() *pluginlife.Run) Tool {
+func balanceQueryBinding(host *NativeToolHost, load func() *pluginlife.Run) Tool {
 	call := func(ctx context.Context, operation string) (any, error) {
 		r := load()
-		run, _ := llm.RunContextFromContext(ctx)
-		if r == nil || (run.InstanceID != "" && run.InstanceID != engine.InstanceID) {
+		// Configuration checks ignore the switch so the console can re-enable
+		// a configured tool. Neither operation may outlive its request grant.
+		permitted := host.allowed
+		if operation == "configured" {
+			permitted = host.permits
+		}
+		if r == nil || !permitted(ctx, balancequery.ToolName) {
 			return nil, toolruntime.ErrUnavailable
 		}
-		return r.ServiceByName(balanceService).CallOperation(ctx, operation, nil)
+		value, err := r.ServiceByName(balanceService).CallOperation(ctx, operation, nil)
+		if !permitted(ctx, balancequery.ToolName) {
+			return nil, toolruntime.ErrUnavailable
+		}
+		return value, err
 	}
 	return Tool{
 		name:        balancequery.ToolName,
@@ -33,9 +41,6 @@ func balanceQueryBinding(engine *llm.Engine, load func() *pluginlife.Run) Tool {
 			var input map[string]json.RawMessage
 			if json.Unmarshal([]byte(args), &input) != nil || input == nil || len(input) != 0 {
 				return "", errors.New("balance_query 不接受参数")
-			}
-			if !engine.ToolEnabled(balancequery.ToolName) {
-				return "", toolruntime.ErrUnavailable
 			}
 			value, err := call(ctx, "query")
 			if err != nil {
