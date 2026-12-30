@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/events"
+	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
@@ -92,7 +94,9 @@ type extensionAdapterTool struct {
 // has no definition for them (including while an artifact is uninstalled).
 func (a *runtimeAssembly) controlledDefinition(cfg pluginpoc.ExtensionConfig) (pluginlife.Definition, error) {
 	id := cfg.Identity.PluginID
-	if slices.Contains(a.protectedIDs, id) || pluginbackup.IsManagedPluginRecord(pluginbackup.MiddlewareID, id) {
+	// The agent definitions are not in the default distribution's intent
+	// catalog yet. Do not let an extension claim their storage in the meantime.
+	if id == llm.AgentPluginID || id == agentservice.ConsumerID || slices.Contains(a.protectedIDs, id) || pluginbackup.IsManagedPluginRecord(pluginbackup.MiddlewareID, id) {
 		return pluginlife.Definition{}, pluginpoc.ErrDenied
 	}
 	return pluginpoc.NewExtensionDefinition(cfg)
@@ -111,10 +115,10 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 		cfg.Identity.Instance != cfg.Scope.InstanceID() || cfg.SessionAllowed == nil {
 		return pluginlife.Definition{}, pluginpoc.ErrInvalid
 	}
-	// The generic JSON binding cannot issue model snapshots. Only the typed
-	// adapter may publish this service after checking all capability grants.
+	// Ordinary JSON services cannot issue model snapshots or authorize agent
+	// tasks. These contracts require a typed binding with host-owned grants.
 	for _, service := range cfg.Spec.ProvidesServices {
-		if service.Name == modelservice.Name {
+		if service.Name == modelservice.Name || service.Name == agentservice.Name {
 			return pluginlife.Definition{}, pluginpoc.ErrDenied
 		}
 	}

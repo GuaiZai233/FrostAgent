@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/balancequery"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelrouter"
@@ -29,7 +30,7 @@ func TestPluginExtensionAdapterRejectsReservedOwner(t *testing.T) {
 	rt := m.instances[id].runtime
 	a := rt.assembly
 	script := adapterLoadFixture(t, "extension-storage")
-	for _, owner := range []string{historyPluginID, "localdemo"} {
+	for _, owner := range []string{historyPluginID, llm.AgentPluginID, agentservice.ConsumerID, "localdemo"} {
 		_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
 			Runtime: rt, Scope: rt.Scope, Hub: a.eventHub,
 			Identity: pluginpoc.ExtensionIdentity{Instance: id, PluginID: owner, ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()},

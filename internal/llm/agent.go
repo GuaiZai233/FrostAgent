@@ -40,7 +40,7 @@ type ToolExecutor interface {
 
 const (
 	StaySilentToolName    = agent.StaySilentToolName
-	AssistantSilentMarker = "<assistant_silent />"
+	AssistantSilentMarker = agent.AssistantSilentMarker
 
 	// DefaultMaxIterations is the fallback loop iteration limit for LLM execution.
 	DefaultMaxIterations = 35

@@ -14,6 +14,8 @@
 
 `agentservice.Delivery` 仅供可信 Go 适配器处理审核后的回复和投递状态。SDK 不接收官方 Agent 的原始模型消息、内部对话记录、模型续接状态或平台确认标识。收到模型文本或流式增量不代表消息已投递，受控扩展也不能据此确认平台发送成功。
 
+`agent` 服务的 `scheduled` 操作目前只有可信 Go 绑定。`TestPluginScheduledAgentService` 用同一个定时任务调度器验证 Go Agent 替换，以及官方 Agent 对 Go 和 TS 模型服务的依赖恢复。普通 JSON 扩展不能声明这个服务，也不能通过序列化输入指定任务身份、授予工具权限或确认投递。TypeScript Agent 注册入口尚未开放。
+
 `balance-query` 通过公共服务 `balance` 的 `configured` 和 `query` 操作探测可用性和查询余额。`configured` 表示提供方是否已配置，不授予执行权限。替换提供方不会重置 `balance_query` 的单项开关，也不会把内置提供方的凭据交给 TS。
 
 每次前台请求都需要自己的工具快照。无引擎装配在执行前和返回结果前都会检查原请求是否仍有效。切换会话、更新会话版本或重新绑定同一身份后，都不能沿用旧调用。

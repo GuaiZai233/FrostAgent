@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
-	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/managementauth"
 	"github.com/GuaiZai233/FrostAgent/internal/mcp"
@@ -20,7 +20,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/storage"
 )
 
-func newScheduledTasks(db *storage.DB, instanceID string, engine *llm.Engine, mcpManager *mcp.Manager, dispatcher *core.DefaultDispatcher, scope *runtimescope.Scope) *scheduledtasks.Service {
+func newScheduledTasks(db *storage.DB, instanceID string, runAgent agentservice.ScheduledRunner, mcpManager *mcp.Manager, dispatcher *core.DefaultDispatcher, scope *runtimescope.Scope) *scheduledtasks.Service {
 	var service *scheduledtasks.Service
 	service = scheduledtasks.New(db, instanceID,
 		func(ctx context.Context, task scheduledtasks.Task, scheduledAt time.Time) (scheduledtasks.Result, error) {
@@ -30,7 +30,7 @@ func newScheduledTasks(db *storage.DB, instanceID string, engine *llm.Engine, mc
 			if err != nil {
 				return scheduledtasks.Result{}, err
 			}
-			input := llm.ScheduledAgentInput{
+			input := agentservice.ScheduledInput{
 				TaskID: task.ID, Instruction: task.Content, Timezone: task.Timezone, Preview: scheduledtasks.IsPreview(ctx),
 				LocalTime: scheduledAt.In(location).Format(time.RFC3339),
 				Scope:     modelservice.Scope{Platform: "qq"},
@@ -63,7 +63,7 @@ func newScheduledTasks(db *storage.DB, instanceID string, engine *llm.Engine, mc
 					if !ok {
 						return scheduledtasks.Result{}, errors.New("任务选定的只读工具已禁用、不可用或被撤销")
 					}
-					input.Tools = append(input.Tools, llm.ScheduledAgentTool{
+					input.Tools = append(input.Tools, agentservice.ScheduledTool{
 						Definition: tool.Definition,
 						Call: func(ctx context.Context, args string) (string, error) {
 							if err := availableRevision(ctx); err != nil {
@@ -78,7 +78,7 @@ func newScheduledTasks(db *storage.DB, instanceID string, engine *llm.Engine, mc
 					})
 				}
 			}
-			result, err := engine.RunScheduledAgent(runtimescope.WithContext(ctx, scope), input)
+			result, err := runAgent(runtimescope.WithContext(ctx, scope), input)
 			return scheduledtasks.Result{Output: result.Output, Silent: result.Silent, Usage: result.Usage, Model: result.Model}, err
 		},
 		func(ctx context.Context, task scheduledtasks.Task, text string) error {
