@@ -121,6 +121,19 @@ func TestAgentDeliveryAcknowledgedState(t *testing.T) {
 	}
 }
 
+func TestAwarenessDirectFinalRetainsConfirmedState(t *testing.T) {
+	engine, service, _, sends := awarenessFixture(t)
+	target := AwarenessTargetFor("fixture-platform", "private", "fixture-user")
+	response := textResponse("direct answer")
+	state.Remember(&response.Message, "openai_chat_completions", "fixture-model", "private-reasoning", state.Origin{URL: "https://fixture.invalid/chat/completions"})
+	engine.Provider = &staticProvider{response: response}
+	service.Trigger(engine.Context(), target)
+	history := engine.SessionManager.GetOrCreate(target.SessionID).Snapshot()
+	if len(*sends) != 1 || len(history) != 1 || history[0].Content != "direct answer" || history[0].ProviderState == nil || !reflect.DeepEqual(history[0].ProviderState, response.Message.ProviderState) {
+		t.Fatal("direct awareness ACK lost the original continuation")
+	}
+}
+
 func TestAgentDeliveryTrustedDecisions(t *testing.T) {
 	usage := core.Usage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15}
 	for _, result := range []AgentRunResult{

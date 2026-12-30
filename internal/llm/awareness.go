@@ -269,4 +269,7 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 		e.RecordBotMessage(false)
 		e.ObserveFinalACK(deliveries)
 	}
+	if len(parts) != 0 {
+		deliveries.acknowledgeDirectFinal(strings.Join(parts, "\n"))
+	}
 }
