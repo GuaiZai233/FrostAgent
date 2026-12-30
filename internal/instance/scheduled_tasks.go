@@ -38,8 +38,9 @@ func newScheduledTasks(db *storage.DB, instanceID string, runAgent agentservice.
 			if task.MessageType == "group" {
 				input.Scope.GroupID = task.TargetID
 			}
+			checkRevision := service.RevisionCheck(ctx, task)
 			availableRevision := func(ctx context.Context) error {
-				if err := service.CheckRevision(ctx, task); err != nil {
+				if err := checkRevision(ctx); err != nil {
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
