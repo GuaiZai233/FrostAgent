@@ -11,9 +11,15 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
+func fixtureNativeHost(engine *llm.Engine, registry *toolruntime.Registry) *NativeToolHost {
+	return &NativeToolHost{InstanceID: engine.InstanceID, Scope: engine.Scope, Registry: registry,
+		Allow: func(context.Context, string) bool { return true }}
+}
+
 func installHistoryReaders(t *testing.T, engine *llm.Engine, builtins ...llm.ToolExecutor) (Tool, Tool) {
 	t.Helper()
-	if err := engine.InstallTools(builtins, nil); err != nil {
+	registry := new(toolruntime.Registry)
+	if err := engine.InstallToolsInto(registry, builtins, nil); err != nil {
 		t.Fatal(err)
 	}
 	graph := pluginlife.New(t.Context(), nil)
@@ -22,7 +28,7 @@ func installHistoryReaders(t *testing.T, engine *llm.Engine, builtins ...llm.Too
 			t.Error(err)
 		}
 	})
-	def, catalog := HistoryPlugin("1", engine)
+	def, catalog := HistoryPlugin("1", fixtureNativeHost(engine, registry), engine.ChatHistory, engine.ToolHistory)
 	if err := graph.Register(t.Context(), def, true); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +68,7 @@ func TestHistoryBindingDrainsAndDropsLateResult(t *testing.T) {
 	}}
 	var reader Tool
 	def := pluginlife.Definition{ID: "fixture-reader", Source: pluginlife.Native, Version: "1", Activate: func(_ context.Context, r *pluginlife.Run) error {
-		reader = historyBinding(&llm.Engine{}, query, func() *pluginlife.Run { return r })
+		reader = historyBinding(&NativeToolHost{Allow: func(context.Context, string) bool { return true }}, query, func() *pluginlife.Run { return r })
 		return nil
 	}}
 	if err := graph.Register(t.Context(), def, true); err != nil {

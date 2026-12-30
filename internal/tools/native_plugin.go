@@ -6,8 +6,27 @@ import (
 
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
+
+// NativeToolHost binds the existing native plugins to one instance registry.
+// Allow must authorize the current request; it cannot override the live switch.
+type NativeToolHost struct {
+	InstanceID string
+	Scope      *runtimescope.Scope
+	Registry   *toolruntime.Registry
+	Allow      toolruntime.Policy
+}
+
+func (h *NativeToolHost) permits(ctx context.Context, name string) bool {
+	run, _ := llm.RunContextFromContext(ctx)
+	return (run.InstanceID == "" || run.InstanceID == h.InstanceID) && h.Allow != nil && h.Allow(ctx, name)
+}
+
+func (h *NativeToolHost) allowed(ctx context.Context, name string) bool {
+	return h.permits(ctx, name) && llm.ToolEnabledForScope(h.Scope, name)
+}
 
 // The console keeps a stable view. Model calls always use the specific run
 // whose registrations were published together for their request.
@@ -27,8 +46,8 @@ func (p *nativeTools) run() *pluginlife.Run {
 	return nil
 }
 
-func (p *nativeTools) stage(engine *llm.Engine, run *pluginlife.Run, tools ...llm.ToolExecutor) error {
-	group, err := engine.PrepareNativeTools(run.ID(), run.Generation, tools...)
+func (p *nativeTools) stage(host *NativeToolHost, run *pluginlife.Run, tools ...llm.ToolExecutor) error {
+	group, err := llm.PrepareNativeTools(host.Registry, run.ID(), run.Generation, host.allowed, tools...)
 	if err != nil {
 		return err
 	}

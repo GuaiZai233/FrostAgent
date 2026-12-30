@@ -191,7 +191,7 @@ func TestFinalReasoningSourceIsImmutableAndExact(t *testing.T) {
 }
 
 func TestFinalReasoningRequiresAcknowledgedText(t *testing.T) {
-	for _, mode := range []string{"no ACK text", "different ACK text", "exact ACK text", "recorded direct final", "recorded fallback first", "recorded concurrent"} {
+	for _, mode := range []string{"no ACK text", "different ACK text", "exact ACK text", "tool ACK only", "recorded direct final", "recorded fallback first", "recorded concurrent"} {
 		t.Run(mode, func(t *testing.T) {
 			source := core.ChatMessage{Role: core.RoleAssistant, Content: "original"}
 			state.Remember(&source, "openai_chat_completions", "synthetic-model", "synthetic-reasoning", state.Origin{URL: "https://synthetic.invalid/chat/completions"})
@@ -204,8 +204,11 @@ func TestFinalReasoningRequiresAcknowledgedText(t *testing.T) {
 				log.RecordFinalProgress("rendered text", nil)
 			case "exact ACK text":
 				log.RecordFinalProgress("original", nil)
+			case "tool ACK only":
+				log.Record("original", nil)
 			case "recorded direct final", "recorded fallback first", "recorded concurrent":
 				log.Record("original", nil)
+				log.acknowledgeDirectFinal("original")
 			}
 			if mode == "recorded fallback first" {
 				log.CommitDelivered()
@@ -228,7 +231,7 @@ func TestFinalReasoningRequiresAcknowledgedText(t *testing.T) {
 			if len(history) != 1 || history[0].Content != "original" {
 				t.Fatalf("committed history changed: %+v", history)
 			}
-			wantState := mode != "no ACK text" && mode != "different ACK text"
+			wantState := mode != "no ACK text" && mode != "different ACK text" && mode != "tool ACK only"
 			if (history[0].ProviderState != nil) != wantState {
 				t.Fatal("reasoning retention did not follow actual acknowledged text")
 			}
