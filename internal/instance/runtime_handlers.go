@@ -10,6 +10,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -24,7 +25,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/service/settings"
 	stickersvc "github.com/GuaiZai233/FrostAgent/internal/service/sticker"
 	"github.com/GuaiZai233/FrostAgent/internal/sessionstate"
-	"github.com/GuaiZai233/FrostAgent/internal/tools"
 )
 
 func (d *runtimeBuild) hostManagement() {
@@ -110,25 +110,25 @@ func initManagement(d *runtimeBuild, actions *actionscat.Client, dispatcher *cor
 	d.handle("/api/v1/actionscat", actionsCatSvc)
 }
 
-func initPlatform(d *runtimeBuild, connection wsclient.Config, actions *actionscat.Client, dispatcher *core.DefaultDispatcher) *scheduledtasks.Service {
-	engine, scope := d.Engine, d.Scope
-	ob := onebot.NewAdapter(engine)
+func initPlatform(d *runtimeBuild, connection wsclient.Config, ob *onebot.Adapter, dispatcher *core.DefaultDispatcher, runAgent agentservice.ScheduledRunner) *scheduledtasks.Service {
+	scope := d.Scope
 	d.onClose("platform", ob.CloseConnections)
 	ob.ConfigureConnection(connection)
-	ob.SetIncomingDispatcher(actions)
-	ob.SetStealer(d.stickers.stealer)
-	// The default distribution still owns one legacy engine. This binding is
-	// selected at assembly, never as a fallback after an agent service error.
-	scheduled := newScheduledTasks(d.db, d.instanceID, engine.RunScheduledAgent, d.mcpManager, dispatcher, scope)
+	scheduled := newScheduledTasks(d.db, d.instanceID, runAgent, d.mcpManager, dispatcher, scope)
 	scheduledHandler := scheduledTasksHandler(scheduled, scope, d.mcpGetenv, d.stopping)
 	d.handle(scheduledtasks.Path, scheduledHandler)
 	d.handle(scheduledtasks.Path+"/", scheduledHandler)
 	// Keep reverse connections and browser mock sessions available. The adapter
 	// rejects real inbound connections in forward mode.
 	d.handle("/ws/onebot", http.HandlerFunc(ob.Handler()))
-	d.tools = append(d.tools, tools.ScheduleTaskTool(scheduled, scope))
 	d.Onebot = ob
 	dispatcher.RegisterAdapter(ob)
+	d.startPlatform = func() {
+		scope.Go(func() { scheduled.Run(scope.Context()) })
+		if !connection.Disabled && connection.Mode == wsclient.Forward {
+			scope.Go(func() { ob.RunClient(scope.Context()) })
+		}
+	}
 	return scheduled
 }
 

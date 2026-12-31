@@ -37,6 +37,7 @@ type Runtime struct {
 	classifier     *security.LLMClassifier
 	security       *security.Controller
 	startLegacy    func()
+	startPlatform  func()
 	backgroundOnce sync.Once
 	publishOnce    sync.Once
 	assembly       *runtimeAssembly
@@ -157,6 +158,9 @@ func (r *Runtime) StartBackground() {
 		}
 		if r.startLegacy != nil {
 			r.startLegacy()
+		}
+		if r.startPlatform != nil {
+			r.startPlatform()
 		}
 	})
 }

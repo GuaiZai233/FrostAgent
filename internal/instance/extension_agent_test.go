@@ -141,19 +141,8 @@ func TestPluginScheduledTypeScriptColdStart(t *testing.T) {
 	}
 }
 
-func TestPluginScheduledTypeScriptAgent(t *testing.T) {
-	m := testManager(t)
-	m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error { initRuntimeModels(b); return nil })
-	ctx := t.Context()
-	id := create(t, m, "replace-agent").ID
-	var hits, calls, permits, guestCalls atomic.Int32
-	connector, tool := scheduledConnector(t, func(_ context.Context, args string) string {
-		if !strings.Contains(args, "today") {
-			t.Error("query lost the model's arguments")
-		}
-		hits.Add(1)
-		return forecastData + strings.Repeat("x", 5000)
-	})
+func forecastEndpoint(t *testing.T, toolName string, calls, guestCalls *atomic.Int32) string {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Model    string
@@ -188,10 +177,10 @@ func TestPluginScheduledTypeScriptAgent(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		last := req.Messages[len(req.Messages)-1]
 		if last.Role == "user" && strings.Contains(fmt.Sprint(last.Content), "check forecast") {
-			if req.Tools[len(req.Tools)-1].Function.Name != tool.Definition.Name {
+			if req.Tools[len(req.Tools)-1].Function.Name != toolName {
 				t.Error("missing authorized tool")
 			}
-			fmt.Fprintf(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"forecast-call","type":"function","function":{"name":%q,"arguments":"{\"day\":\"today\"}"}}]}}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`, tool.Definition.Name)
+			fmt.Fprintf(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"forecast-call","type":"function","function":{"name":%q,"arguments":"{\"day\":\"today\"}"}}]}}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`, toolName)
 			return
 		}
 		previous := req.Messages[len(req.Messages)-2]
@@ -203,7 +192,24 @@ func TestPluginScheduledTypeScriptAgent(t *testing.T) {
 		fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"umbrella via %s"}}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`, req.Model)
 	}))
 	t.Cleanup(server.Close)
-	seedInstanceOfficialCatalog(t, m, id, server.URL)
+	return server.URL
+}
+
+func TestPluginScheduledTypeScriptAgent(t *testing.T) {
+	m := testManager(t)
+	m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error { initRuntimeModels(b); return nil })
+	ctx := t.Context()
+	id := create(t, m, "replace-agent").ID
+	var hits, calls, permits, guestCalls atomic.Int32
+	connector, tool := scheduledConnector(t, func(_ context.Context, args string) string {
+		if !strings.Contains(args, "today") {
+			t.Error("query lost the model's arguments")
+		}
+		hits.Add(1)
+		return forecastData + strings.Repeat("x", 5000)
+	})
+	endpoint := forecastEndpoint(t, tool.Definition.Name, &calls, &guestCalls)
+	seedInstanceOfficialCatalog(t, m, id, endpoint)
 	if err := m.Enable(id, true); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +261,7 @@ func TestPluginScheduledTypeScriptAgent(t *testing.T) {
 	if out, err := service.Preview(ctx, task.ID); !errors.Is(err, pluginlife.ErrRetired) || out.Output != "" {
 		t.Fatalf("unavailable: %+v %v", out, err)
 	}
-	modelFixtureDefinition(t, m, rt, graph, server.URL, modelFixturePluginID)
+	modelFixtureDefinition(t, m, rt, graph, endpoint, modelFixturePluginID)
 	adapterWaitState(t, graph, agentservice.ConsumerID, pluginlife.Active)
 	preview(modelFixtureTSModel, 3)
 	if constructions.Load() != 1 || guestCalls.Load() != 4 || permits.Load() != 2 {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
+	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
@@ -45,7 +46,13 @@ func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, factory s
 	r.Engine = engine
 	initAgentTools(b, engine)
 	initManagement(b, actions, dispatcher)
-	scheduled := initPlatform(b, connection, actions, dispatcher)
+	ob := onebot.NewAdapter(engine)
+	ob.SetIncomingDispatcher(actions)
+	ob.SetStealer(stickers.stealer)
+	// The default distribution binds its existing engine at assembly. Service
+	// errors never cause the scheduler to switch implementations.
+	scheduled := initPlatform(b, connection, ob, dispatcher, engine.RunScheduledAgent)
+	b.tools = append(b.tools, tools.ScheduleTaskTool(scheduled, scope))
 	initRuntimeInfo(b, actions, backend)
 	initStorageUsage(b, engine)
 	engine.Awareness = &llm.AwarenessService{
@@ -63,10 +70,6 @@ func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, factory s
 			engine.MemoryEmbeddings.Start()
 		}
 		scope.Go(func() { engine.Awareness.Run(scope.Context()) })
-		scope.Go(func() { scheduled.Run(scope.Context()) })
-		if !connection.Disabled && connection.Mode == wsclient.Forward {
-			scope.Go(func() { r.Onebot.RunClient(scope.Context()) })
-		}
 	}
 	return nil
 }

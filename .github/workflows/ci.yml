@@ -121,7 +121,7 @@ jobs:
         run: |
           psql "$FROSTAGENT_TEST_POSTGRES_DSN" -c "CREATE EXTENSION IF NOT EXISTS vector"
           go test ./internal/memory -run '^TestPostgresEmbedding' -count=1 -v
-          go test -race -tags plugins,purego ./internal/instance -run '^TestPostgres(ModelExtension|ScheduledTypeScriptStorage$)' -count=1 -v
+          go test -race -tags plugins,purego ./internal/instance -run '^TestPostgres(ModelExtension|ScheduledTypeScript(Storage|Delivery)$)' -count=1 -v
 
       - name: Checkout native model rollback release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
