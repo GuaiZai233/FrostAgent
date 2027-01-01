@@ -67,25 +67,40 @@ func (g Gate) CheckAccess(ctx context.Context) error {
 	}
 }
 
+func (g Gate) accessDenied(stage security.WatchdogStage, err error) security.WatchdogDecision {
+	evalID := security.GenerateEvaluationID(stage)
+	if errors.Is(err, security.ErrLocked) {
+		return security.WatchdogDecision{Action: security.WatchdogBlock, Reason: "access denied / locked", EvaluationID: evalID}
+	}
+	kind, summary := security.ErrorType(err), security.SafeErrorSummary(err)
+	principal := ""
+	if g.actorErr == nil && g.actor.UserID != "" {
+		principal = "principal=" + g.actor.Key() + " "
+	}
+	g.log().Error(logs.SYSTEM, fmt.Sprintf("安全控制存储状态异常 (Fail-Closed): %serror_type=%s reason=%s eval_id=%s", principal, kind, summary, evalID))
+	return security.WatchdogDecision{
+		Action: security.WatchdogBlock, Reason: "access control unavailable: " + summary,
+		IsFailure: true, EvaluationID: evalID, ErrorType: kind, SafeSummary: summary,
+	}
+}
+
+// RejectResponse audits the already observed access error. Retrying a failed
+// lookup could incorrectly authorize a draft after the store recovers. A nil
+// response means the failure occurred while refreshing the final receipt.
+func (g Gate) RejectResponse(response *RejectedResponse, cause error) string {
+	if response != nil && response.hasTool {
+		return g.rejectedArguments(response.tool, g.accessDenied(security.StageToolArgument, cause)).Replacement
+	}
+	text, _ := g.reviewedReply("", g.accessDenied(security.StageModelOutput, cause))
+	return text
+}
+
 // Evaluate returns the private security decision for callers with their own
 // result policy (e.g. scheduled jobs reject filtered output). Never send the
 // decision, classifier diagnostics or audit metadata to an agent provider.
 func (g Gate) Evaluate(ctx context.Context, stage security.WatchdogStage, source security.WatchdogSource, content, tool string) security.WatchdogDecision {
 	if err := g.CheckAccess(ctx); err != nil {
-		evalID := security.GenerateEvaluationID(stage)
-		if errors.Is(err, security.ErrLocked) {
-			return security.WatchdogDecision{Action: security.WatchdogBlock, Reason: "access denied / locked", EvaluationID: evalID}
-		}
-		kind, summary := security.ErrorType(err), security.SafeErrorSummary(err)
-		principal := ""
-		if g.actorErr == nil && g.actor.UserID != "" {
-			principal = "principal=" + g.actor.Key() + " "
-		}
-		g.log().Error(logs.SYSTEM, fmt.Sprintf("安全控制存储状态异常 (Fail-Closed): %serror_type=%s reason=%s eval_id=%s", principal, kind, summary, evalID))
-		return security.WatchdogDecision{
-			Action: security.WatchdogBlock, Reason: "access control unavailable: " + summary,
-			IsFailure: true, EvaluationID: evalID, ErrorType: kind, SafeSummary: summary,
-		}
+		return g.accessDenied(stage, err)
 	}
 	// The existing ban_user exemption applies only to tool checkpoints, never
 	// to ingress or replies. It does not bypass the principal lock above.
@@ -133,6 +148,10 @@ func (g Gate) ReviewArguments(ctx context.Context, tool, args string) ToolReview
 	if !security.Blocks(d.Action) && d.Action != security.WatchdogFilter {
 		return ToolReview{Warning: d.WarningNotice}
 	}
+	return g.rejectedArguments(tool, d)
+}
+
+func (g Gate) rejectedArguments(tool string, d security.WatchdogDecision) ToolReview {
 	var replacement string
 	if d.IsFailure {
 		replacement = security.ReportRejection(g.log(), "安全审查失败：服务暂时不可用，该工具调用已被阻止", d, g.session)
@@ -169,6 +188,10 @@ func (g Gate) ReviewResult(ctx context.Context, tool, content string) ToolReview
 // owns cancellation, retry, silence, deduplication and final delivery checks.
 func (g Gate) ReviewReply(ctx context.Context, draft string) (text string, blocked bool) {
 	d := g.Evaluate(ctx, security.StageModelOutput, security.SourceModelOutput, draft, "")
+	return g.reviewedReply(draft, d)
+}
+
+func (g Gate) reviewedReply(draft string, d security.WatchdogDecision) (text string, blocked bool) {
 	switch {
 	case d.IsFailure:
 		text = security.ReportRejection(g.log(), "安全审查失败：服务暂时不可用，模型输出已拦截", d, g.session)

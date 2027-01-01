@@ -11,6 +11,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
 // dialogueRun holds only the host state for this call. No request, transcript,
@@ -149,7 +150,7 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		for i := range result.Transcript {
 			result.Transcript[i].dialogueAttachmentOrigin = false
 		}
-		runCtx.Turn.saveTranscript(result.Transcript)
+		runCtx.Turn.saveTranscript(result.checkpoint())
 	}
 	if r.billingActive {
 		if e.Billing().Wait(ctx, runCtx.Billing) {
@@ -165,6 +166,19 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 	switch {
 	case runCanceled(ctx):
 		result.discardDraft("canceled", context.Canceled)
+	case stop.Reason == "security_block" && (result.OutputBlocked || result.finalMessage != nil):
+		// A failed access store must not erase the trusted rejection notice.
+		// Never retain the draft or authorize a send to a locked principal.
+		notice := result.Content
+		if !result.OutputBlocked {
+			gate, _ := e.securityGate(runCtx)
+			notice = gate.RejectResponse(nil, stop.Error)
+		}
+		result.discardDraft(stop.Reason, stop.Error)
+		if !errors.Is(stop.Error, security.ErrLocked) && !r.epochChanged() && !runCanceled(ctx) {
+			result.Content, result.OutputBlocked, result.Silent = notice, true, false
+			result.SilenceReason, result.Error = "", nil
+		}
 	case stop.Decision != agent.Continue:
 		result.discardDraft(stop.Reason, stop.Error)
 	case result.finalMessage != nil && runCtx.RouteSnapshot != nil && !runCtx.RouteSnapshot.Available():
@@ -176,13 +190,21 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 	r.events.Complete(result.Error != nil)
 }
 
+// The loop appends the model draft just before evaluating the final reply.
+// Both a finished answer and the fallback silence marker are unconfirmed.
+// Identify them by the terminal decision, never by a provider-supplied role.
+func (result *AgentRunResult) checkpoint() []ChatMessage {
+	if n := len(result.Transcript); n > 0 && (result.finalMessage != nil || result.SilenceReason == "provider_fallback") {
+		return result.Transcript[: n-1 : n-1]
+	}
+	return result.Transcript
+}
+
 func (result *AgentRunResult) discardDraft(reason string, err error) {
+	result.Transcript = result.checkpoint()
 	result.Content, result.finalMessage = "", nil
 	result.Silent, result.SilenceReason = true, reason
 	result.Error, result.LLMFailed = err, false
-	if n := len(result.Transcript); n > 0 && result.Transcript[n-1].Role == "assistant" && len(result.Transcript[n-1].ToolCalls) == 0 {
-		result.Transcript = result.Transcript[: n-1 : n-1]
-	}
 }
 
 func (r *dialogueRun) epochChanged() bool {

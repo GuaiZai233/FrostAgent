@@ -36,7 +36,9 @@
 
 普通对话和子任务通过可信的 `agentservice.Billing` 处理[预扣与结算](count.md)。`TestPluginAgentBillingWithoutEngine` 在未装配官方 Agent 的实例里验证官方模型与受控 TS 模型之间的切换，覆盖预扣后换代、余额不足和合并回执。`TestPluginAgentBillingRejectsStaleSelection` 验证路由解析后换代、同名模型重启、快照与模型不符、包装器缺少快照时均不会发起旧请求或扣费。两项测试直接使用公共模型服务，不涉及普通对话的 TS Agent 提供方或平台投递。
 
-`TestModelAdmissionDuringSelection` 覆盖首次子任务选路及预扣前选路期间的锁号、打断和超时。`TestModelAdmissionWaits` 验证预扣后选路超时、同一发言者接手、权限检查期间中断和无引擎结算时锁号。`TestModelAdmissionAfterReservation` 验证独立 Go 提供方与公共服务的访问检查、续跑检查点归还、流式转发防重和余额刷新期间的模型停用、撤权与打断。已结算的用量和费用保留，失效的回复草稿和续接状态丢弃。`TestOneBotBillingLockDuringFirstReserveIsSilent` 通过本地 WebSocket 验证预扣期间锁号不会发出空私信、群提醒或充值提示，结算后锁号仅发费用回执。`TestOneBotInjectionAttachmentBalance` 验证同一发言者发图打断旧预扣后，余额足够时可以直接接手，受旧占款影响的拒绝会在占款结束后复查。
+`TestDialogueBillingAccessAudit` 核对计费开启时权限存储故障的阶段日志、安全提示及真实锁号静默。`TestDialogueBillingInterruptedDraft` 检查上游使用不同角色时，打断后的实际模型输入只保留有效内容。
+
+`TestModelAdmissionForward` 验证普通和流式转发共用一次续跑确认，拒绝转发不消费检查点。`TestModelAdmissionDuringSelection` 覆盖普通对话首次快照、首次子任务选路及预扣前选路期间的锁号、打断和超时。`TestModelAdmissionWaits` 验证预扣后选路超时、同一发言者接手、权限检查期间中断和无引擎结算时锁号。`TestModelAdmissionAfterReservation` 验证独立 Go 提供方与公共服务的访问检查、续跑检查点归还、流式转发防重和余额刷新期间的模型停用、撤权与打断。已结算的用量和费用保留，失效的回复草稿和续接状态丢弃。`TestOneBotBillingLockDuringFirstReserveIsSilent` 通过本地 WebSocket 验证预扣期间锁号不会发出空私信、群提醒或充值提示，结算后锁号仅发费用回执。`TestOneBotInjectionAttachmentBalance` 验证同一发言者发图打断旧预扣后，余额足够时可以直接接手，受旧占款影响的拒绝会在占款结束后复查。
 
 ### 公共模型服务（Phase 4B）
 

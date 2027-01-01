@@ -54,6 +54,25 @@ func (c *Client) Snapshot(ctx context.Context) *Snapshot {
 	return s
 }
 
+// SnapshotForTurn lets a canceled dialogue leave a slow native capture. The
+// service still owns and drains that operation. A canceled snapshot is never
+// replaced with a new generation by WithSnapshot.
+func (c *Client) SnapshotForTurn(ctx context.Context) *Snapshot {
+	if err := ctx.Err(); err != nil {
+		return &Snapshot{err: err}
+	}
+	done := make(chan *Snapshot, 1)
+	go func() { done <- c.Snapshot(ctx) }()
+	select {
+	case s := <-done:
+		if ctx.Err() == nil {
+			return s
+		}
+	case <-ctx.Done():
+	}
+	return &Snapshot{err: ctx.Err()}
+}
+
 // ProviderGeneration distinguishes repairs by replacement from catalog edits.
 // It is local to the runtime and must not be persisted as model identity.
 func (s *Snapshot) ProviderGeneration() uint64 {

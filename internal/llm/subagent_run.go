@@ -179,38 +179,6 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 	return true
 }
 
-// providerAdmission makes "the provider was invoked" and "the claimed
-// checkpoint was given back" mutually exclusive: once the run closes it, a
-// late worker can no longer start a provider call with the abandoned
-// follow-up.
-type providerAdmission struct {
-	mu     sync.Mutex
-	first  context.Context
-	closed bool
-}
-
-func (a *providerAdmission) admit(ctx context.Context) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed || ctx.Err() != nil {
-		return context.Canceled
-	}
-	// A Go provider can turn out to be a forwarding wrapper. In that case
-	// its own entry is provisional until the service admits the model.
-	if a.first == nil || modelservice.ChatForwarded(a.first) {
-		a.first = ctx
-	}
-	return nil
-}
-
-// close stops further admissions and reports whether the provider was invoked.
-func (a *providerAdmission) close() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.closed = true
-	return a.first != nil && !modelservice.ChatForwarded(a.first)
-}
-
 // subagentAccess checks admission within the run deadline.
 func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
 	return e.securityAccessContext(ctx, runCtx)
@@ -436,7 +404,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// claimed is the checkpoint this run took; it goes back untouched when the
 	// run ends before the model was ever called with the follow-up.
 	var claimed *subagentSavedRun
-	admission := &providerAdmission{}
+	var admission agentservice.ModelAdmission
 	resumed := resumeID != ""
 	// Security warnings reach the model as a request-local system message, as
 	// in the dialogue loop; they are never written into the transcript. A
@@ -524,7 +492,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		// Any exit before the provider was actually invoked gives the claimed
 		// checkpoint back untouched, whatever the reason (revocation, billing,
 		// cancellation): the follow-up never reached the model.
-		if claimed != nil && !admission.close() {
+		if claimed != nil && !admission.Close() {
 			report.Resumable = e.subagentRuns.restore(*claimed, time.Now())
 			return
 		}
@@ -650,8 +618,12 @@ loop:
 		var resp *core.ChatResponse
 		var commitErr error
 		if err == nil {
-			resp, err, commitErr = call.ChatWithAdmission(runCanceled, admission.admit)
-			if err != denied {
+			if claimed != nil && i == 0 {
+				resp, err, commitErr = call.ChatWithAdmission(runCanceled, &admission)
+			} else {
+				resp, err, commitErr = call.Chat(runCanceled)
+			}
+			if !errors.Is(err, denied) {
 				report.Iterations = i + 1
 			}
 		}
@@ -666,7 +638,7 @@ loop:
 			var refusal *agentservice.InsufficientFunds
 			_, billingFailed := agentservice.BillingCause(err)
 			switch {
-			case err == denied:
+			case errors.Is(err, denied):
 				keep = false
 				report.Report = denied.Error()
 			case errors.As(err, &refusal):

@@ -299,7 +299,7 @@ func (e *Engine) pinModelSnapshot(ctx context.Context, run *RunContext) context.
 		return ctx
 	}
 	if run.RouteSnapshot == nil {
-		run.RouteSnapshot = e.Models.Snapshot(ctx)
+		run.RouteSnapshot = e.Models.SnapshotForTurn(ctx)
 	}
 	return e.Models.WithSnapshot(ctx, run.RouteSnapshot)
 }
@@ -388,6 +388,10 @@ func (e *Engine) RunMessagesWithContext(
 	policy, turn := e.memoryPolicy(), runContext.MemoryTurn()
 	policy.RememberRoute(turn)
 	ctx = e.pinModelSnapshot(ctx, &runContext)
+	if ctx.Err() != nil || runContext.Turn.Interrupted() {
+		e.retainInterruptedSkillInput(runContext, messages)
+		return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
+	}
 	ctx = withRunContext(ctx, runContext)
 	if runContext.Proactive && runContext.ProactiveStickerOnly {
 		return e.staySilentForInboundSticker(ctx, messages, runContext)

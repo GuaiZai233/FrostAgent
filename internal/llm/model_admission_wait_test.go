@@ -21,7 +21,8 @@ import (
 func TestModelAdmissionWaits(t *testing.T) {
 	for _, mode := range []string{"provider timeout", "injection", "direct interrupted", "public interrupted", "locked during commit"} {
 		t.Run(mode, func(t *testing.T) {
-			var holds, commits, releases, admitted atomic.Int32
+			var holds, commits, releases atomic.Int32
+			var admission agentservice.ModelAdmission
 			var interrupted, paused atomic.Bool
 			started, proceed := make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(proceed) })
@@ -80,7 +81,8 @@ func TestModelAdmissionWaits(t *testing.T) {
 			models, life := admissionModels(t, s)
 			client := billing.NewClient(server.URL, "fixture", 2*time.Second)
 			config := billing.Config{Enabled: true, Timeout: 2 * time.Second}
-			var wantCalls, wantAdmissions int32
+			var wantCalls int32
+			var wantAdmission bool
 			wantReleases := int32(1)
 			if mode == "injection" {
 				e := &Engine{SessionManager: NewInactiveSessionManager(nil), MaxIterations: 1, Models: models,
@@ -128,7 +130,7 @@ func TestModelAdmissionWaits(t *testing.T) {
 				case "provider timeout":
 					wantErr = context.DeadlineExceeded
 				case "locked during commit":
-					wantCalls, wantAdmissions, wantReleases = 1, 1, 0
+					wantCalls, wantAdmission, wantReleases = 1, true, 0
 				default:
 					guard = func(context.Context) bool { return interrupted.Load() }
 					wantErr = context.Canceled
@@ -136,7 +138,7 @@ func TestModelAdmissionWaits(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					out, err, commitErr := call.ChatWithAdmission(guard, func(context.Context) error { admitted.Add(1); return nil })
+					out, err, commitErr := call.ChatWithAdmission(guard, &admission)
 					if out != nil || !errors.Is(err, wantErr) || commitErr != nil {
 						t.Errorf("out=%v err=%v commit=%v", out, err, commitErr)
 					}
@@ -159,9 +161,10 @@ func TestModelAdmissionWaits(t *testing.T) {
 			if err := life.Close(); err != nil {
 				t.Fatal(err)
 			}
+			admitted := admission.Close()
 			if holds.Load() != wantCalls+wantReleases || releases.Load() != wantReleases || commits.Load() != wantCalls ||
-				s.calls.Load() != wantCalls || state.Usage().TotalTokens != int(wantCalls)*3 || admitted.Load() != wantAdmissions {
-				t.Fatalf("holds=%d releases=%d commits=%d calls=%d tokens=%d admissions=%d", holds.Load(), releases.Load(), commits.Load(), s.calls.Load(), state.Usage().TotalTokens, admitted.Load())
+				s.calls.Load() != wantCalls || state.Usage().TotalTokens != int(wantCalls)*3 || admitted != wantAdmission {
+				t.Fatalf("holds=%d releases=%d commits=%d calls=%d tokens=%d admitted=%t", holds.Load(), releases.Load(), commits.Load(), s.calls.Load(), state.Usage().TotalTokens, admitted)
 			}
 		})
 	}
