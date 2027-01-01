@@ -67,15 +67,45 @@ func (b *BillingRunState) beginCall(c *pendingCall) []*pendingCall {
 		b.idle = make(chan struct{})
 		b.pending = make(map[*pendingCall]struct{})
 	}
+	prior := b.interruptedCallsLocked()
+	c.finished = make(chan struct{})
+	b.pending[c] = struct{}{}
+	return prior
+}
+
+func (b *BillingRunState) interruptedCallsLocked() []*pendingCall {
 	var prior []*pendingCall
 	for old := range b.pending {
 		if old.ctx.Err() != nil {
 			prior = append(prior, old)
 		}
 	}
-	c.finished = make(chan struct{})
-	b.pending[c] = struct{}{}
 	return prior
+}
+
+// BalanceRetry captures interrupted calls before the first balance lookup so
+// a concurrent release cannot be missed. Only invoke it on an explicit refusal.
+func (b *BillingRunState) BalanceRetry(platform, externalID string) func(context.Context) bool {
+	var prior []*pendingCall
+	if b != nil && b.BillingActive && b.Platform == platform && b.ExternalID == externalID {
+		b.mu.Lock()
+		prior = b.interruptedCallsLocked()
+		b.mu.Unlock()
+	}
+	return func(ctx context.Context) bool { return waitForHolds(ctx, prior) }
+}
+
+func waitForHolds(ctx context.Context, prior []*pendingCall) bool {
+	closed := false
+	for _, old := range prior {
+		select {
+		case <-old.finished:
+			closed = closed || old.holdClosed
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return closed && ctx.Err() == nil
 }
 
 func (c *pendingCall) endCall() {

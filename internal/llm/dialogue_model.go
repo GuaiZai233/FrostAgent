@@ -29,10 +29,24 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 	if r.billingActive {
 		state = runCtx.Billing
 	}
-	call, err := e.Billing().Prepare(ctx, state, e.Provider, chatReq, fmt.Sprintf("iter %d", i+1))
-	if err != nil {
+	access := func(check context.Context) error {
+		if stop := r.validateIteration(check); stop.Decision != agent.Continue {
+			return &deniedIteration{stop}
+		}
 		if runCanceled(ctx) {
-			return agent.ModelResult{Control: agent.Canceled()}
+			return context.Canceled
+		}
+		return check.Err()
+	}
+	call, err := e.Billing().PrepareWithAccess(ctx, state, e.Provider, chatReq, fmt.Sprintf("iter %d", i+1), access)
+	if err != nil {
+		var denied *deniedIteration
+		if errors.As(err, &denied) {
+			return agent.ModelResult{Control: denied.stop}
+		}
+		// A lock during a failed reservation also suppresses the billing notice.
+		if stop := r.validateIteration(ctx); stop.Decision != agent.Continue {
+			return agent.ModelResult{Control: stop}
 		}
 		var refusal *agentservice.InsufficientFunds
 		if errors.As(err, &refusal) {
@@ -56,21 +70,7 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 	if sess := e.promptTraceSession(ctx); sess != nil && !(r.hasRunCtx && (runCtx.Mock || runCtx.TempChat != nil)) {
 		sess.SetLastActualRequest(runCtx.Epoch, modelName, chatReq)
 	}
-	// Public model operations can wait for the actual workload resolution
-	// after the hold. Check the actor again at the service boundary.
-	var admit func(context.Context) error
-	if runCtx.RouteSnapshot != nil {
-		admit = func(check context.Context) error {
-			if stop := r.validateIteration(check); stop.Decision != agent.Continue {
-				return &deniedIteration{stop}
-			}
-			if runCanceled(ctx) {
-				return context.Canceled
-			}
-			return check.Err()
-		}
-	}
-	resp, err, commitErr := call.ChatWithAdmission(runCanceled, admit)
+	resp, err, commitErr := call.Chat(runCanceled)
 	if err != nil {
 		var denied *deniedIteration
 		if errors.As(err, &denied) {

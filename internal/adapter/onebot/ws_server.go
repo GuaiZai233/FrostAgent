@@ -580,9 +580,41 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 
 	// Check balance before downloading or transcribing current or quoted attachments.
 	if (visionEnabled || mediaEnabled || visionMode == modelservice.BindingFollowDialogue || mediaMode == modelservice.BindingFollowDialogue) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
-		bCtx, bCancel := context.WithTimeout(runtimescope.WithContext(engine.Context(), engine.Scope), engine.BillingConfig.Timeout)
-		bal, err := engine.BillingClient.Balance(bCtx, "qq", strconv.FormatInt(event.UserID, 10))
-		bCancel()
+		externalID := strconv.FormatInt(event.UserID, 10)
+		var inherited *agentservice.BillingRunState
+		if tempChat == nil && wake == nil {
+			inherited = turn.InheritedBilling()
+		}
+		retry := inherited.BalanceRetry("qq", externalID)
+		allowed := func() bool {
+			if routeCtx.Err() != nil || turn.Interrupted() || !validDelivery() {
+				return false
+			}
+			if engine.Security == nil {
+				return true
+			}
+			principal, err := security.NewPrincipal(securityPlatform, externalID)
+			return err == nil && engine.Security.CheckAccessContext(routeCtx, principal) == nil
+		}
+		balance := func() (*billing.BalanceResult, error) {
+			ctx, cancel := context.WithTimeout(routeCtx, engine.BillingConfig.Timeout)
+			defer cancel()
+			return engine.BillingClient.Balance(ctx, "qq", externalID)
+		}
+		bal, err := balance()
+		if !allowed() {
+			return
+		}
+		refused := errors.Is(err, billing.ErrInsufficientFunds) || (err == nil && bal != nil && bal.Exists && bal.BalanceMinor <= 0)
+		if refused && retry(routeCtx) {
+			if !allowed() {
+				return
+			}
+			bal, err = balance()
+		}
+		if refused && !allowed() {
+			return
+		}
 		if err != nil {
 			if errors.Is(err, billing.ErrInsufficientFunds) {
 				engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%d] 雪花余额不足，拒绝视觉处理", event.UserID))

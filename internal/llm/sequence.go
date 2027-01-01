@@ -167,15 +167,21 @@ func (t *SessionTurn) WithAuthority(write func() error) error {
 	return write()
 }
 
+// InheritedBilling lets preflight checks use the same ledger that will be
+// handed to this turn by PrepareTurnMessages. Completion turns are separate.
+func (t *SessionTurn) InheritedBilling() *BillingRunState {
+	if t == nil || t.lane == nil || t.completion || t.Interrupted() {
+		return nil
+	}
+	t.lane.mu.Lock()
+	defer t.lane.mu.Unlock()
+	return t.lane.billing
+}
+
 // UnreportedReceipt also covers adapter rejection before PrepareTurnMessages.
 // The terminal owner must not discard an inherited billing ledger on early exit.
 func (t *SessionTurn) UnreportedReceipt(engine *Engine) string {
-	if t == nil || t.lane == nil || t.completion || t.Interrupted() {
-		return ""
-	}
-	t.lane.mu.Lock()
-	state := t.lane.billing
-	t.lane.mu.Unlock()
+	state := t.InheritedBilling()
 	if state == nil || !state.BillingActive {
 		return ""
 	}

@@ -186,7 +186,7 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 // follow-up.
 type providerAdmission struct {
 	mu     sync.Mutex
-	called bool
+	first  context.Context
 	closed bool
 }
 
@@ -196,7 +196,11 @@ func (a *providerAdmission) admit(ctx context.Context) error {
 	if a.closed || ctx.Err() != nil {
 		return context.Canceled
 	}
-	a.called = true
+	// A Go provider can turn out to be a forwarding wrapper. In that case
+	// its own entry is provisional until the service admits the model.
+	if a.first == nil || modelservice.ChatForwarded(a.first) {
+		a.first = ctx
+	}
 	return nil
 }
 
@@ -205,7 +209,7 @@ func (a *providerAdmission) close() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.closed = true
-	return a.called
+	return a.first != nil && !modelservice.ChatForwarded(a.first)
 }
 
 // subagentAccess checks admission within the run deadline.
@@ -626,20 +630,22 @@ loop:
 			TraceID:       runCtx.SessionID,
 			UsageModule:   string(modelservice.WorkloadSubagent),
 		}
-		call, err := e.Billing().Prepare(ctx, callBilling, e.SubagentProvider, chatReq, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
 		denied := errors.New("安全控制已阻止本次子Agent运行。")
+		access := func(check context.Context) error {
+			if err := e.subagentAccess(check, runCtx); err != nil {
+				return denied
+			}
+			if runCanceled(ctx) || e.subagentEpochStale(runCtx) {
+				return context.Canceled
+			}
+			return check.Err()
+		}
+		call, err := e.Billing().PrepareWithAccess(ctx, callBilling, e.SubagentProvider, chatReq,
+			fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1), access)
 		var resp *core.ChatResponse
 		var commitErr error
 		if err == nil {
-			resp, err, commitErr = call.ChatWithAdmission(runCanceled, func(check context.Context) error {
-				if err := e.subagentAccess(check, runCtx); err != nil {
-					return denied
-				}
-				if runCanceled(ctx) || e.subagentEpochStale(runCtx) {
-					return context.Canceled
-				}
-				return admission.admit(check)
-			})
+			resp, err, commitErr = call.ChatWithAdmission(runCanceled, admission.admit)
 			if err != denied {
 				report.Iterations = i + 1
 			}

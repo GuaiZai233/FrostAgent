@@ -47,7 +47,7 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 	defer r.finalize(ctx, &result, memoryWritten)
 	modelName := e.ModelName
 	if e.Models != nil {
-		target, err := runCtx.RouteSnapshot.Resolve(ctx, modelservice.WorkloadDialogue, runCtx.RouteScope)
+		_, target, err := e.Models.ResolveForTurn(ctx, modelservice.WorkloadDialogue, runCtx.RouteScope)
 		if err != nil {
 			if runCanceled(ctx) {
 				e.retainInterruptedSkillInput(runCtx, messages)
@@ -156,27 +156,33 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 			result.Usage = runCtx.Billing.Usage()
 		}
 	}
-	if runCanceled(ctx) {
-		result.Content = ""
-		result.finalMessage = nil
-		result.Silent = true
-		result.SilenceReason = "canceled"
-		result.Error = context.Canceled
-		result.LLMFailed = false
-	} else if result.finalMessage != nil && runCtx.RouteSnapshot != nil && !runCtx.RouteSnapshot.Available() {
-		// The receipt refresh can outlive the model generation. Its settled
-		// usage is still valid, but its draft and continuation are not.
-		result.Content, result.finalMessage = "", nil
-		if n := len(result.Transcript); n > 0 && result.Transcript[n-1].Role == "assistant" && len(result.Transcript[n-1].ToolCalls) == 0 {
-			result.Transcript = result.Transcript[:n-1]
-		}
-		result.Silent, result.SilenceReason = true, "model_retired"
-		result.Error = pluginlife.ErrRetired
+	// Receipt I/O can outlive the actor's access or the model generation.
+	// Keep the ledger and any real tool deliveries, never a rejected draft.
+	var stop agent.Control
+	if r.billingActive && !result.Banned && (result.Content != "" || result.finalMessage != nil) {
+		stop = r.validateIteration(ctx)
+	}
+	switch {
+	case runCanceled(ctx):
+		result.discardDraft("canceled", context.Canceled)
+	case stop.Decision != agent.Continue:
+		result.discardDraft(stop.Reason, stop.Error)
+	case result.finalMessage != nil && runCtx.RouteSnapshot != nil && !runCtx.RouteSnapshot.Available():
+		result.discardDraft("model_retired", pluginlife.ErrRetired)
 	}
 	if !runCtx.Mock {
 		result.deliveryRef = r.events.DeliveryRef()
 	}
 	r.events.Complete(result.Error != nil)
+}
+
+func (result *AgentRunResult) discardDraft(reason string, err error) {
+	result.Content, result.finalMessage = "", nil
+	result.Silent, result.SilenceReason = true, reason
+	result.Error, result.LLMFailed = err, false
+	if n := len(result.Transcript); n > 0 && result.Transcript[n-1].Role == "assistant" && len(result.Transcript[n-1].ToolCalls) == 0 {
+		result.Transcript = result.Transcript[: n-1 : n-1]
+	}
 }
 
 func (r *dialogueRun) epochChanged() bool {

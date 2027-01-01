@@ -123,7 +123,8 @@ func TestModelAdmissionGuardPanicDoesNotRetireProvider(t *testing.T) {
 }
 
 func TestModelAdmissionAfterReservation(t *testing.T) {
-	for _, mode := range []string{"dialogue lock", "subagent lock", "resume failed resolve", "retire during balance", "wrapped replay"} {
+	for _, mode := range []string{"dialogue lock", "subagent lock", "resume failed resolve", "retire during balance", "wrapped replay",
+		"direct lock", "direct resume", "lock during balance", "cancel during balance", "wrapped lock", "wrapped resume failed resolve"} {
 		t.Run(mode, func(t *testing.T) {
 			var reserved, commits, releases atomic.Int32
 			releasing, finishRelease := make(chan struct{}), make(chan struct{})
@@ -137,16 +138,19 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 				switch r.URL.Path {
 				case base:
 					reserved.Add(1)
+					if mode == "direct lock" {
+						pause()
+					}
 					result.Decision, result.ReservationID = billing.DecisionReserved, "hold"
 				case base + "/hold/commit":
 					commits.Add(1)
 				case base + "/hold/release":
-					if releases.Add(1) == 1 && mode == "subagent lock" {
+					if releases.Add(1) == 1 && (mode == "subagent lock" || mode == "direct lock") {
 						close(releasing)
 						<-finishRelease
 					}
 				case "/v1/balance":
-					if mode == "retire during balance" {
+					if strings.HasSuffix(mode, " during balance") {
 						pause()
 					}
 				default:
@@ -170,6 +174,19 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 			models, life := admissionModels(t, s)
 			e, _ := newSubagentTestEngine(models.Provider(modelservice.WorkloadSubagent, 5*time.Second), nil)
 			e.Models, e.Provider = models, models.Dialogue(5*time.Second)
+			if strings.HasPrefix(mode, "direct ") {
+				e.SubagentProvider = injectionProvider(func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+					s.calls.Add(1)
+					s.last.Store(&req)
+					out := textResponse(s.model)
+					out.Usage = &core.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}
+					return out, nil
+				})
+			}
+			if mode == "wrapped lock" {
+				model := e.Provider
+				e.Provider = injectionProvider(model.Chat)
+			}
 			e.Security = security.NewController(t.TempDir())
 			e.BillingClient = billing.NewClient(server.URL, "fixture", 5*time.Second)
 			e.BillingConfig = billing.Config{Enabled: true, Timeout: 5 * time.Second}
@@ -192,7 +209,10 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 			}
 			var wantCalls, wantReleases int32
 			switch mode {
-			case "resume failed resolve":
+			case "resume failed resolve", "wrapped resume failed resolve":
+				if mode == "wrapped resume failed resolve" {
+					e.SubagentProvider = injectionProvider(e.SubagentProvider.Chat)
+				}
 				first := child("original task", "")
 				if !first.Resumable || first.Status != SubagentStatusOK {
 					t.Fatalf("initial task failed: %+v", first)
@@ -208,7 +228,20 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 					t.Error("failed resolve changed the original checkpoint")
 				}
 				wantCalls, wantReleases = 2, 1
-			case "subagent lock":
+			case "direct resume":
+				first := child("original task", "")
+				second := child("intermediate instruction", first.RunID)
+				third := child("new instruction", first.RunID)
+				if !first.Resumable || !second.Resumable || third.Status != SubagentStatusOK || s.last.Load() == nil {
+					t.Fatalf("resume failed: %+v %+v %+v", first, second, third)
+				}
+				for _, text := range []string{"original task", "intermediate instruction", "new instruction"} {
+					if !transcriptContains(s.last.Load().Messages, text) {
+						t.Errorf("lost %q from successful resume", text)
+					}
+				}
+				wantCalls = 3
+			case "subagent lock", "direct lock":
 				done := make(chan SubagentReport, 1)
 				go func() { done <- child("task", "") }()
 				lock()
@@ -246,19 +279,29 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 				messages, _, _ := session.PrepareTurnMessages(turn, "hello", "hello", state)
 				done := make(chan AgentRunResult, 1)
 				go func() { done <- e.RunMessagesWithContext(messages, run) }()
-				if mode == "dialogue lock" {
+				if mode == "dialogue lock" || mode == "wrapped lock" {
 					lock()
 					wantReleases = 1
 				} else {
 					receiveInjection(t, started)
-					if err := life.Disable("fixture-provider"); err != nil {
-						t.Fatal(err)
+					switch mode {
+					case "cancel during balance":
+						next := session.ReserveSequenceTurn(run.ActorUserID, true, false)
+						defer next.Done()
+					case "lock during balance":
+						if err := e.Security.Access.Lock(runActor(run), "locked during refresh"); err != nil {
+							t.Fatal(err)
+						}
+					default:
+						if err := life.Disable("fixture-provider"); err != nil {
+							t.Fatal(err)
+						}
 					}
 					resume()
 					wantCalls = 1
 				}
 				out := receiveInjection(t, done)
-				if !out.Silent || out.Content != "" || out.finalMessage != nil || out.Error == nil || out.Usage.TotalTokens != int(wantCalls)*3 {
+				if !out.Silent || out.Content != "" || out.finalMessage != nil || out.Error == nil || mode != "cancel during balance" && out.Usage.TotalTokens != int(wantCalls)*3 {
 					t.Errorf("invalidated reply: %+v", out)
 				}
 				for _, msg := range out.Transcript {
@@ -266,7 +309,9 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 						t.Error("retained an undeliverable answer")
 					}
 				}
-				if mode == "dialogue lock" && out.SilenceReason != "security_block" || mode == "retire during balance" && !errors.Is(out.Error, pluginlife.ErrRetired) {
+				if mode == "cancel during balance" && !errors.Is(out.Error, context.Canceled) ||
+					mode == "retire during balance" && !errors.Is(out.Error, pluginlife.ErrRetired) ||
+					strings.Contains(mode, "lock") && out.SilenceReason != "security_block" {
 					t.Errorf("wrong rejection: %s %v", out.SilenceReason, out.Error)
 				}
 			}
@@ -274,6 +319,151 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 			defer stop()
 			if !state.Wait(wait) || reserved.Load() != wantCalls+wantReleases || commits.Load() != wantCalls || s.calls.Load() != wantCalls || releases.Load() != wantReleases || state.Usage().TotalTokens != int(wantCalls)*3 {
 				t.Fatalf("reserved=%d models=%d commits=%d releases=%d usage=%+v", reserved.Load(), s.calls.Load(), commits.Load(), releases.Load(), state.Usage())
+			}
+		})
+	}
+}
+
+func TestModelAdmissionSnapshotErrors(t *testing.T) {
+	life := pluginlife.New(t.Context(), nil)
+	defer life.Close()
+	client := new(modelservice.Client)
+	def := pluginlife.Definition{ID: "faulty-provider", Version: "test", Source: pluginlife.Native, ProvidesServices: []string{modelservice.Name},
+		Activate: func(_ context.Context, run *pluginlife.Run) error {
+			return modelservice.Provide(run, func(context.Context) (modelservice.Session, error) { return nil, modelservice.ErrStorage })
+		},
+	}
+	for _, d := range []pluginlife.Definition{def, modelservice.LegacyConsumer("test", client)} {
+		if err := life.Register(t.Context(), d, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := client.Snapshot(t.Context())
+	if !errors.Is(snap.LoadError(), modelservice.ErrStorage) {
+		t.Fatal(snap.LoadError())
+	}
+	for _, ctx := range []context.Context{t.Context(), client.WithSnapshot(t.Context(), snap)} {
+		call, err := (&Engine{}).Billing().Prepare(ctx, nil, client.Dialogue(time.Second), core.ChatRequest{}, "test")
+		call.Cancel()
+		if !errors.Is(err, modelservice.ErrStorage) {
+			t.Errorf("lost snapshot error: %v", err)
+		}
+	}
+}
+
+func TestModelAdmissionDirectDenialWithSnapshot(t *testing.T) {
+	models, _ := admissionModels(t, new(admissionSession))
+	ctx := models.WithSnapshot(t.Context(), models.Snapshot(t.Context()))
+	var calls, checks atomic.Int32
+	direct := injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+		calls.Add(1)
+		return textResponse("unexpected"), nil
+	})
+	call, err := (&Engine{}).Billing().Prepare(ctx, nil, direct, core.ChatRequest{}, "direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer call.Cancel()
+	out, err, _ := call.ChatWithAdmission(nil, func(context.Context) error { checks.Add(1); return security.ErrLocked })
+	if out != nil || !errors.Is(err, security.ErrLocked) || calls.Load() != 0 || checks.Load() != 1 {
+		t.Fatalf("direct denial: %v calls=%d checks=%d", err, calls.Load(), checks.Load())
+	}
+}
+
+func TestModelAdmissionDuringSelection(t *testing.T) {
+	for _, mode := range []string{"dialogue lock", "subagent lock", "dialogue cancel", "dialogue cancel at inspector", "dialogue cancel at loop", "subagent timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			started, proceed := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(proceed) })
+			var resolves, holds atomic.Int32
+			// The dialogue inspector and loop each resolve once before billing.
+			pauseAt := int32(2)
+			switch mode {
+			case "dialogue cancel at inspector":
+				pauseAt = 1
+			case "dialogue lock", "dialogue cancel":
+				pauseAt = 3
+			}
+			s := &admissionSession{resolve: func(context.Context) error {
+				if resolves.Add(1) == pauseAt {
+					close(started)
+					<-proceed
+				}
+				return nil
+			}}
+			models, life := admissionModels(t, s)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/balance" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.BalanceResult{Exists: true}})
+					return
+				}
+				holds.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.LLMReservationResult{Decision: billing.DecisionWelcome}})
+			}))
+			defer server.Close()
+			defer resume()
+			e, _ := newSubagentTestEngine(models.Subagent(), nil)
+			e.Models, e.Provider = models, models.Dialogue(5*time.Second)
+			e.Security = security.NewController(t.TempDir())
+			e.BillingClient = billing.NewClient(server.URL, "fixture", time.Second)
+			e.BillingConfig = billing.Config{Enabled: true, Timeout: time.Second}
+			state := &BillingRunState{Platform: "fixture", ExternalID: "fixture-actor", TaskID: "chain", BillingActive: true}
+			run := RunContext{SessionID: "fixture-session", ActorPlatform: state.Platform, ActorUserID: state.ExternalID, Billing: state}
+			session := e.SessionManager.GetOrCreate(run.SessionID)
+			done := make(chan struct{})
+			if strings.HasPrefix(mode, "dialogue") {
+				// Only count the dialogue selection, without tool discovery routes.
+				e.ToolRegistry, e.SubagentProvider = nil, nil
+				turn := session.ReserveSequenceTurn("sender", true, false)
+				turn.Wait()
+				run.Turn, run.Epoch = turn, turn.Epoch()
+				messages, _, _ := session.PrepareTurnMessages(turn, "input", "input", state)
+				go func() {
+					defer close(done)
+					defer turn.Done()
+					out := e.RunMessagesWithContext(messages, run)
+					if !out.Silent || out.Content != "" || mode == "dialogue lock" && out.SilenceReason != "security_block" || strings.HasPrefix(mode, "dialogue cancel") && !errors.Is(out.Error, context.Canceled) {
+						t.Errorf("dialogue: %s %v", out.SilenceReason, out.Error)
+					}
+				}()
+			} else {
+				if mode == "subagent timeout" {
+					e.SubagentRunTimeout = 200 * time.Millisecond
+				}
+				go func() {
+					defer close(done)
+					out, err := e.RunSubagent(WithRunContext(t.Context(), run), subagent.Coder, SubagentTask{Task: "task"})
+					if err != nil || mode == "subagent lock" && out.Status != SubagentStatusFailed || mode == "subagent timeout" && out.Status != SubagentStatusPartial {
+						t.Errorf("subagent: %s %v", out.Status, err)
+					}
+				}()
+			}
+			receiveInjection(t, started)
+			if holds.Load() != 0 {
+				t.Fatal("already billed before binding")
+			}
+			if strings.HasSuffix(mode, "lock") {
+				if err := e.Security.Access.Lock(runActor(run), "during selection"); err != nil {
+					t.Fatal(err)
+				}
+				resume()
+			} else if strings.HasPrefix(mode, "dialogue cancel") {
+				next := session.ReserveSequenceTurn("sender", true, false)
+				defer next.Done()
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Error("canceled caller waited for an uncooperative resolver")
+				resume()
+				receiveInjection(t, done)
+			}
+			resume()
+			if err := life.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if holds.Load() != 0 || s.calls.Load() != 0 || state.Receipt().WelcomeGranted || state.Usage().TotalTokens != 0 {
+				t.Fatalf("invalidated selection: holds=%d calls=%d receipt=%+v", holds.Load(), s.calls.Load(), state.Receipt())
 			}
 		})
 	}
