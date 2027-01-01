@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
@@ -103,7 +104,7 @@ func (b Billing) PrepareWithAccess(ctx context.Context, state *BillingRunState, 
 
 func (c *pendingCall) reserve(req billing.LLMReserveRequest, label string, prior []*pendingCall) (string, error) {
 	for attempt := 0; ; attempt++ {
-		if err := c.check(c.ctx, nil, nil); err != nil {
+		if err := c.check(c.ctx, nil); err != nil {
 			return "", err
 		}
 		if attempt > 0 {
@@ -198,6 +199,17 @@ func (c *pendingCall) settle(ctx context.Context, settlement *modelservice.Settl
 
 type admissionDenied struct{ error }
 
+// RejectedResponse identifies the review stage after a successful call. No
+// model text, arguments or provider state cross a failed access check.
+type RejectedResponse struct {
+	cause   error
+	tool    string
+	hasTool bool
+}
+
+func (e *RejectedResponse) Error() string { return e.cause.Error() }
+func (e *RejectedResponse) Unwrap() error { return e.cause }
+
 func checkInterruption(ctx context.Context, interrupted func(context.Context) bool) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -212,7 +224,7 @@ func checkInterruption(ctx context.Context, interrupted func(context.Context) bo
 
 // The service strips caller values and links its own cancellation. Check both
 // lifetimes around the potentially blocking access lookup, including retries.
-func (c *pendingCall) check(ctx context.Context, interrupted func(context.Context) bool, admit func(context.Context) error) (err error) {
+func (c *pendingCall) check(ctx context.Context, interrupted func(context.Context) bool) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
 			err = fmt.Errorf("model admission panic: %v", v)
@@ -244,17 +256,42 @@ func (c *pendingCall) check(ctx context.Context, interrupted func(context.Contex
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Consume the checkpoint only after every fallible access check.
-	if admit != nil {
-		return admit(ctx)
-	}
 	return nil
 }
 
-func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Context) bool, admit func(context.Context) error) (resp *core.ChatResponse, err error) {
+// ModelAdmission tracks the first request of a resumed task. Access checks
+// may run repeatedly. Only a verified model invocation consumes the checkpoint.
+type ModelAdmission struct {
+	mu              sync.Mutex
+	closed, started bool
+}
+
+func (a *ModelAdmission) enter(ctx context.Context, confirm bool) error {
+	if a == nil {
+		return ctx.Err()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.started || ctx.Err() != nil {
+		return context.Canceled
+	}
+	a.started = confirm
+	return nil
+}
+
+// Close fences late dispatches before the caller decides whether to restore
+// its checkpoint. A late success can still settle, but cannot change the claim.
+func (a *ModelAdmission) Close() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.closed = true
+	return a.started
+}
+
+func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Context) bool, admission *ModelAdmission) (resp *core.ChatResponse, err error) {
 	defer recoverProvider(&resp, &err)
-	check := func(call context.Context) error {
-		if err := c.check(call, interrupted, admit); err != nil {
+	check := func(call context.Context, confirm bool) error {
+		if err := c.check(call, interrupted); err != nil {
 			// A retired selection follows the same settlement path as a failed
 			// service lookup, including release before reporting the failure.
 			if errors.Is(err, pluginlife.ErrRetired) {
@@ -262,18 +299,31 @@ func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Con
 			}
 			return &admissionDenied{err}
 		}
+		if err := admission.enter(call, confirm); err != nil {
+			return &admissionDenied{err}
+		}
 		return nil
 	}
-	// Only a concrete service provider guarantees the final check. A Go
-	// adapter must pass it locally and again if it forwards to the service.
-	if _, public := c.provider.(*modelservice.Provider); !public {
-		if err := check(ctx); err != nil {
+	// With a snapshot, a native adapter may still be a forwarding wrapper.
+	// Authorize it now, but only the service can confirm a forward after
+	// validating the route and the request. Without a snapshot no forward
+	// is possible, so this is an independent provider.
+	_, public := c.provider.(*modelservice.Provider)
+	if !public {
+		if err := check(ctx, c.available == nil); err != nil {
 			return nil, err
 		}
 	} else if err := checkInterruption(c.ctx, interrupted); err != nil {
 		return nil, &admissionDenied{err}
 	}
-	return c.provider.Chat(modelservice.WithChatAdmission(ctx, check), c.request)
+	call := modelservice.WithChatAdmission(ctx, func(live context.Context) error { return check(live, true) })
+	resp, err = c.provider.Chat(call, c.request)
+	if !public && c.available != nil && err == nil && resp != nil && !modelservice.ChatForwarded(ctx) {
+		// A successful independent reply is positive evidence of execution.
+		// Do not turn a late cancellation into a failed billable response.
+		_ = admission.enter(ctx, true)
+	}
+	return resp, err
 }
 
 // Chat returns model and settlement errors separately. The loop must check
@@ -283,9 +333,9 @@ func (p PreparedCall) Chat(interrupted func(context.Context) bool) (*core.ChatRe
 	return p.ChatWithAdmission(interrupted, nil)
 }
 
-// ChatWithAdmission runs the final access and checkpoint check immediately
-// before provider dispatch, including after a service's route verification.
-func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, admit func(context.Context) error) (*core.ChatResponse, error, error) {
+// ChatWithAdmission additionally tracks a single checkpoint claim. Permission
+// checks always belong in PrepareWithAccess, including for native adapters.
+func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, admission *ModelAdmission) (*core.ChatResponse, error, error) {
 	c := p.call
 	if p.stop != nil {
 		p.stop()
@@ -311,7 +361,7 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 		if c.state != nil {
 			call = settlement.WithContext(call)
 		}
-		resp, err := c.dispatch(call, interrupted, admit)
+		resp, err := c.dispatch(call, interrupted, admission)
 		var denied *admissionDenied
 		if errors.As(err, &denied) {
 			// No model was invoked. Release in this worker without holding a
@@ -341,8 +391,12 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 		}
 		// Settlement can outlive access or the selected generation. Keep the
 		// actual charge, but never repeat the one-shot checkpoint admission.
-		if err := c.check(ctx, interrupted, nil); err != nil {
-			return nil, err, value.commitErr
+		if err := c.check(ctx, interrupted); err != nil {
+			rejected := &RejectedResponse{cause: err}
+			if calls := value.response.Message.ToolCalls; len(calls) > 0 {
+				rejected.tool, rejected.hasTool = calls[0].Function.Name, true
+			}
+			return nil, rejected, value.commitErr
 		}
 		return value.response, nil, value.commitErr
 	case <-ctx.Done():

@@ -504,7 +504,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	routeCtx = runtimescope.WithContext(routeCtx, engine.Scope)
 	if engine.Models != nil {
 		if routeSnapshot == nil {
-			routeSnapshot = engine.Models.Snapshot(routeCtx)
+			routeSnapshot = engine.Models.SnapshotForTurn(routeCtx)
+			if routeCtx.Err() != nil || turn.Interrupted() {
+				return
+			}
 		}
 		routeCtx = engine.Models.WithSnapshot(routeCtx, routeSnapshot)
 	}

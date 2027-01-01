@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
@@ -22,7 +23,9 @@ import (
 
 type admissionSession struct {
 	turnModelSession
+	capture func()
 	resolve func(context.Context) error
+	respond func(*core.ChatResponse)
 	last    atomic.Pointer[core.ChatRequest]
 }
 
@@ -43,6 +46,9 @@ func (s *admissionSession) Chat(ctx context.Context, w modelservice.Workload, re
 	out, err := s.turnModelSession.Chat(ctx, w, req, timeout, emit)
 	if err == nil {
 		out.Usage = &core.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}
+		if s.respond != nil {
+			s.respond(out)
+		}
 	}
 	return out, err
 }
@@ -55,7 +61,12 @@ func admissionModels(t *testing.T, s *admissionSession) (*modelservice.Client, *
 	client := new(modelservice.Client)
 	provider := pluginlife.Definition{ID: "fixture-provider", Version: "test", Source: pluginlife.Native, ProvidesServices: []string{modelservice.Name},
 		Activate: func(_ context.Context, run *pluginlife.Run) error {
-			return modelservice.Provide(run, func(context.Context) (modelservice.Session, error) { return s, nil })
+			return modelservice.Provide(run, func(context.Context) (modelservice.Session, error) {
+				if s.capture != nil {
+					s.capture()
+				}
+				return s, nil
+			})
 		},
 	}
 	for _, def := range []pluginlife.Definition{provider, modelservice.LegacyConsumer("test", client)} {
@@ -98,6 +109,44 @@ func TestModelAdmissionBeforeReservation(t *testing.T) {
 	}
 }
 
+func TestModelAdmissionForward(t *testing.T) {
+	for _, mode := range []string{"chat", "stream", "invalid", "denied"} {
+		t.Run(mode, func(t *testing.T) {
+			s := new(admissionSession)
+			models, _ := admissionModels(t, s)
+			ctx := models.WithSnapshot(t.Context(), models.Snapshot(t.Context()))
+			model := models.Dialogue(time.Second)
+			var checks atomic.Int32
+			var admission agentservice.ModelAdmission
+			forward := injectionProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+				if mode == "invalid" {
+					req.MaxTokens++
+				}
+				if mode == "stream" {
+					return model.Stream(ctx, req, func(context.Context, string) error { return nil })
+				}
+				return model.Chat(ctx, req)
+			})
+			access := func(context.Context) error {
+				if checks.Add(1) == 2 && mode == "denied" {
+					return security.ErrLocked
+				}
+				return nil
+			}
+			call, err := (&Engine{}).Billing().PrepareWithAccess(ctx, nil, forward, core.ChatRequest{Model: s.model}, "fixture", access)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err, _ := call.ChatWithAdmission(nil, &admission)
+			admitted := admission.Close()
+			ok := mode == "chat" || mode == "stream"
+			if ok && (err != nil || out == nil || !admitted || s.calls.Load() != 1) || !ok && (err == nil || out != nil || admitted || s.calls.Load() != 0) {
+				t.Fatalf("forward: admitted=%t model calls=%d err=%v", admitted, s.calls.Load(), err)
+			}
+		})
+	}
+}
+
 func TestModelAdmissionGuardPanicDoesNotRetireProvider(t *testing.T) {
 	s := new(admissionSession)
 	models, _ := admissionModels(t, s)
@@ -107,11 +156,11 @@ func TestModelAdmissionGuardPanicDoesNotRetireProvider(t *testing.T) {
 	for _, guard := range []func(context.Context) error{
 		func(context.Context) error { panic("caller guard") }, nil,
 	} {
-		call, err := meter.Prepare(ctx, nil, models.Dialogue(time.Second), core.ChatRequest{Model: s.model}, "fixture")
+		call, err := meter.PrepareWithAccess(ctx, nil, models.Dialogue(time.Second), core.ChatRequest{Model: s.model}, "fixture", guard)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err, _ := call.ChatWithAdmission(nil, guard)
+		out, err, _ := call.Chat(nil)
 		if guard != nil {
 			if err == nil || out != nil || s.calls.Load() != 0 || !snapshot.Available() {
 				t.Fatalf("guard failure reached the provider: err=%v calls=%d active=%v", err, s.calls.Load(), snapshot.Available())
@@ -125,7 +174,7 @@ func TestModelAdmissionGuardPanicDoesNotRetireProvider(t *testing.T) {
 func TestModelAdmissionAfterReservation(t *testing.T) {
 	for _, mode := range []string{"dialogue lock", "subagent lock", "resume failed resolve", "retire during balance", "wrapped replay",
 		"direct lock", "direct resume", "lock during balance", "cancel during balance", "wrapped lock", "wrapped resume failed resolve",
-		"wrapped resume retired", "wrapped resume changed limit"} {
+		"wrapped resume retired", "wrapped resume changed limit", "wrapped resume canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			var reserved, commits, releases atomic.Int32
 			releasing, finishRelease := make(chan struct{}), make(chan struct{})
@@ -210,7 +259,7 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 			}
 			var wantCalls, wantReleases int32
 			switch mode {
-			case "resume failed resolve", "wrapped resume failed resolve", "wrapped resume retired", "wrapped resume changed limit":
+			case "resume failed resolve", "wrapped resume failed resolve", "wrapped resume retired", "wrapped resume changed limit", "wrapped resume canceled":
 				if strings.HasPrefix(mode, "wrapped ") {
 					provider := e.SubagentProvider
 					e.SubagentProvider = injectionProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
@@ -223,6 +272,8 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 								if err := life.Enable(ctx, "fixture-provider"); err != nil {
 									t.Error(err)
 								}
+							case "wrapped resume canceled":
+								pause()
 							case "wrapped resume changed limit":
 								req.MaxTokens++
 							}
@@ -235,9 +286,30 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 					t.Fatalf("initial task failed: %+v", first)
 				}
 				failNext.Store(strings.HasSuffix(mode, "failed resolve"))
-				failed := child("never forwarded", first.RunID)
-				if failed.Status != SubagentStatusFailed || !failed.Resumable || s.calls.Load() != 1 {
-					t.Fatalf("failed resume: %+v", failed)
+				if mode == "wrapped resume canceled" {
+					parent, cancel := context.WithCancel(ctx)
+					defer cancel()
+					done := make(chan error, 1)
+					go func() {
+						_, err := e.RunSubagent(parent, subagent.Coder, SubagentTask{Task: "never forwarded", ResumeRunID: first.RunID})
+						done <- err
+					}()
+					receiveInjection(t, started)
+					cancel()
+					if err := receiveInjection(t, done); !errors.Is(err, context.Canceled) {
+						t.Fatal(err)
+					}
+					resume()
+					wait, stop := context.WithTimeout(t.Context(), 2*time.Second)
+					defer stop()
+					if !state.Wait(wait) || releases.Load() != 1 || s.calls.Load() != 1 {
+						t.Fatal("canceled forward did not release its hold")
+					}
+				} else {
+					failed := child("never forwarded", first.RunID)
+					if failed.Status != SubagentStatusFailed || !failed.Resumable || s.calls.Load() != 1 {
+						t.Fatalf("failed resume: %+v", failed)
+					}
 				}
 				next := child("new instruction", first.RunID)
 				msgs := s.last.Load().Messages
@@ -376,19 +448,19 @@ func TestModelAdmissionDirectDenialWithSnapshot(t *testing.T) {
 		calls.Add(1)
 		return textResponse("unexpected"), nil
 	})
-	call, err := (&Engine{}).Billing().Prepare(ctx, nil, direct, core.ChatRequest{}, "direct")
+	call, err := (&Engine{}).Billing().PrepareWithAccess(ctx, nil, direct, core.ChatRequest{}, "direct", func(context.Context) error { checks.Add(1); return security.ErrLocked })
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer call.Cancel()
-	out, err, _ := call.ChatWithAdmission(nil, func(context.Context) error { checks.Add(1); return security.ErrLocked })
+	out, err, _ := call.Chat(nil)
 	if out != nil || !errors.Is(err, security.ErrLocked) || calls.Load() != 0 || checks.Load() != 1 {
 		t.Fatalf("direct denial: %v calls=%d checks=%d", err, calls.Load(), checks.Load())
 	}
 }
 
 func TestModelAdmissionDuringSelection(t *testing.T) {
-	for _, mode := range []string{"dialogue lock", "subagent lock", "dialogue cancel", "dialogue cancel at inspector", "dialogue cancel at loop", "subagent timeout", "subagent initial timeout"} {
+	for _, mode := range []string{"dialogue lock", "subagent lock", "dialogue cancel", "dialogue cancel at inspector", "dialogue cancel at loop", "dialogue cancel at capture", "subagent timeout", "subagent initial timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			started, proceed := make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(proceed) })
@@ -408,6 +480,10 @@ func TestModelAdmissionDuringSelection(t *testing.T) {
 				}
 				return nil
 			}}
+			if mode == "dialogue cancel at capture" {
+				s.capture = sync.OnceFunc(func() { close(started); <-proceed })
+				pauseAt = -1
+			}
 			models, life := admissionModels(t, s)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v1/balance" {

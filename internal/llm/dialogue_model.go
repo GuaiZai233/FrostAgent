@@ -10,6 +10,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
 type deniedIteration struct{ stop agent.Control }
@@ -37,13 +38,6 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 			return context.Canceled
 		}
 		return check.Err()
-	}
-	// Unbilled dialogue has no settlement window. Keep the last pre-dispatch
-	// check, then let the existing output/argument gates report denials with
-	// their stage, audit ID and safe replacement text.
-	var admit func(context.Context) error
-	if state == nil {
-		admit, access = access, nil
 	}
 	call, err := e.Billing().PrepareWithAccess(ctx, state, e.Provider, chatReq, fmt.Sprintf("iter %d", i+1), access)
 	if err != nil {
@@ -77,10 +71,19 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 	if sess := e.promptTraceSession(ctx); sess != nil && !(r.hasRunCtx && (runCtx.Mock || runCtx.TempChat != nil)) {
 		sess.SetLastActualRequest(runCtx.Epoch, modelName, chatReq)
 	}
-	resp, err, commitErr := call.ChatWithAdmission(runCanceled, admit)
+	resp, err, commitErr := call.Chat(runCanceled)
 	if err != nil {
 		var denied *deniedIteration
 		if errors.As(err, &denied) {
+			var rejected *agentservice.RejectedResponse
+			if denied.stop.Reason == "security_block" && errors.As(err, &rejected) {
+				if gate, ok := e.securityGate(runCtx); ok {
+					notice := gate.RejectResponse(rejected, denied.stop.Error)
+					if !r.billingActive || !errors.Is(denied.stop.Error, security.ErrLocked) {
+						return agent.ModelResult{Control: agent.Control{Decision: agent.Finish, Content: notice, OutputBlocked: true}}
+					}
+				}
+			}
 			return agent.ModelResult{Control: denied.stop}
 		}
 		return agent.ModelResult{Control: agent.Control{Decision: agent.ModelFailure, Error: err}}
