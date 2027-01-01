@@ -40,7 +40,7 @@ type chat struct {
 	timeout    time.Duration
 	sink       *streamSink
 	settlement *Settlement
-	admit      func(context.Context) error
+	bound      *preparedChat
 }
 
 type invocation struct {
@@ -88,10 +88,12 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 			}
 			// Check access after route resolution and request validation, while
 			// both generations are pinned and can cancel a blocked check.
-			if c.admit != nil {
-				if err := c.admit(ctx); err != nil {
+			if c.bound != nil {
+				finish, err := c.bound.admit(ctx)
+				if err != nil {
 					return nil, err
 				}
+				defer finish()
 			}
 			out, err := s.Chat(ctx, c.workload, c.request, c.timeout, emit)
 			if err != nil {
