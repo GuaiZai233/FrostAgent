@@ -567,14 +567,25 @@ func TestModelAdmissionDuringSelection(t *testing.T) {
 }
 
 func TestInterruptedSkillDuringModelSelection(t *testing.T) {
+	for _, mode := range []string{"authorized", "lock at inspector", "lock at loop"} {
+		t.Run(mode, func(t *testing.T) { testSkillSelection(t, mode) })
+	}
+}
+
+func testSkillSelection(t *testing.T, mode string) {
 	e, s, _, _ := skillConcurrencyFixture(t)
+	e.Security = security.NewController(t.TempDir())
+	actor := RunContext{SessionID: s.ID(), ActorPlatform: "fixture", ActorUserID: "fixture-actor"}
 	started := make(chan struct{})
-	var firstResolve atomic.Bool
+	var resolutions atomic.Int32
 	model := &admissionSession{resolve: func(ctx context.Context) error {
-		if firstResolve.CompareAndSwap(false, true) {
+		switch n := resolutions.Add(1); {
+		case n == 1:
 			close(started)
 			<-ctx.Done()
 			return ctx.Err()
+		case n == 2 && mode == "lock at inspector", n == 3 && mode == "lock at loop":
+			return e.Security.Access.Lock(runActor(actor), "locked during selection")
 		}
 		return nil
 	}}
@@ -585,7 +596,8 @@ func TestInterruptedSkillDuringModelSelection(t *testing.T) {
 		turn.Wait()
 		defer turn.Done()
 		messages, _, _ := s.PrepareTurnMessages(turn, input, "wrapped", nil)
-		run := RunContext{SessionID: s.ID(), Turn: turn, Epoch: turn.Epoch(), ActorPlatform: "fixture", ActorUserID: "fixture-actor"}
+		run := actor
+		run.Turn, run.Epoch = turn, turn.Epoch()
 		run.MemorySource.Content = input
 		return e.RunMessagesWithContext(messages, run)
 	}
@@ -595,6 +607,25 @@ func TestInterruptedSkillDuringModelSelection(t *testing.T) {
 	next := s.ReserveSequenceTurn("sender", true, false)
 	if out := receiveInjection(t, done); !out.Silent || !errors.Is(out.Error, context.Canceled) || model.calls.Load() != 0 {
 		t.Fatalf("interrupted turn: %+v", out)
+	}
+	if mode != "authorized" {
+		out := invoke(next, "next")
+		if !errors.Is(out.Error, security.ErrLocked) || !out.Silent || model.calls.Load() != 0 || len(next.SkillSession().skillSnapshot()) != 0 {
+			t.Errorf("blocked successor: err=%v calls=%d skills=%v", out.Error, model.calls.Load(), next.SkillSession().skillSnapshot())
+		}
+		if err := e.Security.Access.Unlock(runActor(actor)); err != nil {
+			t.Fatal(err)
+		}
+		last := invoke(s.ReserveSequenceTurn("sender", true, false), "after-unlock")
+		if last.Error != nil || model.calls.Load() != 1 {
+			t.Fatalf("after unlock: err=%v calls=%d", last.Error, model.calls.Load())
+		}
+		for _, msg := range model.last.Load().Messages {
+			if text, ok := msg.Content.(string); ok && msg.Role == core.RoleSystem && strings.Contains(text, "INSTRUCTIONS-echo queued-argument") {
+				t.Fatal("a rejected skill reached the next prompt")
+			}
+		}
+		return
 	}
 	if out := invoke(next, "next"); out.Error != nil || model.calls.Load() != 1 || next.SkillSession().skillSnapshot()["echo"].Arguments != "queued-argument" {
 		t.Fatalf("lost pending skill: err=%v calls=%d skills=%+v", out.Error, model.calls.Load(), next.SkillSession().skillSnapshot())

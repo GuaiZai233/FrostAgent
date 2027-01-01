@@ -156,8 +156,7 @@ func (c *pendingCall) release(reason string) {
 	}
 }
 
-func (c *pendingCall) settle(ctx context.Context, settlement *modelservice.Settlement, resp *core.ChatResponse, err error) error {
-	usage, completed := settlement.Completed(resp, err)
+func (c *pendingCall) settle(ctx context.Context, usage core.Usage, completed bool, err error) error {
 	if !completed {
 		if c.reservation != "" {
 			reason := billing.ReasonModelFailed
@@ -202,13 +201,16 @@ type admissionDenied struct{ error }
 // RejectedResponse identifies the review stage after a successful call. No
 // model text, arguments or provider state cross a failed access check.
 type RejectedResponse struct {
+	usage   core.Usage
 	cause   error
 	tool    string
 	hasTool bool
 }
 
-func (e *RejectedResponse) Error() string { return e.cause.Error() }
-func (e *RejectedResponse) Unwrap() error { return e.cause }
+// Usage returns only the token counts of this completed call.
+func (e *RejectedResponse) Usage() core.Usage { return e.usage }
+func (e *RejectedResponse) Error() string     { return e.cause.Error() }
+func (e *RejectedResponse) Unwrap() error     { return e.cause }
 
 func checkInterruption(ctx context.Context, interrupted func(context.Context) bool) (err error) {
 	defer func() {
@@ -290,7 +292,7 @@ func (a *ModelAdmission) Close() bool {
 
 func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Context) bool, admission *ModelAdmission) (resp *core.ChatResponse, err error) {
 	defer recoverProvider(&resp, &err)
-	check := func(call context.Context, confirm bool) error {
+	check := func(call context.Context) error {
 		if err := c.check(call, interrupted); err != nil {
 			// A retired selection follows the same settlement path as a failed
 			// service lookup, including release before reporting the failure.
@@ -299,7 +301,10 @@ func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Con
 			}
 			return &admissionDenied{err}
 		}
-		if err := admission.enter(call, confirm); err != nil {
+		return nil
+	}
+	confirm := func(live context.Context) error {
+		if err := admission.enter(live, true); err != nil {
 			return &admissionDenied{err}
 		}
 		return nil
@@ -310,20 +315,27 @@ func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Con
 	// is possible, so this is an independent provider.
 	_, public := c.provider.(*modelservice.Provider)
 	if !public {
-		if err := check(ctx, c.available == nil); err != nil {
+		if err := check(ctx); err != nil {
 			return nil, err
+		}
+		if err := admission.enter(ctx, c.available == nil); err != nil {
+			return nil, &admissionDenied{err}
 		}
 	} else if err := checkInterruption(c.ctx, interrupted); err != nil {
 		return nil, &admissionDenied{err}
 	}
-	call := modelservice.WithChatAdmission(ctx, func(live context.Context) error { return check(live, true) })
-	resp, err = c.provider.Chat(call, c.request)
-	if !public && c.available != nil && err == nil && resp != nil && !modelservice.ChatForwarded(ctx) {
-		// A successful independent reply is positive evidence of execution.
-		// Do not turn a late cancellation into a failed billable response.
-		_ = admission.enter(ctx, true)
+	call, finish, err := modelservice.WithChatAdmission(ctx, check, confirm)
+	if err != nil {
+		return nil, err
 	}
-	return resp, err
+	defer func() {
+		forwarded := finish()
+		if !public && c.available != nil && err == nil && resp != nil && !forwarded {
+			// An independent native adapter confirmed execution by returning a reply.
+			_ = admission.enter(ctx, true)
+		}
+	}()
+	return c.provider.Chat(call, c.request)
 }
 
 // Chat returns model and settlement errors separately. The loop must check
@@ -349,6 +361,7 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 	ctx := c.ctx
 	type result struct {
 		response       *core.ChatResponse
+		usage          core.Usage
 		err, commitErr error
 	}
 	done := make(chan result, 1)
@@ -357,11 +370,7 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 			defer c.endCall()
 		}
 		var settlement modelservice.Settlement
-		call := ctx
-		if c.state != nil {
-			call = settlement.WithContext(call)
-		}
-		resp, err := c.dispatch(call, interrupted, admission)
+		resp, err := c.dispatch(settlement.WithContext(ctx), interrupted, admission)
 		var denied *admissionDenied
 		if errors.As(err, &denied) {
 			// No model was invoked. Release in this worker without holding a
@@ -375,11 +384,12 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 		if err == nil && resp == nil {
 			err = errors.New("provider returned no response")
 		}
+		usage, completed := settlement.Completed(resp, err)
 		var commitErr error
 		if c.state != nil {
-			commitErr = c.settle(ctx, &settlement, resp, err)
+			commitErr = c.settle(ctx, usage, completed, err)
 		}
-		done <- result{resp, err, commitErr}
+		done <- result{response: resp, usage: usage, err: err, commitErr: commitErr}
 	}()
 	select {
 	case value := <-done:
@@ -387,12 +397,14 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 			if err := checkInterruption(ctx, interrupted); err != nil {
 				return nil, err, value.commitErr
 			}
-			return value.response, value.err, value.commitErr
+			return nil, value.err, value.commitErr
 		}
 		// Settlement can outlive access or the selected generation. Keep the
 		// actual charge, but never repeat the one-shot checkpoint admission.
 		if err := c.check(ctx, interrupted); err != nil {
-			rejected := &RejectedResponse{cause: err}
+			rejected := &RejectedResponse{cause: err, usage: core.Usage{
+				PromptTokens: value.usage.PromptTokens, CompletionTokens: value.usage.CompletionTokens, TotalTokens: value.usage.TotalTokens,
+			}}
 			if calls := value.response.Message.ToolCalls; len(calls) > 0 {
 				rejected.tool, rejected.hasTool = calls[0].Function.Name, true
 			}

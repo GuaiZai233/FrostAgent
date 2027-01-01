@@ -21,6 +21,7 @@ type dialogueRun struct {
 	runCtx                            RunContext
 	hasRunCtx                         bool
 	billingActive                     bool
+	rejectedUsage                     core.Usage // One terminal model call rejected after execution.
 	modelName                         string
 	messages                          []ChatMessage
 	startedTools                      map[string]bool
@@ -66,6 +67,16 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		modelName = target.UpstreamModel
 	}
 
+	// Routing may have waited past revocation or a session reset. Validate
+	// before changing skill state, including inputs queued by a prior turn.
+	if e.skillPolicy() != nil {
+		if stop := r.validateIteration(ctx); stop.Decision != agent.Continue {
+			if stop.Reason == "canceled" {
+				e.retainInterruptedSkillInput(runCtx, messages)
+			}
+			return r.result(agent.Result{Control: stop})
+		}
+	}
 	if err := e.activateRequestedSkill(ctx, messages); err != nil {
 		return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "技能激活失败", err, runCtx.SessionID), Error: err}
 	}
@@ -115,6 +126,11 @@ func (r *dialogueRun) appendMessage(msg core.ChatMessage, historyRef string) {
 func (r *dialogueRun) result(out agent.Result) AgentRunResult {
 	result := AgentRunResult{Content: out.Content, Error: out.Error, finalMessage: out.FinalMessage,
 		OutputBlocked: out.OutputBlocked, MemoryWritten: out.MemoryWritten, Usage: out.Usage}
+	if !out.OmitUsage {
+		result.Usage.PromptTokens += r.rejectedUsage.PromptTokens
+		result.Usage.CompletionTokens += r.rejectedUsage.CompletionTokens
+		result.Usage.TotalTokens += r.rejectedUsage.TotalTokens
+	}
 	log, session := r.engine.Log(), r.runCtx.SessionID
 	switch out.Decision {
 	case agent.Silent, agent.Cancel:
