@@ -73,10 +73,13 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 	}
 	resp, err, commitErr := call.Chat(runCanceled)
 	if err != nil {
+		var rejected *agentservice.RejectedResponse
+		if errors.As(err, &rejected) {
+			r.rejectedUsage = rejected.Usage()
+		}
 		var denied *deniedIteration
 		if errors.As(err, &denied) {
-			var rejected *agentservice.RejectedResponse
-			if denied.stop.Reason == "security_block" && errors.As(err, &rejected) {
+			if denied.stop.Reason == "security_block" && rejected != nil {
 				if gate, ok := e.securityGate(runCtx); ok {
 					notice := gate.RejectResponse(rejected, denied.stop.Error)
 					if !r.billingActive || !errors.Is(denied.stop.Error, security.ErrLocked) {

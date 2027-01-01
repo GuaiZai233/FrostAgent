@@ -623,7 +623,11 @@ loop:
 			} else {
 				resp, err, commitErr = call.Chat(runCanceled)
 			}
-			if !errors.Is(err, denied) {
+			var rejected *agentservice.RejectedResponse
+			if errors.As(err, &rejected) {
+				report.TotalTokens += rejected.Usage().TotalTokens
+			}
+			if rejected != nil || !errors.Is(err, denied) {
 				report.Iterations = i + 1
 			}
 		}

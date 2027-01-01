@@ -154,13 +154,17 @@ func (c *Client) Provider(w Workload, timeout time.Duration) *Provider {
 type preparedChatKey struct{}
 
 type preparedChat struct {
-	snapshot  *Snapshot
-	model     string
-	route     core.RouteContext
-	bounded   bool
-	maxTokens int
-	attempted atomic.Bool // Even an invalid forward makes wrapper admission provisional.
-	used      atomic.Bool // Only a valid forward can claim the reservation.
+	snapshot       *Snapshot
+	model          string
+	route          core.RouteContext
+	bounded        bool
+	maxTokens      int
+	mu             sync.Mutex
+	attempted      bool // Even an invalid forward makes wrapper admission provisional.
+	used           bool // Only a valid forward can claim the reservation.
+	closed         bool
+	done           chan struct{} // Non-nil only once the model has been admitted.
+	check, confirm func(context.Context) error
 }
 
 func (s *Snapshot) Available() bool {
@@ -231,19 +235,67 @@ func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequ
 	return ctx, s.Available, nil
 }
 
-// ChatForwarded reports an attempted forward, even if validation rejected it.
-// For wrappers only admission inside the public service counts.
-func ChatForwarded(ctx context.Context) bool {
+// WithChatAdmission scopes forwarding to one provider invocation after BindChat.
+// The worker must close it even on panic. Closing rejects outstanding lookups,
+// waits for any admitted model to record its outcome and reports whether the
+// adapter ever attempted a forward (including one that failed validation).
+func WithChatAdmission(ctx context.Context, check, confirm func(context.Context) error) (context.Context, func() bool, error) {
 	bound, _ := ctx.Value(preparedChatKey{}).(*preparedChat)
-	return bound != nil && bound.attempted.Load()
+	if bound == nil || check == nil || confirm == nil {
+		return nil, nil, pluginlife.ErrOperation
+	}
+	bound.mu.Lock()
+	if bound.check != nil {
+		bound.mu.Unlock()
+		return nil, nil, pluginlife.ErrRetired
+	}
+	bound.check, bound.confirm = check, confirm
+	bound.mu.Unlock()
+	call, cancel := context.WithCancel(ctx)
+	return call, func() bool {
+		bound.mu.Lock()
+		bound.closed = true
+		done, attempted := bound.done, bound.attempted
+		bound.mu.Unlock()
+		cancel()
+		if done != nil {
+			<-done
+		}
+		return attempted
+	}, nil
 }
 
-type admissionKey struct{}
+func (b *preparedChat) claim(s *Snapshot, consumer *pluginlife.Run, req core.ChatRequest) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.used || b.check == nil {
+		return false
+	}
+	b.attempted = true
+	if s == nil || s != b.snapshot || s.consumer == nil || s.consumer != consumer ||
+		req.Model != b.model || req.Route != b.route || req.BoundedOutput != b.bounded || req.MaxTokens != b.maxTokens {
+		return false
+	}
+	b.used = true
+	return true
+}
 
-// WithChatAdmission carries a trusted, single-call check to the native
-// adapter. The provider session receives neither the check nor caller values.
-func WithChatAdmission(ctx context.Context, admit func(context.Context) error) context.Context {
-	return context.WithValue(ctx, admissionKey{}, admit)
+func (b *preparedChat) admit(ctx context.Context) (func(), error) {
+	// A slow access lookup must not hold the reservation open after the
+	// wrapper exits. Only the final checkpoint confirmation runs under mu.
+	if err := b.check(ctx); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.done != nil {
+		return nil, pluginlife.ErrRetired
+	}
+	if err := b.confirm(ctx); err != nil {
+		return nil, err
+	}
+	b.done = make(chan struct{})
+	return func() { close(b.done) }, nil
 }
 
 func (p *Provider) chatSnapshot(ctx context.Context, req core.ChatRequest) (*Snapshot, *Target, error) {
@@ -251,11 +303,8 @@ func (p *Provider) chatSnapshot(ctx context.Context, req core.ChatRequest) (*Sna
 	if !ok {
 		return p.client.snapshot(ctx), nil, nil
 	}
-	bound.attempted.Store(true)
 	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
-	if s == nil || s != bound.snapshot || s.consumer == nil || s.consumer != p.client.consumer() ||
-		req.Model != bound.model || req.Route != bound.route || req.BoundedOutput != bound.bounded || req.MaxTokens != bound.maxTokens ||
-		!bound.used.CompareAndSwap(false, true) {
+	if !bound.claim(s, p.client.consumer(), req) {
 		return nil, nil, pluginlife.ErrRetired
 	}
 	// The effective workload belongs to the actual provider, including when
@@ -287,9 +336,9 @@ func (p *Provider) invokeChat(ctx context.Context, req core.ChatRequest, sink *s
 		sink.service = s.service
 	}
 	settlement, _ := ctx.Value(settlementKey{}).(*Settlement)
-	admit, _ := ctx.Value(admissionKey{}).(func(context.Context) error)
+	bound, _ := ctx.Value(preparedChatKey{}).(*preparedChat)
 	return invoke[*core.ChatResponse](ctx, s, operation, chat{
-		workload: p.workload, request: req, timeout: p.timeout, sink: sink, settlement: settlement, admit: admit, target: target,
+		workload: p.workload, request: req, timeout: p.timeout, sink: sink, settlement: settlement, bound: bound, target: target,
 	})
 }
 
