@@ -42,8 +42,9 @@ func (b Billing) Prepare(ctx context.Context, state *BillingRunState, provider c
 	return b.PrepareWithAccess(ctx, state, provider, request, label, nil)
 }
 
-// PrepareWithAccess verifies authority before each reservation and before
-// model dispatch. This repeatable guard must never consume a checkpoint.
+// PrepareWithAccess verifies authority before each reservation, before model
+// dispatch and before handing back a successful response. This repeatable
+// guard must never consume a checkpoint.
 func (b Billing) PrepareWithAccess(ctx context.Context, state *BillingRunState, provider core.LLMProvider, request core.ChatRequest, label string, access func(context.Context) error) (PreparedCall, error) {
 	if err := ctx.Err(); err != nil {
 		return PreparedCall{}, err
@@ -230,8 +231,11 @@ func (c *pendingCall) check(ctx context.Context, interrupted func(context.Contex
 		if err := c.access(ctx); err != nil {
 			return err
 		}
-	}
-	if err := c.ctx.Err(); err != nil {
+		// An interruption can precede cancellation of the linked context.
+		if err := checkInterruption(c.ctx, interrupted); err != nil {
+			return err
+		}
+	} else if err := c.ctx.Err(); err != nil {
 		return err
 	}
 	if c.available != nil && !c.available() {
@@ -329,15 +333,18 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 	}()
 	select {
 	case value := <-done:
-		if err := checkInterruption(ctx, interrupted); err != nil {
+		if value.err != nil {
+			if err := checkInterruption(ctx, interrupted); err != nil {
+				return nil, err, value.commitErr
+			}
+			return value.response, value.err, value.commitErr
+		}
+		// Settlement can outlive access or the selected generation. Keep the
+		// actual charge, but never repeat the one-shot checkpoint admission.
+		if err := c.check(ctx, interrupted, nil); err != nil {
 			return nil, err, value.commitErr
 		}
-		// The model service can retire while its successful response is
-		// being settled. Keep the charge, discard the draft and tool calls.
-		if value.err == nil && c.available != nil && !c.available() {
-			return nil, pluginlife.ErrRetired, value.commitErr
-		}
-		return value.response, value.err, value.commitErr
+		return value.response, nil, value.commitErr
 	case <-ctx.Done():
 		return nil, ctx.Err(), nil
 	}

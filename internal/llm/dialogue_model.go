@@ -38,6 +38,13 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 		}
 		return check.Err()
 	}
+	// Unbilled dialogue has no settlement window. Keep the last pre-dispatch
+	// check, then let the existing output/argument gates report denials with
+	// their stage, audit ID and safe replacement text.
+	var admit func(context.Context) error
+	if state == nil {
+		admit, access = access, nil
+	}
 	call, err := e.Billing().PrepareWithAccess(ctx, state, e.Provider, chatReq, fmt.Sprintf("iter %d", i+1), access)
 	if err != nil {
 		var denied *deniedIteration
@@ -70,7 +77,7 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 	if sess := e.promptTraceSession(ctx); sess != nil && !(r.hasRunCtx && (runCtx.Mock || runCtx.TempChat != nil)) {
 		sess.SetLastActualRequest(runCtx.Epoch, modelName, chatReq)
 	}
-	resp, err, commitErr := call.Chat(runCanceled)
+	resp, err, commitErr := call.ChatWithAdmission(runCanceled, admit)
 	if err != nil {
 		var denied *deniedIteration
 		if errors.As(err, &denied) {

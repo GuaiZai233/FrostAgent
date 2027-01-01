@@ -140,7 +140,8 @@ type preparedChat struct {
 	route     core.RouteContext
 	bounded   bool
 	maxTokens int
-	used      atomic.Bool
+	attempted atomic.Bool // Even an invalid forward makes wrapper admission provisional.
+	used      atomic.Bool // Only a valid forward can claim the reservation.
 }
 
 func (s *Snapshot) Available() bool {
@@ -211,11 +212,11 @@ func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequ
 	return ctx, s.Available, nil
 }
 
-// ChatForwarded reports whether a Go adapter handed a prepared call to the
-// public service. Once forwarded, only admission inside that service counts.
+// ChatForwarded reports an attempted forward, even if validation rejected it.
+// For wrappers only admission inside the public service counts.
 func ChatForwarded(ctx context.Context) bool {
 	bound, _ := ctx.Value(preparedChatKey{}).(*preparedChat)
-	return bound != nil && bound.used.Load()
+	return bound != nil && bound.attempted.Load()
 }
 
 type admissionKey struct{}
@@ -231,6 +232,7 @@ func (p *Provider) chatSnapshot(ctx context.Context, req core.ChatRequest) (*Sna
 	if !ok {
 		return p.client.snapshot(ctx), nil, nil
 	}
+	bound.attempted.Store(true)
 	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
 	if s == nil || s != bound.snapshot || s.consumer == nil || s.consumer != p.client.consumer() ||
 		req.Model != bound.model || req.Route != bound.route || req.BoundedOutput != bound.bounded || req.MaxTokens != bound.maxTokens ||
@@ -239,11 +241,11 @@ func (p *Provider) chatSnapshot(ctx context.Context, req core.ChatRequest) (*Sna
 	}
 	// The effective workload belongs to the actual provider, including when
 	// a wrapper hid it during preparation. Never trust a price key alone.
-	target, err := s.Resolve(ctx, p.workload, Scope(req.Route))
+	selected, target, err := p.client.ResolveForTurn(ctx, p.workload, Scope(req.Route))
 	if err != nil {
 		return nil, nil, err
 	}
-	if target.UpstreamModel != bound.model {
+	if selected != s || target.UpstreamModel != bound.model {
 		return nil, nil, pluginlife.ErrRetired
 	}
 	return s, &target, nil
