@@ -74,7 +74,7 @@ func (s dialogueServices) prepareStickerPairTool(ctx context.Context, run *RunCo
 	if err := ctx.Err(); err != nil {
 		return core.ToolExecutionResult{}, fmt.Sprintf("消息发送取消：%v", err), nil
 	}
-	if blocked, decision := e.securityEvaluate(*run, security.StageToolArgument, security.SourceToolArgument, call.Function.Arguments, call.Function.Name); blocked || decision.Action == security.WatchdogFilter {
+	if blocked, decision := e.securityEvaluateContext(reviewContext(ctx), *run, security.StageToolArgument, security.SourceToolArgument, call.Function.Arguments, call.Function.Name); blocked || decision.Action == security.WatchdogFilter {
 		if decision.IsFailure {
 			return core.ToolExecutionResult{}, security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，该工具调用已被阻止", decision, run.SessionID), nil
 		}
@@ -105,7 +105,7 @@ func (s dialogueServices) prepareStickerPairTool(ctx context.Context, run *RunCo
 	if output.MessagePayload != "" && output.MessagePayload != output.Content {
 		securityContent += "\n" + output.MessagePayload
 	}
-	if blocked, decision := e.securityEvaluate(*run, security.StageToolResult, security.SourceToolResult, securityContent, call.Function.Name); blocked || decision.Action == security.WatchdogFilter {
+	if blocked, decision := e.securityEvaluateContext(reviewContext(ctx), *run, security.StageToolResult, security.SourceToolResult, securityContent, call.Function.Name); blocked || decision.Action == security.WatchdogFilter {
 		output.HistoryRestricted = true
 		if decision.IsFailure {
 			return output, security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，外部工具结果已隔离", decision, run.SessionID), nil

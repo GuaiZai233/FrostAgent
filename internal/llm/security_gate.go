@@ -4,10 +4,33 @@ import (
 	"context"
 
 	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
 var ErrBanUserSuccess = security.ErrBanUserSuccess
+
+// Classifiers follow the turn deadline and cancellation, without inheriting
+// its tool authority, platform hooks or private model ticket.
+type reviewLifetime struct{ context.Context }
+
+func (reviewLifetime) Value(any) any { return nil }
+
+func reviewContext(ctx context.Context) context.Context {
+	return pluginlife.CarryCallPathMarkers(reviewLifetime{ctx}, ctx)
+}
+
+// Legacy tool-result and child reviews share the original model consumer.
+// An Agent plugin has its own consumer, whose ticket the classifier cannot use.
+func (e *Engine) classifierContext(ctx context.Context) context.Context {
+	review := reviewContext(ctx)
+	if e.agentRun == nil && e.Models != nil {
+		if run, ok := RunContextFromContext(ctx); ok && run.RouteSnapshot != nil {
+			return e.Models.WithSnapshot(review, run.RouteSnapshot)
+		}
+	}
+	return review
+}
 
 func runActor(run RunContext) security.Principal {
 	platform := run.ActorPlatform
@@ -52,7 +75,7 @@ func (e *Engine) securityEvaluateContext(ctx context.Context, run RunContext, st
 	if !ok {
 		return false, security.WatchdogDecision{}
 	}
-	decision := gate.Evaluate(ctx, stage, source, content, tool)
+	decision := gate.Evaluate(e.classifierContext(ctx), stage, source, content, tool)
 	return security.Blocks(decision.Action), decision
 }
 
@@ -61,7 +84,7 @@ func (r *dialogueRun) reviewToolResult(ctx context.Context, name, content string
 	if !ok {
 		return agentservice.ToolReview{}
 	}
-	review := gate.ReviewResult(ctx, name, content)
+	review := gate.ReviewResult(r.engine.classifierContext(ctx), name, content)
 	if r.hasRunCtx {
 		mergeSecurityNotice(&r.runCtx, review.Warning)
 	}

@@ -73,7 +73,10 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 		}}
 	}
 	if gate, ok := e.securityGate(r.runCtx); ok {
-		review := gate.ReviewArguments(e.Context(), tc.Function.Name, tc.Function.Arguments)
+		review := gate.ReviewArguments(reviewContext(ctx), tc.Function.Name, tc.Function.Arguments)
+		if runCanceled(ctx) || r.epochChanged() {
+			return agent.ToolResult{Control: agent.Canceled()}
+		}
 		if review.Rejected {
 			return agent.ToolResult{Replies: []agent.ToolReply{{Content: review.Replacement}}}
 		}

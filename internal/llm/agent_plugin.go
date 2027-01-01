@@ -20,6 +20,14 @@ type AgentPlugin struct {
 	Security *security.Controller
 }
 
+func (p AgentPlugin) newEngine(run *pluginlife.Run) *Engine {
+	models := modelservice.ForRun(run)
+	return &Engine{
+		agentRun: run, Scope: p.Scope, InstanceID: p.Scope.InstanceID(), Security: p.Security,
+		Models: models, ModelName: modelservice.Name, Provider: models.Dialogue(120 * time.Second),
+	}
+}
+
 func (p AgentPlugin) Definition(version string) pluginlife.Definition {
 	return pluginlife.Definition{
 		ID: AgentPluginID, Version: version, Source: pluginlife.Native,
@@ -28,11 +36,7 @@ func (p AgentPlugin) Definition(version string) pluginlife.Definition {
 			if p.Scope == nil || p.Scope.Lifetime().Err() != nil || p.Security == nil {
 				return pluginlife.ErrOperation
 			}
-			models := modelservice.ForRun(run)
-			engine := &Engine{
-				Scope: p.Scope, InstanceID: p.Scope.InstanceID(), Security: p.Security,
-				Models: models, ModelName: modelservice.Name, Provider: models.Dialogue(120 * time.Second),
-			}
+			engine := p.newEngine(run)
 			return agentservice.Provide(run, engine.InstanceID, engine.Security, engine.Log(), engine.prepareScheduled)
 		},
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/poke"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -108,6 +109,7 @@ func IsProactiveAllowedTool(name string) bool {
 
 // Engine 结构体，用于管理智能体的执行
 type Engine struct {
+	agentRun    *pluginlife.Run // Set only on the engine owned by this plugin generation.
 	ToolHistory *toolhistory.Store
 	ChatHistory *chathistory.Recorder
 	TokenUsage  *tokenusage.Store
@@ -336,6 +338,24 @@ func (e *Engine) RunMessagesWithContext(
 	messages []ChatMessage,
 	runContext RunContext,
 ) AgentRunResult {
+	ctx := e.Context()
+	if e.agentRun != nil {
+		done, ok := e.agentRun.Enter()
+		if !ok {
+			return AgentRunResult{Silent: true, SilenceReason: "agent_retired", Error: pluginlife.ErrRetired}
+		}
+		defer done()
+		// Keep the instance scope, but stop this engine's turns when the
+		// plugin is disabled even while the rest of the instance is live.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(e.agentRun.Context(), cancel)
+		defer stop()
+		if !e.agentRun.Active() {
+			return AgentRunResult{Silent: true, SilenceReason: "agent_retired", Error: pluginlife.ErrRetired}
+		}
+	}
 	if !runContext.Mock && runContext.SessionID != "" && e.SessionManager != nil {
 		if session, ok := e.SessionManager.Get(runContext.SessionID); ok {
 			if err := session.(*SessionContext).RecoveryError(); err != nil {
@@ -352,10 +372,14 @@ func (e *Engine) RunMessagesWithContext(
 	if !runContext.Mock {
 		e.RecordBotTurn()
 	}
-	ctx := e.Context()
 	if runContext.Context != nil {
+		ctx = pluginlife.CarryCallPathMarkers(ctx, runContext.Context)
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
+		if deadline, ok := runContext.Context.Deadline(); ok {
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+		} else {
+			ctx, cancel = context.WithCancel(ctx)
+		}
 		defer cancel()
 		stop := context.AfterFunc(runContext.Context, cancel)
 		defer stop()
