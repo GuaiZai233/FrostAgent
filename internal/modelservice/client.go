@@ -147,12 +147,44 @@ func (s *Snapshot) Available() bool {
 	return s != nil && s.err == nil && s.ticket != nil && s.service.Available()
 }
 
+// ResolveForTurn uses the pinned snapshot, or captures one for an unselected
+// request. The caller can stop waiting for a slow native resolver. Only the
+// service invocation outlives cancellation, never prompt handling or billing.
+func (c *Client) ResolveForTurn(ctx context.Context, workload Workload, scope Scope) (*Snapshot, Target, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, Target{}, err
+	}
+	type selectionResult struct {
+		snapshot *Snapshot
+		target   Target
+		err      error
+	}
+	done := make(chan selectionResult, 1)
+	go func() {
+		s := c.snapshot(ctx)
+		target, err := s.Resolve(ctx, workload, scope)
+		done <- selectionResult{s, target, err}
+	}()
+	select {
+	case result := <-done:
+		if err := ctx.Err(); err != nil {
+			return nil, Target{}, err
+		}
+		return result.snapshot, result.target, result.err
+	case <-ctx.Done():
+		return nil, Target{}, ctx.Err()
+	}
+}
+
 // BindChat checks the selection before any external charge, including a
 // non-refundable welcome grant. Only an unselected request can start a new
 // snapshot. A wrapper still needs the original snapshot to forward a call.
 func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequest) (context.Context, func() bool, error) {
 	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
 	if s != nil && !s.Available() {
+		if s.err != nil && s.service.Available() {
+			return ctx, nil, s.err
+		}
 		return ctx, nil, pluginlife.ErrRetired
 	}
 	if p, ok := provider.(*Provider); ok && p != nil {
@@ -161,15 +193,14 @@ func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequ
 		}
 		capture, cancel := context.WithTimeout(ctx, p.timeout)
 		defer cancel()
-		s = p.client.snapshot(capture)
-		target, err := s.Resolve(capture, p.workload, Scope(req.Route))
+		selected, target, err := p.client.ResolveForTurn(capture, p.workload, Scope(req.Route))
 		if err != nil {
 			return ctx, nil, err
 		}
 		if req.Model != "" && req.Model != target.UpstreamModel {
 			return ctx, nil, pluginlife.ErrRetired
 		}
-		req.Model = target.UpstreamModel
+		s, req.Model = selected, target.UpstreamModel
 		ctx = p.client.WithSnapshot(ctx, s)
 	}
 	bound := &preparedChat{snapshot: s, model: req.Model, route: req.Route, bounded: req.BoundedOutput, maxTokens: req.MaxTokens}
@@ -178,6 +209,13 @@ func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequ
 		return ctx, nil, nil
 	}
 	return ctx, s.Available, nil
+}
+
+// ChatForwarded reports whether a Go adapter handed a prepared call to the
+// public service. Once forwarded, only admission inside that service counts.
+func ChatForwarded(ctx context.Context) bool {
+	bound, _ := ctx.Value(preparedChatKey{}).(*preparedChat)
+	return bound != nil && bound.used.Load()
 }
 
 type admissionKey struct{}

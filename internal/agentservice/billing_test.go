@@ -23,7 +23,7 @@ func (f billingProvider) Chat(ctx context.Context, request core.ChatRequest) (*c
 }
 
 func TestBillingReservationOwnership(t *testing.T) {
-	for _, mode := range []string{"pending", "reserved", "guard", "parallel", "committing", "guard during commit", "panic", "welcome", "invalid"} {
+	for _, mode := range []string{"pending", "reserved", "guard", "parallel", "committing", "guard during commit", "panic", "panic before model", "panic after commit", "welcome", "invalid"} {
 		t.Run(mode, func(t *testing.T) {
 			wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
@@ -128,7 +128,12 @@ func TestBillingReservationOwnership(t *testing.T) {
 			}
 			var replies atomic.Int32
 			invoke := func() {
-				out, modelErr, commitErr := call.Chat(func(context.Context) bool { return revoked.Load() })
+				out, modelErr, commitErr := call.Chat(func(context.Context) bool {
+					if mode == "panic before model" || mode == "panic after commit" && commits.Load() > 0 {
+						panic("interruption guard")
+					}
+					return revoked.Load()
+				})
 				if commitErr != nil {
 					t.Error(commitErr)
 				}
@@ -167,11 +172,11 @@ func TestBillingReservationOwnership(t *testing.T) {
 			invoke()
 			var wantCalls, wantReplies, wantCommits, wantReleases, wantTokens int32
 			switch mode {
-			case "pending", "reserved", "guard":
+			case "pending", "reserved", "guard", "panic before model":
 				wantReleases = 1
 			case "panic":
 				wantCalls, wantReleases = 1, 1
-			case "committing", "guard during commit":
+			case "committing", "guard during commit", "panic after commit":
 				wantCalls, wantCommits, wantTokens = 1, 1, 6
 			case "parallel":
 				wantCalls, wantReplies, wantCommits, wantTokens = 1, 1, 1, 6

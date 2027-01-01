@@ -433,7 +433,7 @@ func (e *Engine) RunMessagesWithContext(
 				if sysContent, ok := messages[0].Content.(string); ok && !runContext.Mock && tempChat == nil {
 					modelName := e.ModelName
 					if e.Models != nil {
-						if target, err := runContext.RouteSnapshot.Resolve(ctx, modelservice.WorkloadDialogue, runContext.RouteScope); err == nil {
+						if _, target, err := e.Models.ResolveForTurn(ctx, modelservice.WorkloadDialogue, runContext.RouteScope); err == nil {
 							modelName = target.UpstreamModel
 						}
 					}

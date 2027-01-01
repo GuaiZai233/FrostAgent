@@ -20,7 +20,7 @@ import (
 )
 
 func TestInjectionBillingDuringReservation(t *testing.T) {
-	for _, mode := range []string{"sufficient", "held funds", "still insufficient", "interrupted again"} {
+	for _, mode := range []string{"sufficient", "held funds", "still insufficient", "interrupted again", "locked during release"} {
 		t.Run(mode, func(t *testing.T) { injectionBillingDuringReservation(t, mode) })
 	}
 }
@@ -102,15 +102,25 @@ func injectionBillingDuringReservation(t *testing.T, mode string) {
 	}
 	s := engine.SessionManager.GetOrCreate("private:fixture")
 	state := &BillingRunState{Platform: "fixture", ExternalID: "fixture-sender", TaskID: "fixture", BillingActive: true}
+	if mode == "locked during release" {
+		engine.Security = security.NewController(t.TempDir())
+	}
+	invoke := func(turn *SessionTurn, input string, ledger *BillingRunState) AgentRunResult {
+		turn.Wait()
+		defer turn.Done()
+		messages, current, _ := s.PrepareTurnMessages(turn, input, input+" transient-background", ledger)
+		return engine.RunMessagesWithContext(messages, RunContext{SessionID: s.ID(), Epoch: turn.Epoch(), Turn: turn, Billing: current,
+			ActorPlatform: state.Platform, ActorUserID: state.ExternalID})
+	}
 	first := s.ReserveSequenceTurn("sender", true, false)
 	results := make(chan AgentRunResult, 1)
-	go func() { results <- injectionRun(engine, s, first, "first", state) }()
+	go func() { results <- invoke(first, "first", state) }()
 	receiveInjection(t, pending)
 	next := s.ReserveSequenceTurn("sender", true, false)
 	if old := receiveInjection(t, results); !old.Silent || old.Content != "" {
 		t.Fatal("interrupted turn returned a reply")
 	}
-	go func() { results <- injectionRun(engine, s, next, "second", nil) }()
+	go func() { results <- invoke(next, "second", nil) }()
 	if heldFunds {
 		receiveInjection(t, refused)
 	} else {
@@ -130,8 +140,19 @@ func injectionBillingDuringReservation(t *testing.T, mode string) {
 		}
 		return
 	}
+	if mode == "locked during release" {
+		if err := engine.Security.Access.Lock(security.Principal{Platform: state.Platform, UserID: state.ExternalID}, "locked before retry"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	resume()
 	current := receiveInjection(t, results)
+	if mode == "locked during release" {
+		if !current.Silent || current.SilenceReason != "security_block" || state.NextCall() != 2 || calls.Load() != 0 || releases.Load() != 1 || commits.Load() != 0 {
+			t.Fatalf("locked successor retried: result=%+v releases=%d", current, releases.Load())
+		}
+		return
+	}
 	if mode == "still insufficient" {
 		if !errors.Is(current.Error, billing.ErrInsufficientFunds) || !strings.Contains(current.Content, billing.FormatInsufficientFundsMessage(99)) || calls.Load() != 0 || commits.Load() != 0 || releases.Load() != 1 || state.NextCall() != 3 {
 			t.Fatalf("unexpected final refusal: %+v", current)
