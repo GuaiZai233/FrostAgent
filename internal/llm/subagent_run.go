@@ -99,7 +99,7 @@ func (e *Engine) SubagentRouteError(runCtx RunContext) error {
 	if ctx == nil {
 		ctx = e.Context()
 	}
-	_, err := e.resolveSubagentTarget(ctx, runCtx)
+	_, _, err := e.resolveSubagentTarget(ctx, runCtx)
 	return err
 }
 
@@ -110,18 +110,17 @@ func (e *Engine) ReportSubagentFailure(runCtx RunContext, err error) string {
 	return e.Log().ReportError(logs.TOOL, "子Agent内部错误", err, runCtx.SessionID)
 }
 
-func (e *Engine) resolveSubagentTarget(ctx context.Context, runCtx RunContext) (modelservice.Target, error) {
+func (e *Engine) resolveSubagentTarget(ctx context.Context, runCtx RunContext) (*modelservice.Snapshot, modelservice.Target, error) {
 	if e.SubagentProvider == nil {
-		return modelservice.Target{}, ErrSubagentUnavailable
+		return nil, modelservice.Target{}, ErrSubagentUnavailable
 	}
 	if e.Models == nil {
-		return modelservice.Target{UpstreamModel: e.ModelName}, nil
+		return nil, modelservice.Target{UpstreamModel: e.ModelName}, nil
 	}
-	snapshot := runCtx.RouteSnapshot
-	if snapshot == nil {
-		snapshot = e.Models.Snapshot(ctx)
+	if runCtx.RouteSnapshot != nil {
+		ctx = e.Models.WithSnapshot(ctx, runCtx.RouteSnapshot)
 	}
-	return snapshot.Resolve(ctx, modelservice.WorkloadSubagent, runCtx.RouteScope)
+	return e.Models.ResolveForTurn(ctx, modelservice.WorkloadSubagent, runCtx.RouteScope)
 }
 
 func (e *Engine) subagentMaxIterations(def subagent.Definition) int {
@@ -387,17 +386,16 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	if strings.TrimSpace(task.Task) == "" {
 		return fail("task 不能为空")
 	}
-	if e.Models != nil {
-		needsSnapshot := runCtx.RouteSnapshot == nil
-		parent = e.pinModelSnapshot(parent, &runCtx)
-		if needsSnapshot && hasRunCtx {
-			parent = context.WithValue(parent, runContextKey{}, runCtx)
-		}
-	}
-	target, err := e.resolveSubagentTarget(parent, runCtx)
+	// The run's wall-clock budget includes snapshot capture and initial routing.
+	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
+	defer cancel()
+	snapshot, target, err := e.resolveSubagentTarget(ctx, runCtx)
 	if err != nil {
 		if runCanceled(parent) {
 			return report, context.Canceled
+		}
+		if ctx.Err() != nil {
+			return fail("子Agent运行超时，模型选路未能完成。")
 		}
 		if errors.Is(err, modelservice.ErrDisabled) || errors.Is(err, ErrSubagentUnavailable) {
 			return fail("当前会话未启用子Agent模型，请不要再调用 use_subagent，直接自行完成任务。")
@@ -414,8 +412,15 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	if runCanceled(parent) || e.subagentEpochStale(runCtx) {
 		return report, context.Canceled
 	}
-	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
-	defer cancel()
+	if snapshot != nil {
+		ctx = e.Models.WithSnapshot(ctx, snapshot)
+		if runCtx.RouteSnapshot == nil {
+			runCtx.RouteSnapshot = snapshot
+			if hasRunCtx {
+				ctx = context.WithValue(ctx, runContextKey{}, runCtx)
+			}
+		}
+	}
 	originEpoch := e.sessionEpoch(runCtx.SessionID)
 	storeKey := subagentRunKey{session: runCtx.SessionID, owner: runCtx.ActorUserID, agent: def.Name,
 		epoch: originEpoch, lifetime: runCtx.subagentLifetime.epoch,

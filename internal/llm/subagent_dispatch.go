@@ -98,14 +98,15 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 	if engineCtx.Err() != nil || subagentScopeCanceled(run.SubagentScope) {
 		return nil, context.Canceled
 	}
-	if run.RouteSnapshot == nil && e.Models != nil {
-		run.RouteSnapshot = e.Models.Snapshot(ctx)
-	}
-	if _, err := e.resolveSubagentTarget(ctx, run); err != nil {
+	snapshot, _, err := e.resolveSubagentTarget(ctx, run)
+	if err != nil {
 		if runCanceled(ctx) {
 			return nil, context.Canceled
 		}
 		return nil, err
+	}
+	if snapshot != nil {
+		run.RouteSnapshot = snapshot
 	}
 
 	jobs := make([]subagentJob, len(tasks))

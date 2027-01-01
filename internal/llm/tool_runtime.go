@@ -134,7 +134,7 @@ func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (to
 			if run.SubagentCompletion == nil {
 				return false
 			}
-			_, err := e.resolveSubagentTarget(ctx, run)
+			_, _, err := e.resolveSubagentTarget(ctx, run)
 			return err == nil
 		})
 		if provider == e.policyProvider() || ctx.Err() != nil {

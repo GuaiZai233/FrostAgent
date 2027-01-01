@@ -124,7 +124,8 @@ func TestModelAdmissionGuardPanicDoesNotRetireProvider(t *testing.T) {
 
 func TestModelAdmissionAfterReservation(t *testing.T) {
 	for _, mode := range []string{"dialogue lock", "subagent lock", "resume failed resolve", "retire during balance", "wrapped replay",
-		"direct lock", "direct resume", "lock during balance", "cancel during balance", "wrapped lock", "wrapped resume failed resolve"} {
+		"direct lock", "direct resume", "lock during balance", "cancel during balance", "wrapped lock", "wrapped resume failed resolve",
+		"wrapped resume retired", "wrapped resume changed limit"} {
 		t.Run(mode, func(t *testing.T) {
 			var reserved, commits, releases atomic.Int32
 			releasing, finishRelease := make(chan struct{}), make(chan struct{})
@@ -209,15 +210,31 @@ func TestModelAdmissionAfterReservation(t *testing.T) {
 			}
 			var wantCalls, wantReleases int32
 			switch mode {
-			case "resume failed resolve", "wrapped resume failed resolve":
-				if mode == "wrapped resume failed resolve" {
-					e.SubagentProvider = injectionProvider(e.SubagentProvider.Chat)
+			case "resume failed resolve", "wrapped resume failed resolve", "wrapped resume retired", "wrapped resume changed limit":
+				if strings.HasPrefix(mode, "wrapped ") {
+					provider := e.SubagentProvider
+					e.SubagentProvider = injectionProvider(func(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+						if reserved.Load() == 2 {
+							switch mode {
+							case "wrapped resume retired":
+								if err := life.Disable("fixture-provider"); err != nil {
+									t.Error(err)
+								}
+								if err := life.Enable(ctx, "fixture-provider"); err != nil {
+									t.Error(err)
+								}
+							case "wrapped resume changed limit":
+								req.MaxTokens++
+							}
+						}
+						return provider.Chat(ctx, req)
+					})
 				}
 				first := child("original task", "")
 				if !first.Resumable || first.Status != SubagentStatusOK {
 					t.Fatalf("initial task failed: %+v", first)
 				}
-				failNext.Store(true)
+				failNext.Store(strings.HasSuffix(mode, "failed resolve"))
 				failed := child("never forwarded", first.RunID)
 				if failed.Status != SubagentStatusFailed || !failed.Resumable || s.calls.Load() != 1 {
 					t.Fatalf("failed resume: %+v", failed)
@@ -371,7 +388,7 @@ func TestModelAdmissionDirectDenialWithSnapshot(t *testing.T) {
 }
 
 func TestModelAdmissionDuringSelection(t *testing.T) {
-	for _, mode := range []string{"dialogue lock", "subagent lock", "dialogue cancel", "dialogue cancel at inspector", "dialogue cancel at loop", "subagent timeout"} {
+	for _, mode := range []string{"dialogue lock", "subagent lock", "dialogue cancel", "dialogue cancel at inspector", "dialogue cancel at loop", "subagent timeout", "subagent initial timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			started, proceed := make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(proceed) })
@@ -379,7 +396,7 @@ func TestModelAdmissionDuringSelection(t *testing.T) {
 			// The dialogue inspector and loop each resolve once before billing.
 			pauseAt := int32(2)
 			switch mode {
-			case "dialogue cancel at inspector":
+			case "dialogue cancel at inspector", "subagent initial timeout":
 				pauseAt = 1
 			case "dialogue lock", "dialogue cancel":
 				pauseAt = 3
@@ -427,13 +444,17 @@ func TestModelAdmissionDuringSelection(t *testing.T) {
 					}
 				}()
 			} else {
-				if mode == "subagent timeout" {
+				if strings.HasSuffix(mode, "timeout") {
 					e.SubagentRunTimeout = 200 * time.Millisecond
 				}
 				go func() {
 					defer close(done)
 					out, err := e.RunSubagent(WithRunContext(t.Context(), run), subagent.Coder, SubagentTask{Task: "task"})
-					if err != nil || mode == "subagent lock" && out.Status != SubagentStatusFailed || mode == "subagent timeout" && out.Status != SubagentStatusPartial {
+					want := SubagentStatusFailed
+					if mode == "subagent timeout" {
+						want = SubagentStatusPartial
+					}
+					if err != nil || out.Status != want || mode == "subagent initial timeout" && !strings.Contains(out.Report, "超时") {
 						t.Errorf("subagent: %s %v", out.Status, err)
 					}
 				}()
