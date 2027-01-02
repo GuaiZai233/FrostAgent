@@ -202,7 +202,7 @@ func (i *Invocation) Execute(ctx context.Context) (core.ToolExecutionResult, err
 
 // ExecuteWhen marks the start of a subagent call only after final admission.
 func (i *Invocation) ExecuteWhen(ctx context.Context, start func() error) (core.ToolExecutionResult, error) {
-	return i.execute(ctx, start, nil)
+	return i.execute(ctx, start, nil, nil)
 }
 
 // ExecutionObserver is a trusted, nonblocking host emitter, not a listener or
@@ -212,10 +212,16 @@ type ExecutionObserver interface {
 }
 
 func (i *Invocation) ExecuteObserved(ctx context.Context, observer ExecutionObserver) (core.ToolExecutionResult, error) {
-	return i.execute(ctx, nil, observer)
+	return i.execute(ctx, nil, observer, nil)
 }
 
-func (i *Invocation) execute(ctx context.Context, start func() error, observer ExecutionObserver) (core.ToolExecutionResult, error) {
+// ExecuteGuarded checks the caller's authority after potentially blocking
+// availability checks, before observation or execution. The guard runs unlocked.
+func (i *Invocation) ExecuteGuarded(ctx context.Context, observer ExecutionObserver, guard func() error) (core.ToolExecutionResult, error) {
+	return i.execute(ctx, nil, observer, guard)
+}
+
+func (i *Invocation) execute(ctx context.Context, start func() error, observer ExecutionObserver, guard func() error) (core.ToolExecutionResult, error) {
 	if !i.started.CompareAndSwap(false, true) {
 		return core.ToolExecutionResult{}, ErrUnavailable
 	}
@@ -230,6 +236,14 @@ func (i *Invocation) execute(ctx context.Context, start func() error, observer E
 			return core.ToolExecutionResult{}, err
 		}
 		if err := i.check(ctx); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
+		if err := i.CheckCurrent(ctx); err != nil {
 			return core.ToolExecutionResult{}, err
 		}
 	}
@@ -343,8 +357,15 @@ func (i *Invocation) checkDelivery(ctx context.Context, paired []*Invocation) er
 			return err
 		}
 	}
-	// A paired policy check may have blocked while another member was
-	// revoked. Admit the whole group against one current registry view.
+	return i.CheckCurrent(ctx, paired...)
+}
+
+// CheckCurrent confirms registration identities after an unlocked caller check.
+// It cannot grant execution or delivery and does not repeat policy callbacks.
+func (i *Invocation) CheckCurrent(ctx context.Context, paired ...*Invocation) error {
+	if i.snapshot == nil || ctx.Value(requestKey{}) != i.snapshot {
+		return ErrUnavailable
+	}
 	r := i.snapshot.registry
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -352,9 +373,12 @@ func (i *Invocation) checkDelivery(ctx context.Context, paired []*Invocation) er
 		return ErrUnavailable
 	}
 	for _, other := range paired {
-		if r.entries[other.entry.name] != other.entry {
+		if other == nil || other.snapshot != i.snapshot || r.entries[other.entry.name] != other.entry {
 			return ErrUnavailable
 		}
+	}
+	if err := i.snapshot.requestErr(); err != nil {
+		return err
 	}
 	return ctx.Err()
 }
