@@ -45,27 +45,27 @@ func qqGroupUserCall(t *testing.T, list oneBotAPIResponse, info oneBotAPIRespons
 
 func TestQQGroupUserCount(t *testing.T) {
 	call, actions := qqGroupUserCall(t, qqMemberListResponse(3), oneBotAPIResponse{Status: "ok", Data: json.RawMessage(`{"group_id":42,"member_count":120}`)})
-	result, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_user_count"}, call)
-	if err != nil || !strings.Contains(result.Content, `"group_user_count":120`) || len(*actions) != 1 {
+	result, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_member_count"}, call)
+	if err != nil || !strings.Contains(result.Content, `"group_member_count":120`) || len(*actions) != 1 {
 		t.Fatalf("%+v %v %v", result, err, *actions)
 	}
 
 	// Gateways without member_count fall back to the member list.
 	call, actions = qqGroupUserCall(t, qqMemberListResponse(3), oneBotAPIResponse{Status: "ok", Data: json.RawMessage(`{"group_id":42}`)})
-	result, err = runQQGroupUsers(42, tools.QQRequest{Action: "group_user_count"}, call)
-	if err != nil || !strings.Contains(result.Content, `"group_user_count":3`) || len(*actions) != 2 {
+	result, err = runQQGroupUsers(42, tools.QQRequest{Action: "group_member_count"}, call)
+	if err != nil || !strings.Contains(result.Content, `"group_member_count":3`) || len(*actions) != 2 {
 		t.Fatalf("%+v %v %v", result, err, *actions)
 	}
 }
 
 func TestQQGroupUserListLimit(t *testing.T) {
 	call, _ := qqGroupUserCall(t, qqMemberListResponse(35), oneBotAPIResponse{})
-	result, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_user_list"}, call)
+	result, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_member_list"}, call)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var page struct {
-		Count int `json:"group_user_count"`
+		Count int `json:"group_member_count"`
 		Users []qqGroupMember
 	}
 	if err := json.Unmarshal([]byte(result.Content), &page); err != nil || page.Count != 35 || len(page.Users) != 35 || page.Users[0].UserID != "1001" {
@@ -73,7 +73,7 @@ func TestQQGroupUserListLimit(t *testing.T) {
 	}
 
 	call, _ = qqGroupUserCall(t, qqMemberListResponse(36), oneBotAPIResponse{})
-	if _, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_user_list"}, call); err == nil || err.Error() != "当前群人数过多，请使用group_user_search搜索特定群友的昵称。" {
+	if _, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_member_list"}, call); err == nil || err.Error() != "当前群人数过多，请使用group_member_search搜索特定群友的昵称。" {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -88,7 +88,7 @@ func TestQQGroupUserSearchRanksFuzzyMatchesAndReturnsQQNumber(t *testing.T) {
 		{"user_id":0,"nickname":"frost","card":"","role":"member"}
 	]`
 	call, _ := qqGroupUserCall(t, oneBotAPIResponse{Status: "ok", Data: json.RawMessage(data)}, oneBotAPIResponse{})
-	result, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_user_search", Arguments: tools.QQArguments{Query: " FROST "}}, call)
+	result, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_member_search", Arguments: tools.QQArguments{Query: " FROST "}}, call)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,12 +108,12 @@ func TestQQGroupUserSearchRanksFuzzyMatchesAndReturnsQQNumber(t *testing.T) {
 		t.Fatalf("order=%s", got)
 	}
 
-	result, err = runQQGroupUsers(42, tools.QQRequest{Action: "group_user_search", Arguments: tools.QQArguments{Query: "frost", Limit: 2}}, call)
+	result, err = runQQGroupUsers(42, tools.QQRequest{Action: "group_member_search", Arguments: tools.QQArguments{Query: "frost", Limit: 2}}, call)
 	if err != nil || !strings.Contains(result.Content, `"total_matches":4`) || strings.Count(result.Content, `"user_id"`) != 2 {
 		t.Fatalf("%s %v", result.Content, err)
 	}
 
-	result, err = runQQGroupUsers(42, tools.QQRequest{Action: "group_user_search", Arguments: tools.QQArguments{Query: "nobody"}}, call)
+	result, err = runQQGroupUsers(42, tools.QQRequest{Action: "group_member_search", Arguments: tools.QQArguments{Query: "nobody"}}, call)
 	if err != nil || !strings.Contains(result.Content, `"total_matches":0`) {
 		t.Fatalf("%s %v", result.Content, err)
 	}
@@ -123,7 +123,7 @@ func TestQQGroupUserLookupPropagatesPlatformFailure(t *testing.T) {
 	call := func(model.OneBotAction) (oneBotAPIResponse, error) {
 		return oneBotAPIResponse{}, fmt.Errorf("platform failed")
 	}
-	for _, action := range []string{"group_user_list", "group_user_search"} {
+	for _, action := range []string{"group_member_list", "group_member_search"} {
 		request := tools.QQRequest{Action: action, Arguments: tools.QQArguments{Query: "a"}}
 		if _, err := runQQGroupUsers(42, request, call); err == nil {
 			t.Fatalf("%s hid platform failure", action)
@@ -132,14 +132,14 @@ func TestQQGroupUserLookupPropagatesPlatformFailure(t *testing.T) {
 	bad := func(model.OneBotAction) (oneBotAPIResponse, error) {
 		return oneBotAPIResponse{Status: "ok", Data: json.RawMessage(`{"not":"a list"}`)}, nil
 	}
-	if _, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_user_list"}, bad); err == nil {
+	if _, err := runQQGroupUsers(42, tools.QQRequest{Action: "group_member_list"}, bad); err == nil {
 		t.Fatal("malformed list accepted")
 	}
 	for _, data := range []string{`null`, ``} {
 		null := func(model.OneBotAction) (oneBotAPIResponse, error) {
 			return oneBotAPIResponse{Status: "ok", Data: json.RawMessage(data)}, nil
 		}
-		for _, action := range []string{"group_user_list", "group_user_search", "group_user_count"} {
+		for _, action := range []string{"group_member_list", "group_member_search", "group_member_count"} {
 			request := tools.QQRequest{Action: action, Arguments: tools.QQArguments{Query: "a"}}
 			if result, err := runQQGroupUsers(42, request, null); err == nil {
 				t.Fatalf("%s accepted data=%q: %s", action, data, result.Content)
