@@ -9,6 +9,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/agent"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
@@ -83,6 +84,9 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 		if r.hasRunCtx {
 			mergeSecurityNotice(&r.runCtx, review.Warning)
 		}
+	}
+	if r.runCtx.modelRetired() {
+		return agent.ToolResult{Control: agent.Control{Decision: agent.Cancel, Reason: "model_retired", Error: pluginlife.ErrRetired}}
 	}
 	toolCallLog := formatToolCallLog(tc.Function.Name, tc.Function.Arguments)
 	e.Log().InfoWithConsoleSummary(logs.TOOL, toolCallLog, "【智能体调用工具】"+tc.Function.Name, r.runCtx.SessionID)
@@ -176,6 +180,10 @@ func (d dialogueDispatcher) commit(ctx context.Context, tc ToolCall, execution c
 		historyRestricted = true
 		toolResult = review.Replacement
 		toolSucceeded = false
+	}
+	if r.runCtx.modelRetired() || runCanceled(ctx) || r.epochChanged() {
+		out.Control = agent.Canceled()
+		return finishDialogueTool(ctx, e, execution, "", true, out)
 	}
 	toolResultLog := formatToolResultLog(tc.Function.Name, toolResult)
 	e.Log().InfoWithConsoleSummary(logs.TOOL, toolResultLog, "【工具执行结果】...")

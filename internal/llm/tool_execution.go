@@ -10,6 +10,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
@@ -33,7 +34,26 @@ func (s dialogueServices) invoke(ctx context.Context, invocation *toolruntime.In
 			result.MessagePayload = payload
 		}
 		return result, err
-	}}, call)
+	}}, call, func() error { return s.checkToolAccess(ctx) })
+}
+
+// Archive and transport waits can outlive a successful review. Check the
+// original authority again before starting work or admitting a send.
+func (s dialogueServices) checkToolAccess(ctx context.Context) error {
+	run, ok := RunContextFromContext(ctx)
+	if !ok {
+		return ctx.Err()
+	}
+	if err := s.engine.securityAccessContext(ctx, run); err != nil {
+		return err
+	}
+	if runCanceled(ctx) || s.engine.subagentEpochStale(run) {
+		return context.Canceled
+	}
+	if run.modelRetired() {
+		return pluginlife.ErrRetired
+	}
+	return nil
 }
 
 type contextualToolExecutor interface {
@@ -134,6 +154,9 @@ const (
 func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string, result core.ToolExecutionResult, content string, pending ...*toolruntime.Invocation) (string, bool, toolDeliveryStatus) {
 	e := s.engine
 	admit := func() error {
+		if err := s.checkToolAccess(ctx); err != nil {
+			return err
+		}
 		if len(pending) == 0 && e.toolRegistry != nil {
 			return toolruntime.ErrUnavailable
 		}
@@ -214,11 +237,20 @@ func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string
 	if err := awaitDelivery(ctx, func() error {
 		var err error
 		if checked {
+			if err := s.checkToolAccess(ctx); err != nil {
+				return err
+			}
 			recheck, denied := pending[0].AdmitStickerDelivery(ctx, pending[1:]...)
 			if denied != nil {
 				return denied
 			}
-			err = run.CheckedSendHook(result.MessagePayload, recheck)
+			err = run.CheckedSendHook(result.MessagePayload, func() error {
+				// The adapter may hold its write lock here. No SQL or file I/O.
+				if runCanceled(ctx) || run.modelRetired() {
+					return context.Canceled
+				}
+				return recheck()
+			})
 		} else {
 			if err := admit(); err != nil {
 				return err

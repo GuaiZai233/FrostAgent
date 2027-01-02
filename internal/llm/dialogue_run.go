@@ -204,8 +204,14 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		}
 	case stop.Decision != agent.Continue:
 		result.discardDraft(stop.Reason, stop.Error)
-	case result.finalMessage != nil && runCtx.RouteSnapshot != nil && !runCtx.RouteSnapshot.Available():
+	case result.finalMessage != nil && runCtx.modelRetired():
 		result.discardDraft("model_retired", pluginlife.ErrRetired)
+	}
+	if result.OutputBlocked && result.finalMessage != nil {
+		// Keep only the trusted rejection notice, never the unreviewed draft
+		// or its native continuation state, even on an exempt turn.
+		result.Transcript = result.checkpoint()
+		result.finalMessage = nil
 	}
 	if !runCtx.Mock {
 		result.deliveryRef = r.events.DeliveryRef()

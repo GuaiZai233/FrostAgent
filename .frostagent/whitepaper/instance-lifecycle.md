@@ -38,6 +38,10 @@
 
 `TestDialogueBillingAccessAudit` 核对计费开启时权限存储故障的阶段日志、安全提示及真实锁号静默。`TestDialogueBillingInterruptedDraft` 检查上游使用不同角色时，打断后的实际模型输入只保留有效内容。
 
+`TestModelAdmissionReservedInput` 和 `TestModelAdmissionInvalidBeforeHold` 核对普通和流式转发的原始输入，以及首次赠送前的请求校验。`TestModelAdmissionCancelFinalAccess` 验证结算后的权限查询不能阻塞打断或后继回执。`TestModelAdmissionTimeoutCommitting` 验证两笔同账本的调用分别报告各自用量。
+
+`TestModelAdmissionRevokedDuringReview` 覆盖分类期间锁号、模型换代和同一发言者打断。`TestInterruptedSkillWriter` 让另一个技能存储句柄持写锁等待数据库连接，验证读取目录、生成提示、应用激活和清理失效技能时均可取消，过期快照不能修改会话。
+
 `TestModelAdmissionForwardOutcome` 验证失败转发不能用缓存结算，独立统计和响应改写不会覆盖真实用量。`TestModelAdmissionReportAfterForward` 核对模型退役、响应复制、后处理失败和准入前拒绝时的报告。
 
 `TestInterruptedSkillDuringModelSelection` 验证选路或等候技能数据库连接时锁号不会在解锁后的请求中激活排队技能，并覆盖连接等待期间再次打断的交接。`TestModelAdmissionRejectedUsage` 区分被拒绝交付的单次用量与任务链累计用量。`TestModelAdmissionForwardLifetime` 验证包装器提前退出时，未准入的调用失效，已准入的普通或流式调用仍按真实结果结算。
