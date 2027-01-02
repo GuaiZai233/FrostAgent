@@ -96,8 +96,10 @@ func (c *Client) Dialogue(ctx context.Context, in DialogueInput, emit ReplySink)
 
 // ProvideDialogue publishes both operations in one generation. Scheduled is
 // optional: a dialogue provider must not silently inherit another agent's jobs.
-func ProvideDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled PrepareScheduled) error {
-	if run == nil || strings.TrimSpace(instance) == "" || controller == nil || handle == nil {
+// valid checks the binding's original dependencies through the last handoff.
+// Providers without dependencies can pass run.Active.
+func ProvideDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled PrepareScheduled, valid func() bool) error {
+	if run == nil || strings.TrimSpace(instance) == "" || controller == nil || handle == nil || valid == nil {
 		return pluginlife.ErrOperation
 	}
 	ops := map[string]pluginlife.Handler{
@@ -110,12 +112,12 @@ func ProvideDialogue(run *pluginlife.Run, instance string, controller *security.
 				return nil, pluginlife.ErrRetired
 			}
 			gate := NewGate(controller, logger, r.input.Actor, instance, r.input.SessionID, false)
-			out := r.invoke(ctx, gate, handle)
+			out := r.invoke(ctx, gate, handle, valid)
 			return dialogueReply{out}, nil
 		},
 	}
 	if scheduled != nil {
-		ops["scheduled"] = scheduledOperation(run, instance, controller, logger, scheduled.guarded(), func() bool { return true }, nil)
+		ops["scheduled"] = scheduledOperation(run, instance, controller, logger, scheduled.guarded(), valid, nil)
 	}
 	return run.ProvideService(Name, ops)
 }
@@ -126,10 +128,10 @@ type dialogueLifetime struct{ context.Context }
 
 func (dialogueLifetime) Value(any) any { return nil }
 
-func (r *dialogueRequest) invoke(ctx context.Context, gate Gate, handle DialogueHandler) Delivery {
+func (r *dialogueRequest) invoke(ctx context.Context, gate Gate, handle DialogueHandler, valid func() bool) Delivery {
 	service, parentErr := r.service, r.parentErr
 	live := func() error {
-		if !service.Available() {
+		if !valid() || !service.Available() {
 			return pluginlife.ErrRetired
 		}
 		if err := parentErr(); err != nil {

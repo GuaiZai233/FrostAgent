@@ -36,7 +36,9 @@
 
 提供方在循环中用本轮 `ReviewReply` 审核完整候选。只有与最后一次审核结果一致的允许正文才能交付，不能复用上一次重试或另一轮的审核。提供方返回后，服务关闭审核回调，再按下述规则交付完整结果或分块，提供方拿不到消费者的输出回调。达到迭代上限返回 `agentservice.ErrMaxIterationsReached`，不把本地错误提示当作正文。
 
-`TestAgentPluginDialogueSwitch` 用同一客户端切换官方与替代 Go Agent。`TestPluginScheduledAgentService` 让普通对话和定时预览共用客户端，在官方 Agent 下切换 Go 与 TS **模型**。这不是普通对话的 TS Agent 替换测试，生产平台入口也尚未切换。
+官方 Agent 固定本代依赖的模型服务。交付完整回复前、每块前和末块返回后都复核原模型代，不等待停用信号逐级传到 Agent。即使审核时取消，`Delivery.Usage` 也保留本轮已确认的模型用量；共用账本仍按任务链累计，不能把其他轮次的消耗计入本轮。`TestAgentPluginDialogueModelRetiresDuringOutput` 和 `TestAgentPluginDialogueTurnUsage` 分别覆盖这两个边界。
+
+`TestAgentPluginDialogueSwitch` 用同一客户端切换官方与不依赖模型的替代 Go Agent。`TestPluginScheduledAgentService` 让普通对话和定时预览共用客户端，在官方 Agent 下切换 Go 与 TS **模型**。这不是普通对话的 TS Agent 替换测试，生产平台入口也尚未切换。
 
 ### Agent 回复与投递确认（Phase 4C）
 

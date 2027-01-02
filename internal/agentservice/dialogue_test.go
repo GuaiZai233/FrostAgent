@@ -21,7 +21,7 @@ func directInput() DialogueInput {
 func dialogueGraph(t *testing.T, controller *security.Controller, handler DialogueHandler) (*pluginlife.Manager, *Client) {
 	t.Helper()
 	return scheduledGraph(t, func(_ context.Context, run *pluginlife.Run) error {
-		return ProvideDialogue(run, "instance", controller, nil, handler, nil)
+		return ProvideDialogue(run, "instance", controller, nil, handler, nil, run.Active)
 	})
 }
 
@@ -256,6 +256,27 @@ func TestDialogueServiceClosesPendingReview(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("handler did not cancel review")
+	}
+}
+
+func TestDialogueServiceDependencyRetiredBeforeReturn(t *testing.T) {
+	controller := security.NewController(t.TempDir())
+	var live atomic.Bool
+	live.Store(true)
+	_, client := scheduledGraph(t, func(_ context.Context, run *pluginlife.Run) error {
+		handle := func(ctx context.Context, turn DialogueTurn) Delivery {
+			text, blocked := turn.ReviewReply(ctx, "answer")
+			live.Store(false)
+			return Delivery{Content: text, OutputBlocked: blocked, Usage: core.Usage{TotalTokens: 3}}
+		}
+		if err := ProvideDialogue(run, "instance", controller, nil, handle, nil, nil); !errors.Is(err, pluginlife.ErrOperation) {
+			t.Fatal("missing dependency check accepted")
+		}
+		return ProvideDialogue(run, "instance", controller, nil, handle, nil, live.Load)
+	})
+	out := client.Dialogue(t.Context(), directInput(), nil)
+	if !errors.Is(out.Error, pluginlife.ErrRetired) || !out.Silent || out.Content != "" || out.Usage.TotalTokens != 3 {
+		t.Fatalf("non-streamed reply after retirement: %+v", out)
 	}
 }
 

@@ -20,6 +20,12 @@ import (
 
 func dialogueFixture(t *testing.T, p AgentPlugin, session modelservice.Session) (*pluginlife.Manager, *agentservice.Client, agentservice.DialogueInput) {
 	t.Helper()
+	graph, client, input, _ := dialogueModelFixture(t, p, session)
+	return graph, client, input
+}
+
+func dialogueModelFixture(t *testing.T, p AgentPlugin, session modelservice.Session) (*pluginlife.Manager, *agentservice.Client, agentservice.DialogueInput, *pluginlife.Run) {
+	t.Helper()
 	p.Scope.SetInstanceID("fixture")
 	graph := pluginlife.New(p.Scope.Lifetime(), nil)
 	t.Cleanup(func() {
@@ -42,10 +48,55 @@ func dialogueFixture(t *testing.T, p AgentPlugin, session modelservice.Session) 
 	if out := client.Dialogue(t.Context(), input, nil); !errors.Is(out.Error, pluginlife.ErrRetired) {
 		t.Fatal("missing model was bypassed")
 	}
+	var model *pluginlife.Run
 	register(pluginlife.Definition{ID: "dialogue-model", Version: "test", Source: pluginlife.Native, ProvidesServices: []string{modelservice.Name}, Activate: func(_ context.Context, run *pluginlife.Run) error {
+		model = run
 		return modelservice.Provide(run, func(context.Context) (modelservice.Session, error) { return session, nil })
 	}})
-	return graph, client, input
+	return graph, client, input, model
+}
+
+func TestAgentPluginDialogueModelRetiresDuringOutput(t *testing.T) {
+	for _, size := range []int{2048, 6144} {
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+		p := AgentPlugin{Scope: runtimescope.New(nil, nil, nil), Security: security.NewController(t.TempDir())}
+		s := &admissionSession{respond: func(out *core.ChatResponse) { out.Message.Content = strings.Repeat("a", size) }}
+		s.model = "fixture-model"
+		graph, client, in, model := dialogueModelFixture(t, p, s)
+		// Model cancellation precedes detaching its dependents. Exercise the
+		// interval when the outer service still appears to be available.
+		for range 4096 {
+			_, stop := context.WithCancel(model.Context())
+			t.Cleanup(stop)
+		}
+		done := model.Context().Done()
+		stopped := make(chan error, 1)
+		chunks := 0
+		out := client.Dialogue(ctx, in, func(context.Context, string) error {
+			chunks++
+			if chunks == 1 {
+				go func() { stopped <- graph.Disable("dialogue-model") }()
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		})
+		if chunks != 1 || !out.Silent || out.Error == nil || out.Content != "" || out.Usage.TotalTokens != 3 {
+			t.Errorf("size=%d chunks=%d bytes=%d err=%v usage=%+v", size, chunks, len(out.Content), out.Error, out.Usage)
+		}
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-ctx.Done():
+			t.Error("model stop did not finish")
+		}
+		cancel()
+	}
 }
 
 func TestAgentPluginDialogueTerminals(t *testing.T) {
@@ -132,8 +183,11 @@ func TestAgentPluginDialogueSwitch(t *testing.T) {
 		return agentservice.ProvideDialogue(run, "fixture", p.Security, nil, func(ctx context.Context, turn agentservice.DialogueTurn) agentservice.Delivery {
 			text, blocked := turn.ReviewReply(ctx, "alternative: "+turn.Text)
 			return agentservice.Delivery{Content: text, OutputBlocked: blocked}
-		}, nil)
+		}, nil, run.Active)
 	}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.Disable("dialogue-model"); err != nil {
 		t.Fatal(err)
 	}
 	call("alternative: question")
@@ -141,6 +195,9 @@ func TestAgentPluginDialogueSwitch(t *testing.T) {
 		t.Fatal("inherited official scheduled operation")
 	}
 	if err := graph.Disable("alternative"); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.Enable(ctx, "dialogue-model"); err != nil {
 		t.Fatal(err)
 	}
 	if err := graph.Enable(ctx, AgentPluginID); err != nil {

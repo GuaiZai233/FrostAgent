@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/instanceconfig"
@@ -16,8 +17,76 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
+func TestAgentPluginDialogueTurnUsage(t *testing.T) {
+	for _, mode := range []string{"free cancel", "paid cancel", "paid success", "paid rejected"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			cfg, err := instanceconfig.Open(filepath.Join(t.TempDir(), "instance.env"), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := AgentPlugin{Scope: runtimescope.New(cfg, nil, nil), Security: security.NewController(t.TempDir())}
+			var ledger *forwardLedger
+			if strings.HasPrefix(mode, "paid") {
+				if err := cfg.Update("BILLING_ENABLED", "true", false); err != nil {
+					t.Fatal(err)
+				}
+				var fixture Engine
+				ledger = trackForward(t, &fixture, func(n int32) {
+					if n == 2 && mode == "paid rejected" {
+						if err := p.Security.Access.Lock(security.Principal{Platform: "fixture", UserID: "actor"}, "test"); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+				p.BillingClient = fixture.BillingClient
+			}
+			model := &admissionSession{}
+			model.model = "fixture-model"
+			p.Security.SetMode(security.ControlModeAggressive)
+			p.Security.SetClassifier(&mockGateClassifier{fn: func(check context.Context, x security.ClassificationInput) (security.ClassificationResult, error) {
+				if x.Stage == security.StageModelOutput && model.calls.Load() == 2 && strings.HasSuffix(mode, "cancel") {
+					cancel()
+					<-check.Done()
+				}
+				return security.ClassificationResult{RiskLevel: security.RiskLevelNone, Category: security.RiskCategoryNone}, nil
+			}})
+			_, client, in := dialogueFixture(t, p, model)
+			if ledger != nil {
+				in.Billing = ledger.state
+			}
+			want := core.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}
+			if first := client.Dialogue(ctx, in, nil); first.Error != nil || first.Content == "" || first.Usage != want {
+				t.Fatalf("first turn: %+v", first)
+			}
+			out := client.Dialogue(ctx, in, nil)
+			if model.calls.Load() != 2 || out.Usage != want {
+				t.Errorf("calls=%d second turn usage=%+v, want %+v", model.calls.Load(), out.Usage, want)
+			}
+			if ledger != nil && (ledger.commits.Load() != 2 || ledger.state.Usage().TotalTokens != 6) {
+				t.Errorf("commits=%d ledger=%+v", ledger.commits.Load(), ledger.state.Usage())
+			}
+			switch mode {
+			case "paid success":
+				if out.Error != nil || out.Content == "" {
+					t.Errorf("lost answer: %+v", out)
+				}
+			case "paid rejected":
+				if out.Content != "" {
+					t.Error("rejected draft returned")
+				}
+			default:
+				if !out.Silent || !errors.Is(out.Error, context.Canceled) || out.Content != "" {
+					t.Errorf("canceled review: %+v", out)
+				}
+			}
+		})
+	}
+}
+
 func TestAgentPluginDialogueBilling(t *testing.T) {
-	for _, mode := range []string{"paid", "no client", "no ledger", "wrong payer", "filtered", "revoked", "disabled tool", "disabled during availability", "cancel at handoff"} {
+	for _, mode := range []string{"paid", "no client", "no ledger", "wrong payer", "filtered", "revoked", "disabled tool", "disabled during availability", "cancel during review", "cancel at handoff"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg, err := instanceconfig.Open(filepath.Join(t.TempDir(), "instance.env"), false)
 			if err != nil {
@@ -53,8 +122,10 @@ func TestAgentPluginDialogueBilling(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(tools.Dispose)
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
 			p.Security.SetMode(security.ControlModeAggressive)
-			p.Security.SetClassifier(&mockGateClassifier{fn: func(_ context.Context, x security.ClassificationInput) (security.ClassificationResult, error) {
+			p.Security.SetClassifier(&mockGateClassifier{fn: func(check context.Context, x security.ClassificationInput) (security.ClassificationResult, error) {
 				level, category := security.RiskLevelNone, security.RiskCategoryNone
 				switch x.Stage {
 				case security.StageIngress:
@@ -68,6 +139,10 @@ func TestAgentPluginDialogueBilling(t *testing.T) {
 					results.Add(1)
 				case security.StageModelOutput:
 					drafts.Add(1)
+					if mode == "cancel during review" {
+						cancel()
+						<-check.Done()
+					}
 					if mode == "filtered" {
 						level, category = security.RiskLevelHigh, security.RiskCategoryPromptInjection
 					}
@@ -110,8 +185,6 @@ func TestAgentPluginDialogueBilling(t *testing.T) {
 			if mode == "no ledger" {
 				in.Billing = nil
 			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
 			var chunks []string
 			out := agent.Dialogue(ctx, in, func(_ context.Context, text string) error {
 				if ledger.commits.Load() != 2 || drafts.Load() != 1 {
@@ -144,8 +217,12 @@ func TestAgentPluginDialogueBilling(t *testing.T) {
 				if len(chunks) != 0 || strings.Contains(out.Content, "answer") {
 					t.Fatal("revoked draft escaped")
 				}
-			case "cancel at handoff":
-				if len(chunks) != 1 || out.Content != "" || !errors.Is(out.Error, context.Canceled) {
+			case "cancel during review", "cancel at handoff":
+				wantChunks := 0
+				if mode == "cancel at handoff" {
+					wantChunks = 1
+				}
+				if len(chunks) != wantChunks || out.Content != "" || !errors.Is(out.Error, context.Canceled) {
 					t.Fatal("late answer or missing cancellation")
 				}
 			default:
