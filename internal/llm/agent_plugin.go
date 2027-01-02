@@ -20,13 +20,26 @@ type AgentPlugin struct {
 	Security *security.Controller
 }
 
+// InitAgentRuntime reads the instance limits and binds workloads to the model
+// consumer already owned by this engine. Call only during construction, before
+// publication. The temporary legacy assembly shares this initialization.
+func (e *Engine) InitAgentRuntime() {
+	e.MaxIterations = e.Scope.PositiveInt("AGENT_MAX_ITERATIONS", DefaultMaxIterations)
+	e.SubagentMaxIterations = e.Scope.PositiveInt("SUBAGENT_MAX_ITERATIONS", 0)
+	e.SubagentRunTimeout = e.Scope.PositiveDuration("SUBAGENT_RUN_TIMEOUT", DefaultSubagentRunTimeout)
+	e.ModelName = modelservice.Name
+	e.Provider = e.Models.Dialogue(120 * time.Second)
+	e.SubagentProvider = e.Models.Subagent()
+	e.VisionProvider = e.Models.Vision()
+	e.MediaProvider = e.Models.Media()
+}
+
 func (p AgentPlugin) newEngine(run *pluginlife.Run) (*Engine, error) {
-	models := modelservice.ForRun(run)
 	engine := &Engine{
 		agentRun: run, Scope: p.Scope, InstanceID: p.Scope.InstanceID(), Security: p.Security,
-		Models: models, ModelName: modelservice.Name, Provider: models.Dialogue(120 * time.Second),
-		SubagentProvider: models.Subagent(),
+		Models: modelservice.ForRun(run),
 	}
+	engine.InitAgentRuntime()
 	if err := run.Own(func() error {
 		engine.sandboxSessions.cancelReleases()
 		return nil

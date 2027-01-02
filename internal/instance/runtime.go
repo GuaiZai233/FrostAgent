@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -215,22 +214,6 @@ func resolveSecurityGatewayTimeout(scope *runtimescope.Scope, fallback time.Dura
 	return fallback
 }
 
-func durationFromEnv(scope *runtimescope.Scope, name string, fallback time.Duration) time.Duration {
-	raw := strings.TrimSpace(scope.Getenv(name))
-	if raw == "" {
-		return fallback
-	}
-	value, err := time.ParseDuration(raw)
-	if err != nil || value <= 0 {
-		scope.Log().Warn(
-			logs.SYSTEM,
-			fmt.Sprintf("%s=%q 不是有效的正数时长，使用默认值 %s", name, raw, fallback),
-		)
-		return fallback
-	}
-	return value
-}
-
 // sandboxBackend keeps a missing sandbox as a nil interface. Storing a nil
 // *DynamicBackend directly would make the engine's nil check pass and panic
 // on the first Exec.
@@ -239,17 +222,4 @@ func sandboxBackend(backend *sandbox.DynamicBackend) sandbox.Backend {
 		return nil
 	}
 	return backend
-}
-
-func positiveIntFromEnv(scope *runtimescope.Scope, name string, fallback int) int {
-	raw := strings.TrimSpace(scope.Getenv(name))
-	if raw == "" {
-		return fallback
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
-		scope.Log().Warn(logs.SYSTEM, fmt.Sprintf("%s=%q 不是有效的正整数，使用默认值 %d", name, raw, fallback))
-		return fallback
-	}
-	return value
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
-	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
 	"github.com/GuaiZai233/FrostAgent/internal/service/dialogue"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
@@ -27,20 +26,14 @@ func newRuntimeAgent(d *runtimeBuild, mem *runtimeMemory, skills *skills.Module,
 		scope.Log().Warn(logs.SYSTEM, fmt.Sprintf("加载人设预设对话失败: %v", err))
 	}
 
-	maxIterations := positiveIntFromEnv(scope, "AGENT_MAX_ITERATIONS", llm.DefaultMaxIterations)
 	version := buildinfo.DisplayVersion()
 	var startedAt time.Time
 	if d.enabled {
 		startedAt = time.Now()
 	}
 	engine := &llm.Engine{Scope: scope,
-		MaxIterations:  maxIterations,
-		Provider:       models.client.Dialogue(120 * time.Second),
-		VisionProvider: models.vision,
-		MediaProvider:  models.client.Media(),
 		TokenUsage:     models.usage,
 		Models:         models.client,
-		ModelName:      modelservice.Name,
 		SessionManager: mem.sessions,
 		Dispatcher:     dispatcher,
 		StartedAt:      startedAt,
@@ -48,12 +41,8 @@ func newRuntimeAgent(d *runtimeBuild, mem *runtimeMemory, skills *skills.Module,
 		MCPManager:     d.mcpManager,
 		SkillPolicy:    skills,
 		SandboxBackend: backend,
-		// Subagent components
-		SubagentProvider:      models.client.Subagent(),
-		SubagentMaxIterations: positiveIntFromEnv(scope, "SUBAGENT_MAX_ITERATIONS", 0),
-		SubagentRunTimeout:    durationFromEnv(scope, "SUBAGENT_RUN_TIMEOUT", llm.DefaultSubagentRunTimeout),
-		Security:              d.securityController,
-		InstanceID:            instanceID,
+		Security:       d.securityController,
+		InstanceID:     instanceID,
 		// Billing components
 		BillingClient: d.billingClient,
 		BillingConfig: billingCfg,
@@ -73,6 +62,7 @@ func newRuntimeAgent(d *runtimeBuild, mem *runtimeMemory, skills *skills.Module,
 		ToolHistory:      d.nativeTools.calls,
 		ChatHistory:      d.nativeTools.chat,
 	}
+	engine.InitAgentRuntime()
 	scope.Log().InfoWithConsoleSummary(logs.SYSTEM, "✓ 智能体引擎初始化完成", "✓ 智能体引擎初始化完成")
 	return engine
 }
