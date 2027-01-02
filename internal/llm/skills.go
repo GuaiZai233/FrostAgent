@@ -6,6 +6,7 @@ import (
 	"maps"
 	"strings"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agent"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 )
 
@@ -173,6 +174,12 @@ func (e *Engine) activateRequestedSkill(ctx context.Context, messages []ChatMess
 		return nil
 	}
 	turn := e.skillTurn(ctx)
+	turn.CheckAccess = func() error {
+		if stop := e.validateAccess(ctx, run); stop.Decision != agent.Continue {
+			return &deniedIteration{stop}
+		}
+		return nil
+	}
 	if run.Turn != nil && run.Turn.lane != nil {
 		lane := run.Turn.lane
 		lane.mu.Lock()

@@ -78,6 +78,13 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		}
 	}
 	if err := e.activateRequestedSkill(ctx, messages); err != nil {
+		var denied *deniedIteration
+		if errors.As(err, &denied) {
+			return r.result(agent.Result{Control: denied.stop})
+		}
+		if runCanceled(ctx) {
+			return r.result(agent.Result{Control: agent.Canceled()})
+		}
 		return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "技能激活失败", err, runCtx.SessionID), Error: err}
 	}
 
@@ -236,16 +243,23 @@ func (r *dialogueRun) epochChanged() bool {
 	return ok && s.Epoch() != run.Epoch
 }
 
-func (r *dialogueRun) validateIteration(ctx context.Context) agent.Control {
+func (e *Engine) validateAccess(ctx context.Context, run RunContext) agent.Control {
 	if runCanceled(ctx) {
 		return agent.Canceled()
 	}
-	err := r.engine.securityAccessContext(ctx, r.runCtx)
+	err := e.securityAccessContext(ctx, run)
 	if runCanceled(ctx) {
 		return agent.Canceled()
 	}
 	if err != nil {
 		return agent.Control{Decision: agent.Silent, Reason: "security_block", Error: err}
+	}
+	return agent.Control{}
+}
+
+func (r *dialogueRun) validateIteration(ctx context.Context) agent.Control {
+	if stop := r.engine.validateAccess(ctx, r.runCtx); stop.Decision != agent.Continue {
+		return stop
 	}
 	if r.epochChanged() {
 		return agent.Control{Decision: agent.Cancel, Reason: "epoch_changed", Error: errors.New("session epoch invalidated"), OmitUsage: true}
