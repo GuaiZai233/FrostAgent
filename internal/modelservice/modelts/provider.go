@@ -231,9 +231,12 @@ func (s *session) Chat(ctx context.Context, workload modelservice.Workload, req 
 	if err != nil {
 		return nil, err
 	}
-	target, err := s.Resolve(ctx, workload, modelservice.Scope{Platform: req.Route.Platform, GroupID: req.Route.GroupID})
-	if err != nil {
-		return nil, err
+	target, checked := modelservice.ResolvedChatTarget(ctx)
+	if !checked {
+		target, err = s.Resolve(ctx, workload, modelservice.Scope(req.Route))
+		if err != nil {
+			return nil, err
+		}
 	}
 	if workload == modelservice.WorkloadMemoryExtract || workload == modelservice.WorkloadReflection {
 		req, err = modelservice.LimitMemoryChat(req, target.MaxInputTokens)

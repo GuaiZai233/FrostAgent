@@ -98,14 +98,15 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 	if engineCtx.Err() != nil || subagentScopeCanceled(run.SubagentScope) {
 		return nil, context.Canceled
 	}
-	if run.RouteSnapshot == nil && e.Models != nil {
-		run.RouteSnapshot = e.Models.Snapshot(ctx)
-	}
-	if _, err := e.resolveSubagentTarget(ctx, run); err != nil {
+	snapshot, _, err := e.resolveSubagentTarget(ctx, run)
+	if err != nil {
 		if runCanceled(ctx) {
 			return nil, context.Canceled
 		}
 		return nil, err
+	}
+	if snapshot != nil {
+		run.RouteSnapshot = snapshot
 	}
 
 	jobs := make([]subagentJob, len(tasks))
@@ -291,7 +292,7 @@ func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}
 			report.SecurityNotice = security.MediumRiskWarningNotice
 		}
 	}
-	if delivery.Err() == nil && !runCanceled(delivery) {
+	if e.subagentAccess(delivery, child) == nil && !child.modelRetired() && !runCanceled(delivery) {
 		complete(delivery, job.ticket, report, child.Billing)
 	}
 }

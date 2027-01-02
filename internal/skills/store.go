@@ -21,7 +21,11 @@ func NewStore(db *storage.DB, instanceID string) *Store {
 }
 
 func (s *Store) List() ([]Info, error) {
-	rows, err := s.db.SQL.Query(s.db.Bind("SELECT info_json, enabled FROM skills WHERE instance_id = ? ORDER BY name"), s.instanceID)
+	return s.list(context.Background())
+}
+
+func (s *Store) list(ctx context.Context) ([]Info, error) {
+	rows, err := s.db.SQL.QueryContext(ctx, s.db.Bind("SELECT info_json, enabled FROM skills WHERE instance_id = ? ORDER BY name"), s.instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -223,10 +227,14 @@ func (s *Store) Enabled(name string) (Package, error) {
 
 // Instructions reads only the small metadata/body columns, leaving assets out of prompt assembly.
 func (s *Store) Instructions(name string) (Package, error) {
+	return s.instructions(context.Background(), name)
+}
+
+func (s *Store) instructions(ctx context.Context, name string) (Package, error) {
 	var pkg Package
 	var encoded string
 	var enabled int
-	err := s.db.SQL.QueryRow(s.db.Bind("SELECT info_json, body, enabled FROM skills WHERE instance_id = ? AND name = ?"), s.instanceID, name).Scan(&encoded, &pkg.Body, &enabled)
+	err := s.db.SQL.QueryRowContext(ctx, s.db.Bind("SELECT info_json, body, enabled FROM skills WHERE instance_id = ? AND name = ?"), s.instanceID, name).Scan(&encoded, &pkg.Body, &enabled)
 	if err != nil {
 		return pkg, err
 	}

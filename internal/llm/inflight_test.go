@@ -63,7 +63,11 @@ func TestInterruptibleWorkersWithoutTurn(t *testing.T) {
 				modelCalls.Add(1)
 				return want, nil
 			})}
-			response, modelErr, commitErr := engine.chatAndSettle(tc.ctx, engine.Provider, core.ChatRequest{}, "", nil)
+			callModel, err := engine.Billing().Prepare(tc.ctx, nil, engine.Provider, core.ChatRequest{}, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, modelErr, commitErr := callModel.Chat(runCanceled)
 			if response != want || modelErr != nil || commitErr != nil || modelCalls.Load() != 1 {
 				t.Fatalf("model response = %+v, model err = %v, commit err = %v, calls = %d", response, modelErr, commitErr, modelCalls.Load())
 			}
