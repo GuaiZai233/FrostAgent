@@ -104,7 +104,7 @@ func (b Billing) PrepareWithAccess(ctx context.Context, state *BillingRunState, 
 
 func (c *pendingCall) reserve(req billing.LLMReserveRequest, label string, prior []*pendingCall) (string, error) {
 	for attempt := 0; ; attempt++ {
-		if err := c.check(c.ctx, nil); err != nil {
+		if err := c.checkAdmission(c.ctx, nil); err != nil {
 			return "", err
 		}
 		if attempt > 0 {
@@ -227,6 +227,47 @@ func checkInterruption(ctx context.Context, interrupted func(context.Context) bo
 	return ctx.Err()
 }
 
+func (c *pendingCall) checkAdmission(ctx context.Context, interrupted func(context.Context) bool) error {
+	if c.access == nil && interrupted == nil {
+		return c.check(ctx, nil)
+	}
+	return c.waitGuard(ctx, func() error { return c.check(ctx, interrupted) })
+}
+
+func (c *pendingCall) checkTurn(ctx context.Context, interrupted func(context.Context) bool) error {
+	if interrupted == nil {
+		return c.ctx.Err()
+	}
+	return c.waitGuard(ctx, func() error { return checkInterruption(c.ctx, interrupted) })
+}
+
+// A trusted access or interruption callback may ignore cancellation. It owns
+// neither the reservation nor the response; only the waiter may use its verdict.
+func (c *pendingCall) waitGuard(ctx context.Context, check func() error) error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- check() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return err
+		}
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.ctx.Done():
+		return c.ctx.Err()
+	}
+}
+
 // The service strips caller values and links its own cancellation. Check both
 // lifetimes around the potentially blocking access lookup, including retries.
 func (c *pendingCall) check(ctx context.Context, interrupted func(context.Context) bool) (err error) {
@@ -296,7 +337,7 @@ func (a *ModelAdmission) Close() bool {
 func (c *pendingCall) dispatch(ctx context.Context, settlement *modelservice.Settlement, interrupted func(context.Context) bool, admission *ModelAdmission) (resp *core.ChatResponse, err error) {
 	defer recoverProvider(&resp, &err)
 	check := func(call context.Context) error {
-		if err := c.check(call, interrupted); err != nil {
+		if err := c.checkAdmission(call, interrupted); err != nil {
 			// A retired selection follows the same settlement path as a failed
 			// service lookup, including release before reporting the failure.
 			if errors.Is(err, pluginlife.ErrRetired) {
@@ -324,7 +365,7 @@ func (c *pendingCall) dispatch(ctx context.Context, settlement *modelservice.Set
 		if err := admission.enter(ctx, c.available == nil); err != nil {
 			return nil, &admissionDenied{err}
 		}
-	} else if err := checkInterruption(c.ctx, interrupted); err != nil {
+	} else if err := c.checkTurn(ctx, interrupted); err != nil {
 		return nil, &admissionDenied{err}
 	}
 	call, finish, err := modelservice.WithChatAdmission(ctx, settlement, check, confirm)
@@ -421,7 +462,7 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 	}()
 	select {
 	case value := <-done:
-		if err := checkInterruption(ctx, interrupted); err != nil {
+		if err := c.checkTurn(ctx, interrupted); err != nil {
 			return nil, rejected(err), value.commitErr
 		}
 		if value.err == nil && c.available != nil && !c.available() {
