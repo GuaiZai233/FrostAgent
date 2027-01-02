@@ -1,6 +1,10 @@
 package skills
 
-import "github.com/GuaiZai233/FrostAgent/internal/storage"
+import (
+	"context"
+
+	"github.com/GuaiZai233/FrostAgent/internal/storage"
+)
 
 // Snapshot contains metadata and only the requested instruction bodies, never
 // resource bytes. Its token is valid only for the originating instance state.
@@ -14,9 +18,13 @@ type Snapshot struct {
 // Snapshot reads one consistent skill state. Writers always acquire the shared
 // state lock before SQL, including imports through another Store handle.
 func (s *Store) Snapshot(names ...string) (Snapshot, error) {
+	return s.snapshot(context.Background(), names...)
+}
+
+func (s *Store) snapshot(ctx context.Context, names ...string) (Snapshot, error) {
 	s.state.Mu.RLock()
 	defer s.state.Mu.RUnlock()
-	infos, err := s.List()
+	infos, err := s.list(ctx)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -30,7 +38,7 @@ func (s *Store) Snapshot(names ...string) (Snapshot, error) {
 	}
 	for _, info := range infos {
 		if info.Enabled && requested[info.Name] {
-			pkg, err := s.Instructions(info.Name)
+			pkg, err := s.instructions(ctx, info.Name)
 			if err != nil {
 				return Snapshot{}, err
 			}

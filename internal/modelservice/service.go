@@ -103,6 +103,9 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 				return nil, pluginlife.ErrOperation
 			}
 			// Record only a completed request, before CallOperation rejects late data.
+			if c.bound != nil {
+				c.bound.settlement.record(out.Usage)
+			}
 			c.settlement.record(out.Usage)
 			return out, nil
 		})

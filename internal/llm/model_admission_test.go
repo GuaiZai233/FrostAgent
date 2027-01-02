@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -26,6 +27,7 @@ type admissionSession struct {
 	capture func()
 	resolve func(context.Context) error
 	respond func(*core.ChatResponse)
+	chatErr error
 	last    atomic.Pointer[core.ChatRequest]
 }
 
@@ -48,6 +50,9 @@ func (s *admissionSession) Chat(ctx context.Context, w modelservice.Workload, re
 		out.Usage = &core.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}
 		if s.respond != nil {
 			s.respond(out)
+		}
+		if s.chatErr != nil {
+			return nil, s.chatErr
 		}
 	}
 	return out, err
@@ -567,13 +572,14 @@ func TestModelAdmissionDuringSelection(t *testing.T) {
 }
 
 func TestInterruptedSkillDuringModelSelection(t *testing.T) {
-	for _, mode := range []string{"authorized", "lock at inspector", "lock at loop"} {
+	for _, mode := range []string{"authorized", "lock at inspector", "lock at loop", "lock during skill read", "interrupt during skill read"} {
 		t.Run(mode, func(t *testing.T) { testSkillSelection(t, mode) })
 	}
 }
 
 func testSkillSelection(t *testing.T, mode string) {
-	e, s, _, _ := skillConcurrencyFixture(t)
+	db := openSkillDB(t)
+	e, s, _, _ := skillFixtureWithDB(t, db)
 	e.Security = security.NewController(t.TempDir())
 	actor := RunContext{SessionID: s.ID(), ActorPlatform: "fixture", ActorUserID: "fixture-actor"}
 	started := make(chan struct{})
@@ -609,7 +615,42 @@ func testSkillSelection(t *testing.T, mode string) {
 		t.Fatalf("interrupted turn: %+v", out)
 	}
 	if mode != "authorized" {
-		out := invoke(next, "next")
+		if strings.HasSuffix(mode, "during skill read") {
+			pool := db.SQL.(*sql.DB)
+			pool.SetMaxOpenConns(1)
+			conn, err := pool.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			before := pool.Stats().WaitCount
+			go func() { done <- invoke(next, "next") }()
+			deadline := time.Now().Add(2 * time.Second)
+			for pool.Stats().WaitCount == before {
+				if time.Now().After(deadline) {
+					t.Fatal("skill snapshot did not wait for a connection")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if mode == "interrupt during skill read" {
+				last := s.ReserveSequenceTurn("sender", true, false)
+				if out := receiveInjection(t, done); !errors.Is(out.Error, context.Canceled) || model.calls.Load() != 0 {
+					t.Fatalf("interrupted read: %v", out.Error)
+				}
+				_ = conn.Close()
+				if out := invoke(last, "after-interrupt"); out.Error != nil || last.SkillSession().skillSnapshot()["echo"].Arguments != "queued-argument" || model.calls.Load() != 1 {
+					t.Fatal("lost interrupted activation")
+				}
+				return
+			}
+			if err := e.Security.Access.Lock(runActor(actor), "locked while loading skill"); err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.Close()
+		} else {
+			done <- invoke(next, "next")
+		}
+		out := receiveInjection(t, done)
 		if !errors.Is(out.Error, security.ErrLocked) || !out.Silent || model.calls.Load() != 0 || len(next.SkillSession().skillSnapshot()) != 0 {
 			t.Errorf("blocked successor: err=%v calls=%d skills=%v", out.Error, model.calls.Load(), next.SkillSession().skillSnapshot())
 		}
