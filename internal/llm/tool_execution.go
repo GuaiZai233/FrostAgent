@@ -142,7 +142,13 @@ func (e *Engine) deliverToolResult(ctx context.Context, toolName string, result 
 		}
 		return delivery.Content, delivery.MessagesSent > delivery.ExternalMessagesSent, status
 	}
-	if !ok || run.SendHook == nil || result.MessagePayload == "" || len(result.MessagePayload) > MaxToolOutputBytes {
+	if !ok || run.SendHook == nil || result.MessagePayload == "" {
+		return content, false, deliveryUnchanged
+	}
+	if len(result.MessagePayload) > MaxToolOutputBytes {
+		if toolName == "send_message" {
+			return fmt.Sprintf("消息未发送：序列化后的消息超过 %d KiB 上限，请缩短内容后重试。", MaxToolOutputBytes/1024), false, deliveryFailed
+		}
 		return content, false, deliveryUnchanged
 	}
 	if runCanceled(ctx) {

@@ -248,6 +248,68 @@ func TestToolHistoryArchivesActualDeliveryAndSecurityOutcome(t *testing.T) {
 	}
 }
 
+func TestSendMessagePayloadSizeBoundary(t *testing.T) {
+	const prefix, suffix = `{"messages":[{"type":"plain","text":"测试`, `"}]}`
+	for _, tc := range []struct {
+		name      string
+		size      int
+		wantSends int
+	}{
+		{"at limit", 64 * 1024, 1},
+		{"one byte over", 64*1024 + 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, ctx, _ := historyEngine(t)
+			run := mustRun(ctx)
+			payload := prefix + strings.Repeat("x", tc.size-len(prefix)-len(suffix)) + suffix
+			sends := 0
+			run.SendHook = func(got string) error {
+				sends++
+				if got != payload {
+					t.Error("message payload changed before delivery")
+				}
+				return nil
+			}
+			tool := &structuredResultTool{staticTool: staticTool{name: "send_message"}, output: core.ToolExecutionResult{Content: payload, MessagePayload: payload}}
+			e.ToolRegistry = map[string]ToolExecutor{tool.Name(): tool}
+			var feedback string
+			e.Provider = &mockMultiStepProvider{chatFunc: func(_ context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+				for _, msg := range req.Messages {
+					if msg.Role == core.RoleTool {
+						feedback = contentToText(msg.Content)
+						return textResponse("done"), nil
+					}
+				}
+				return toolCallResponse("fixture-call", tool.Name(), payload), nil
+			}}
+			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "run"}}, run)
+			if result.Error != nil || sends != tc.wantSends {
+				t.Fatalf("error=%v, sends=%d, want %d", result.Error, sends, tc.wantSends)
+			}
+			records, err := e.ToolHistory.Export(ctx)
+			if err != nil || len(records) != 1 {
+				t.Fatalf("archive size=%d, error=%v", len(records), err)
+			}
+			r := records[0]
+			if r.State != "complete" || r.ResultRaw != payload || r.ForModel().ModelResultRaw != feedback {
+				t.Fatal("history did not preserve the prepared message and actual model feedback separately")
+			}
+			if tc.wantSends == 1 {
+				if r.Restricted || !strings.Contains(feedback, "消息已发送") {
+					t.Fatal("missing successful delivery receipt at limit")
+				}
+				return
+			}
+			if !strings.Contains(feedback, "未发送") || !strings.Contains(feedback, "64 KiB") || strings.Contains(feedback, prefix) || strings.Contains(feedback, "消息已发送") {
+				t.Fatalf("expected explicit oversize failure without payload, got %.100q", feedback)
+			}
+			if !r.Restricted || r.ForModel().ResultRaw != "" {
+				t.Fatal("undelivered payload remained visible in tool history")
+			}
+		})
+	}
+}
+
 func TestToolHistoryStickerPairReferencesAndStorageFailures(t *testing.T) {
 	for _, stage := range []string{"success", "before execution", "after execution", "after delivery"} {
 		t.Run(stage, func(t *testing.T) {
