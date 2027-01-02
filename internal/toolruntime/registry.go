@@ -68,7 +68,14 @@ type Registry struct {
 	instance        string // host instance bound by the assembly
 	hostReserved    func(string) bool
 	extensionAccess ExtensionAccessPolicy
+	bindRequest     func(context.Context) Policy
 	entries         map[string]*entry
+}
+
+// NewRegistryWithRequestPolicy binds a mandatory policy once per snapshot,
+// before discovery. It is independent of any narrower caller-supplied policy.
+func NewRegistryWithRequestPolicy(bind func(context.Context) Policy) *Registry {
+	return &Registry{bindRequest: bind}
 }
 
 // Handle is scoped to its registry and a single registration, not a name.

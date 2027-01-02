@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/silentignore"
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
@@ -139,7 +140,7 @@ func (d *subagentDestination) principalAllowed(ctx context.Context) bool {
 // complete is called on the engine's detached completion worker. Reserving
 // before waiting preserves arrival order. Isolated completion turns do not
 // interrupt the current dialogue, and ordinary arrivals cannot discard them.
-func (d *subagentDestination) complete(ctx context.Context, ticket llm.SubagentTicket, report llm.SubagentReport, billing *llm.BillingRunState) {
+func (d *subagentDestination) complete(ctx context.Context, ticket llm.SubagentTicket, report llm.SubagentReport, billing *agentservice.BillingRunState) {
 	if ctx.Err() != nil || ticket.TaskID == "" || !d.current() || !d.conn.beginSubagentCompletion() {
 		return
 	}
@@ -178,7 +179,7 @@ type subagentWake struct {
 	ctx         context.Context
 	ticket      llm.SubagentTicket
 	report      llm.SubagentReport
-	billing     *llm.BillingRunState
+	billing     *agentservice.BillingRunState
 }
 
 func (w *subagentWake) messages() []llm.ChatMessage {

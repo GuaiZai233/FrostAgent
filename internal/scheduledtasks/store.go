@@ -120,14 +120,23 @@ func (s *Service) Get(ctx context.Context, id string) (Task, error) {
 // different revision or was deleted. Scheduled callbacks also require the task
 // to remain enabled; a preview may explicitly inspect a paused task.
 func (s *Service) CheckRevision(ctx context.Context, task Task) error {
-	var marker int
-	err := s.db.SQL.QueryRowContext(ctx, s.db.Bind(`SELECT 1 FROM scheduled_tasks
-		WHERE instance_id = ? AND id = ? AND revision = ? AND deleted_at IS NULL
-		AND (enabled = 1 OR ? = 1)`), s.instanceID, task.ID, task.Revision, bit(IsPreview(ctx))).Scan(&marker)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: the task changed before execution", ErrConflict)
+	return s.RevisionCheck(ctx, task)(ctx)
+}
+
+// RevisionCheck captures the scheduler's preview mode before crossing a service
+// boundary. Every lookup still uses the live query's deadline and cancellation.
+func (s *Service) RevisionCheck(ctx context.Context, task Task) func(context.Context) error {
+	id, revision, preview := task.ID, task.Revision, bit(IsPreview(ctx))
+	return func(call context.Context) error {
+		var marker int
+		err := s.db.SQL.QueryRowContext(call, s.db.Bind(`SELECT 1 FROM scheduled_tasks
+			WHERE instance_id = ? AND id = ? AND revision = ? AND deleted_at IS NULL
+			AND (enabled = 1 OR ? = 1)`), s.instanceID, id, revision, preview).Scan(&marker)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: the task changed before execution", ErrConflict)
+		}
+		return err
 	}
-	return err
 }
 
 func (s *Service) List(ctx context.Context) ([]Task, error) {

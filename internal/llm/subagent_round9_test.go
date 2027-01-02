@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -300,16 +301,23 @@ func TestProviderAdmissionFencesLateStart(t *testing.T) {
 	provider := &scriptedSubagentProvider{reply: func(context.Context, int, core.ChatRequest) (*core.ChatResponse, error) {
 		return textResponse("x"), nil
 	}}
-	admission := &providerAdmission{}
-	wrapped := calledProvider{LLMProvider: provider, admission: admission}
-	if admission.close() {
+	admission := &agentservice.ModelAdmission{}
+	run := func(a *agentservice.ModelAdmission) error {
+		call, err := (&Engine{}).Billing().Prepare(t.Context(), nil, provider, core.ChatRequest{}, "fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err, _ = call.ChatWithAdmission(nil, a)
+		return err
+	}
+	if admission.Close() {
 		t.Fatal("no provider call had started")
 	}
-	if _, err := wrapped.Chat(context.Background(), core.ChatRequest{}); err == nil || provider.calls() != 0 {
+	if err := run(admission); err == nil || provider.calls() != 0 {
 		t.Fatalf("a late worker invoked the provider after the checkpoint was given back: err = %v calls = %d", err, provider.calls())
 	}
-	open := &providerAdmission{}
-	if _, err := (calledProvider{LLMProvider: provider, admission: open}).Chat(context.Background(), core.ChatRequest{}); err != nil || !open.close() {
+	open := &agentservice.ModelAdmission{}
+	if err := run(open); err != nil || !open.Close() {
 		t.Fatalf("an admitted call must be recorded: err = %v", err)
 	}
 }

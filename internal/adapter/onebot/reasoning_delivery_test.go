@@ -19,11 +19,20 @@ import (
 )
 
 func TestOneBotConfirmedReplyReasoningNextTurn(t *testing.T) {
+	const literal = `{"messages":[{"type":"plain","text":"example"}]}`
 	for _, tc := range []struct {
 		name, output, history, reasoning string
 		parts                            []any
 		failLast                         bool
+		tool                             []string
+		keepBoth                         bool
 	}{
+		{name: "tool then placeholder", tool: []string{"!", "!"}, output: "! !", history: "! !"},
+		{
+			name: "tool then rendered JSON", tool: []string{literal}, output: literal, history: literal, keepBoth: true,
+			parts: []any{[]tools.OneBotSegment{{Type: "text", Data: map[string]any{"text": "example"}}}},
+		},
+		{name: "tool then exact final", tool: []string{"same"}, output: "same", history: "same", reasoning: "synthetic-reasoning", parts: []any{"same"}},
 		{name: "unchanged", output: "first-answer", history: "first-answer", reasoning: "synthetic-reasoning", parts: []any{"first-answer"}},
 		{name: "segmented", output: "first" + replyformat.SegmentMark + "second", history: "first\n\nsecond", parts: []any{"first", "second"}},
 		{name: "partial", output: "first" + replyformat.SegmentMark + "unsent", history: "first", parts: []any{"first", "unsent"}, failLast: true},
@@ -40,9 +49,22 @@ func TestOneBotConfirmedReplyReasoningNextTurn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
+			wantCalls := int32(2)
+			if len(tc.tool) != 0 {
+				wantCalls++
+			}
+			wantHistory := []string{tc.history}
+			if tc.keepBoth {
+				wantHistory = append(wantHistory, tc.history)
+			}
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				call := calls.Add(1)
-				if call == 1 {
+				if call == 1 && len(tc.tool) != 0 {
+					args, _ := json.Marshal(map[string]any{"messages": plainChain(tc.tool...)})
+					fmt.Fprintf(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"fixture-call","type":"function","function":{"name":"send_message","arguments":%q}}]}}]}`, args)
+					return
+				}
+				if call == wantCalls-1 {
 					json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": tc.output, "reasoning_content": "synthetic-reasoning"}}}})
 					return
 				}
@@ -57,7 +79,7 @@ func TestOneBotConfirmedReplyReasoningNextTurn(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)
 				}
-				if call != 2 || len(body.Tools) == 0 {
+				if call != wantCalls || len(body.Tools) == 0 {
 					t.Errorf("unexpected request: call=%d tools=%d", call, len(body.Tools))
 				}
 				assistants := 0
@@ -72,7 +94,7 @@ func TestOneBotConfirmedReplyReasoningNextTurn(t *testing.T) {
 						return
 					}
 				}
-				if assistants != 1 {
+				if assistants != len(wantHistory) {
 					t.Errorf("assistant history count=%d", assistants)
 				}
 				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"next-answer","reasoning_content":"next-reasoning"}}]}`)
@@ -81,6 +103,9 @@ func TestOneBotConfirmedReplyReasoningNextTurn(t *testing.T) {
 			engine := segmentTestEngine(t, "unused", true)
 			engine.Provider = api.NewClient(upstream.URL, "", api.ChatCompletions, 0)
 			engine.ToolRegistry["stay_silent"] = tools.StaySilentTool()
+			if len(tc.tool) != 0 {
+				engine.ToolRegistry["send_message"] = tools.SendMsgTool()
+			}
 			server, url := startReplyWSTestServer(t, engine)
 			socket, _, err := websocket.DefaultDialer.Dial(url, nil)
 			if err != nil {
@@ -116,17 +141,26 @@ func TestOneBotConfirmedReplyReasoningNextTurn(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if len(tc.tool) != 0 {
+				var segments []tools.OneBotSegment
+				for _, text := range tc.tool {
+					segments = append(segments, tools.OneBotSegment{Type: "text", Data: map[string]any{"text": text}})
+				}
+				acknowledge(segments, false)
+			}
 			for i, part := range tc.parts {
 				acknowledge(part, tc.failLast && i == len(tc.parts)-1)
 			}
-			waitSegmentHistory(t, engine, "private:42", []string{tc.history})
+			// The provisional tool record may already equal the final archive.
+			waitTurnEnd(t, engine.SessionManager.GetOrCreate("private:42"), event.UserID)
+			waitSegmentHistory(t, engine, "private:42", wantHistory)
 			event.MessageID++
 			event.Message = json.RawMessage(`"second-input"`)
 			if err := socket.WriteJSON(event); err != nil {
 				t.Fatal(err)
 			}
 			acknowledge("next-answer", false)
-			waitSegmentHistory(t, engine, "private:42", []string{tc.history, "next-answer"})
+			waitSegmentHistory(t, engine, "private:42", append(wantHistory, "next-answer"))
 			history := engine.SessionManager.GetOrCreate("private:42").Snapshot()
 			for _, message := range history {
 				if message.Role == "assistant" && message.Content == tc.history {
@@ -138,7 +172,7 @@ func TestOneBotConfirmedReplyReasoningNextTurn(t *testing.T) {
 					t.Fatal("unsent suffix entered history")
 				}
 			}
-			if calls.Load() != 2 {
+			if calls.Load() != wantCalls {
 				t.Errorf("upstream calls=%d", calls.Load())
 			}
 		})
