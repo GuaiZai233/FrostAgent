@@ -57,7 +57,7 @@ func TestDialogueGeminiEmptyTruncationIsBilledWithoutRetry(t *testing.T) {
 	}
 	state := &BillingRunState{Platform: "fixture", ExternalID: "fixture-user", TaskID: "fixture-turn", BillingActive: true}
 	result := engine.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "hello"}}, RunContext{Billing: state})
-	if result.Error == nil || !result.LLMFailed || result.Silent || result.FinalMessage != nil ||
+	if result.Error == nil || !result.LLMFailed || result.Silent || result.finalMessage != nil ||
 		!strings.Contains(result.Content, "输出长度上限") || strings.Contains(result.Content, "private-reasoning") {
 		t.Errorf("expected a visible truncation advisory without a final model message, got %+v", result)
 	}

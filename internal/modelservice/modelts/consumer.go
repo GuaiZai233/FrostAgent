@@ -16,11 +16,11 @@ import (
 
 // BindDependency is reached only after the ordinary declared-dependency and
 // availability checks. One VM dispatch owns one unexported native snapshot.
-func BindDependency(run *pluginlife.Run, name string) pluginpoc.ExtensionClient {
+func BindDependency(_ context.Context, run *pluginlife.Run, name string) (pluginpoc.ExtensionClient, error) {
 	if name != modelservice.Name {
-		return nil
+		return nil, nil
 	}
-	return &consumer{models: modelservice.ForRun(run)}
+	return &consumer{models: modelservice.ForRun(run)}, nil
 }
 
 type consumer struct {
@@ -43,6 +43,21 @@ func decodeRequest(value, dst any) bool {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	return d.Decode(dst) == nil
+}
+
+// DecodeChat checks the same public request fields for both ordinary consumers
+// and controlled bindings that impose a narrower workload or routing scope.
+func DecodeChat(input any) (modelservice.Workload, core.ChatRequest, error) {
+	var q wireChatRequest
+	if !decodeRequest(input, &q) || q.Workload == "" || q.Request.UsageModule != "" || q.Request.TraceID != "" || q.Request.Model != "" {
+		return "", core.ChatRequest{}, pluginlife.ErrOperation
+	}
+	for _, m := range q.Request.Messages {
+		if m.ProviderState != nil {
+			return "", core.ChatRequest{}, pluginlife.ErrOperation
+		}
+	}
+	return modelservice.Workload(q.Workload), q.Request, nil
 }
 
 func (*consumer) WaitsForProvider(operation string) bool {
@@ -102,18 +117,13 @@ func (c *consumer) Call(ctx context.Context, operation string, input any) (any, 
 		}
 		return out, nil
 	case "chat", "stream":
-		var q wireChatRequest
-		if !decodeRequest(input, &q) || q.Workload == "" || q.Request.UsageModule != "" || q.Request.TraceID != "" || q.Request.Model != "" {
-			return nil, pluginlife.ErrOperation
+		workload, req, err := DecodeChat(input)
+		if err != nil {
+			return nil, err
 		}
-		for _, m := range q.Request.Messages {
-			if m.ProviderState != nil {
-				return nil, pluginlife.ErrOperation
-			}
-		}
-		provider := c.models.Provider(modelservice.Workload(q.Workload), 0)
+		provider := c.models.Provider(workload, 0)
 		if operation == "chat" {
-			r, err := provider.Chat(ctx, q.Request)
+			r, err := provider.Chat(ctx, req)
 			if err != nil {
 				return modelError(err)
 			}
@@ -125,7 +135,7 @@ func (c *consumer) Call(ctx context.Context, operation string, input any) (any, 
 		parts := make(chan streamPart)
 		c.stream = parts
 		go func() {
-			r, err := provider.Stream(ctx, q.Request, func(live context.Context, text string) error {
+			r, err := provider.Stream(ctx, req, func(live context.Context, text string) error {
 				select {
 				case parts <- streamPart{delta: text}:
 					return nil

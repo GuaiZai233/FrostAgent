@@ -33,17 +33,25 @@ type Snapshot struct {
 	rejected   map[string]error
 	entries    map[string]*entry
 	allow      Policy
+	bound      Policy
 	requestErr func() error
 }
 
 // Snapshot returns a request-private catalog and a matching context. Derive
 // dispatch contexts from it; a sibling request cannot spend this authority.
 func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context, *Snapshot) {
+	var bound Policy
+	if r.bindRequest != nil {
+		bound = r.bindRequest(ctx)
+		if bound == nil {
+			bound = func(context.Context, string) bool { return false }
+		}
+	}
 	for {
 		r.mu.RLock()
 		version, entries := r.replacements, maps.Clone(r.entries)
 		r.mu.RUnlock()
-		s := &Snapshot{registry: r, entries: entries, allow: allow, requestErr: ctx.Err}
+		s := &Snapshot{registry: r, entries: entries, allow: allow, bound: bound, requestErr: ctx.Err}
 		s.filter(ctx)
 		// Checks cannot run under the registry lock. A replacement during
 		// filtering may have retired only some already cloned siblings.
@@ -59,7 +67,7 @@ func (r *Registry) Snapshot(ctx context.Context, allow Policy) (context.Context,
 func (s *Snapshot) filter(ctx context.Context) {
 	entries, allow := s.entries, s.allow
 	for name, e := range entries {
-		if ctx.Err() != nil || (allow != nil && !allow(ctx, name)) {
+		if ctx.Err() != nil || (s.bound != nil && !s.bound(ctx, name)) || (allow != nil && !allow(ctx, name)) {
 			delete(entries, name)
 			continue
 		}
@@ -156,7 +164,7 @@ func (i *Invocation) check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.allow != nil && !s.allow(ctx, e.name) {
+	if (s.bound != nil && !s.bound(ctx, e.name)) || (s.allow != nil && !s.allow(ctx, e.name)) {
 		return ErrUnavailable
 	}
 	checkErr := e.check(ctx)
@@ -164,6 +172,10 @@ func (i *Invocation) check(ctx context.Context) error {
 	// so it still needs a current registration and an uncanceled request.
 	if _, diagnostic := checkErr.(BuiltinDiagnostic); checkErr != nil && !diagnostic {
 		return checkErr
+	}
+	// A registration check can block while the original request is revoked.
+	if s.bound != nil && !s.bound(ctx, e.name) {
+		return ErrUnavailable
 	}
 	// Check identity last: policy callbacks may block or even revoke the handle.
 	// Pointer equality pins the registration ID, owner and generation together.
@@ -190,7 +202,7 @@ func (i *Invocation) Execute(ctx context.Context) (core.ToolExecutionResult, err
 
 // ExecuteWhen marks the start of a subagent call only after final admission.
 func (i *Invocation) ExecuteWhen(ctx context.Context, start func() error) (core.ToolExecutionResult, error) {
-	return i.execute(ctx, start, nil)
+	return i.execute(ctx, start, nil, nil)
 }
 
 // ExecutionObserver is a trusted, nonblocking host emitter, not a listener or
@@ -200,10 +212,16 @@ type ExecutionObserver interface {
 }
 
 func (i *Invocation) ExecuteObserved(ctx context.Context, observer ExecutionObserver) (core.ToolExecutionResult, error) {
-	return i.execute(ctx, nil, observer)
+	return i.execute(ctx, nil, observer, nil)
 }
 
-func (i *Invocation) execute(ctx context.Context, start func() error, observer ExecutionObserver) (core.ToolExecutionResult, error) {
+// ExecuteGuarded checks the caller's authority after potentially blocking
+// availability checks, before observation or execution. The guard runs unlocked.
+func (i *Invocation) ExecuteGuarded(ctx context.Context, observer ExecutionObserver, guard func() error) (core.ToolExecutionResult, error) {
+	return i.execute(ctx, nil, observer, guard)
+}
+
+func (i *Invocation) execute(ctx context.Context, start func() error, observer ExecutionObserver, guard func() error) (core.ToolExecutionResult, error) {
 	if !i.started.CompareAndSwap(false, true) {
 		return core.ToolExecutionResult{}, ErrUnavailable
 	}
@@ -218,6 +236,14 @@ func (i *Invocation) execute(ctx context.Context, start func() error, observer E
 			return core.ToolExecutionResult{}, err
 		}
 		if err := i.check(ctx); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			return core.ToolExecutionResult{}, err
+		}
+		if err := i.CheckCurrent(ctx); err != nil {
 			return core.ToolExecutionResult{}, err
 		}
 	}
@@ -236,9 +262,16 @@ func (i *Invocation) execute(ctx context.Context, start func() error, observer E
 		ctx = context.WithValue(ctx, pluginCallKey{}, call)
 	}
 	result, err := i.entry.execute(ctx, i.call)
-	failed = err != nil
 	if call != nil {
 		call.finished.Store(true)
+	}
+	// A request may retire while an executor is waiting for a response. Do
+	// not retain a result or arm a delivery on behalf of a retired caller.
+	if bound := i.snapshot.bound; bound != nil && !bound(ctx, i.entry.name) {
+		return core.ToolExecutionResult{}, ErrUnavailable
+	}
+	failed = err != nil
+	if call != nil {
 		if staged := call.sticker.Swap(&closedStage); err == nil && staged != nil {
 			i.sticker.Store(staged)
 			i.pending.Store(true)
@@ -324,8 +357,15 @@ func (i *Invocation) checkDelivery(ctx context.Context, paired []*Invocation) er
 			return err
 		}
 	}
-	// A paired policy check may have blocked while another member was
-	// revoked. Admit the whole group against one current registry view.
+	return i.CheckCurrent(ctx, paired...)
+}
+
+// CheckCurrent confirms registration identities after an unlocked caller check.
+// It cannot grant execution or delivery and does not repeat policy callbacks.
+func (i *Invocation) CheckCurrent(ctx context.Context, paired ...*Invocation) error {
+	if i.snapshot == nil || ctx.Value(requestKey{}) != i.snapshot {
+		return ErrUnavailable
+	}
 	r := i.snapshot.registry
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -333,9 +373,12 @@ func (i *Invocation) checkDelivery(ctx context.Context, paired []*Invocation) er
 		return ErrUnavailable
 	}
 	for _, other := range paired {
-		if r.entries[other.entry.name] != other.entry {
+		if other == nil || other.snapshot != i.snapshot || r.entries[other.entry.name] != other.entry {
 			return ErrUnavailable
 		}
+	}
+	if err := i.snapshot.requestErr(); err != nil {
+		return err
 	}
 	return ctx.Err()
 }

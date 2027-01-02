@@ -317,7 +317,7 @@ func modelFixtureDefinition(t *testing.T, m *Manager, rt *Runtime, graph *plugin
 	t.Helper()
 	script := adapterLoadFixture(t, modelFixtureArtifact)
 	identity := pluginpoc.ExtensionIdentity{
-		Instance: rt.Engine.InstanceID, PluginID: pluginID,
+		Instance: rt.Scope.InstanceID(), PluginID: pluginID,
 		ArtifactID: script.Fixture(), ArtifactDigest: script.Digest(),
 	}
 	handler, err := modelts.NewCapabilities(identity, modelts.Config{Endpoint: endpoint, APIKey: modelFixtureTSKey, Model: modelFixtureTSModel})
@@ -362,7 +362,7 @@ func TestControlledModelExtensionRejectsGenericProvider(t *testing.T) {
 	}
 	for _, grants := range [][]string{nil, modelFixtureCapabilities} {
 		_, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
-			Runtime: rt, Engine: rt.Engine, Hub: rt.assembly.eventHub, Gate: handler.Gate(),
+			Runtime: rt, Scope: rt.Scope, Hub: rt.assembly.eventHub, Gate: handler.Gate(),
 			Identity: identity, Spec: modelExtensionSpec(), Script: script, GrantedCapabilities: grants,
 			SessionAllowed: adapterSessionPolicy(adapterFixtureSession),
 		})

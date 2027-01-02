@@ -11,7 +11,10 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
 
-const StaySilentToolName = "stay_silent"
+const (
+	StaySilentToolName    = "stay_silent"
+	AssistantSilentMarker = "<assistant_silent />"
+)
 
 // Decision is host control flow, never decoded from model or tool output.
 // The zero value permits the next step. Unknown decisions fail closed.

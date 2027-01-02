@@ -19,11 +19,14 @@ func configureLegacy(b *runtimeBuild) error {
 	if b.enabled && err != nil {
 		return fmt.Errorf("OneBot connection: %w", err)
 	}
-	return configureLegacyAgent(b, connection, newRuntimeModels(b), newRuntimeSandbox(b))
+	b.managedPlugins = true
+	initRuntimeModels(b)
+	initRuntimeNativeTools(b)
+	return configureLegacyAgent(b, connection, newRuntimeSandbox(b))
 }
 
-func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, models *runtimeModels, factory sandbox.BackendFactory) error {
-	r, scope := b.Runtime, b.Scope
+func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, factory sandbox.BackendFactory) error {
+	r, scope, models := b.Runtime, b.Scope, b.models
 	mem, err := newRuntimeMemory(b, models.client)
 	if err != nil {
 		return fmt.Errorf("memory: %w", err)
@@ -35,10 +38,10 @@ func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, models *r
 	if err != nil {
 		return fmt.Errorf("stickers: %w", err)
 	}
-	r.stickers, r.classifier = stickers, models.classifier
+	r.stickers = stickers
 	skills := initSkills(b, backend, mem.sessions)
 	dispatcher := core.NewDefaultDispatcher()
-	engine := newRuntimeAgent(b, models, mem, skills, backend, dispatcher)
+	engine := newRuntimeAgent(b, mem, skills, backend, dispatcher)
 	r.Engine = engine
 	initAgentTools(b, engine)
 	initManagement(b, actions, dispatcher)
@@ -55,9 +58,6 @@ func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, models *r
 		stickers.summarizer.EnqueueUnsummarized()
 		if checkpoints := engine.SessionManager.Checkpoints; checkpoints != nil {
 			scope.Go(func() { checkpoints.Run(scope.Context()) })
-		}
-		if history := engine.ChatHistory; history != nil {
-			scope.Go(func() { history.Run(scope.Context()) })
 		}
 		if engine.MemoryEmbeddings != nil && scope.Context().Err() == nil {
 			engine.MemoryEmbeddings.Start()

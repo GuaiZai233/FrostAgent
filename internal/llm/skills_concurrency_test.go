@@ -12,7 +12,12 @@ import (
 
 func skillConcurrencyFixture(t *testing.T) (*Engine, *SessionContext, *skills.Store, context.Context) {
 	t.Helper()
-	db, err := storage.Open(context.Background(), t.TempDir())
+	return skillFixtureWithDB(t, openSkillDB(t))
+}
+
+func openSkillDB(t *testing.T) *storage.DB {
+	t.Helper()
+	db, err := storage.Open(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -20,6 +25,11 @@ func skillConcurrencyFixture(t *testing.T) (*Engine, *SessionContext, *skills.St
 	if _, err := db.SQL.Exec("INSERT INTO instances(id,name,created_at) VALUES ('synthetic-instance','Synthetic','now')"); err != nil {
 		t.Fatal(err)
 	}
+	return db
+}
+
+func skillFixtureWithDB(t *testing.T, db *storage.DB) (*Engine, *SessionContext, *skills.Store, context.Context) {
+	t.Helper()
 	store := skills.NewStore(db, "synthetic-instance")
 	sessions := NewSessionManager()
 	session := sessions.GetOrCreate("synthetic-session")
