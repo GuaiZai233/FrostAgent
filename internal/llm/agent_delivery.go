@@ -1,12 +1,61 @@
 package llm
 
-import "github.com/GuaiZai233/FrostAgent/internal/agentservice"
+import (
+	"context"
+	"strings"
+
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
+)
 
 // RunForDelivery is the legacy input adapter. The transcript stays with the
 // turn. Only its trusted reply log receives final ACK correlation and any
 // continuation state that can still be used after review.
 func (e *Engine) RunForDelivery(messages []ChatMessage, run RunContext, replies *PublicReplyLog) agentservice.Delivery {
-	result := e.RunMessagesWithContext(messages, run)
+	return e.StreamForDelivery(messages, run, replies, nil)
+}
+
+// StreamForDelivery uses the same terminal decision as RunForDelivery. Only
+// the reviewed answer is streamed; trusted notices remain terminal metadata.
+// The aggregate is still needed for rendering and exact final ACK comparison.
+func (e *Engine) StreamForDelivery(messages []ChatMessage, run RunContext, replies *PublicReplyLog, emit agentservice.ReplySink) agentservice.Delivery {
+	if emit == nil {
+		return e.RunMessagesWithContext(messages, run).delivery(replies, run.Awareness)
+	}
+	// Some standalone legacy engines allow an absent controller. They cannot
+	// certify an answer for a stream, even if their non-streaming caller can.
+	if replies == nil || e.Security == nil {
+		return agentservice.Delivery{Silent: true, Error: pluginlife.ErrOperation}
+	}
+	result := e.runMessagesWithContext(messages, run, func(ctx context.Context, result *AgentRunResult) {
+		// A final model message distinguishes an answer from a local notice.
+		// It can contain the original draft: never use its text as output.
+		if result.finalMessage == nil || result.Silent || result.OutputBlocked || result.Banned || result.Error != nil || strings.TrimSpace(result.Content) == "" {
+			return
+		}
+		spoke := replies.SpokeText() != ""
+		if run.Awareness && spoke || (run.Awareness || spoke) && IsPlaceholderFinal(result.Content) {
+			return
+		}
+		current, _ := RunContextFromContext(ctx)
+		live := func() error {
+			if err := e.validateAccess(ctx, current).Error; err != nil {
+				return err
+			}
+			if e.subagentEpochStale(current) || runCanceled(ctx) {
+				return context.Canceled
+			}
+			if current.modelRetired() {
+				return pluginlife.ErrRetired
+			}
+			return nil
+		}
+		output, cancel := context.WithCancel(reviewContext(ctx))
+		defer cancel()
+		if err := emit.WriteReviewed(output, result.Content, live); err != nil {
+			result.discardDraft("output_interrupted", err)
+		}
+	})
 	return result.delivery(replies, run.Awareness)
 }
 

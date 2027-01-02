@@ -338,6 +338,12 @@ func (e *Engine) RunMessagesWithContext(
 	messages []ChatMessage,
 	runContext RunContext,
 ) AgentRunResult {
+	return e.runMessagesWithContext(messages, runContext, nil)
+}
+
+// Keep the optional reply consumer outside RunContext: neither providers nor
+// tools receive it. Finish while session and generation admission are still held.
+func (e *Engine) runMessagesWithContext(messages []ChatMessage, runContext RunContext, finish func(context.Context, *AgentRunResult)) AgentRunResult {
 	ctx, leave, ok := e.enterAgent(e.Context())
 	if !ok {
 		return AgentRunResult{Silent: true, SilenceReason: "agent_retired", Error: pluginlife.ErrRetired}
@@ -470,7 +476,11 @@ func (e *Engine) RunMessagesWithContext(
 		}
 	}
 
-	return e.runLoopWithResult(ctx, messages)
+	result := e.runLoopWithResult(ctx, messages)
+	if finish != nil {
+		finish(ctx, &result)
+	}
+	return result
 }
 
 // EnqueueExtractionTurn buffers one completed turn. Extraction runs only when
