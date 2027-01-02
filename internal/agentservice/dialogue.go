@@ -16,6 +16,9 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
+// DefaultMaxIterations is the instance fallback for ordinary agent turns.
+const DefaultMaxIterations = 35
+
 // ErrMaxIterationsReached distinguishes an exhausted turn from a model failure.
 var ErrMaxIterationsReached = errors.New("达到最大迭代次数，未能得出最终答案")
 
@@ -163,6 +166,12 @@ type dialogueLifetime struct{ context.Context }
 
 func (dialogueLifetime) Value(any) any { return nil }
 
+// ReviewContext preserves deadlines, cancellation and recursion markers, but
+// strips service caller identity, tool authority and provider-private state.
+func ReviewContext(ctx context.Context) context.Context {
+	return pluginlife.CarryCallPathMarkers(dialogueLifetime{ctx}, ctx)
+}
+
 func (r *dialogueRequest) invoke(ctx context.Context, gate Gate, handle DialogueHandler, valid func() bool) Delivery {
 	service, parentErr := r.service, r.parentErr
 	live := func() error {
@@ -177,7 +186,7 @@ func (r *dialogueRequest) invoke(ctx context.Context, gate Gate, handle Dialogue
 	if err := live(); err != nil {
 		return r.failure(err)
 	}
-	private := pluginlife.CarryCallPathMarkers(dialogueLifetime{ctx}, ctx)
+	private := ReviewContext(ctx)
 	in := r.input
 	d := gate.Evaluate(private, security.StageIngress, security.SourceUserDirect, in.Text, "")
 	if err := live(); err != nil {

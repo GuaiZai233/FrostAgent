@@ -4,7 +4,7 @@
 
 ## 受控扩展实验入口（非稳定第三方 SDK）
 
-仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，访问 Phase 3B 资源服务的 `extension-resources`，Phase 4B 的模型提供方 `extension-model` 与消费者 `extension-model-consumer`，以及 Phase 4C 的定时 Agent `extension-agent`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
+仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，访问 Phase 3B 资源服务的 `extension-resources`，Phase 4B 的模型提供方 `extension-model` 与消费者 `extension-model-consumer`，以及 Phase 4C 的定时 Agent `extension-agent` 和单轮普通 Agent `extension-dialogue-agent`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
 
 宿主能力由 `CapabilityGate` 的 `Stage` 与 `Commit` 管理。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只收到宿主签发的 `CapabilityScope`，包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。
 
@@ -34,7 +34,13 @@
 
 脚本按名称选用本轮工具，可信适配器将原始定义交给模型，避免 JavaScript 数值转换改写工具约束。工具续接的原生签名只留在可信侧。只有本轮提示、调用和已审查结果完整匹配时才恢复对应状态，原生提供方仍校验端点、协议、模型与消息指纹。分段正文按顺序提取非空文本，以换行拼接后统一审查。
 
-`TestPluginScheduledTypeScriptAgent` 验证同一调度器切换 Go 和 TS Agent，并分别使用 Go 和 TS 模型。`TestPluginScheduledTypeScriptColdStart` 在从未注册官方 Agent 的实例里运行双 TS 组合。当前范围仅为隔离装配的定时任务，普通对话和默认发行版仍沿用原入口。
+`TestPluginScheduledTypeScriptAgent` 验证同一调度器切换 Go 和 TS Agent，并分别使用 Go 和 TS 模型。`TestPluginScheduledTypeScriptColdStart` 在从未注册官方 Agent 的实例里运行双 TS 组合。该示例只处理定时任务。
+
+### 用 TypeScript 提供单轮普通 Agent
+
+[extension-dialogue-agent](examples/extension-fixture/dialogue-agent.ts) 用 [provideDialogueAgent](src/agent.ts) 只注册 `agent.dialogue` 操作，只依赖 `model`。这是隔离装配的单轮实验，不替换生产对话入口。**可信侧必须单独授予 `agent.dialogue` 能力**，脚本才会收到本轮真实的会话 ID `sessionId`、平台 `platform` 和发言者 ID `actorId`。同名服务、旧运行代的授权或定时任务的 `agent.query` 都不能代替这次授权。脚本不继承其他 Agent 的权限或会话历史，也不能更改模型路由、用量账本或投递状态。
+
+回调还收到入口审核后的 `text`（可能已脱敏）、本轮可见的 `tools`、临时提醒 `warning` 和可选的 `continuation`。可返回 `{ output }`、`{ silent: true }` 或 `{ query, state }`。`query` 必须原样交回本步模型的工具调用；只有另行授权给当前会话和发言者的普通扩展工具可执行。示例不添加 `stay_silent` 工具。它每步调用一次 `model.chat('dialogue', ...)`，使用固定系统提示和收到的文本，不把身份字段发送给模型、写入日志或保存到 KV。提醒只插在本次请求的第 2 条消息，不保存在 `state` 中。续接时保留助手原文和工具调用，按调用 ID 对应的顺序追加 `continuation.results` 中已审核的结果。新一轮从空历史开始。正文由可信侧完整审核后才可分块交付，不实时转发模型增量。
 
 ### 其他受控扩展
 
@@ -105,7 +111,7 @@ go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNati
 go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 ```
 
-`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle)、[fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle)、[fixtures/extension-resources.bundle](fixtures/extension-resources.bundle)、[fixtures/extension-model.bundle](fixtures/extension-model.bundle) 和 [fixtures/extension-model-consumer.bundle](fixtures/extension-model-consumer.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`（包括 `model.ts`）、`src/extension.ts`、`src/model.ts`、`src/storage.ts` 或 `src/resources.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
+`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle)、[fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle)、[fixtures/extension-resources.bundle](fixtures/extension-resources.bundle)、[fixtures/extension-model.bundle](fixtures/extension-model.bundle)、[fixtures/extension-model-consumer.bundle](fixtures/extension-model-consumer.bundle)、[fixtures/extension-agent.bundle](fixtures/extension-agent.bundle) 和 [fixtures/extension-dialogue-agent.bundle](fixtures/extension-dialogue-agent.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`、`src/extension.ts`、`src/agent.ts`、`src/model.ts`、`src/storage.ts` 或 `src/resources.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
 
 受控 TypeScript 通道不提供任意目录或第三方脚本加载、在线安装或通用制品加载器。内部线路属于本阶段私有实验协议，可能调整，不能当作长期跨语言契约。普通第三方安装、稳定 SDK/API 兼容承诺和正式第三方信任边界尚未开放。在后续阶段确定稳定 SDK、跨语言契约和第三方信任边界之前，不要基于这个实验入口编写可分发插件。
 

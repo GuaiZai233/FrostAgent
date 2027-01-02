@@ -35,6 +35,7 @@ type Runtime struct {
 	nativeTools    *runtimeNativeTools
 	classifier     *security.LLMClassifier
 	security       *security.Controller
+	agentBilling   *billing.Client
 	startLegacy    func()
 	startPlatform  func()
 	backgroundOnce sync.Once
@@ -92,7 +93,7 @@ func buildRuntime(host runtimeHost, configure func(*runtimeBuild) error) (_ *Run
 	}
 	r := &Runtime{
 		Scope: scope, assembly: newAssembly(scope), plugins: newPluginSet(host), stopping: new(atomic.Bool),
-		security: host.securityController,
+		security: host.securityController, agentBilling: host.billingClient,
 	}
 	complete := false
 	defer func() {

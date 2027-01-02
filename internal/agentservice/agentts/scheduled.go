@@ -76,9 +76,10 @@ func BindDependency(ctx context.Context, run *pluginlife.Run, name string) (plug
 	return t, nil
 }
 
-// One scheduled turn pins one model snapshot across every guest dispatch.
-// Only completed model calls contribute to its accounting, even after cancel.
+// A turn pins one snapshot across guest dispatches. The binding must supply
+// its own accounting path; ordinary chat cannot default to a free task call.
 type turn struct {
+	chat     func(context.Context, core.ChatRequest) (*core.ChatResponse, error)
 	run      *pluginlife.Run
 	live     func() error
 	ext      *pluginpoc.Extension
@@ -181,17 +182,11 @@ func (t *turn) Call(ctx context.Context, op string, input any) (any, error) {
 	if req.MaxTokens <= 0 || req.MaxTokens > 2048 {
 		req.MaxTokens = 2048
 	}
-	t.prepareMessages(req.Messages)
-	var settlement modelservice.Settlement
-	ctx = settlement.WithContext(t.models.WithSnapshot(ctx, t.snapshot))
-	resp, err := t.models.Dialogue(0).Chat(ctx, req)
-	if u, ok := settlement.Completed(resp, err); ok {
-		used := u.TotalTokens
-		if used == 0 {
-			used = u.PromptTokens + u.CompletionTokens
-		}
-		t.usage += used
+	if t.chat == nil {
+		return nil, pluginpoc.ErrDenied
 	}
+	t.prepareMessages(req.Messages)
+	resp, err := t.chat(t.models.WithSnapshot(ctx, t.snapshot), req)
 	if err != nil {
 		return nil, err
 	}
@@ -199,6 +194,19 @@ func (t *turn) Call(ctx context.Context, op string, input any) (any, error) {
 		return nil, pluginpoc.ErrDenied
 	}
 	return t.publicResponse(resp), nil
+}
+
+func (t *turn) scheduledChat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
+	var settlement modelservice.Settlement
+	resp, err := t.models.Dialogue(0).Chat(settlement.WithContext(ctx), req)
+	if u, ok := settlement.Completed(resp, err); ok {
+		used := u.TotalTokens
+		if used == 0 {
+			used = u.PromptTokens + u.CompletionTokens
+		}
+		t.usage += used
+	}
+	return resp, err
 }
 
 func (t *turn) handle(ctx context.Context, task agentservice.ScheduledTask) (result agentservice.ScheduledResult, err error) {
@@ -272,6 +280,7 @@ func Provide(run *pluginlife.Run, ext *pluginpoc.Extension, instance string, con
 				return "", nil, errors.New("定时任务的模型路由不可用")
 			}
 			t.model = target.UpstreamModel
+			t.chat = t.scheduledChat
 		}
 		return t.model, t.handle, nil
 	}

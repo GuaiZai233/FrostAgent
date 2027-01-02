@@ -10,6 +10,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/agentservice/agentts"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 // AgentExtensionAdapterConfig is limited to a live instance and a reviewed
@@ -56,18 +57,36 @@ func NewControlledAgentDefinition(cfg AgentExtensionAdapterConfig) (pluginlife.D
 		return pluginlife.Definition{}, pluginpoc.ErrInvalid
 	}
 	provided := cfg.Spec.ProvidesServices[0]
-	if provided.Name != agentservice.Name || !slices.Equal(provided.Operations, []string{"scheduled"}) || len(cfg.Spec.Events) != 0 || len(cfg.Spec.Tools) != 0 {
+	if provided.Name != agentservice.Name || len(provided.Operations) != 1 || len(cfg.Spec.Events) != 0 || len(cfg.Spec.Tools) != 0 {
 		return pluginlife.Definition{}, pluginpoc.ErrInvalid
 	}
-	if cfg.Gate == nil || !slices.Equal(cfg.Spec.Capabilities, []string{agentts.QueryCapability}) || !slices.Equal(cfg.GrantedCapabilities, cfg.Spec.Capabilities) {
+	var authorize func(context.Context, string) error
+	var capability string
+	switch provided.Operations[0] {
+	case "scheduled":
+		capability = agentts.QueryCapability
+	case "dialogue":
+		capability = agentts.DialogueCapability
+		authorize = agentts.AuthorizeDialogueCall
+	default:
+		return pluginlife.Definition{}, pluginpoc.ErrInvalid
+	}
+	if cfg.Gate == nil || !slices.Equal(cfg.Spec.Capabilities, []string{capability}) || !slices.Equal(cfg.GrantedCapabilities, cfg.Spec.Capabilities) {
 		return pluginlife.Definition{}, pluginpoc.ErrDenied
 	}
 	assembly, controller := rt.assembly, rt.security
 	def, err := assembly.controlledDefinition(pluginpoc.ExtensionConfig{
 		Identity: cfg.Identity, Script: cfg.Script, Spec: cfg.Spec,
 		GrantedCapabilities: cfg.GrantedCapabilities, Gate: cfg.Gate,
-		BindDependency: agentts.BindDependency,
+		BindDependency: agentts.BindDependency, AuthorizeCall: authorize,
 		BindService: func(_ context.Context, run *pluginlife.Run, ext *pluginpoc.Extension, _ pluginpoc.ExtensionServiceSpec) (bool, error) {
+			if capability == agentts.DialogueCapability {
+				provider := agentts.DialogueProvider{
+					Scope: assembly.scope, Controller: controller, Client: rt.agentBilling,
+					Tools: assembly.dialogueTools,
+				}
+				return true, provider.Provide(run, ext)
+			}
 			return true, agentts.Provide(run, ext, cfg.Identity.Instance, controller, assembly.scope.Log())
 		},
 	})
@@ -85,4 +104,19 @@ func NewControlledAgentDefinition(cfg AgentExtensionAdapterConfig) (pluginlife.D
 		return activate(ctx, run)
 	}
 	return def, nil
+}
+
+// Only ordinary extensions with their own live session/actor policy participate.
+// The request gets no native grants, platform hooks or official run context.
+func (a *runtimeAssembly) dialogueTools(ctx context.Context, turn agentservice.DialogueTurn) (context.Context, *toolruntime.Snapshot) {
+	identity := foregroundIdentity{
+		instance: a.scope.InstanceID(), session: turn.SessionID, platform: turn.Actor.Platform, actor: turn.Actor.UserID,
+		routePlatform: turn.Scope.Platform, group: turn.Scope.GroupID, request: new(foregroundRequest),
+	}
+	resolve := func(context.Context) (foregroundIdentity, bool) {
+		return identity, turn.Live() == nil
+	}
+	return a.tools.Snapshot(context.WithValue(ctx, foregroundKey{a}, resolve), func(_ context.Context, name string) bool {
+		return a.tools.HasExtension(name)
+	})
 }

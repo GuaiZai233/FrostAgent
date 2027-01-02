@@ -40,7 +40,17 @@
 
 官方 Agent 固定本代依赖的模型服务。交付完整回复前、每块前和末块返回后都复核原模型代，不等待停用信号逐级传到 Agent。即使审核时取消，`Delivery.Usage` 也保留本轮已确认的模型用量；共用账本仍按任务链累计，不能把其他轮次的消耗计入本轮。`TestAgentPluginDialogueModelRetiresDuringOutput` 和 `TestAgentPluginDialogueTurnUsage` 分别覆盖这两个边界。
 
-`TestAgentPluginDialogueSwitch` 用同一客户端切换官方与不依赖模型的替代 Go Agent。`TestPluginScheduledAgentService` 让普通对话和定时预览共用客户端，在官方 Agent 下切换 Go 与 TS **模型**。这不是普通对话的 TS Agent 替换测试，生产平台入口也尚未切换。
+`TestAgentPluginDialogueSwitch` 用同一客户端切换官方与不依赖模型的替代 Go Agent。`TestPluginScheduledAgentService` 让普通对话和定时预览共用客户端，在官方 Agent 下切换 Go 与 TS **模型**。
+
+### 受控 TypeScript 单轮对话（Phase 4C）
+
+`extension-dialogue-agent` 只提供 `agent` 的 `dialogue` 操作，独立声明并申请 `agent.dialogue`，不能凭定时授权 `agent.query` 接收普通消息。通过入口审核后，可信绑定用真实会话 ID、规范平台和发言者 ID 逐轮请求授权。批准后才将这三个字段、审后文本、临时提醒和本轮工具目录交给脚本。同一平台的发言者可以跨群识别；不提供官方历史、账本、平台发送权限或模型凭据。
+
+[示例脚本](../../libs/frostagent-core/examples/extension-fixture/dialogue-agent.ts) 声明必选依赖 `model`，自己组织提示和工具续接，不把身份字段拼进模型提示。每步最多调用一次 `model.chat`，整轮遵守实例 `AGENT_MAX_ITERATIONS`。可信侧固定选路与模型代，按实际请求执行访问检查、预扣与结算，不让脚本自报费用或领取旧代结果。模型和工具的等待不占用 JS 执行预算，调用方的截止时间仍有效。
+
+工具目录只包含独立授权的普通扩展工具，不继承官方原生工具。可信侧将本步模型实际返回的调用与脚本交回的批次逐项比对，按原请求和注册快照检查权限，分别审核参数、结果及最终正文。工具权限在结果审核或下一步排队期间失效时，不再交回该结果。私有签名只在原生侧按完整的本轮消息和审后结果恢复。
+
+`TestPluginDialogueTypeScriptColdStart` 从未注册官方 Agent，验证同一 TS Agent 在 Go → TS → Go 模型切换中，经真实扩展工具取得结果并交回模型。`TestPluginDialogueTypeScriptAgentReplacement` 保持同一客户端切换 Go → TS → Go Agent。`Billing`、`Review`、`Concurrent` 和 `Lifetime` 同前缀测试覆盖计费、审核、并发隔离、模型等待、取消、撤权和新代恢复。本单元不切换生产平台入口，不导入多轮会话，也不改变启停记录。
 
 ### Agent 回复与投递确认（Phase 4C）
 

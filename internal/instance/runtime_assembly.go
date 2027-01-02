@@ -228,11 +228,22 @@ func (a *runtimeAssembly) toolEnabled(name string) bool {
 	return llm.ToolEnabledForScope(a.scope, name)
 }
 
+// A trusted adapter may attach one foreground request to this assembly only.
+// A revoked attachment must not fall back to a different foreground source.
+type foregroundKey struct{ assembly *runtimeAssembly }
+
 func (a *runtimeAssembly) foregroundTurn(ctx context.Context) (foregroundIdentity, bool) {
-	if a.foreground == nil || ctx == nil || ctx.Err() != nil || a.scope.Lifetime().Err() != nil {
+	if ctx == nil || ctx.Err() != nil || a.scope.Lifetime().Err() != nil {
 		return foregroundIdentity{}, false
 	}
-	turn, ok := a.foreground(ctx)
+	resolve, ok := ctx.Value(foregroundKey{a}).(func(context.Context) (foregroundIdentity, bool))
+	if !ok {
+		resolve = a.foreground
+	}
+	if resolve == nil {
+		return foregroundIdentity{}, false
+	}
+	turn, ok := resolve(ctx)
 	return turn, ok && turn.instance == a.scope.InstanceID() && turn.session != "" && turn.actor != ""
 }
 

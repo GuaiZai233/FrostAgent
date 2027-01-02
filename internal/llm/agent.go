@@ -45,7 +45,7 @@ const (
 	AssistantSilentMarker = agent.AssistantSilentMarker
 
 	// DefaultMaxIterations is the fallback loop iteration limit for LLM execution.
-	DefaultMaxIterations = 35
+	DefaultMaxIterations = agentservice.DefaultMaxIterations
 
 	MaxSingleInputTokens    = 32000
 	MaxContextTokens        = 128000    // Subagent transcript budget only; dialogue relies on the provider.

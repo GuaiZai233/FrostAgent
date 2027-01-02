@@ -25,8 +25,9 @@ import (
 // real HTTP transport would already have abandoned the response body.
 type taskModel struct {
 	modelservice.Session
-	scope modelservice.Scope
-	chat  func(context.Context, core.ChatRequest) *core.ChatResponse
+	consumer string
+	scope    modelservice.Scope
+	chat     func(context.Context, core.ChatRequest) *core.ChatResponse
 }
 
 func (*taskModel) CatalogRevision() int64 { return 1 }
@@ -36,7 +37,11 @@ func (s *taskModel) Resolve(_ context.Context, _ modelservice.Workload, scope mo
 }
 func (s *taskModel) Chat(ctx context.Context, workload modelservice.Workload, req core.ChatRequest, _ time.Duration, _ func(context.Context, string) error) (*core.ChatResponse, error) {
 	caller, ok := pluginlife.ServiceCallerFromContext(ctx)
-	if !ok || caller.ConsumerID != "community-agent" || workload != modelservice.WorkloadDialogue || req.Route.Platform != s.scope.Platform || req.Route.GroupID != s.scope.GroupID || req.Model != "model-"+s.scope.GroupID || req.UsageModule != "dialogue" || !req.BoundedOutput || req.MaxTokens != 2048 {
+	consumer := s.consumer
+	if consumer == "" {
+		consumer = "community-agent"
+	}
+	if !ok || caller.ConsumerID != consumer || workload != modelservice.WorkloadDialogue || req.Route.Platform != s.scope.Platform || req.Route.GroupID != s.scope.GroupID || req.Model != "model-"+s.scope.GroupID || req.UsageModule != "dialogue" || !req.BoundedOutput || req.MaxTokens != 2048 {
 		return nil, pluginlife.ErrOperation
 	}
 	return s.chat(ctx, req), nil

@@ -4,20 +4,13 @@ import (
 	"context"
 
 	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
-	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
 var ErrBanUserSuccess = security.ErrBanUserSuccess
 
-// Classifiers follow the turn deadline and cancellation, without inheriting
-// its tool authority, platform hooks or private model ticket.
-type reviewLifetime struct{ context.Context }
-
-func (reviewLifetime) Value(any) any { return nil }
-
 func reviewContext(ctx context.Context) context.Context {
-	return pluginlife.CarryCallPathMarkers(reviewLifetime{ctx}, ctx)
+	return agentservice.ReviewContext(ctx)
 }
 
 func (run RunContext) modelRetired() bool {
