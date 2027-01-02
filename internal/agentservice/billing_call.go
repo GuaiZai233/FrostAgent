@@ -227,15 +227,31 @@ func checkInterruption(ctx context.Context, interrupted func(context.Context) bo
 	return ctx.Err()
 }
 
-// Before reservation or dispatch the permission callback owns no money and
-// cannot start a model. An uncooperative callback must not keep a canceled
-// call on the ledger. Only this waiter can advance to the actual operation.
 func (c *pendingCall) checkAdmission(ctx context.Context, interrupted func(context.Context) bool) error {
 	if c.access == nil && interrupted == nil {
 		return c.check(ctx, nil)
 	}
+	return c.waitGuard(ctx, func() error { return c.check(ctx, interrupted) })
+}
+
+func (c *pendingCall) checkTurn(ctx context.Context, interrupted func(context.Context) bool) error {
+	if interrupted == nil {
+		return c.ctx.Err()
+	}
+	return c.waitGuard(ctx, func() error { return checkInterruption(c.ctx, interrupted) })
+}
+
+// A trusted access or interruption callback may ignore cancellation. It owns
+// neither the reservation nor the response; only the waiter may use its verdict.
+func (c *pendingCall) waitGuard(ctx context.Context, check func() error) error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	done := make(chan error, 1)
-	go func() { done <- c.check(ctx, interrupted) }()
+	go func() { done <- check() }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -349,7 +365,7 @@ func (c *pendingCall) dispatch(ctx context.Context, settlement *modelservice.Set
 		if err := admission.enter(ctx, c.available == nil); err != nil {
 			return nil, &admissionDenied{err}
 		}
-	} else if err := checkInterruption(c.ctx, interrupted); err != nil {
+	} else if err := c.checkTurn(ctx, interrupted); err != nil {
 		return nil, &admissionDenied{err}
 	}
 	call, finish, err := modelservice.WithChatAdmission(ctx, settlement, check, confirm)
@@ -446,7 +462,7 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 	}()
 	select {
 	case value := <-done:
-		if err := checkInterruption(ctx, interrupted); err != nil {
+		if err := c.checkTurn(ctx, interrupted); err != nil {
 			return nil, rejected(err), value.commitErr
 		}
 		if value.err == nil && c.available != nil && !c.available() {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/subagent"
@@ -99,6 +100,90 @@ func TestModelAdmissionLastToolCheck(t *testing.T) {
 				}
 				if checks.Load() < at || runs.Load() != wantRuns || sends.Load() != wantSends || ledger.commits.Load() != wantCommits || ledger.state.Usage().TotalTokens != int(wantCommits)*3 {
 					t.Errorf("checks=%d executed=%d sent=%d commits=%d", checks.Load(), runs.Load(), sends.Load(), ledger.commits.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestModelAdmissionInterruptedGuard(t *testing.T) {
+	for _, kind := range []string{"native", "public"} {
+		for _, stage := range []string{"initial", "handoff"} {
+			t.Run(kind+"/"+stage, func(t *testing.T) {
+				s := new(admissionSession)
+				models, _ := admissionModels(t, s)
+				base := models.WithSnapshot(t.Context(), models.Snapshot(t.Context()))
+				ctx, cancel := context.WithCancel(base)
+				defer cancel()
+				var p core.LLMProvider = models.Dialogue(5 * time.Second)
+				if kind == "native" {
+					p = injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+						s.calls.Add(1)
+						return &core.ChatResponse{Usage: &core.Usage{TotalTokens: 3}}, nil
+					})
+				}
+				e := new(Engine)
+				l := trackForward(t, e, nil)
+				req := core.ChatRequest{Model: s.model}
+				first, err := e.Billing().Prepare(ctx, l.state, p, req, "first")
+				if err != nil {
+					t.Fatal(err)
+				}
+				entered, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				resume := sync.OnceFunc(func() { close(release) })
+				defer resume()
+				var checks atomic.Int32
+				done := make(chan error, 1)
+				go func() {
+					out, err, _ := first.Chat(func(context.Context) bool {
+						// The delivery worker checks once after commit, then the
+						// waiting caller checks before accepting the result.
+						if stage == "initial" || l.commits.Load() > 0 && checks.Add(1) == 2 {
+							close(entered)
+							<-release
+							close(exited)
+						}
+						return false
+					})
+					if out != nil {
+						t.Error("canceled check delivered a response")
+					}
+					done <- err
+				}()
+				receiveInjection(t, entered)
+				cancel()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatal(err)
+					}
+					var rejected *agentservice.RejectedResponse
+					if stage == "handoff" && (!errors.As(err, &rejected) || rejected.Usage().TotalTokens != 3) {
+						t.Error("lost completed usage")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("caller waited for the interruption check")
+				}
+				next, err := e.Billing().Prepare(base, l.state, p, req, "next")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out, err, commitErr := next.Chat(nil); err != nil || commitErr != nil || out == nil {
+					t.Fatal(err, commitErr)
+				}
+				wait, stop := context.WithTimeout(t.Context(), time.Second)
+				defer stop()
+				if e.Billing().UnreportedReceipt(wait, l.state) == "" {
+					t.Error("successor waited for the interruption check")
+				}
+				resume()
+				receiveInjection(t, exited)
+				calls := int32(1)
+				if stage == "handoff" {
+					calls = 2
+				}
+				if !l.state.Wait(t.Context()) || s.calls.Load() != calls || l.commits.Load() != calls || l.releases.Load() != 2-calls || l.state.Usage().TotalTokens != int(calls)*3 {
+					t.Error("incorrect usage or charges")
 				}
 			})
 		}
