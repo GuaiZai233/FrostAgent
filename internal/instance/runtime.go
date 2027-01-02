@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,9 +31,13 @@ type Runtime struct {
 	Handler        http.Handler
 	Onebot         *onebot.Adapter
 	stickers       *runtimeStickers // P7 compatibility until the sticker migration
+	models         *runtimeModels
+	nativeTools    *runtimeNativeTools
 	classifier     *security.LLMClassifier
 	security       *security.Controller
+	agentBilling   *billing.Client
 	startLegacy    func()
+	startPlatform  func()
 	backgroundOnce sync.Once
 	publishOnce    sync.Once
 	assembly       *runtimeAssembly
@@ -90,7 +93,7 @@ func buildRuntime(host runtimeHost, configure func(*runtimeBuild) error) (_ *Run
 	}
 	r := &Runtime{
 		Scope: scope, assembly: newAssembly(scope), plugins: newPluginSet(host), stopping: new(atomic.Bool),
-		security: host.securityController,
+		security: host.securityController, agentBilling: host.billingClient,
 	}
 	complete := false
 	defer func() {
@@ -104,9 +107,7 @@ func buildRuntime(host runtimeHost, configure func(*runtimeBuild) error) (_ *Run
 	if err := b.prepare(configure); err != nil {
 		return nil, err
 	}
-	if r.Engine != nil {
-		r.plugins.initialize(r)
-	}
+	r.plugins.initialize(r, b.managedPlugins)
 	complete = true
 	return r, nil
 }
@@ -150,12 +151,16 @@ func (r *Runtime) StartBackground() {
 		r.publish()
 		r.assembly.eventHub.Start()
 		r.assembly.lifecycle.Start()
-		if r.Engine != nil {
-			r.plugins.start(r)
-		}
+		r.plugins.start(r)
 		r.assembly.events.Start()
+		if r.nativeTools != nil {
+			r.Scope.Go(func() { r.nativeTools.chat.Run(r.Scope.Context()) })
+		}
 		if r.startLegacy != nil {
 			r.startLegacy()
+		}
+		if r.startPlatform != nil {
+			r.startPlatform()
 		}
 	})
 }
@@ -210,22 +215,6 @@ func resolveSecurityGatewayTimeout(scope *runtimescope.Scope, fallback time.Dura
 	return fallback
 }
 
-func durationFromEnv(scope *runtimescope.Scope, name string, fallback time.Duration) time.Duration {
-	raw := strings.TrimSpace(scope.Getenv(name))
-	if raw == "" {
-		return fallback
-	}
-	value, err := time.ParseDuration(raw)
-	if err != nil || value <= 0 {
-		scope.Log().Warn(
-			logs.SYSTEM,
-			fmt.Sprintf("%s=%q 不是有效的正数时长，使用默认值 %s", name, raw, fallback),
-		)
-		return fallback
-	}
-	return value
-}
-
 // sandboxBackend keeps a missing sandbox as a nil interface. Storing a nil
 // *DynamicBackend directly would make the engine's nil check pass and panic
 // on the first Exec.
@@ -234,17 +223,4 @@ func sandboxBackend(backend *sandbox.DynamicBackend) sandbox.Backend {
 		return nil
 	}
 	return backend
-}
-
-func positiveIntFromEnv(scope *runtimescope.Scope, name string, fallback int) int {
-	raw := strings.TrimSpace(scope.Getenv(name))
-	if raw == "" {
-		return fallback
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
-		scope.Log().Warn(logs.SYSTEM, fmt.Sprintf("%s=%q 不是有效的正整数，使用默认值 %d", name, raw, fallback))
-		return fallback
-	}
-	return value
 }

@@ -16,15 +16,33 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginquota"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 var pluginGeneration atomic.Uint64
+
+// Only a trusted request adapter can resolve a live foreground turn. Neither
+// the plugin payload nor a tool call ID carries this authority.
+type foregroundIdentity struct {
+	instance, session, platform, actor string
+	epoch                              uint64
+	routePlatform, group               string
+	request                            *foregroundRequest
+}
+
+// An engine-free adapter attaches one immutable grant per request. Replacing
+// the grant (even for the same actor and RunContext) requires a new snapshot.
+type foregroundRequest struct {
+	native func(string) bool // Live, per-tool permission, separate from extension access.
+}
 
 type runtimeAssembly struct {
 	scope        *runtimescope.Scope
 	lifecycle    *pluginlife.Manager
 	events       *observation.Bus
 	eventHub     *events.Hub
+	tools        *toolruntime.Registry
+	foreground   func(context.Context) (foregroundIdentity, bool)
 	quotas       *pluginquota.Manager
 	nativeIDs    []string
 	protectedIDs []string
@@ -42,6 +60,7 @@ func newAssembly(scope *runtimescope.Scope) *runtimeAssembly {
 type runtimeBuild struct {
 	runtimeHost
 	*Runtime
+	managedPlugins             bool // Select the legacy approved packages independently of the agent.
 	tools, childTools, catalog []llm.ToolExecutor
 	handlers                   []runtimeHandler
 }
@@ -114,7 +133,15 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 			return fmt.Errorf("nil runtime closer for %q", closer.name)
 		}
 	}
-	registry, err := builtinPlugins(b.runtimeHost, quota, b.Engine)
+	if b.Engine == nil {
+		a.tools = toolruntime.NewRegistryWithRequestPolicy(a.bindForeground)
+	} else {
+		a.tools = new(toolruntime.Registry) // Engine snapshots already capture their turn and subagent policy.
+	}
+	if err := a.tools.BindInstance(b.instanceID); err != nil {
+		return err
+	}
+	registry, err := builtinPlugins(b.runtimeHost, quota, b.Runtime)
 	if err != nil {
 		return err
 	}
@@ -163,6 +190,28 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 		if err := b.installTools(); err != nil {
 			return err
 		}
+		host := engine.ExtensionHost()
+		a.foreground = func(ctx context.Context) (foregroundIdentity, bool) {
+			run, ok := host.Resolve(ctx)
+			return foregroundIdentity{
+				instance: run.InstanceID, session: run.SessionID, epoch: run.Epoch,
+				platform: run.ActorPlatform, actor: run.ActorUserID,
+			}, ok
+		}
+	} else {
+		// Registration is independent of a foreground consumer. In its absence
+		// nothing may discover or execute an ordinary extension tool.
+		a.tools.SetExtensionHostPolicy(llm.ReservedExtensionHostTool)
+		foreground := func(ctx context.Context) bool {
+			_, _, _, ok := a.resolveForeground(ctx)
+			return ok
+		}
+		a.tools.SetExtensionAccessPolicy(toolruntime.ExtensionAccessPolicy{
+			Foreground: foreground,
+			Execute: func(ctx context.Context, name string) bool {
+				return foreground(ctx) && a.toolEnabled(name)
+			},
+		})
 	}
 	if err := b.register(registry.registered); err != nil {
 		return err
@@ -175,6 +224,52 @@ func (b *runtimeBuild) prepare(configure func(*runtimeBuild) error) error {
 	return nil
 }
 
+func (a *runtimeAssembly) toolEnabled(name string) bool {
+	return llm.ToolEnabledForScope(a.scope, name)
+}
+
+// A trusted adapter may attach one foreground request to this assembly only.
+// A revoked attachment must not fall back to a different foreground source.
+type foregroundKey struct{ assembly *runtimeAssembly }
+
+func (a *runtimeAssembly) foregroundTurn(ctx context.Context) (foregroundIdentity, bool) {
+	if ctx == nil || ctx.Err() != nil || a.scope.Lifetime().Err() != nil {
+		return foregroundIdentity{}, false
+	}
+	resolve, ok := ctx.Value(foregroundKey{a}).(func(context.Context) (foregroundIdentity, bool))
+	if !ok {
+		resolve = a.foreground
+	}
+	if resolve == nil {
+		return foregroundIdentity{}, false
+	}
+	turn, ok := resolve(ctx)
+	return turn, ok && turn.instance == a.scope.InstanceID() && turn.session != "" && turn.actor != ""
+}
+
+// bindForeground pins both the original attachment and its lifetime. A derived
+// context can inherit a snapshot key while replacing the trusted turn values.
+// Continue to resolve both grants live, including during plugin callbacks.
+func (a *runtimeAssembly) bindForeground(original context.Context) toolruntime.Policy {
+	first, ok := a.foregroundTurn(original)
+	if !ok || first.request == nil {
+		return nil
+	}
+	matches := func(ctx context.Context) bool {
+		turn, ok := a.foregroundTurn(ctx)
+		return ok && turn == first
+	}
+	return func(ctx context.Context, _ string) bool {
+		return llm.SameToolRequest(original, ctx) && matches(original) && matches(ctx)
+	}
+}
+
+// Ordinary extension grants additionally require the actor's platform.
+func (a *runtimeAssembly) resolveForeground(ctx context.Context) (string, string, string, bool) {
+	turn, ok := a.foregroundTurn(ctx)
+	return turn.session, turn.platform, turn.actor, ok && turn.platform != ""
+}
+
 func (b *runtimeBuild) installTools() error {
 	for _, set := range [][]llm.ToolExecutor{b.tools, b.childTools, b.catalog} {
 		for _, tool := range set {
@@ -183,7 +278,7 @@ func (b *runtimeBuild) installTools() error {
 			}
 		}
 	}
-	if err := b.Engine.InstallTools(b.tools, b.childTools); err != nil {
+	if err := b.Engine.InstallToolsInto(b.assembly.tools, b.tools, b.childTools); err != nil {
 		return fmt.Errorf("register instance tools: %w", err)
 	}
 	// Only the installed handles grant execution. The management projection

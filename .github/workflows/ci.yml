@@ -121,7 +121,7 @@ jobs:
         run: |
           psql "$FROSTAGENT_TEST_POSTGRES_DSN" -c "CREATE EXTENSION IF NOT EXISTS vector"
           go test ./internal/memory -run '^TestPostgresEmbedding' -count=1 -v
-          go test -race -tags plugins,purego ./internal/instance -run '^TestPostgresModelExtension' -count=1 -v
+          go test -race -tags plugins,purego ./internal/instance -run '^TestPostgres(ModelExtension|ScheduledTypeScript(Storage|Delivery)$)' -count=1 -v
 
       - name: Checkout native model rollback release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -210,11 +210,11 @@ jobs:
           fi
           test "$(go list -f '{{join .EmbedFiles " "}}' ./internal/plugins/artifacts)" = 'trust.json'
           go build -tags plugins,purego ./...
-          go vet -tags plugins,purego ./internal/plugins/... ./internal/pluginpoc ./internal/instance ./internal/llm ./internal/toolruntime ./internal/sticker ./internal/adapter/onebot ./internal/tools
+          go vet -tags plugins,purego ./internal/plugins/... ./internal/pluginpoc ./internal/instance ./internal/agentservice/... ./internal/llm ./internal/toolruntime ./internal/sticker ./internal/adapter/onebot ./internal/tools
           go test -tags plugins,purego -count=1 -timeout 180s ./internal/plugins/...
           go test -race -short -tags plugins,purego -count=1 -timeout 180s ./internal/plugins/... ./internal/pluginpoc ./internal/toolruntime ./internal/sticker
           go test -race -tags plugins,purego -count=1 -timeout 180s -run '^Test(Plugin|ModelExtension|ControlledModelExtension)' ./internal/instance
-          go test -race -tags plugins,purego -count=1 -timeout 180s ./internal/modelservice/...
+          go test -race -tags plugins,purego -count=1 -timeout 180s ./internal/modelservice/... ./internal/agentservice/...
           go test -race -tags plugins,purego -count=1 -timeout 180s -run 'Sticker|Steal|Summarizer|PluginPolicy|SendMsgToolReplacesOnlyActivePolicyGuidance' ./internal/adapter/onebot ./internal/llm ./internal/tools ./internal/service/sticker
 
       - name: Check model provider timeouts and large payloads

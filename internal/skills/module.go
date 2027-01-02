@@ -36,6 +36,8 @@ type Session interface {
 type Turn struct {
 	Epoch   uint64
 	Session func() Session
+	// CheckAccess runs after each catalog read, outside the store lock.
+	CheckAccess func() error
 }
 
 func (m *Module) Activate(ctx context.Context, turn Turn, prompt string) error {
@@ -52,7 +54,7 @@ func (m *Module) Activate(ctx context.Context, turn Turn, prompt string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		snapshot, err := m.Store.Snapshot()
+		snapshot, err := m.Store.snapshot(ctx)
 		if err != nil {
 			return fmt.Errorf("技能状态读取失败: %w", err)
 		}
@@ -66,7 +68,12 @@ func (m *Module) Activate(ctx context.Context, turn Turn, prompt string) error {
 // ActivateSnapshot validates the target and reclaims capacity against the same
 // Store state. False with no error asks the caller to retry from a new snapshot.
 func (m *Module) ActivateSnapshot(ctx context.Context, turn Turn, name, arguments string, snapshot Snapshot) (bool, error) {
-	return m.Store.WithSnapshot(snapshot, func() error {
+	if turn.CheckAccess != nil {
+		if err := turn.CheckAccess(); err != nil {
+			return false, err
+		}
+	}
+	return m.Store.withSnapshot(ctx, snapshot, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -119,7 +126,7 @@ func (m *Module) Prompt(ctx context.Context, turn Turn) (string, error) {
 		for name := range active {
 			names = append(names, name)
 		}
-		snapshot, err := m.Store.Snapshot(names...)
+		snapshot, err := m.Store.snapshot(ctx, names...)
 		if err != nil {
 			return "", err
 		}
@@ -137,7 +144,7 @@ func (m *Module) Prompt(ctx context.Context, turn Turn) (string, error) {
 // confirmed that both the session epoch and the full activation tuples match.
 func (m *Module) ReconcileSnapshot(ctx context.Context, runEpoch uint64, snapshot Snapshot, sess Session, active map[string]Activation, epoch uint64) (bool, error) {
 	current := true
-	applied, err := m.Store.WithSnapshot(snapshot, func() error {
+	applied, err := m.Store.withSnapshot(ctx, snapshot, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

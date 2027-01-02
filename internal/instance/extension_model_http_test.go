@@ -50,7 +50,7 @@ func modelHTTPRuntime(t *testing.T, m *Manager, serve http.HandlerFunc) *Runtime
 
 func modelUsageTotals(t *testing.T, rt *Runtime) (requests, tokens int64) {
 	t.Helper()
-	snap, err := rt.Engine.TokenUsage.Snapshot(t.Context())
+	snap, err := rt.models.usage.Snapshot(t.Context())
 	if err != nil || snap.Incomplete {
 		t.Fatalf("missing usage: %v", err)
 	}

@@ -4,13 +4,51 @@
 
 ## 受控扩展实验入口（非稳定第三方 SDK）
 
-仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，访问 Phase 3B 资源服务的 `extension-resources`，以及 Phase 4B 的模型提供方 `extension-model` 与消费者 `extension-model-consumer`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
+仓库内的 [src/extension.ts](src/extension.ts) 是第二阶段的受控实验入口，不属于本包已发布的稳定 API，也不改变既有 P7 制品的格式、固定摘要、信任或授权流程。TypeScript 受控通道已有真实的实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期、服务、事件与工具接缝上。该通道只接受仓库内固定摘要的 fixture：`extension-provider`、`extension-consumer`、`extension-storage`、验证迁移失败的 `extension-storage-fail`，访问 Phase 3B 资源服务的 `extension-resources`，Phase 4B 的模型提供方 `extension-model` 与消费者 `extension-model-consumer`，以及 Phase 4C 的定时 Agent `extension-agent` 和单轮普通 Agent `extension-dialogue-agent`。宿主通过 `LoadControlledExtension` 只接受这些 fixture ID 与匹配字节，不接受任意摘要参数。宿主持有并校验服务、操作、事件、工具与能力声明。脚本启动时报告的声明必须与宿主规格一致。脚本以 `defineExtension` 声明提供的服务、必选/可选依赖、事件与中间件、普通工具和宿主能力。激活后进入与 Go 扩展相同的运行代、服务、事件和工具机制。服务调用、事件 `next` 与宿主能力调用都经过窄桥接，不接触原始宿主对象。事件 `next` 只在瀑布流中间件中允许调用一次。不要从下游同步调用仍在等待 `next` 返回的同一个 VM。实验适配器会拒绝这类循环调用，不承诺支持重入。
 
 宿主能力由 `CapabilityGate` 的 `Stage` 与 `Commit` 管理。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只收到宿主签发的 `CapabilityScope`，包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。
 
-实例适配器要求宿主提供 `SessionAllowed`。工具展示和执行均须通过前台请求、会话、平台及操作人身份检查。字段缺失或回调拒绝时，宿主不会调用工具。受控适配器的工具入口还会通过 `Handle.CheckExtensionCall` 复核精确发布句柄和当前授权。`CallTool` 进入 VM 前与取得 VM gate 后、每次桥接副作用前以及接受结果前都会再次复核。通用工具运行时在准入时验证请求快照、策略和注册检查，不自动为所有 Go 工具的结果再执行检查。
+受控扩展的注册、事件和服务调用不要求实例创建官方 Agent。工具注册也不授予调用权限：实例适配器要求宿主提供 `SessionAllowed`，缺少可信前台请求来源时，即使设置了 `ModelVisible` 也不能展示或执行工具。工具展示和执行均须通过前台请求、会话、平台及操作人身份检查。字段缺失或回调拒绝时，宿主不会调用工具。受控适配器的工具入口还会通过 `Handle.CheckExtensionCall` 复核精确发布句柄和当前授权。`CallTool` 进入 VM 前与取得 VM gate 后、每次桥接副作用前以及接受结果前都会再次复核。通用工具运行时在准入时验证请求快照、策略和注册检查，不自动为所有 Go 工具的结果再执行检查。
+
+工具授权和 Agent 内容审查是两道独立检查。模型返回的工具参数不是执行许可，模型正文也不是已批准投递的回复。可信 Go 适配器负责绑定主体、调用场景和审查阶段；插件不能通过参数自报为 Mock、替换审查结论或读取审计详情。`TestPluginAgentGateWithoutEngine` 验证的是无官方引擎时的检查与模型切换，不是 TS Agent 的开放注册入口。
+
+`agentservice.Delivery` 仅供可信 Go 适配器处理审核后的回复和投递状态。SDK 不接收官方 Agent 的原始模型消息、内部对话记录、模型续接状态或平台确认标识。收到模型文本或流式增量不代表消息已投递，受控扩展也不能据此确认平台发送成功。
+
+### 用 TypeScript 提供定时 Agent
+
+[extension-agent](examples/extension-fixture/agent.ts) 调用 [provideScheduledAgent](src/agent.ts) 注册 `agent` 的 `scheduled` 操作，并用 `requireModel(core)` 声明对 `model` 的依赖。启用 `plugins` 构建后，可信 Go 调用方通过 `Manager.RegisterControlledAgent` 为当前运行实例注册固定摘要制品。显式授予 `agent.query` 后，授权处理器还须对 `authorize` 收到的工具名数组返回 JSON 布尔值 `true`。调度器独立核验任务授权、只读声明和版本。实例重建需要重新注册和授权。普通 JSON 扩展不能声明 `agent`。
+
+示例在注册时访问 `core.storage.kv`，因此还要在 `RequiresServices` 中声明 `storage`。每轮首次调用模型前，示例读取自己名下的 `forecast.units`。`metric` 和 `imperial` 分别选择摄氏和华氏提示，缺失或未知值沿用默认提示。查询续接复用本轮提示。示例不会将任意 KV 文本拼进提示词，也不会保存指令、工具结果或对话记录。
+
+实例和插件 ID 共同确定 KV 的归属。提供同名 `agent` 服务不会获得其他插件的数据。停用 `storage` 时示例进入等待状态，恢复后重新激活。`TestPluginScheduledTypeScriptStorage` 和 `TestPostgresScheduledTypeScriptStorage` 验证重开原库和恢复实例 ZIP 后的偏好隔离与重新授权。
+
+每一步接收任务指令、计划时间、时区、可用工具和临时安全提醒。脚本选择一种结果。
+
+| 返回值 | 后续处理 |
+| --- | --- |
+| `{ query, state }` | 按批审核并执行查询。下一步通过 `continuation.state` 取回本轮 JSON 状态，`continuation.results` 按请求顺序返回已审核的结果。 |
+| `{ output }` | 可信层检查完整正文，调度器负责投递或返回预览。 |
+| `{ silent: true }` | 正常结束，不投递。 |
+
+示例每步最多调用一次 `model.chat`，使用 `dialogue` 和同一份任务路由快照，输出上限为 2048 tokens。查询累计最多四次，单次参数、单次结果和最终正文各限 8192 字节。工具返回值通过受控服务传递，普通能力的 4096 字节限制保持不变。模型计量、路由、任务身份和预览权限由可信代码决定。取消、撤权或依赖停用会丢弃迟到的正文，已完成的模型请求仍计入用量。
+
+脚本按名称选用本轮工具，可信适配器将原始定义交给模型，避免 JavaScript 数值转换改写工具约束。工具续接的原生签名只留在可信侧。只有本轮提示、调用和已审查结果完整匹配时才恢复对应状态，原生提供方仍校验端点、协议、模型与消息指纹。分段正文按顺序提取非空文本，以换行拼接后统一审查。
+
+`TestPluginScheduledTypeScriptAgent` 验证同一调度器切换 Go 和 TS Agent，并分别使用 Go 和 TS 模型。`TestPluginScheduledTypeScriptColdStart` 在从未注册官方 Agent 的实例里运行双 TS 组合。该示例只处理定时任务。
+
+### 用 TypeScript 提供单轮普通 Agent
+
+[extension-dialogue-agent](examples/extension-fixture/dialogue-agent.ts) 用 [provideDialogueAgent](src/agent.ts) 只注册 `agent.dialogue` 操作，只依赖 `model`。这是隔离装配的单轮实验，不替换生产对话入口。**可信侧必须单独授予 `agent.dialogue` 能力**，脚本才会收到本轮真实的会话 ID `sessionId`、平台 `platform` 和发言者 ID `actorId`。同名服务、旧运行代的授权或定时任务的 `agent.query` 都不能代替这次授权。脚本不继承其他 Agent 的权限或会话历史，也不能更改模型路由、用量账本或投递状态。
+
+回调还收到入口审核后的 `text`（可能已脱敏）、本轮可见的 `tools`、临时提醒 `warning` 和可选的 `continuation`。可返回 `{ output }`、`{ silent: true }` 或 `{ query, state }`。`query` 必须原样交回本步模型的工具调用；只有另行授权给当前会话和发言者的普通扩展工具可执行。示例不添加 `stay_silent` 工具。它每步调用一次 `model.chat('dialogue', ...)`，使用固定系统提示和收到的文本，不把身份字段发送给模型、写入日志或保存到 KV。提醒只插在本次请求的第 2 条消息，不保存在 `state` 中。续接时保留助手原文和工具调用，按调用 ID 对应的顺序追加 `continuation.results` 中已审核的结果。新一轮从空历史开始。正文由可信侧完整审核后才可分块交付，不实时转发模型增量。
+
+### 其他受控扩展
 
 `balance-query` 通过公共服务 `balance` 的 `configured` 和 `query` 操作探测可用性和查询余额。`configured` 表示提供方是否已配置，不授予执行权限。替换提供方不会重置 `balance_query` 的单项开关，也不会把内置提供方的凭据交给 TS。
+
+每次前台请求都需要自己的工具快照。无引擎装配在执行前和返回结果前都会检查原请求是否仍有效。切换会话、更新会话版本或重新绑定同一身份后，都不能沿用旧调用。
+
+`TestPluginBalanceReplacementWithoutEngine` 验证在不创建官方 Agent 的实例里，原生 `balance_query` 也能调用受控 TS 提供的 `balance` 服务。提供服务、注册工具和取得工具调用授权是三件不同的事。普通扩展的前台授权不授予原生工具。余额查询授权不包含 `search_chat_history` 或 `read_tool_history`。
 
 真实 `balance_query` 替换已有集成测试覆盖。停用内置 `balance` 后，`balance-query` 进入等待。启动受控 TS provider 后，`balance` 由其提供，`balance-query` 以新运行代恢复，`balance_query` 返回 provider 结果。停用该 provider 并重新启用内置 `balance` 后，原提供方与工具恢复。原生 `balance` 仍活跃时，新 provider 声明 `balance` 返回冲突且不扰动原提供方。显式停用后旧句柄失效，不能调用新 provider。
 
@@ -58,6 +96,8 @@ export const consumer = defineExtension((core) => {
 
 普通工具仍须由宿主适配器发布到实例级共享工具目录，遵守保留名、冲突、运行代与执行授权边界。旧的 `plugin__<PluginID>__<LocalName>` 工具名和已有配置继续保留。同一本地名可在不同插件 ID 下共存。旧工具的实例工具开关和已有配置按原名称生效，不因普通扩展或服务迁移而重命名、合并或改写。五份原始 P7 制品摘要及原有插件管理、信任与授权流程保持原样。
 
+选装 P7 的实例无需官方 Agent 即可激活和重载已审批的普通制品。没有可信前台会话时，工具不可见也不可调用。普通 P7 工具按完整注册名实时检查 `DISABLED_TOOLS`，已取得的快照也不能调用停用的工具。纯 Host 不启动旧 VM；缺少 Sticker 后端或未装配 P7 VM 时，已选择插件模式的实例不会自动回退到 Go。受控扩展不能借用 P7 或原生插件的 ID，即使对应插件未装配；这不限制其他 ID 提供同名公共服务。
+
 安装工作区依赖并生成 Go 协议代码（`buf generate --template buf.gen.yaml`）后，在仓库根目录执行以下命令。`build` 会准备 Go 插件测试需要嵌入的原有受信制品，不会修改信任清单。
 
 ```sh
@@ -67,11 +107,11 @@ pnpm --filter frostagent_core test
 go test -tags plugins,purego ./internal/pluginpoc -run '^(TestExtension|TestCapability)'
 go test -tags plugins,purego ./internal/pluginstorage
 go test -tags plugins,purego ./internal/modelservice/modelts
-go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension'
+go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltinStoragePluginRuntimeLifecycle|TestModelExtension|TestControlledModelExtension|TestPluginAgentGateWithoutEngine|TestPluginScheduled'
 go test ./internal/toolruntime ./internal/llm -run '^TestExtension'
 ```
 
-`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle)、[fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle)、[fixtures/extension-resources.bundle](fixtures/extension-resources.bundle)、[fixtures/extension-model.bundle](fixtures/extension-model.bundle) 和 [fixtures/extension-model-consumer.bundle](fixtures/extension-model-consumer.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`（包括 `model.ts`）、`src/extension.ts`、`src/model.ts`、`src/storage.ts` 或 `src/resources.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
+`pnpm --filter frostagent_core test` 会从受控 fixture 的 TypeScript 源码重新构建，并核对 [fixtures/extension-provider.bundle](fixtures/extension-provider.bundle)、[fixtures/extension-consumer.bundle](fixtures/extension-consumer.bundle)、[fixtures/extension-storage.bundle](fixtures/extension-storage.bundle)、[fixtures/extension-storage-fail.bundle](fixtures/extension-storage-fail.bundle)、[fixtures/extension-resources.bundle](fixtures/extension-resources.bundle)、[fixtures/extension-model.bundle](fixtures/extension-model.bundle)、[fixtures/extension-model-consumer.bundle](fixtures/extension-model-consumer.bundle)、[fixtures/extension-agent.bundle](fixtures/extension-agent.bundle) 和 [fixtures/extension-dialogue-agent.bundle](fixtures/extension-dialogue-agent.bundle) 是否与已提交内容一致。这些 bundle 由 `node libs/frostagent-core/extension-fixture.mjs --write` 生成。只有主动修改并审查 `examples/extension-fixture/`、`src/extension.ts`、`src/agent.ts`、`src/model.ts`、`src/storage.ts` 或 `src/resources.ts` 后才需要重新运行生成命令，并一同审查 bundle 变化。它们不是生产 Host 制品，不进入 `internal/plugins/artifacts` 或旧信任列表。
 
 受控 TypeScript 通道不提供任意目录或第三方脚本加载、在线安装或通用制品加载器。内部线路属于本阶段私有实验协议，可能调整，不能当作长期跨语言契约。普通第三方安装、稳定 SDK/API 兼容承诺和正式第三方信任边界尚未开放。在后续阶段确定稳定 SDK、跨语言契约和第三方信任边界之前，不要基于这个实验入口编写可分发插件。
 
@@ -164,7 +204,7 @@ export const plugin = defineExtension((ctx) => {
 
 管理客户端通过已鉴权的 `GET /api/instances/{id}/plugins/native` 读取当前实例的内置插件清单。请按返回的 ID 和顺序展示，使用 `enabled` 表示显式启停意愿，用 `state` 判断运行状态。例如 `balance-query` 可以同时为 `enabled=true` 和 `state=waiting`。`POST` 到同一路径并传入 `{"id":"balance","action":"disable"}` 可以停用提供方，恢复时使用 `enable`。依赖变化不会覆盖用户意愿。社区插件实现同名服务不会获得内置插件的身份、配置或管理权限。
 
-清单只包含当前运行时实际注册的定义。没有装配旧业务引擎的宿主仍可管理资源插件，但不会展示依赖旧工具目录的业务插件。清单缺项不代表插件数据可以清理，数据所有权以资源总览为准。扩展按公共服务名声明依赖，不要从内置插件列表推断服务是否可用。
+清单只包含当前运行时实际注册的定义。没有装配旧业务引擎的宿主仍可管理资源插件，选择装配模型服务时也可管理 Model Router；依赖旧业务对象的插件不会因此自动注册。清单缺项不代表插件数据可以清理，数据所有权以资源总览为准。扩展按公共服务名声明依赖，不要从内置插件列表推断服务是否可用。
 
 使用 `history-tools` 的管理开关可以同时停用 `search_chat_history` 和 `read_tool_history`。重新启用后仍尊重各工具原有的开关。该插件只控制检索，不影响归档写入。两个工具名在停用期间仍由系统保留，TypeScript 扩展不能注册同名工具，也不能通过插件 ID 获取会话档案。
 

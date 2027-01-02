@@ -37,6 +37,7 @@ import (
 // Adapter 实现 core.MessageAdapter 接口，管理 OneBot WebSocket 连接与消息收发。
 type Adapter struct {
 	fileHTTPClient     *http.Client
+	scope              *runtimescope.Scope
 	engine             *llm.Engine
 	stealer            *sticker.Stealer
 	mu                 sync.RWMutex
@@ -51,10 +52,19 @@ type Adapter struct {
 
 // NewAdapter 创建一个新的 OneBot 适配器实例。
 func NewAdapter(engine *llm.Engine) *Adapter {
-	return &Adapter{
-		engine: engine,
-		conns:  make(map[*wsConnection]struct{}),
+	var scope *runtimescope.Scope
+	if engine != nil {
+		scope = engine.Scope
 	}
+	a := NewDeliveryAdapter(scope)
+	a.engine = engine
+	return a
+}
+
+// NewDeliveryAdapter owns the instance's connections and action responses.
+// Inbound events require a separate, trusted dialogue consumer.
+func NewDeliveryAdapter(scope *runtimescope.Scope) *Adapter {
+	return &Adapter{scope: scope, conns: make(map[*wsConnection]struct{})}
 }
 
 func (a *Adapter) SetStealer(s *sticker.Stealer) {
@@ -323,27 +333,23 @@ func (a *Adapter) Handler() http.HandlerFunc {
 			http.Error(w, "当前适配器使用正向 WebSocket（FA 作为客户端）", http.StatusConflict)
 			return
 		}
-		if a.engine != nil {
-			done, ok := a.engine.Enter()
-			if !ok {
-				http.Error(w, "实例未启用", http.StatusServiceUnavailable)
-				return
-			}
-			defer done()
+		done, ok := a.scope.Enter()
+		if !ok {
+			http.Error(w, "实例未启用", http.StatusServiceUnavailable)
+			return
 		}
+		defer done()
 		localUpgrader := upgrader
 		if mock {
 			localUpgrader.Subprotocols = []string{directchat.Subprotocol}
 		}
-		if a.engine != nil && a.engine.Scope != nil {
-			localUpgrader.CheckOrigin = a.engine.CheckOrigin
+		if a.scope != nil {
+			localUpgrader.CheckOrigin = a.scope.CheckOrigin
 		}
 
 		conn, err := localUpgrader.Upgrade(w, r, nil)
 		if err != nil {
-			if a.engine != nil {
-				a.engine.Log().Error(logs.WEBSOCKET, fmt.Sprintf("WebSocket 升级失败: %v", err))
-			}
+			a.scope.Log().Error(logs.WEBSOCKET, fmt.Sprintf("WebSocket 升级失败: %v", err))
 			return
 		}
 		a.serveConnection(r.Context(), conn, mock, r.RemoteAddr)
@@ -351,14 +357,8 @@ func (a *Adapter) Handler() http.HandlerFunc {
 }
 
 func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, mock bool, peer string) {
-	var wsConn *wsConnection
-	if a.engine != nil {
-		wsConn = newWSConnection(conn, a.engine.Scope)
-		wsConn.engine = a.engine
-		wsConn.Scope = a.engine.Scope
-	} else {
-		wsConn = newWSConnection(conn)
-	}
+	wsConn := newWSConnection(conn, a.scope)
+	wsConn.engine = a.engine
 	wsConn.stealer = a.stealer
 	wsConn.fileHTTPClient = a.fileHTTPClient
 	wsConn.llmErrorReplies = &a.llmErrorReplies
@@ -366,7 +366,7 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 	stopCancellation := context.AfterFunc(ctx, func() { _ = wsConn.Close() })
 	defer stopCancellation()
 	a.registerConn(wsConn)
-	if a.engine != nil && a.engine.Context().Err() != nil {
+	if wsConn.Context().Err() != nil {
 		wsConn.Close()
 	}
 	defer func() {
@@ -398,16 +398,20 @@ func (a *Adapter) serveConnection(ctx context.Context, conn *websocket.Conn, moc
 		}
 	}()
 
-	if a.engine != nil {
-		a.engine.Log().Info(logs.WEBSOCKET, fmt.Sprintf("WebSocket 连接已建立: %s", peer))
+	a.scope.Log().Info(logs.WEBSOCKET, fmt.Sprintf("WebSocket 连接已建立: %s", peer))
+	reader := heartbeat.Start(wsConn.Context(), conn, wsConn.Close)
+	defer reader.Close()
+	if a.engine == nil {
+		// No trusted intake is installed. Process ACKs only, without invoking
+		// commands, history, or external dispatch outside the ingress gate.
+		a.readFrames(wsConn, reader, nil)
+		return
 	}
 
 	// Keep the sole socket reader available for ACKs while synchronous intake
 	// (including sticker policy) waits. One FIFO consumer per connection keeps
 	// event order and applies backpressure without dropping events on overflow.
 	inbound := make(chan model.OneBotEvent, 32)
-	reader := heartbeat.Start(wsConn.Context(), conn, wsConn.Close)
-	defer reader.Close()
 	wsConn.inFlight.Go(func() {
 		defer close(inbound)
 		a.readFrames(wsConn, reader, inbound)
@@ -421,25 +425,21 @@ func (a *Adapter) readFrames(wsConn *wsConnection, reader *heartbeat.Reader, inb
 	for {
 		_, message, err := reader.ReadMessage()
 		if err != nil {
-			if a.engine != nil {
-				if a.connectionConfig.Mode == wsclient.Forward && !wsConn.mock {
-					a.engine.Log().Warn(logs.WEBSOCKET, "正向 WebSocket 连接已断开")
-				} else {
-					a.engine.Log().Error(logs.WEBSOCKET, fmt.Sprintf("读取消息失败: %v", err))
-				}
+			if a.connectionConfig.Mode == wsclient.Forward && !wsConn.mock {
+				a.scope.Log().Warn(logs.WEBSOCKET, "正向 WebSocket 连接已断开")
+			} else {
+				a.scope.Log().Error(logs.WEBSOCKET, fmt.Sprintf("读取消息失败: %v", err))
 			}
 			break
 		}
 
-		if wsConn.handleAPIResponse(message) {
+		if wsConn.handleAPIResponse(message) || inbound == nil {
 			continue
 		}
 
 		var event model.OneBotEvent
 		if err := json.Unmarshal(message, &event); err != nil {
-			if a.engine != nil {
-				a.engine.Log().Error(logs.WEBSOCKET, fmt.Sprintf("消息解析失败: %v", err))
-			}
+			a.scope.Log().Error(logs.WEBSOCKET, fmt.Sprintf("消息解析失败: %v", err))
 			continue
 		}
 

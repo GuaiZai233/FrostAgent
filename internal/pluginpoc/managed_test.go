@@ -99,6 +99,53 @@ func TestManagedRetirementCancelsQueuedAndInFlight(t *testing.T) {
 	}
 }
 
+func TestManagedToolSwitchDuringInvocation(t *testing.T) {
+	raw, err := os.ReadFile("../plugins/artifacts/local-upgrade.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := plugins.Verify(plugins.Local, string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "plugin__localdemo__echo"
+	var reg toolruntime.Registry
+	s := Scope{"instance", "actor", "session", 1}
+	var disabled atomic.Bool
+	var commits atomic.Int32
+	r, err := StartVerified(t.Context(), &reg, pkg, Managed{
+		Config: config(s), GrantsForPackage: pkg.Permissions(),
+		Allowed:     func(scope Scope) bool { return scope == s },
+		ToolEnabled: func(key string) bool { return key == name && !disabled.Load() },
+		Count: func(context.Context, Scope) (string, error) {
+			commits.Add(1)
+			disabled.Store(true) // Already committed; do not return the late result.
+			return "1", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for want, phase := range []string{"bridge", "completion"} {
+		disabled.Store(false)
+		ctx, snapshot := reg.Snapshot(scopeContext(t.Context(), s), func(context.Context, string) bool {
+			if phase == "bridge" && r.Resources().Busy {
+				disabled.Store(true) // After VM admission, before the count callback.
+			}
+			return true
+		})
+		call, ok := snapshot.Bind(core.ToolCall{ID: "call", Function: core.ToolCallFunction{Name: name, Arguments: `{"text":"hello"}`}})
+		if !ok {
+			t.Fatal("missing tool")
+		}
+		out, err := call.Execute(ctx)
+		if !disabled.Load() || err == nil || out.Content != "" || int(commits.Load()) != want {
+			t.Fatalf("%s: output %q, error %v, commits %d", phase, out.Content, err, commits.Load())
+		}
+	}
+}
+
 func TestManagedCanceledCandidateDisposesOnlyItsVM(t *testing.T) {
 	raw, err := os.ReadFile("../plugins/artifacts/bundled.json")
 	if err != nil {

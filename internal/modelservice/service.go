@@ -23,12 +23,24 @@ type selection struct {
 	scope    Scope
 }
 
+type resolvedChatKey struct{}
+
+// ResolvedChatTarget is available only inside the current provider operation.
+// A guest adapter can reuse the verified selection without another VM call
+// between final admission and forwarding the request.
+func ResolvedChatTarget(ctx context.Context) (Target, bool) {
+	target, ok := ctx.Value(resolvedChatKey{}).(Target)
+	return target, ok
+}
+
 type chat struct {
+	target     *Target
 	workload   Workload
 	request    core.ChatRequest
 	timeout    time.Duration
 	sink       *streamSink
 	settlement *Settlement
+	bound      *preparedChat
 }
 
 type invocation struct {
@@ -62,7 +74,7 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 	}
 	chatOperation := func(stream bool) pluginlife.Handler {
 		return operation(run, func(ctx context.Context, s Session, c chat) (*core.ChatResponse, error) {
-			if stream != (c.sink != nil) || c.workload == "" || c.workload == WorkloadEmbedding || !prepareChatData(&c.request) {
+			if stream != (c.sink != nil) || !prepareChat(c.workload, &c.request) {
 				return nil, pluginlife.ErrOperation
 			}
 			var emit func(context.Context, string) error
@@ -70,6 +82,18 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 				var closeSink func()
 				emit, closeSink = c.sink.bind(ctx)
 				defer closeSink()
+			}
+			if c.target != nil {
+				ctx = context.WithValue(ctx, resolvedChatKey{}, *c.target)
+			}
+			// Check access after route resolution and request validation, while
+			// both generations are pinned and can cancel a blocked check.
+			if c.bound != nil {
+				finish, err := c.bound.admit(ctx)
+				if err != nil {
+					return nil, err
+				}
+				defer finish()
 			}
 			out, err := s.Chat(ctx, c.workload, c.request, c.timeout, emit)
 			if err != nil {
@@ -79,6 +103,9 @@ func Provide(run *pluginlife.Run, capture func(context.Context) (Session, error)
 				return nil, pluginlife.ErrOperation
 			}
 			// Record only a completed request, before CallOperation rejects late data.
+			if c.bound != nil {
+				c.bound.settlement.record(out.Usage)
+			}
 			c.settlement.record(out.Usage)
 			return out, nil
 		})

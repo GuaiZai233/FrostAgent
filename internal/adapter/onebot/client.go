@@ -18,6 +18,11 @@ func (a *Adapter) ConfigureConnection(config wsclient.Config) {
 // Concurrent starts are ignored. CloseConnections permanently stops this
 // activation, including an in-progress handshake or reconnect delay.
 func (a *Adapter) RunClient(parent context.Context) {
+	done, ok := a.scope.Enter()
+	if !ok {
+		return
+	}
+	defer done()
 	a.mu.Lock()
 	if a.stopped || a.clientRunning || a.connectionConfig.Disabled || a.connectionConfig.Mode != wsclient.Forward {
 		a.mu.Unlock()
@@ -32,20 +37,11 @@ func (a *Adapter) RunClient(parent context.Context) {
 		a.clientCancel, a.clientRunning = nil, false
 		a.mu.Unlock()
 	}()
-	if a.engine != nil {
-		done, ok := a.engine.Enter()
-		if !ok {
-			return
-		}
-		defer done()
-		stop := context.AfterFunc(a.engine.Context(), cancel)
-		defer stop()
-	}
+	stop := context.AfterFunc(a.scope.Lifetime(), cancel)
+	defer stop()
 	wsclient.Run(ctx, a.connectionConfig, func(connection *websocket.Conn) {
 		a.serveConnection(ctx, connection, false, "正向 WebSocket")
 	}, func(message string) {
-		if a.engine != nil {
-			a.engine.Log().Warn(logs.WEBSOCKET, "onebot: "+message)
-		}
+		a.scope.Log().Warn(logs.WEBSOCKET, "onebot: "+message)
 	})
 }
