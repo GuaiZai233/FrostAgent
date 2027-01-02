@@ -198,8 +198,11 @@ func (c *pendingCall) settle(ctx context.Context, usage core.Usage, completed bo
 
 type admissionDenied struct{ error }
 
-// RejectedResponse identifies the review stage after a successful call. No
-// model text, arguments or provider state cross a failed access check.
+func (e *admissionDenied) Unwrap() error { return e.error }
+
+// RejectedResponse retains the usage of a completed call that could not be
+// delivered. A failed access check also identifies the review stage. No
+// model text, arguments or provider state cross this boundary.
 type RejectedResponse struct {
 	usage   core.Usage
 	cause   error
@@ -261,8 +264,8 @@ func (c *pendingCall) check(ctx context.Context, interrupted func(context.Contex
 	return nil
 }
 
-// ModelAdmission tracks the first request of a resumed task. Access checks
-// may run repeatedly. Only a verified model invocation consumes the checkpoint.
+// ModelAdmission tracks one model invocation. Access checks may run repeatedly.
+// Only a verified invocation counts as an iteration or consumes a checkpoint.
 type ModelAdmission struct {
 	mu              sync.Mutex
 	closed, started bool
@@ -290,7 +293,7 @@ func (a *ModelAdmission) Close() bool {
 	return a.started
 }
 
-func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Context) bool, admission *ModelAdmission) (resp *core.ChatResponse, err error) {
+func (c *pendingCall) dispatch(ctx context.Context, settlement *modelservice.Settlement, interrupted func(context.Context) bool, admission *ModelAdmission) (resp *core.ChatResponse, err error) {
 	defer recoverProvider(&resp, &err)
 	check := func(call context.Context) error {
 		if err := c.check(call, interrupted); err != nil {
@@ -324,12 +327,16 @@ func (c *pendingCall) dispatch(ctx context.Context, interrupted func(context.Con
 	} else if err := checkInterruption(c.ctx, interrupted); err != nil {
 		return nil, &admissionDenied{err}
 	}
-	call, finish, err := modelservice.WithChatAdmission(ctx, check, confirm)
+	call, finish, err := modelservice.WithChatAdmission(ctx, settlement, check, confirm)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		forwarded := finish()
+		forwarded, forwardErr := finish()
+		var denied *admissionDenied
+		if forwardErr != nil && (err == nil || errors.As(forwardErr, &denied)) {
+			resp, err = nil, forwardErr
+		}
 		if !public && c.available != nil && err == nil && resp != nil && !forwarded {
 			// An independent native adapter confirmed execution by returning a reply.
 			_ = admission.enter(ctx, true)
@@ -370,9 +377,13 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 			defer c.endCall()
 		}
 		var settlement modelservice.Settlement
-		resp, err := c.dispatch(settlement.WithContext(ctx), interrupted, admission)
+		resp, err := c.dispatch(ctx, &settlement, interrupted, admission)
+		if err == nil && resp == nil {
+			err = errors.New("provider returned no response")
+		}
+		usage, completed := settlement.Completed(resp, err)
 		var denied *admissionDenied
-		if errors.As(err, &denied) {
+		if !completed && errors.As(err, &denied) {
 			// No model was invoked. Release in this worker without holding a
 			// subagent slot. Wait still covers the outstanding reservation.
 			done <- result{err: denied.error}
@@ -381,10 +392,11 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 			}
 			return
 		}
-		if err == nil && resp == nil {
-			err = errors.New("provider returned no response")
+		if completed && err != nil {
+			err = &RejectedResponse{cause: err, usage: usage}
+		} else if completed {
+			resp = withSettledUsage(resp, usage)
 		}
-		usage, completed := settlement.Completed(resp, err)
 		var commitErr error
 		if c.state != nil {
 			commitErr = c.settle(ctx, usage, completed, err)
@@ -414,6 +426,21 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 	case <-ctx.Done():
 		return nil, ctx.Err(), nil
 	}
+}
+
+// Keep the original response and usage metadata when the counts match. An
+// adapter may rebuild the response or edit its usage after a successful call.
+func withSettledUsage(resp *core.ChatResponse, usage core.Usage) *core.ChatResponse {
+	var reported core.Usage
+	if resp.Usage != nil {
+		reported = *resp.Usage
+	}
+	if reported.PromptTokens == usage.PromptTokens && reported.CompletionTokens == usage.CompletionTokens && reported.TotalTokens == usage.TotalTokens {
+		return resp
+	}
+	result := *resp
+	result.Usage = &usage
+	return &result
 }
 
 // ChatRecovered turns a provider panic into an error so the caller's worker

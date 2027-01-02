@@ -618,16 +618,16 @@ loop:
 		var resp *core.ChatResponse
 		var commitErr error
 		if err == nil {
+			step := new(agentservice.ModelAdmission)
 			if claimed != nil && i == 0 {
-				resp, err, commitErr = call.ChatWithAdmission(runCanceled, &admission)
-			} else {
-				resp, err, commitErr = call.Chat(runCanceled)
+				step = &admission
 			}
+			resp, err, commitErr = call.ChatWithAdmission(runCanceled, step)
 			var rejected *agentservice.RejectedResponse
 			if errors.As(err, &rejected) {
 				report.TotalTokens += rejected.Usage().TotalTokens
 			}
-			if rejected != nil || !errors.Is(err, denied) {
+			if step.Close() {
 				report.Iterations = i + 1
 			}
 		}
