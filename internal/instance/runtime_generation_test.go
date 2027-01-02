@@ -269,9 +269,10 @@ func exerciseRuntimePublication(t *testing.T, failActivation bool) {
 			if b.enabled && err != nil {
 				return err
 			}
-			models := newRuntimeModels(b)
-			models.vision = vision
-			if err := configureLegacyAgent(b, connection, models, newRuntimeSandbox(b)); err != nil {
+			initRuntimeModels(b)
+			initRuntimeNativeTools(b)
+			b.models.vision = vision
+			if err := configureLegacyAgent(b, connection, newRuntimeSandbox(b)); err != nil {
 				return err
 			}
 			if failActivation {

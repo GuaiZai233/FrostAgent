@@ -174,7 +174,7 @@ func TestDialogueTerminalFinalization(t *testing.T) {
 			events := observeDialogue(t, e)
 			result := e.RunMessagesWithContext([]ChatMessage{{Role: "user", Content: "fixture"}}, run)
 			events.check(t, 2, 0, false)
-			if result.Error != nil || result.LLMFailed || result.FinalMessage != nil || !result.MemoryWritten || result.Usage != (core.Usage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13}) {
+			if result.Error != nil || result.LLMFailed || result.finalMessage != nil || !result.MemoryWritten || result.Usage != (core.Usage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13}) {
 				t.Fatalf("terminal result=%+v", result)
 			}
 			if result.Silent != (name == StaySilentToolName) || result.StaySilentCalled != result.Silent || result.Banned != (name == security.BanUserToolName) {

@@ -241,7 +241,7 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 		return nil
 	}
 	e.Log().InfoWithConsoleSummary(logs.SYSTEM, "【触发主动感知逻辑】 "+target.SessionID, "【触发主动感知逻辑】")
-	result := e.RunMessagesWithContext(messages, RunContext{
+	result := e.RunForDelivery(messages, RunContext{
 		Context: ctx, Turn: turn, Epoch: epoch, SessionID: target.SessionID, Owner: owner, OwnerType: ownerType,
 		ActorUserID: actor, ActorPlatform: actorPlatform, AdapterID: target.AdapterID, InstanceID: e.InstanceID,
 		RouteScope: modelservice.Scope{Platform: target.Platform, GroupID: groupID}, Proactive: true, Awareness: true, RouteSnapshot: routeSnapshot,
@@ -252,7 +252,7 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 			}
 			return sendMessages(parts)
 		},
-	})
+	}, deliveries)
 	if result.Error != nil || result.OutputBlocked || result.Silent || turn.Interrupted() || IsPlaceholderFinal(result.Content) {
 		return
 	}
@@ -260,7 +260,6 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 	if deliveries.Text() != "" {
 		return
 	}
-	deliveries.SetFinalMessage(result.FinalMessage)
 	parts := replyformat.SplitLimited(result.Content, replyformat.Enabled(e.Getenv), replyformat.ParseLimit(e.Getenv(replyformat.LimitEnvKey)))
 	for _, part := range parts {
 		if err := sendMessages([]proactive.AwarenessMessage{{Type: "plain", Text: part}}); err != nil {
@@ -268,6 +267,9 @@ func (s *AwarenessService) Trigger(parent context.Context, target AwarenessTarge
 			return
 		}
 		e.RecordBotMessage(false)
-		e.ObserveFinalACK(&result)
+		e.ObserveFinalACK(deliveries)
+	}
+	if len(parts) != 0 {
+		deliveries.acknowledgeDirectFinal(strings.Join(parts, "\n"))
 	}
 }

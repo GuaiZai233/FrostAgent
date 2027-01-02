@@ -3,10 +3,86 @@ package modelservice
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"slices"
 
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 )
+
+func prepareChat(workload Workload, req *core.ChatRequest) bool {
+	return workload != "" && workload != WorkloadEmbedding && prepareChatData(req)
+}
+
+// A forwarding adapter has access to the caller's slices and nested maps. Keep
+// the exact typed input used for pricing separate, including native signatures
+// and large schema numbers. Only call this after prepareChatData succeeds.
+func copyChatInput(req core.ChatRequest) *core.ChatRequest {
+	req.Messages = slices.Clone(req.Messages)
+	for i := range req.Messages {
+		m := &req.Messages[i]
+		m.ToolCalls = slices.Clone(m.ToolCalls)
+		if m.ProviderState != nil {
+			state := *m.ProviderState
+			state.Content = slices.Clone(state.Content)
+			m.ProviderState = &state
+		}
+		if parts, ok := m.Content.([]core.ContentPart); ok {
+			parts = slices.Clone(parts)
+			for j, part := range parts {
+				if part.ImageURL != nil {
+					parts[j].ImageURL = new(*part.ImageURL)
+				}
+				if part.InputAudio != nil {
+					parts[j].InputAudio = new(*part.InputAudio)
+				}
+				if part.VideoURL != nil {
+					parts[j].VideoURL = new(*part.VideoURL)
+				}
+			}
+			m.Content = parts
+		}
+	}
+	req.Tools = slices.Clone(req.Tools)
+	for i := range req.Tools {
+		req.Tools[i].Parameters = copySchema(req.Tools[i].Parameters)
+	}
+	return &req
+}
+
+func copySchema(m map[string]any) map[string]any {
+	out := maps.Clone(m)
+	for key, value := range m {
+		out[key] = copySchemaValue(value)
+	}
+	return out
+}
+
+func copySchemaValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return copySchema(v)
+	case []any:
+		out := slices.Clone(v)
+		for i, item := range v {
+			out[i] = copySchemaValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := slices.Clone(v)
+		for i, item := range v {
+			out[i] = copySchema(item)
+		}
+		return out
+	case map[string]string:
+		return maps.Clone(v)
+	case []string:
+		return slices.Clone(v)
+	case json.RawMessage:
+		return slices.Clone(v)
+	default:
+		return value
+	}
+}
 
 // Check both open-ended fields before any provider can execute consumer code
 // through a custom marshaler. Only legacy JSON content needs conversion. All
