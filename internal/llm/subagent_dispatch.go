@@ -296,7 +296,7 @@ func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}
 			report.SecurityNotice = security.MediumRiskWarningNotice
 		}
 	}
-	if delivery.Err() == nil && !runCanceled(delivery) {
+	if e.subagentAccess(delivery, child) == nil && !child.modelRetired() && !runCanceled(delivery) {
 		complete(delivery, job.ticket, report, child.Billing)
 	}
 }

@@ -20,6 +20,10 @@ func reviewContext(ctx context.Context) context.Context {
 	return pluginlife.CarryCallPathMarkers(reviewLifetime{ctx}, ctx)
 }
 
+func (run RunContext) modelRetired() bool {
+	return run.RouteSnapshot != nil && !run.RouteSnapshot.Available()
+}
+
 // Legacy tool-result and child reviews share the original model consumer.
 // An Agent plugin has its own consumer, whose ticket the classifier cannot use.
 func (e *Engine) classifierContext(ctx context.Context) context.Context {

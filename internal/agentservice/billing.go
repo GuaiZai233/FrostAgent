@@ -121,10 +121,15 @@ func (c *pendingCall) endCall() {
 	if c.leave != nil {
 		defer c.leave()
 	}
-	b := c.state
-	if b == nil {
-		return
+	if c.state != nil {
+		c.finishSettlement()
 	}
+}
+
+// A receipt waits for money and usage, not for the final access check. The
+// plugin generation still owns that worker until its callback returns.
+func (c *pendingCall) finishSettlement() {
+	b := c.state
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.pending, c)

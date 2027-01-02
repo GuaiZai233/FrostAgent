@@ -38,6 +38,10 @@
 
 `TestDialogueBillingAccessAudit` 核对计费开启时权限存储故障的阶段日志、安全提示及真实锁号静默。`TestDialogueBillingInterruptedDraft` 检查上游使用不同角色时，打断后的实际模型输入只保留有效内容。
 
+`TestModelAdmissionReservedInput` 和 `TestModelAdmissionInvalidBeforeHold` 核对普通和流式转发的原始输入，以及首次赠送前的请求校验。`TestModelAdmissionCancelFinalAccess` 验证结算后的权限查询不能阻塞打断或后继回执。`TestModelAdmissionTimeoutCommitting` 验证两笔同账本的调用分别报告各自用量。
+
+`TestModelAdmissionRevokedDuringReview` 覆盖分类期间锁号、模型换代和同一发言者打断。`TestInterruptedSkillWriter` 让另一个技能存储句柄持写锁等待数据库连接，验证读取目录、生成提示、应用激活和清理失效技能时均可取消，过期快照不能修改会话。
+
 `TestModelAdmissionForwardOutcome` 验证失败转发不能用缓存结算，独立统计和响应改写不会覆盖真实用量。`TestModelAdmissionReportAfterForward` 核对模型退役、响应复制、后处理失败和准入前拒绝时的报告。
 
 `TestInterruptedSkillDuringModelSelection` 验证选路或等候技能数据库连接时锁号不会在解锁后的请求中激活排队技能，并覆盖连接等待期间再次打断的交接。`TestModelAdmissionRejectedUsage` 区分被拒绝交付的单次用量与任务链累计用量。`TestModelAdmissionForwardLifetime` 验证包装器提前退出时，未准入的调用失效，已准入的普通或流式调用仍按真实结果结算。
@@ -48,7 +52,7 @@
 
 插件激活时，引擎从本代的必选 `model` 依赖取得对话和子任务提供方。委派请求在受理前遵守发起轮次的取消。受理后的批次由实例和当前 Agent 运行代共同跟踪，普通打断不会撤销已接收的任务。连接关闭、会话重置和实例停止仍按原规则取消。执行超时后，任务仍可在独立的投递期限内汇报。
 
-停用 Agent 或失去必选模型时，旧代停止选路、排队、执行、审核和投递。运行中的完成回调收到取消信号。最后一项退出时才释放批次的沙箱引用与登记。沙箱探测、工具、模型适配器和计费协程可能晚于调用方返回，因此单独登记到同一运行代。已成功的调用仍按真实用量结算，未使用的预扣释放一次。停用会等待这些工作退出，随后撤销空闲定时器。已经开始的沙箱释放也受本代取消和等待约束。
+停用 Agent 或失去必选模型时，旧代停止选路、排队、执行、审核和投递。运行中的完成回调收到取消信号。最后一项退出时才释放批次的沙箱引用与登记。沙箱探测、工具、模型适配器和计费协程可能晚于调用方返回，因此单独登记到同一运行代。已成功的调用仍按真实用量结算，未使用的预扣释放一次。`TestAgentBillingRetiresFinalGuard` 验证最后一次访问检查尚未退出时，已结算的回执与被取消的调用方可先返回。停用仍会等待这次检查和其他本代工作退出，随后撤销空闲定时器。已经开始的沙箱释放也受本代取消和等待约束。
 
 `TestDispatchSubagentsRetiresWithPlugin` 验证直接停用、模型依赖缺失、旧代拒绝和新代恢复。`TestSubagentRetiresDuringSelection` 覆盖选路查询、委派和直接运行。`TestSubagentRetirementWaitsForWorker` 与 `TestSubagentRetirementReleasesReservation` 验证调用方先返回后的收尾、迟到预扣及未使用的预扣。测试在真实插件激活时取得引擎，公开 `agent` 服务目前仍只发布定时操作。
 

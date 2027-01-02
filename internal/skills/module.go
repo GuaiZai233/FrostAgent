@@ -73,7 +73,7 @@ func (m *Module) ActivateSnapshot(ctx context.Context, turn Turn, name, argument
 			return false, err
 		}
 	}
-	return m.Store.WithSnapshot(snapshot, func() error {
+	return m.Store.withSnapshot(ctx, snapshot, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -144,7 +144,7 @@ func (m *Module) Prompt(ctx context.Context, turn Turn) (string, error) {
 // confirmed that both the session epoch and the full activation tuples match.
 func (m *Module) ReconcileSnapshot(ctx context.Context, runEpoch uint64, snapshot Snapshot, sess Session, active map[string]Activation, epoch uint64) (bool, error) {
 	current := true
-	applied, err := m.Store.WithSnapshot(snapshot, func() error {
+	applied, err := m.Store.withSnapshot(ctx, snapshot, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

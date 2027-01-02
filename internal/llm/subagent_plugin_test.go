@@ -430,6 +430,75 @@ func TestSubagentRetirementReleasesReservation(t *testing.T) {
 	}
 }
 
+func TestAgentBillingRetiresFinalGuard(t *testing.T) {
+	for _, mode := range []string{"free", "billed"} {
+		t.Run(mode, func(t *testing.T) {
+			_, graph, current := registerJobEngine(t, new(jobSession), security.NewController(t.TempDir()))
+			e := current()
+			var state *BillingRunState
+			var ledger *forwardLedger
+			if mode == "billed" {
+				ledger = trackForward(t, e, nil)
+				state = ledger.state
+			}
+			var called atomic.Bool
+			adapter := injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+				called.Store(true)
+				return textResponse("draft"), nil
+			})
+			entered, release := make(chan context.Context, 1), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			call, err := e.Billing().PrepareWithAccess(t.Context(), state, adapter, core.ChatRequest{}, "fixture", func(ctx context.Context) error {
+				if called.Load() {
+					entered <- ctx
+					<-release
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer call.Cancel()
+			result := make(chan error, 1)
+			go func() {
+				out, err, _ := call.Chat(nil)
+				if out != nil {
+					t.Error("retired guard released a draft")
+				}
+				result <- err
+			}()
+			guard := receiveInjection(t, entered)
+			disabled := make(chan error, 1)
+			go func() { disabled <- graph.Disable(AgentPluginID) }()
+			select {
+			case <-guard.Done():
+			case err := <-disabled:
+				t.Fatalf("retired before the final guard exited: %v", err)
+			case <-time.After(time.Second):
+				t.Fatal("guard did not receive cancellation")
+			}
+			if err := receiveInjection(t, result); !errors.Is(err, pluginlife.ErrRetired) && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			wait, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if ledger != nil && (!state.Wait(wait) || ledger.commits.Load() != 1 || ledger.releases.Load() != 0 || state.Usage().TotalTokens != 15) {
+				t.Fatal("receipt ownership outlived settlement")
+			}
+			select {
+			case <-disabled:
+				t.Fatal("final guard was not drained")
+			case <-time.After(40 * time.Millisecond):
+			}
+			resume()
+			if err := receiveInjection(t, disabled); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestAgentBillingRetiresActiveAdapter(t *testing.T) {
 	_, graph, current := registerJobEngine(t, new(jobSession), security.NewController(t.TempDir()))
 	e := current()

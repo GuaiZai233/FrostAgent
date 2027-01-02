@@ -3,6 +3,7 @@ package modelservice
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -155,10 +156,7 @@ type preparedChatKey struct{}
 
 type preparedChat struct {
 	snapshot       *Snapshot
-	model          string
-	route          core.RouteContext
-	bounded        bool
-	maxTokens      int
+	input          *core.ChatRequest // Private, validated copy. Nil for a native-only call.
 	mu             sync.Mutex
 	attempted      bool // Even an invalid forward makes wrapper admission provisional.
 	used           bool // Only a valid forward can claim the reservation.
@@ -213,7 +211,11 @@ func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequ
 		}
 		return ctx, nil, pluginlife.ErrRetired
 	}
-	if p, ok := provider.(*Provider); ok && p != nil {
+	var input *core.ChatRequest
+	if p, ok := provider.(*Provider); ok {
+		if p == nil || !prepareChat(p.workload, req) {
+			return ctx, nil, pluginlife.ErrOperation
+		}
 		if s == nil && req.Model != "" {
 			return ctx, nil, pluginlife.ErrRetired
 		}
@@ -228,8 +230,16 @@ func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequ
 		}
 		s, req.Model = selected, target.UpstreamModel
 		ctx = p.client.WithSnapshot(ctx, s)
+		input = copyChatInput(*req)
+	} else if s != nil {
+		// A native provider can accept data outside the public contract. It
+		// can only forward a request that already satisfied that contract.
+		original := *req
+		if prepareChatData(&original) {
+			input = copyChatInput(original)
+		}
 	}
-	bound := &preparedChat{snapshot: s, model: req.Model, route: req.Route, bounded: req.BoundedOutput, maxTokens: req.MaxTokens}
+	bound := &preparedChat{snapshot: s, input: input}
 	ctx = context.WithValue(ctx, preparedChatKey{}, bound)
 	if s == nil {
 		return ctx, nil, nil
@@ -267,17 +277,29 @@ func WithChatAdmission(ctx context.Context, settlement *Settlement, check, confi
 	}, nil
 }
 
-func (b *preparedChat) claim(s *Snapshot, consumer *pluginlife.Run, req core.ChatRequest) bool {
+func (b *preparedChat) claim(s *Snapshot, consumer *pluginlife.Run, req *core.ChatRequest) bool {
+	// Mark the attempt before validation, which can outlive an adapter that
+	// returns early. Do not run any data conversion under the admission lock.
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed || b.used || b.check == nil {
+		b.mu.Unlock()
 		return false
 	}
 	b.attempted, b.forwardErr = true, pluginlife.ErrRetired
-	if s == nil || s != b.snapshot || s.consumer == nil || s.consumer != consumer ||
-		req.Model != b.model || req.Route != b.route || req.BoundedOutput != b.bounded || req.MaxTokens != b.maxTokens {
+	b.mu.Unlock()
+	input := b.input
+	if s == nil || s != b.snapshot || s.consumer == nil || s.consumer != consumer || input == nil ||
+		req.Model != input.Model || req.Route != input.Route || req.BoundedOutput != input.BoundedOutput ||
+		req.MaxTokens != input.MaxTokens || !prepareChatData(req) {
 		return false
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.used || !reflect.DeepEqual(req.Messages, input.Messages) || !reflect.DeepEqual(req.Tools, input.Tools) {
+		return false
+	}
+	// Use the private copy even if a wrapper edits its input during resolve.
+	req.Messages, req.Tools = input.Messages, input.Tools
 	b.used = true
 	return true
 }
@@ -314,7 +336,7 @@ func (p *Provider) invokeChat(ctx context.Context, req core.ChatRequest, sink *s
 		s = p.client.snapshot(ctx)
 	} else {
 		s, _ = ctx.Value(snapshotKey{}).(*Snapshot)
-		if !bound.claim(s, p.client.consumer(), req) {
+		if !bound.claim(s, p.client.consumer(), &req) {
 			return nil, pluginlife.ErrRetired
 		}
 		// Only the winning claim can publish its result. Invalid retries and
@@ -331,7 +353,7 @@ func (p *Provider) invokeChat(ctx context.Context, req core.ChatRequest, sink *s
 		if err != nil {
 			return nil, err
 		}
-		if selected != s || actual.UpstreamModel != bound.model {
+		if selected != s || actual.UpstreamModel != req.Model {
 			return nil, pluginlife.ErrRetired
 		}
 		target = &actual
