@@ -16,6 +16,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/model"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/tools"
 	"github.com/gorilla/websocket"
 )
@@ -171,6 +172,108 @@ func TestOneBotQueuedPokeStartsIndependentTask(t *testing.T) {
 	}
 }
 
+func TestOneBotBillingLockDuringFirstReserveIsSilent(t *testing.T) {
+	for _, event := range []model.OneBotEvent{privateEvent(11, 1), groupEvent(20, "fixture")} {
+		for _, mode := range []string{"reserved", "insufficient", "unavailable", "after commit"} {
+			t.Run(event.MessageType+"/"+mode, func(t *testing.T) {
+				server, state := mockAlcyoneBillingServer(t)
+				defer server.Close()
+				var calls atomic.Int32
+				engine := newTestEngine(runtimeInjectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+					calls.Add(1)
+					return &core.ChatResponse{Message: core.ChatMessage{Role: core.RoleAssistant, Content: "secret-draft"}, Usage: &core.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3}}, nil
+				}))
+				engine.Scope = newTestScopeWithEnv(t, map[string]string{"ENABLE_AT_IN_GROUP_MSG": "true"})
+				engine.Security = security.NewController(t.TempDir())
+				enableBilling(server.URL)(engine)
+				reserved := make(chan struct{})
+				lock := sync.OnceFunc(func() {
+					principal, err := security.NewPrincipal("onebot", fmt.Sprint(event.UserID))
+					if err != nil || engine.Security.Lock(principal, "locked during reserve") != nil {
+						t.Error("failed to lock sender")
+					}
+					close(reserved)
+				})
+				if mode == "after commit" {
+					state.balanceHandler = func(w http.ResponseWriter, _ *http.Request) {
+						lock()
+						_ = json.NewEncoder(w).Encode(map[string]any{"data": billing.BalanceResult{Exists: true, BalanceMinor: 50}})
+					}
+				} else {
+					state.reserveHandler = func(w http.ResponseWriter, _ *http.Request) {
+						lock()
+						result := billing.LLMReservationResult{ReservationID: "hold", Decision: billing.DecisionReserved}
+						switch mode {
+						case "insufficient":
+							result = billing.LLMReservationResult{Decision: billing.DecisionInsufficient}
+						case "unavailable":
+							http.Error(w, "unavailable", http.StatusServiceUnavailable)
+							return
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"data": result})
+					}
+				}
+				srv, url := startReplyWSTestServer(t, engine)
+				defer srv.Close()
+				conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				event.PostType = "message"
+				if err := conn.WriteJSON(event); err != nil {
+					t.Fatal(err)
+				}
+				var sends []string
+				stopped := make(chan struct{})
+				go func() {
+					defer close(stopped)
+					for {
+						var a model.OneBotAction
+						if conn.ReadJSON(&a) != nil {
+							return
+						}
+						if strings.HasPrefix(a.Action, "send_") {
+							body, _ := json.Marshal(a.Params)
+							sends = append(sends, string(body))
+						}
+						if conn.WriteJSON(map[string]any{"status": "ok", "retcode": 0, "echo": a.Echo, "data": map[string]any{"group_id": event.GroupID, "group_name": "fixture"}}) != nil {
+							return
+						}
+					}
+				}()
+				select {
+				case <-reserved:
+				case <-time.After(3 * time.Second):
+					t.Fatal("no reservation")
+				}
+				key := fmt.Sprintf("private:%d", event.UserID)
+				if event.MessageType == "group" {
+					key = fmt.Sprintf("group:%d", event.GroupID)
+				}
+				waitTurnEnd(t, engine.SessionManager.GetOrCreate(key), event.UserID)
+				_ = conn.Close()
+				<-stopped
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				if mode == "after commit" {
+					if len(sends) != 1 || strings.Contains(sends[0], "secret-draft") || !strings.Contains(sends[0], "输入: 2, 输出: 1") || state.releaseCount != 0 || state.commitCount != 1 || calls.Load() != 1 {
+						t.Fatalf("expected only a receipt after lock: %v", sends)
+					}
+					return
+				}
+				wantReleases := 0
+				if mode == "reserved" {
+					wantReleases = 1
+				}
+				if len(sends) != 0 || state.releaseCount != wantReleases || calls.Load() != 0 || state.commitCount != 0 {
+					t.Fatalf("sends=%v releases=%d models=%d commits=%d", sends, state.releaseCount, calls.Load(), state.commitCount)
+				}
+			})
+		}
+	}
+}
+
 func TestOneBotInjectionEarlyRejectionRetainsBillingReceipt(t *testing.T) {
 	for _, kind := range []string{"oversize", "vision-balance"} {
 		t.Run(kind, func(t *testing.T) {
@@ -191,6 +294,9 @@ func TestOneBotInjectionEarlyRejectionRetainsBillingReceipt(t *testing.T) {
 			if kind == "vision-balance" {
 				engine.VisionProvider = engine.Provider
 				state.balanceHandler = func(w http.ResponseWriter, _ *http.Request) {
+					// A refusal now waits for the interrupted charge. Let the old
+					// model finish as the first balance lookup observes no funds.
+					releaseOnce.Do(func() { close(release) })
 					json.NewEncoder(w).Encode(map[string]any{"data": billing.BalanceResult{Exists: true, BalanceMinor: 0}})
 				}
 			}

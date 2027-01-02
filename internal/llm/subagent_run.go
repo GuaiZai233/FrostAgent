@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
@@ -99,7 +99,15 @@ func (e *Engine) SubagentRouteError(runCtx RunContext) error {
 	if ctx == nil {
 		ctx = e.Context()
 	}
-	_, err := e.resolveSubagentTarget(ctx, runCtx)
+	ctx, leave, ok := e.enterAgent(ctx)
+	if !ok {
+		return context.Canceled
+	}
+	defer leave()
+	_, _, err := e.resolveSubagentTarget(ctx, runCtx)
+	if runCanceled(ctx) {
+		return context.Canceled
+	}
 	return err
 }
 
@@ -110,18 +118,17 @@ func (e *Engine) ReportSubagentFailure(runCtx RunContext, err error) string {
 	return e.Log().ReportError(logs.TOOL, "子Agent内部错误", err, runCtx.SessionID)
 }
 
-func (e *Engine) resolveSubagentTarget(ctx context.Context, runCtx RunContext) (modelservice.Target, error) {
+func (e *Engine) resolveSubagentTarget(ctx context.Context, runCtx RunContext) (*modelservice.Snapshot, modelservice.Target, error) {
 	if e.SubagentProvider == nil {
-		return modelservice.Target{}, ErrSubagentUnavailable
+		return nil, modelservice.Target{}, ErrSubagentUnavailable
 	}
 	if e.Models == nil {
-		return modelservice.Target{UpstreamModel: e.ModelName}, nil
+		return nil, modelservice.Target{UpstreamModel: e.ModelName}, nil
 	}
-	snapshot := runCtx.RouteSnapshot
-	if snapshot == nil {
-		snapshot = e.Models.Snapshot(ctx)
+	if runCtx.RouteSnapshot != nil {
+		ctx = e.Models.WithSnapshot(ctx, runCtx.RouteSnapshot)
 	}
-	return snapshot.Resolve(ctx, modelservice.WorkloadSubagent, runCtx.RouteScope)
+	return e.Models.ResolveForTurn(ctx, modelservice.WorkloadSubagent, runCtx.RouteScope)
 }
 
 func (e *Engine) subagentMaxIterations(def subagent.Definition) int {
@@ -180,48 +187,6 @@ func (e *Engine) prepareSubagentWorkDir(ctx context.Context, runCtx RunContext, 
 	return true
 }
 
-// calledProvider records that the provider was actually invoked: the settle
-// worker may decline to call it (for example after cancellation).
-type calledProvider struct {
-	core.LLMProvider
-	admission *providerAdmission
-}
-
-func (p calledProvider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
-	if !p.admission.admit() {
-		return nil, context.Canceled
-	}
-	return p.LLMProvider.Chat(ctx, req)
-}
-
-// providerAdmission makes "the provider was invoked" and "the claimed
-// checkpoint was given back" mutually exclusive: once the run closes it, a
-// late worker can no longer start a provider call with the abandoned
-// follow-up.
-type providerAdmission struct {
-	mu     sync.Mutex
-	called bool
-	closed bool
-}
-
-func (a *providerAdmission) admit() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
-		return false
-	}
-	a.called = true
-	return true
-}
-
-// close stops further admissions and reports whether the provider was invoked.
-func (a *providerAdmission) close() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.closed = true
-	return a.called
-}
-
 // subagentAccess checks admission within the run deadline.
 func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
 	return e.securityAccessContext(ctx, runCtx)
@@ -232,9 +197,14 @@ func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
 // hold the run past its deadline. After the deadline the probe's result is
 // ignored and the run gets no sandbox.
 func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, workDir string) bool {
+	probe, leave, ok := e.enterAgent(ctx)
+	if !ok {
+		return false
+	}
 	done := make(chan bool, 1)
 	sandboxUse := e.reserveRunSandbox(runCtx)
 	go func() {
+		defer leave()
 		defer sandboxUse.Done()
 		// A panicking backend must not take the process down from a goroutine
 		// the task worker's recovery cannot see.
@@ -244,11 +214,11 @@ func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, wo
 				done <- false
 			}
 		}()
-		if !sandboxUse.Wait(ctx) {
+		if !sandboxUse.Wait(probe) || runCanceled(probe) {
 			done <- false
 			return
 		}
-		done <- e.prepareSubagentWorkDir(ctx, runCtx, workDir)
+		done <- e.prepareSubagentWorkDir(probe, runCtx, workDir)
 	}()
 	select {
 	case ready := <-done:
@@ -386,7 +356,16 @@ func (e *Engine) sessionEpoch(sessionID string) uint64 {
 // Model calls are billed and tool calls pass the same security gates and
 // tool history as the main loop. The returned error is non-nil only when the
 // parent run was canceled; every other failure is described in the report.
-func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, task SubagentTask) (report SubagentReport, retErr error) {
+func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, task SubagentTask) (SubagentReport, error) {
+	ctx, leave, ok := e.enterAgent(parent)
+	if !ok {
+		return SubagentReport{Agent: def.Name}, context.Canceled
+	}
+	defer leave()
+	return e.runSubagent(ctx, def, task)
+}
+
+func (e *Engine) runSubagent(parent context.Context, def subagent.Definition, task SubagentTask) (report SubagentReport, retErr error) {
 	runCtx, hasRunCtx := RunContextFromContext(parent)
 	report = SubagentReport{Agent: def.Name}
 	fail := func(format string, args ...any) (SubagentReport, error) {
@@ -397,17 +376,16 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	if strings.TrimSpace(task.Task) == "" {
 		return fail("task 不能为空")
 	}
-	if e.Models != nil {
-		needsSnapshot := runCtx.RouteSnapshot == nil
-		parent = e.pinModelSnapshot(parent, &runCtx)
-		if needsSnapshot && hasRunCtx {
-			parent = context.WithValue(parent, runContextKey{}, runCtx)
-		}
-	}
-	target, err := e.resolveSubagentTarget(parent, runCtx)
+	// The run's wall-clock budget includes snapshot capture and initial routing.
+	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
+	defer cancel()
+	snapshot, target, err := e.resolveSubagentTarget(ctx, runCtx)
 	if err != nil {
 		if runCanceled(parent) {
 			return report, context.Canceled
+		}
+		if ctx.Err() != nil {
+			return fail("子Agent运行超时，模型选路未能完成。")
 		}
 		if errors.Is(err, modelservice.ErrDisabled) || errors.Is(err, ErrSubagentUnavailable) {
 			return fail("当前会话未启用子Agent模型，请不要再调用 use_subagent，直接自行完成任务。")
@@ -424,8 +402,15 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	if runCanceled(parent) || e.subagentEpochStale(runCtx) {
 		return report, context.Canceled
 	}
-	ctx, cancel := context.WithTimeout(parent, e.subagentRunTimeout())
-	defer cancel()
+	if snapshot != nil {
+		ctx = e.Models.WithSnapshot(ctx, snapshot)
+		if runCtx.RouteSnapshot == nil {
+			runCtx.RouteSnapshot = snapshot
+			if hasRunCtx {
+				ctx = context.WithValue(ctx, runContextKey{}, runCtx)
+			}
+		}
+	}
 	originEpoch := e.sessionEpoch(runCtx.SessionID)
 	storeKey := subagentRunKey{session: runCtx.SessionID, owner: runCtx.ActorUserID, agent: def.Name,
 		epoch: originEpoch, lifetime: runCtx.subagentLifetime.epoch,
@@ -441,7 +426,7 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// claimed is the checkpoint this run took; it goes back untouched when the
 	// run ends before the model was ever called with the follow-up.
 	var claimed *subagentSavedRun
-	admission := &providerAdmission{}
+	var admission agentservice.ModelAdmission
 	resumed := resumeID != ""
 	// Security warnings reach the model as a request-local system message, as
 	// in the dialogue loop; they are never written into the transcript. A
@@ -523,13 +508,21 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// cannot feed unreviewed content back to the model.
 	pendingFinal, reportReviewed := -1, false
 	defer func() {
+		// A reset forbids checkpoint writes, but must not skip validation of
+		// the returned report (including legacy calls with no explicit epoch).
+		if runCtx.modelRetired() {
+			keep = false
+			if reportReviewed {
+				report.Status, report.Report = SubagentStatusFailed, "子Agent模型调用失败：模型服务已停用。"
+			}
+		}
 		if e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
 			return
 		}
 		// Any exit before the provider was actually invoked gives the claimed
 		// checkpoint back untouched, whatever the reason (revocation, billing,
 		// cancellation): the follow-up never reached the model.
-		if claimed != nil && !admission.close() {
+		if claimed != nil && !admission.Close() {
 			report.Resumable = e.subagentRuns.restore(*claimed, time.Now())
 			return
 		}
@@ -629,54 +622,6 @@ loop:
 			break
 		}
 
-		var reservationID string
-		holdDone := func() {}
-		if billingActive {
-			var reservation llmReservation
-			var err error
-			reservation, holdDone, err = e.reserveSubagentCall(ctx, runCtx, model, reqMsgs, reqTools, fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1))
-			if err != nil {
-				holdDone()
-				if runCanceled(parent) {
-					return report, context.Canceled
-				}
-				if ctx.Err() != nil {
-					timedOut = true
-					break
-				}
-				e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID)
-				report.Status, report.Report = SubagentStatusFailed, "计费服务暂时不可用，子Agent已停止。"
-				finished = true
-				break
-			}
-			if reservation.Insufficient {
-				holdDone()
-				report.Status = SubagentStatusFailed
-				report.Report = "余额不足，子Agent已停止：" + billing.FormatInsufficientFundsMessage(reservation.BalanceMinor)
-				finished = true
-				break
-			}
-			reservationID = reservation.ID
-			// The principal may have been locked while the reservation was
-			// pending; no model call (and no charge) happens after that.
-			if err := e.subagentAccess(ctx, runCtx); err != nil {
-				e.releaseReservationAsync(reservationID, runCtx.Billing, billing.ReasonRequestCancelled)
-				holdDone()
-				if runCanceled(parent) {
-					return report, context.Canceled
-				}
-				if ctx.Err() != nil {
-					timedOut = true
-					break
-				}
-				keep = false
-				report.Status = SubagentStatusFailed
-				report.Report = "安全控制已阻止本次子Agent运行。"
-				finished = true
-				break
-			}
-		}
-
 		chatReq := core.ChatRequest{
 			Model:         model,
 			Messages:      reqMsgs,
@@ -688,9 +633,34 @@ loop:
 			TraceID:       runCtx.SessionID,
 			UsageModule:   string(modelservice.WorkloadSubagent),
 		}
-		resp, err, commitErr := e.chatAndSettle(ctx, calledProvider{LLMProvider: e.SubagentProvider, admission: admission}, chatReq, reservationID, callBilling)
-		holdDone()
-		report.Iterations = i + 1
+		denied := errors.New("安全控制已阻止本次子Agent运行。")
+		access := func(check context.Context) error {
+			if err := e.subagentAccess(check, runCtx); err != nil {
+				return denied
+			}
+			if runCanceled(ctx) || e.subagentEpochStale(runCtx) {
+				return context.Canceled
+			}
+			return check.Err()
+		}
+		call, err := e.Billing().PrepareWithAccess(ctx, callBilling, e.SubagentProvider, chatReq,
+			fmt.Sprintf("subagent %s %s step %d", def.Name, report.RunID, i+1), access)
+		var resp *core.ChatResponse
+		var commitErr error
+		if err == nil {
+			step := new(agentservice.ModelAdmission)
+			if claimed != nil && i == 0 {
+				step = &admission
+			}
+			resp, err, commitErr = call.ChatWithAdmission(runCanceled, step)
+			var rejected *agentservice.RejectedResponse
+			if errors.As(err, &rejected) {
+				report.TotalTokens += rejected.Usage().TotalTokens
+			}
+			if step.Close() {
+				report.Iterations = i + 1
+			}
+		}
 		if err != nil {
 			if runCanceled(parent) {
 				return report, context.Canceled
@@ -699,12 +669,25 @@ loop:
 				timedOut = true
 				break
 			}
-			e.Log().ReportError(logs.LLM_RESPONSE, "子Agent模型调用失败："+llmErrorType(err), err, runCtx.SessionID)
-			report.Status = SubagentStatusFailed
-			report.Report = "子Agent模型调用失败：" + llmErrorType(err)
-			if lastText != "" {
-				report.Report += "\n\n此前的进展：\n" + lastText
+			var refusal *agentservice.InsufficientFunds
+			_, billingFailed := agentservice.BillingCause(err)
+			switch {
+			case errors.Is(err, denied):
+				keep = false
+				report.Report = denied.Error()
+			case errors.As(err, &refusal):
+				report.Report = "余额不足，子Agent已停止：" + billing.FormatInsufficientFundsMessage(refusal.BalanceMinor)
+			case billingFailed:
+				e.Log().ReportError(logs.SYSTEM, billing.FormatBillingUnavailableMessage(), err, runCtx.SessionID)
+				report.Report = "计费服务暂时不可用，子Agent已停止。"
+			default:
+				report.Report = "子Agent模型调用失败：" + llmErrorType(err)
+				e.Log().ReportError(logs.LLM_RESPONSE, report.Report, err, runCtx.SessionID)
+				if lastText != "" {
+					report.Report += "\n\n此前的进展：\n" + lastText
+				}
 			}
+			report.Status = SubagentStatusFailed
 			finished = true
 			break
 		}
@@ -854,7 +837,8 @@ loop:
 	// deadline never passes); a rejection only counts while the deadline holds,
 	// otherwise it may just mean the review ran out of time.
 	passed := e.gateSubagentReport(ctx, runCtx, &report, warn)
-	if runCanceled(parent) {
+	if runCanceled(parent) || e.subagentEpochStale(runCtx) {
+		report.Report = ""
 		return report, context.Canceled
 	}
 	if passed || ctx.Err() == nil {
@@ -878,83 +862,6 @@ loop:
 		fmt.Sprintf("【子Agent结束】agent=%s run=%s status=%s iterations=%d steps=%d tokens=%d", def.Name, report.RunID, report.Status, report.Iterations, len(report.Steps), report.TotalTokens),
 		"【子Agent结束】"+def.Name+" "+report.Status, runCtx.SessionID)
 	return report, nil
-}
-
-// reserveSubagentCall reserves one billed subagent call without stranding a
-// hold on cancellation. The reservation request itself is not canceled (it is
-// bounded by the billing timeout), so the billing service never creates a hold
-// whose ID the run did not see. The run stops waiting when ctx ends; a
-// reservation that arrives after that is released in the background.
-func (e *Engine) reserveSubagentCall(ctx context.Context, runCtx RunContext, model string, msgs []core.ChatMessage, tools []core.Tool, label string) (llmReservation, func(), error) {
-	type reserved struct {
-		reservation llmReservation
-		err         error
-	}
-	state := runCtx.Billing
-	state.beginCall()
-	done := make(chan reserved, 1)
-	// claimed decides once who owns the result: the waiting run, or the
-	// background release after the run gave up.
-	var claimed atomic.Bool
-	go func() {
-		defer state.endCall()
-		reservation, err := e.reserveLLMCall(context.WithoutCancel(ctx), runCtx, model, msgs, tools, label)
-		if claimed.CompareAndSwap(false, true) {
-			// The receiver owns a second count until it has registered the
-			// hold with a release or settlement worker, so the ledger is never
-			// idle while a known hold is outstanding.
-			state.beginCall()
-			done <- reserved{reservation, err}
-			return
-		}
-		if err != nil || reservation.ID == "" {
-			return
-		}
-		e.releaseReservation(reservation.ID, state, billing.ReasonRequestCancelled)
-	}()
-	handoff := func() func() {
-		var once sync.Once
-		return func() { once.Do(state.endCall) }
-	}
-	select {
-	case value := <-done:
-		return value.reservation, handoff(), value.err
-	case <-ctx.Done():
-		if claimed.CompareAndSwap(false, true) {
-			return llmReservation{}, func() {}, ctx.Err()
-		}
-		// The result was already handed over; chatAndSettle releases it if
-		// the run is canceled.
-		value := <-done
-		return value.reservation, handoff(), value.err
-	}
-}
-
-// releaseReservationAsync returns an unused hold without keeping the caller
-// (and its parallel slot) waiting. The release is tracked in the run's billing
-// ledger, so the turn still waits for it before settling. A welcome grant has
-// no hold to release.
-func (e *Engine) releaseReservationAsync(reservationID string, state *BillingRunState, reason string) {
-	if reservationID == "" {
-		return
-	}
-	state.beginCall()
-	go func() {
-		defer state.endCall()
-		e.releaseReservation(reservationID, state, reason)
-	}()
-}
-
-// releaseReservation returns an unused hold to the user. The request is not
-// bound to the run, which may already be canceled.
-func (e *Engine) releaseReservation(reservationID string, state *BillingRunState, reason string) {
-	bctx, cancel := context.WithTimeout(context.WithoutCancel(e.Context()), e.BillingConfig.Timeout)
-	defer cancel()
-	if released, err := e.BillingClient.ReleaseLLM(bctx, reservationID, reason); err != nil {
-		e.Log().Error(logs.SYSTEM, fmt.Sprintf("释放预扣款失败 (%s): %v", reservationID, err))
-	} else if released != nil {
-		state.setBalance(released.BalanceMinor, false)
-	}
 }
 
 // gateSubagentReport runs the final report through the tool result security
@@ -1177,11 +1084,11 @@ func (e *Engine) runSubagentTool(request toolRequest, runCtx RunContext, workDir
 	// principal locked during it must not start afterwards. The call counts as
 	// started only once these checks pass.
 	stillAvailable := func() error {
-		if err := e.subagentAccess(ctx, runCtx); err != nil {
-			return errSubagentAccessRevoked
-		}
 		if !available() {
 			return errSubagentToolUnavailable
+		}
+		if err := e.subagentAccess(ctx, runCtx); err != nil || runCtx.modelRetired() || e.subagentEpochStale(runCtx) || runCanceled(ctx) {
+			return errSubagentAccessRevoked
 		}
 		return nil
 	}
@@ -1194,7 +1101,10 @@ func (e *Engine) runSubagentTool(request toolRequest, runCtx RunContext, workDir
 		return unavailable()
 	}
 	tool := recordedTool{execute: func(ctx context.Context) (core.ToolExecutionResult, error) {
-		return invocation.ExecuteWhen(ctx, func() error {
+		return invocation.ExecuteGuarded(ctx, nil, func() error {
+			if err := stillAvailable(); err != nil {
+				return err
+			}
 			if !markStarted() {
 				return errSubagentSealed
 			}

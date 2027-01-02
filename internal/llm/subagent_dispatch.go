@@ -94,18 +94,23 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 	if len(tasks) == 0 || len(tasks) > subagentDispatchMaxBatch {
 		return nil, fmt.Errorf("一次须委派 1 到 %d 个子Agent任务", subagentDispatchMaxBatch)
 	}
-	engineCtx := e.Context()
-	if engineCtx.Err() != nil || subagentScopeCanceled(run.SubagentScope) {
+	ctx, leave, ok := e.enterAgent(ctx)
+	if !ok {
 		return nil, context.Canceled
 	}
-	if run.RouteSnapshot == nil && e.Models != nil {
-		run.RouteSnapshot = e.Models.Snapshot(ctx)
+	defer leave()
+	if e.Context().Err() != nil || subagentScopeCanceled(run.SubagentScope) {
+		return nil, context.Canceled
 	}
-	if _, err := e.resolveSubagentTarget(ctx, run); err != nil {
+	snapshot, _, err := e.resolveSubagentTarget(ctx, run)
+	if err != nil {
 		if runCanceled(ctx) {
 			return nil, context.Canceled
 		}
 		return nil, err
+	}
+	if snapshot != nil {
+		run.RouteSnapshot = snapshot
 	}
 
 	jobs := make([]subagentJob, len(tasks))
@@ -149,7 +154,7 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 	if runCanceled(ctx) || run.subagentLifetime.canceled() {
 		return nil, context.Canceled
 	}
-	batchDone, ok := e.Scope.Enter()
+	engineCtx, batchDone, ok := e.enterBackground()
 	if !ok {
 		return nil, context.Canceled
 	}
@@ -265,7 +270,7 @@ func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}
 				}
 			}
 		}()
-		return e.RunSubagent(ctx, job.def, job.task)
+		return e.runSubagent(ctx, job.def, job.task)
 	}()
 	if err != nil || runCanceled(ctx) {
 		return
@@ -291,7 +296,7 @@ func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}
 			report.SecurityNotice = security.MediumRiskWarningNotice
 		}
 	}
-	if delivery.Err() == nil && !runCanceled(delivery) {
+	if e.subagentAccess(delivery, child) == nil && !child.modelRetired() && !runCanceled(delivery) {
 		complete(delivery, job.ticket, report, child.Billing)
 	}
 }

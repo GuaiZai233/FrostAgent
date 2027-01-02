@@ -14,6 +14,7 @@ const fixtures = {
   'extension-resources': { name: 'resources', source: 'resources' },
   'extension-model': { name: 'model', source: 'model' },
   'extension-model-consumer': { name: 'modelConsumer', source: 'model-consumer' },
+  'extension-agent': { name: 'agent', source: 'agent' },
 };
 
 export async function assembleExtensionFixtures() {

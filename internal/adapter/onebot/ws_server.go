@@ -8,6 +8,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/botloop"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot/content"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/parity"
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
@@ -441,7 +442,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		}
 	}()
 	// Temporary and completion runs own their billing, never a sender-lane ledger.
-	var independentBilling *llm.BillingRunState
+	var independentBilling *agentservice.BillingRunState
 	validDelivery := func() bool {
 		return wake == nil || (wake.ctx.Err() == nil && wake.destination.allowed(turn.Context()))
 	}
@@ -467,10 +468,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		var receipt string
 		if wake != nil {
 			if wake.destination.allowed(turn.Context()) {
-				receipt = engine.UnreportedBillingReceipt(wake.ctx, independentBilling)
+				receipt = engine.Billing().UnreportedReceipt(wake.ctx, independentBilling)
 			}
 		} else if tempChat != nil {
-			receipt = engine.UnreportedBillingReceipt(engine.Context(), independentBilling)
+			receipt = engine.Billing().UnreportedReceipt(engine.Context(), independentBilling)
 		} else {
 			receipt = turn.UnreportedReceipt(engine)
 		}
@@ -503,7 +504,10 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	routeCtx = runtimescope.WithContext(routeCtx, engine.Scope)
 	if engine.Models != nil {
 		if routeSnapshot == nil {
-			routeSnapshot = engine.Models.Snapshot(routeCtx)
+			routeSnapshot = engine.Models.SnapshotForTurn(routeCtx)
+			if routeCtx.Err() != nil || turn.Interrupted() {
+				return
+			}
 		}
 		routeCtx = engine.Models.WithSnapshot(routeCtx, routeSnapshot)
 	}
@@ -579,9 +583,41 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 
 	// Check balance before downloading or transcribing current or quoted attachments.
 	if (visionEnabled || mediaEnabled || visionMode == modelservice.BindingFollowDialogue || mediaMode == modelservice.BindingFollowDialogue) && engine.BillingClient != nil && engine.BillingConfig.Enabled && !conn.mock && !wakeSignals.Proactive {
-		bCtx, bCancel := context.WithTimeout(runtimescope.WithContext(engine.Context(), engine.Scope), engine.BillingConfig.Timeout)
-		bal, err := engine.BillingClient.Balance(bCtx, "qq", strconv.FormatInt(event.UserID, 10))
-		bCancel()
+		externalID := strconv.FormatInt(event.UserID, 10)
+		var inherited *agentservice.BillingRunState
+		if tempChat == nil && wake == nil {
+			inherited = turn.InheritedBilling()
+		}
+		retry := inherited.BalanceRetry("qq", externalID)
+		allowed := func() bool {
+			if routeCtx.Err() != nil || turn.Interrupted() || !validDelivery() {
+				return false
+			}
+			if engine.Security == nil {
+				return true
+			}
+			principal, err := security.NewPrincipal(securityPlatform, externalID)
+			return err == nil && engine.Security.CheckAccessContext(routeCtx, principal) == nil
+		}
+		balance := func() (*billing.BalanceResult, error) {
+			ctx, cancel := context.WithTimeout(routeCtx, engine.BillingConfig.Timeout)
+			defer cancel()
+			return engine.BillingClient.Balance(ctx, "qq", externalID)
+		}
+		bal, err := balance()
+		if !allowed() {
+			return
+		}
+		refused := errors.Is(err, billing.ErrInsufficientFunds) || (err == nil && bal != nil && bal.Exists && bal.BalanceMinor <= 0)
+		if refused && retry(routeCtx) {
+			if !allowed() {
+				return
+			}
+			bal, err = balance()
+		}
+		if refused && !allowed() {
+			return
+		}
 		if err != nil {
 			if errors.Is(err, billing.ErrInsufficientFunds) {
 				engine.Log().Warn(logs.SYSTEM, fmt.Sprintf("用户 [%d] 雪花余额不足，拒绝视觉处理", event.UserID))
@@ -1104,7 +1140,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 		replyText    string
 		replyParts   []string
 		receiptText  string
-		runResult    llm.AgentRunResult
+		runResult    agentservice.Delivery
 		finalSticker bool
 		deliveries   *llm.PublicReplyLog
 	)
@@ -1121,7 +1157,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 	}
 
 	if engine != nil {
-		var billingState *llm.BillingRunState
+		var billingState *agentservice.BillingRunState
 		if wake != nil {
 			billingState = wake.billing
 			independentBilling = billingState
@@ -1130,7 +1166,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			if event.PokeID != "" {
 				taskID = fmt.Sprintf("qq_%d_%s", event.UserID, event.PokeID)
 			}
-			billingState = &llm.BillingRunState{
+			billingState = &agentservice.BillingRunState{
 				Platform:      "qq",
 				ExternalID:    strconv.FormatInt(event.UserID, 10),
 				DisplayName:   senderDisplayName(event),
@@ -1426,9 +1462,8 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			run.LoadObservedSticker = nil
 			run.PlatformActionHook = wake.limitPlatformAction(run.PlatformActionHook)
 		}
-		runResult = engine.RunMessagesWithContext(messages, run)
+		runResult = engine.RunForDelivery(messages, run, deliveries)
 		stopThinking()
-		deliveries.SetFinalMessage(runResult.FinalMessage)
 		replyText = filterStructuredSegmentMarks(runResult.Content)
 		multiSegment := replyformat.Enabled(engine.Getenv)
 		if wakeSignals.Proactive {
@@ -1478,7 +1513,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			replyText = wake.failureNotice(runResult.Error)
 			replyParts = []string{replyText}
 			deliveries.SetFinalMessage(nil)
-			receiptText = engine.UnreportedBillingReceipt(wake.ctx, billingState)
+			receiptText = engine.Billing().UnreportedReceipt(wake.ctx, billingState)
 		} else if billingState != nil && billingState.BillingActive {
 			receipt := billingState.Receipt()
 			if wake == nil && runResult.Error != nil && receipt.IterationsBilled == 0 {
@@ -1486,7 +1521,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 				if inputID != 0 {
 					session.DropMessage(inputID)
 				}
-				if wake == nil && conn.allowLLMErrorReply(runResult) {
+				if !runResult.Silent && strings.TrimSpace(runResult.Content) != "" && conn.allowLLMErrorReply(runResult) {
 					sendDirectReply(action, type1, id, echo, event, conn, runResult.Content, turn)
 				}
 				return
@@ -1665,7 +1700,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 					nativeVisible = append(nativeVisible, *visible)
 				}
 				engine.RecordBotMessage(stickerSent)
-				engine.ObserveFinalACK(&runResult)
+				engine.ObserveFinalACK(deliveries)
 				if wake == nil {
 					deliveries.RecordFinalProgress(qqDeliveredText(acknowledged), turn)
 				} else {
@@ -1828,7 +1863,7 @@ func reply(action string, type1 string, id string, echo string, event model.OneB
 			}
 			if !conn.mock && (strings.TrimSpace(replyText) != "" || receiptText != "") {
 				engine.RecordBotMessage(finalSticker)
-				engine.ObserveFinalACK(&runResult)
+				engine.ObserveFinalACK(deliveries)
 			}
 		}
 		if (err != nil && turn.Interrupted()) || (session != nil && session.Epoch() != startEpoch) {

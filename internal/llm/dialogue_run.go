@@ -9,7 +9,9 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
 // dialogueRun holds only the host state for this call. No request, transcript,
@@ -19,6 +21,8 @@ type dialogueRun struct {
 	runCtx                            RunContext
 	hasRunCtx                         bool
 	billingActive                     bool
+	turnUsage                         core.Usage // Successful calls in this service invocation only.
+	rejectedUsage                     core.Usage // One terminal model call rejected after execution.
 	modelName                         string
 	messages                          []ChatMessage
 	startedTools                      map[string]bool
@@ -46,9 +50,10 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 	defer r.finalize(ctx, &result, memoryWritten)
 	modelName := e.ModelName
 	if e.Models != nil {
-		target, err := runCtx.RouteSnapshot.Resolve(ctx, modelservice.WorkloadDialogue, runCtx.RouteScope)
+		_, target, err := e.Models.ResolveForTurn(ctx, modelservice.WorkloadDialogue, runCtx.RouteScope)
 		if err != nil {
 			if runCanceled(ctx) {
+				e.retainInterruptedSkillInput(runCtx, messages)
 				return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
 			}
 			if errors.Is(err, modelservice.ErrDisabled) {
@@ -63,7 +68,24 @@ func (e *Engine) runLoopWithResult(ctx context.Context, messages []ChatMessage) 
 		modelName = target.UpstreamModel
 	}
 
+	// Routing may have waited past revocation or a session reset. Validate
+	// before changing skill state, including inputs queued by a prior turn.
+	if e.skillPolicy() != nil {
+		if stop := r.validateIteration(ctx); stop.Decision != agent.Continue {
+			if stop.Reason == "canceled" {
+				e.retainInterruptedSkillInput(runCtx, messages)
+			}
+			return r.result(agent.Result{Control: stop})
+		}
+	}
 	if err := e.activateRequestedSkill(ctx, messages); err != nil {
+		var denied *deniedIteration
+		if errors.As(err, &denied) {
+			return r.result(agent.Result{Control: denied.stop})
+		}
+		if runCanceled(ctx) {
+			return r.result(agent.Result{Control: agent.Canceled()})
+		}
 		return AgentRunResult{Content: e.Log().ReportError(logs.SYSTEM, "技能激活失败", err, runCtx.SessionID), Error: err}
 	}
 
@@ -110,8 +132,16 @@ func (r *dialogueRun) appendMessage(msg core.ChatMessage, historyRef string) {
 // result maps terminal control decisions to the historical facade. In
 // particular a normal iteration limit is an error reply, not an Error value.
 func (r *dialogueRun) result(out agent.Result) AgentRunResult {
-	result := AgentRunResult{Content: out.Content, Error: out.Error, FinalMessage: out.FinalMessage,
+	result := AgentRunResult{Content: out.Content, Error: out.Error, finalMessage: out.FinalMessage,
 		OutputBlocked: out.OutputBlocked, MemoryWritten: out.MemoryWritten, Usage: out.Usage}
+	if r.runCtx.dialogue != nil {
+		result.Usage = r.turnUsage
+	}
+	if r.runCtx.dialogue != nil || !out.OmitUsage {
+		result.Usage.PromptTokens += r.rejectedUsage.PromptTokens
+		result.Usage.CompletionTokens += r.rejectedUsage.CompletionTokens
+		result.Usage.TotalTokens += r.rejectedUsage.TotalTokens
+	}
 	log, session := r.engine.Log(), r.runCtx.SessionID
 	switch out.Decision {
 	case agent.Silent, agent.Cancel:
@@ -128,7 +158,9 @@ func (r *dialogueRun) result(out agent.Result) AgentRunResult {
 		result.LLMFailed = true
 		result.Content = log.ReportError(logs.LLM_RESPONSE, "LLM 响应失败：模型达到输出长度上限，未能生成可见回复", out.Error, session)
 	case agent.Exhausted:
-		if r.runCtx.Proactive {
+		// The service must not present a local iteration notice as an answer.
+		// Legacy direct adapters still get their original rendered notice.
+		if r.runCtx.Proactive || r.runCtx.dialogue != nil {
 			result.Silent, result.Error = true, ErrMaxIterationsReached
 		} else {
 			result.Content = log.ReportError(logs.SYSTEM, "智能体运行失败：达到最大迭代次数，未能得出最终答案", ErrMaxIterationsReached, session)
@@ -147,20 +179,44 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		for i := range result.Transcript {
 			result.Transcript[i].dialogueAttachmentOrigin = false
 		}
-		runCtx.Turn.saveTranscript(result.Transcript)
+		runCtx.Turn.saveTranscript(result.checkpoint())
 	}
-	if r.billingActive {
-		if e.waitBilling(ctx, runCtx.Billing) {
-			result.Usage = runCtx.Billing.Usage()
+	// Settle for both paths. Only legacy adapters report the whole task chain.
+	if r.billingActive && e.Billing().Wait(ctx, runCtx.Billing) && runCtx.dialogue == nil {
+		result.Usage = runCtx.Billing.Usage()
+	}
+	// Receipt I/O can outlive the actor's access or the model generation.
+	// Keep the ledger and any real tool deliveries, never a rejected draft.
+	var stop agent.Control
+	if r.billingActive && !result.Banned && (result.Content != "" || result.finalMessage != nil) {
+		stop = r.validateIteration(ctx)
+	}
+	switch {
+	case runCanceled(ctx):
+		result.discardDraft("canceled", context.Canceled)
+	case stop.Reason == "security_block" && (result.OutputBlocked || result.finalMessage != nil):
+		// A failed access store must not erase the trusted rejection notice.
+		// Never retain the draft or authorize a send to a locked principal.
+		notice := result.Content
+		if !result.OutputBlocked {
+			gate, _ := e.securityGate(runCtx)
+			notice = gate.RejectResponse(nil, stop.Error)
 		}
+		result.discardDraft(stop.Reason, stop.Error)
+		if !errors.Is(stop.Error, security.ErrLocked) && !r.epochChanged() && !runCanceled(ctx) {
+			result.Content, result.OutputBlocked, result.Silent = notice, true, false
+			result.SilenceReason, result.Error = "", nil
+		}
+	case stop.Decision != agent.Continue:
+		result.discardDraft(stop.Reason, stop.Error)
+	case result.finalMessage != nil && runCtx.modelRetired():
+		result.discardDraft("model_retired", pluginlife.ErrRetired)
 	}
-	if runCanceled(ctx) {
-		result.Content = ""
-		result.FinalMessage = nil
-		result.Silent = true
-		result.SilenceReason = "canceled"
-		result.Error = context.Canceled
-		result.LLMFailed = false
+	if result.OutputBlocked && result.finalMessage != nil {
+		// Keep only the trusted rejection notice, never the unreviewed draft
+		// or its native continuation state, even on an exempt turn.
+		result.Transcript = result.checkpoint()
+		result.finalMessage = nil
 	}
 	if !runCtx.Mock {
 		result.deliveryRef = r.events.DeliveryRef()
@@ -168,10 +224,21 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 	r.events.Complete(result.Error != nil)
 }
 
-// ObserveFinalACK is called once per confirmed final platform action, not per
-// content segment. Tool ACKs belong to deliverToolResult instead.
-func (e *Engine) ObserveFinalACK(result *AgentRunResult) {
-	e.observations.Confirm(result.deliveryRef)
+// The loop appends the model draft just before evaluating the final reply.
+// Both a finished answer and the fallback silence marker are unconfirmed.
+// Identify them by the terminal decision, never by a provider-supplied role.
+func (result *AgentRunResult) checkpoint() []ChatMessage {
+	if n := len(result.Transcript); n > 0 && (result.finalMessage != nil || result.SilenceReason == "provider_fallback") {
+		return result.Transcript[: n-1 : n-1]
+	}
+	return result.Transcript
+}
+
+func (result *AgentRunResult) discardDraft(reason string, err error) {
+	result.Transcript = result.checkpoint()
+	result.Content, result.finalMessage = "", nil
+	result.Silent, result.SilenceReason = true, reason
+	result.Error, result.LLMFailed = err, false
 }
 
 func (r *dialogueRun) epochChanged() bool {
@@ -187,15 +254,23 @@ func (r *dialogueRun) epochChanged() bool {
 	return ok && s.Epoch() != run.Epoch
 }
 
-func (r *dialogueRun) validateIteration(ctx context.Context) agent.Control {
+func (e *Engine) validateAccess(ctx context.Context, run RunContext) agent.Control {
 	if runCanceled(ctx) {
 		return agent.Canceled()
 	}
-	if err := r.engine.securityAccess(r.runCtx); err != nil {
+	err := e.securityAccessContext(ctx, run)
+	if runCanceled(ctx) {
+		return agent.Canceled()
+	}
+	if err != nil {
 		return agent.Control{Decision: agent.Silent, Reason: "security_block", Error: err}
 	}
-	if runCanceled(ctx) {
-		return agent.Canceled()
+	return agent.Control{}
+}
+
+func (r *dialogueRun) validateIteration(ctx context.Context) agent.Control {
+	if stop := r.engine.validateAccess(ctx, r.runCtx); stop.Decision != agent.Continue {
+		return stop
 	}
 	if r.epochChanged() {
 		return agent.Control{Decision: agent.Cancel, Reason: "epoch_changed", Error: errors.New("session epoch invalidated"), OmitUsage: true}

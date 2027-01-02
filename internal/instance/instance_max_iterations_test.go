@@ -7,7 +7,39 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestInstanceAgentSettingsOnRebuild(t *testing.T) {
+	m := testManager(t)
+	info := create(t, m, "agent-settings")
+	item := m.instances[info.ID]
+	for key, value := range map[string]string{"SUBAGENT_MAX_ITERATIONS": "4", "SUBAGENT_RUN_TIMEOUT": "72s"} {
+		if err := item.config.Update(key, value, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Enable(info.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		e := item.runtime.Engine
+		if e.MaxIterations != want || e.SubagentMaxIterations != 4 || e.SubagentRunTimeout != 72*time.Second {
+			t.Fatalf("main=%d child=%d timeout=%s", e.MaxIterations, e.SubagentMaxIterations, e.SubagentRunTimeout)
+		}
+		if e.Models == nil || e.Provider == nil || e.VisionProvider == nil || e.MediaProvider == nil || e.SubagentProvider == nil {
+			t.Fatal("incomplete model bindings")
+		}
+	}
+	check(llm.DefaultMaxIterations)
+	before := item.runtime.Engine
+	w := rpc(t, m, info.ID, "SettingsService/UpdateEnvVar", `{"key":"AGENT_MAX_ITERATIONS","value":"8"}`, false)
+	if w.Code != http.StatusOK || item.runtime.Engine == before {
+		t.Fatalf("settings rebuild failed: status=%d", w.Code)
+	}
+	check(8)
+}
 
 func TestInstancesHaveSeparatedMaxIterations(t *testing.T) {
 	m := testManager(t)

@@ -89,6 +89,7 @@ var controlledFixtureDigests = map[string]string{
 	"extension-storage-fail":   "20bc8d42d1b4cb25d1c1b8a04502c0127711f1c47d365cecf0bb63cd3028c9b1",
 	"extension-resources":      "d009def51349a09f15165b61f45f25f12ac638329e9d4bf6285243c593b0c5fe",
 	"extension-model-consumer": "b823fd9b1356c76ebe9cfe3645c013060ad73695195296740ccf17053485d58f",
+	"extension-agent":          "744584768c3d490b7c17202ad89aea37649fc6c9b10ae764040397fd9bcc6604",
 	"extension-model":          "0b03a0147dd2f1b5671cb5bd03357267fdff275c94fa4c5e4261a456c4af9e70",
 }
 
@@ -157,6 +158,12 @@ type ExtensionClient interface {
 	AllowsLargePayload(operation string) bool
 }
 
+// DependencyBinder runs in the trusted adapter, after declaration and
+// availability checks. Only the binder sees the calling adapter's context.
+// The client itself receives the detached VM context. An error denies the
+// call, while (nil, nil) selects the ordinary JSON service.
+type DependencyBinder func(context.Context, *pluginlife.Run, string) (ExtensionClient, error)
+
 // ExtensionConfig supplies the Host-owned identity, spec, controlled script and
 // explicit capability grants. OnStart is a host insertion seam (for example to
 // hand Tools/CallTool to an ordinary tool adapter); it is not guest visible.
@@ -186,7 +193,7 @@ type ExtensionConfig struct {
 	BindService func(ctx context.Context, run *pluginlife.Run, ext *Extension, service ExtensionServiceSpec) (bool, error)
 	// BindDependency is consulted only for declared, available services. Its
 	// result lives on this dispatch's bridge. A nil result uses plain JSON.
-	BindDependency func(*pluginlife.Run, string) ExtensionClient
+	BindDependency DependencyBinder
 	// AuthorizeCall is an optional host-only guard for controlled adapters. It
 	// runs with the host call context before guest code enters the VM, after
 	// acquiring the VM gate, before every bridge side effect and before a result
@@ -392,7 +399,7 @@ type Extension struct {
 	run            *pluginlife.Run
 	access         *CapabilityAccess
 	boundServices  []string
-	bindDependency func(*pluginlife.Run, string) ExtensionClient
+	bindDependency DependencyBinder
 	authorizeCall  func(context.Context, string) error
 	tools          map[string]core.Tool
 	toolList       []core.Tool
@@ -514,6 +521,31 @@ func (e *Extension) CallService(ctx context.Context, service, operation string, 
 	}
 	return e.callProvided(ctx, service, operation, input, slices.Contains(e.boundServices, service))
 }
+
+// CheckCapability uses the generation's existing grant and expects explicit
+// approval before a typed binding performs an operation outside the VM.
+func (e *Extension) CheckCapability(ctx context.Context, name, operation string, input any) error {
+	if !e.Valid() || !slices.Contains(e.spec.Capabilities, name) {
+		return ErrDenied
+	}
+	ok, err := e.access.Call(ctx, name, operation, input)
+	if err != nil {
+		return err
+	}
+	if ok != true || !e.Valid() {
+		return ErrDenied
+	}
+	return nil
+}
+
+// BoundTo checks the actual activation, including before publication. It does
+// not authorize a call or confer liveness.
+func (e *Extension) BoundTo(run *pluginlife.Run) bool {
+	return run != nil && e != nil && e.run == run
+}
+
+// GrantDone is closed when this generation's capability access is revoked.
+func (e *Extension) GrantDone() <-chan struct{} { return e.access.doneChannel() }
 
 func (e *Extension) Close() error {
 	if e == nil {
@@ -1022,6 +1054,11 @@ func (e *Extension) callWithBridge(ctx context.Context, method, payload string, 
 	}
 	bridge.ext = e
 	bridge.guard = guard
+	if bridge.typed {
+		// Only a typed provider may carry its native call state into the
+		// dependency binder. Never forward it to the VM or another provider.
+		bridge.bindingContext = ctx
+	}
 	checks := dispatchChecks{
 		admit:    func(context.Context) error { return guard() },
 		complete: func(context.Context) error { return guard() },
@@ -1067,13 +1104,14 @@ func linkedExtensionContext(parent, run context.Context) (context.Context, func(
 }
 
 type extensionBridge struct {
-	typed     bool // host-only provider invocation, never set from guest JSON
-	budget    *executionBudget
-	clients   map[string]ExtensionClient
-	ext       *Extension
-	event     *events.Call
-	allowNext bool
-	guard     func() error
+	typed          bool // host-only provider invocation, never set from guest JSON
+	budget         *executionBudget
+	bindingContext context.Context
+	clients        map[string]ExtensionClient
+	ext            *Extension
+	event          *events.Call
+	allowNext      bool
+	guard          func() error
 
 	mu       sync.Mutex
 	rejected error
@@ -1167,7 +1205,15 @@ func (b *extensionBridge) serviceCall(payload string) (extensionServiceCall, err
 	if bind := b.ext.bindDependency; bind != nil {
 		client, ok := b.clients[call.name]
 		if !ok {
-			client = bind(b.ext.run, call.name)
+			ctx := b.bindingContext
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			var err error
+			client, err = bind(ctx, b.ext.run, call.name)
+			if err != nil {
+				return extensionServiceCall{}, ErrDenied
+			}
 			if b.clients == nil {
 				b.clients = make(map[string]ExtensionClient)
 			}

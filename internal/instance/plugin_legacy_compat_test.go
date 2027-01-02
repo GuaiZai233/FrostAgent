@@ -83,6 +83,20 @@ func TestPluginLegacyEchoArtifactsCoexist(t *testing.T) {
 	}
 	checkBoth(t)
 
+	// A live tool switch revokes the displayed call without disabling either VM.
+	cfg := m.instances[id].runtime.Scope.Config
+	admins[plugins.Local].checkDialogue("allowed", "stale", func() {
+		if err := cfg.Update(llm.DisabledToolsKey, `["plugin__localdemo__echo"]`, false); err != nil {
+			t.Error(err)
+		}
+	})
+	admins[plugins.Local].checkDialogue("allowed", "", nil)
+	admins[plugins.Bundled].checkDialogue("allowed", "fixture-echo", nil)
+	if err := cfg.Update(llm.DisabledToolsKey, `[]`, false); err != nil {
+		t.Fatal(err)
+	}
+	checkBoth(t)
+
 	// Disabling one legacy artifact removes only its own tool.
 	admins[plugins.Local].action("disable")
 	admins[plugins.Local].checkDialogue("allowed", "", nil)

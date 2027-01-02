@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/agent"
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -14,6 +15,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/observation"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/poke"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/sandbox"
@@ -40,7 +42,7 @@ type ToolExecutor interface {
 
 const (
 	StaySilentToolName    = agent.StaySilentToolName
-	AssistantSilentMarker = "<assistant_silent />"
+	AssistantSilentMarker = agent.AssistantSilentMarker
 
 	// DefaultMaxIterations is the fallback loop iteration limit for LLM execution.
 	DefaultMaxIterations = 35
@@ -52,7 +54,7 @@ const (
 )
 
 // ErrMaxIterationsReached indicates the agent exhausted its allowed iterations without a final response.
-var ErrMaxIterationsReached = errors.New("达到最大迭代次数，未能得出最终答案")
+var ErrMaxIterationsReached = agentservice.ErrMaxIterationsReached
 
 // IsStaySilentTool reports whether the tool name matches stay_silent.
 func IsStaySilentTool(name string) bool {
@@ -79,7 +81,7 @@ func truncateRunes(value string, limit int) string {
 type AgentRunResult struct {
 	deliveryRef      observation.DeliveryRef // Host-only correlation, never serialized or supplied by the model.
 	Content          string
-	FinalMessage     *core.ChatMessage // Original terminal response; state is reusable only for identical confirmed text.
+	finalMessage     *core.ChatMessage // Only the reply log can reuse this for identical confirmed text.
 	MemoryWritten    bool
 	Silent           bool
 	StaySilentCalled bool
@@ -87,9 +89,9 @@ type AgentRunResult struct {
 	Banned           bool
 	OutputBlocked    bool
 	Usage            core.Usage
-	Error            error
+	Error            error         `json:"-"`
 	LLMFailed        bool          // Dialogue route or model response failed; excludes security, billing, and tool errors.
-	Transcript       []ChatMessage // Request-private checkpoint; never committed as public history.
+	Transcript       []ChatMessage `json:"-"` // Request-private checkpoint; never committed as public history.
 }
 
 // IsProactiveAllowedTool reports whether a tool is safe to invoke during an unaddressed proactive turn.
@@ -108,6 +110,7 @@ func IsProactiveAllowedTool(name string) bool {
 
 // Engine 结构体，用于管理智能体的执行
 type Engine struct {
+	agentRun    *pluginlife.Run // Set only on the engine owned by this plugin generation.
 	ToolHistory *toolhistory.Store
 	ChatHistory *chathistory.Recorder
 	TokenUsage  *tokenusage.Store
@@ -299,7 +302,7 @@ func (e *Engine) pinModelSnapshot(ctx context.Context, run *RunContext) context.
 		return ctx
 	}
 	if run.RouteSnapshot == nil {
-		run.RouteSnapshot = e.Models.Snapshot(ctx)
+		run.RouteSnapshot = e.Models.SnapshotForTurn(ctx)
 	}
 	return e.Models.WithSnapshot(ctx, run.RouteSnapshot)
 }
@@ -336,6 +339,17 @@ func (e *Engine) RunMessagesWithContext(
 	messages []ChatMessage,
 	runContext RunContext,
 ) AgentRunResult {
+	return e.runMessagesWithContext(messages, runContext, nil)
+}
+
+// Keep the optional reply consumer outside RunContext: neither providers nor
+// tools receive it. Finish while session and generation admission are still held.
+func (e *Engine) runMessagesWithContext(messages []ChatMessage, runContext RunContext, finish func(context.Context, *AgentRunResult)) AgentRunResult {
+	ctx, leave, ok := e.enterAgent(e.Context())
+	if !ok {
+		return AgentRunResult{Silent: true, SilenceReason: "agent_retired", Error: pluginlife.ErrRetired}
+	}
+	defer leave()
 	if !runContext.Mock && runContext.SessionID != "" && e.SessionManager != nil {
 		if session, ok := e.SessionManager.Get(runContext.SessionID); ok {
 			if err := session.(*SessionContext).RecoveryError(); err != nil {
@@ -352,17 +366,14 @@ func (e *Engine) RunMessagesWithContext(
 	if !runContext.Mock {
 		e.RecordBotTurn()
 	}
-	if err := e.securityAccess(runContext); err != nil {
-		return AgentRunResult{Silent: true, SilenceReason: "security_block", Error: err}
-	}
-	owner := runContext.Owner
-	tempChat := runContext.TempChat
-	policy, turn := e.memoryPolicy(), runContext.MemoryTurn()
-	policy.RememberRoute(turn)
-	ctx := e.Context()
 	if runContext.Context != nil {
+		ctx = pluginlife.CarryCallPathMarkers(ctx, runContext.Context)
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
+		if deadline, ok := runContext.Context.Deadline(); ok {
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+		} else {
+			ctx, cancel = context.WithCancel(ctx)
+		}
 		defer cancel()
 		stop := context.AfterFunc(runContext.Context, cancel)
 		defer stop()
@@ -380,7 +391,25 @@ func (e *Engine) RunMessagesWithContext(
 			cancel()
 		}
 	}
+	accessErr := e.securityAccessContext(ctx, runContext)
+	if ctx.Err() != nil || runContext.Turn.Interrupted() {
+		if accessErr == nil || errors.Is(accessErr, context.Canceled) {
+			e.retainInterruptedSkillInput(runContext, messages)
+		}
+		return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
+	}
+	if accessErr != nil {
+		return AgentRunResult{Silent: true, SilenceReason: "security_block", Error: accessErr}
+	}
+	owner := runContext.Owner
+	tempChat := runContext.TempChat
+	policy, turn := e.memoryPolicy(), runContext.MemoryTurn()
+	policy.RememberRoute(turn)
 	ctx = e.pinModelSnapshot(ctx, &runContext)
+	if ctx.Err() != nil || runContext.Turn.Interrupted() {
+		e.retainInterruptedSkillInput(runContext, messages)
+		return AgentRunResult{Silent: true, SilenceReason: "canceled", Error: context.Canceled}
+	}
 	ctx = withRunContext(ctx, runContext)
 	if runContext.Proactive && runContext.ProactiveStickerOnly {
 		return e.staySilentForInboundSticker(ctx, messages, runContext)
@@ -426,7 +455,7 @@ func (e *Engine) RunMessagesWithContext(
 				if sysContent, ok := messages[0].Content.(string); ok && !runContext.Mock && tempChat == nil {
 					modelName := e.ModelName
 					if e.Models != nil {
-						if target, err := runContext.RouteSnapshot.Resolve(ctx, modelservice.WorkloadDialogue, runContext.RouteScope); err == nil {
+						if _, target, err := e.Models.ResolveForTurn(ctx, modelservice.WorkloadDialogue, runContext.RouteScope); err == nil {
 							modelName = target.UpstreamModel
 						}
 					}
@@ -448,7 +477,11 @@ func (e *Engine) RunMessagesWithContext(
 		}
 	}
 
-	return e.runLoopWithResult(ctx, messages)
+	result := e.runLoopWithResult(ctx, messages)
+	if finish != nil {
+		finish(ctx, &result)
+	}
+	return result
 }
 
 // EnqueueExtractionTurn buffers one completed turn. Extraction runs only when
