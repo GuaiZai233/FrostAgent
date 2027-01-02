@@ -3,6 +3,7 @@ package modelservice
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +53,25 @@ func (c *Client) Snapshot(ctx context.Context) *Snapshot {
 		}
 	}
 	return s
+}
+
+// SnapshotForTurn lets a canceled dialogue leave a slow native capture. The
+// service still owns and drains that operation. A canceled snapshot is never
+// replaced with a new generation by WithSnapshot.
+func (c *Client) SnapshotForTurn(ctx context.Context) *Snapshot {
+	if err := ctx.Err(); err != nil {
+		return &Snapshot{err: err}
+	}
+	done := make(chan *Snapshot, 1)
+	go func() { done <- c.Snapshot(ctx) }()
+	select {
+	case s := <-done:
+		if ctx.Err() == nil {
+			return s
+		}
+	case <-ctx.Done():
+	}
+	return &Snapshot{err: ctx.Err()}
 }
 
 // ProviderGeneration distinguishes repairs by replacement from catalog edits.
@@ -132,13 +152,228 @@ func (c *Client) Provider(w Workload, timeout time.Duration) *Provider {
 	return &Provider{client: c, workload: w, timeout: timeout}
 }
 
+type preparedChatKey struct{}
+
+type preparedChat struct {
+	snapshot       *Snapshot
+	input          *core.ChatRequest // Private, validated copy. Nil for a native-only call.
+	mu             sync.Mutex
+	attempted      bool // Even an invalid forward makes wrapper admission provisional.
+	used           bool // Only a valid forward can claim the reservation.
+	closed         bool
+	done           chan struct{} // Non-nil only once the model has been admitted.
+	settlement     *Settlement   // Owned by the reservation, independent of adapter meters.
+	forwardErr     error         // An attempted forward fails closed until the provider returns.
+	check, confirm func(context.Context) error
+}
+
+func (s *Snapshot) Available() bool {
+	return s != nil && s.err == nil && s.ticket != nil && s.service.Available()
+}
+
+// ResolveForTurn uses the pinned snapshot, or captures one for an unselected
+// request. The caller can stop waiting for a slow native resolver. Only the
+// service invocation outlives cancellation, never prompt handling or billing.
+func (c *Client) ResolveForTurn(ctx context.Context, workload Workload, scope Scope) (*Snapshot, Target, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, Target{}, err
+	}
+	type selectionResult struct {
+		snapshot *Snapshot
+		target   Target
+		err      error
+	}
+	done := make(chan selectionResult, 1)
+	go func() {
+		s := c.snapshot(ctx)
+		target, err := s.Resolve(ctx, workload, scope)
+		done <- selectionResult{s, target, err}
+	}()
+	select {
+	case result := <-done:
+		if err := ctx.Err(); err != nil {
+			return nil, Target{}, err
+		}
+		return result.snapshot, result.target, result.err
+	case <-ctx.Done():
+		return nil, Target{}, ctx.Err()
+	}
+}
+
+// BindChat checks the selection before any external charge, including a
+// non-refundable welcome grant. Only an unselected request can start a new
+// snapshot. A wrapper still needs the original snapshot to forward a call.
+func BindChat(ctx context.Context, provider core.LLMProvider, req *core.ChatRequest) (context.Context, func() bool, error) {
+	s, _ := ctx.Value(snapshotKey{}).(*Snapshot)
+	if s != nil && !s.Available() {
+		if s.err != nil && s.service.Available() {
+			return ctx, nil, s.err
+		}
+		return ctx, nil, pluginlife.ErrRetired
+	}
+	var input *core.ChatRequest
+	if p, ok := provider.(*Provider); ok {
+		if p == nil || !prepareChat(p.workload, req) {
+			return ctx, nil, pluginlife.ErrOperation
+		}
+		if s == nil && req.Model != "" {
+			return ctx, nil, pluginlife.ErrRetired
+		}
+		capture, cancel := context.WithTimeout(ctx, p.timeout)
+		defer cancel()
+		selected, target, err := p.client.ResolveForTurn(capture, p.workload, Scope(req.Route))
+		if err != nil {
+			return ctx, nil, err
+		}
+		if req.Model != "" && req.Model != target.UpstreamModel {
+			return ctx, nil, pluginlife.ErrRetired
+		}
+		s, req.Model = selected, target.UpstreamModel
+		ctx = p.client.WithSnapshot(ctx, s)
+		input = copyChatInput(*req)
+	} else if s != nil {
+		// A native provider can accept data outside the public contract. It
+		// can only forward a request that already satisfied that contract.
+		original := *req
+		if prepareChatData(&original) {
+			input = copyChatInput(original)
+		}
+	}
+	bound := &preparedChat{snapshot: s, input: input}
+	ctx = context.WithValue(ctx, preparedChatKey{}, bound)
+	if s == nil {
+		return ctx, nil, nil
+	}
+	return ctx, s.Available, nil
+}
+
+// WithChatAdmission scopes forwarding to one provider invocation after BindChat.
+// The worker must close it even on panic. Closing rejects outstanding lookups,
+// waits for an admitted model to record usage and reports the outcome of the
+// forward. A wrapper cannot turn a failed or unfinished forward into success.
+func WithChatAdmission(ctx context.Context, settlement *Settlement, check, confirm func(context.Context) error) (context.Context, func() (bool, error), error) {
+	bound, _ := ctx.Value(preparedChatKey{}).(*preparedChat)
+	if bound == nil || settlement == nil || check == nil || confirm == nil {
+		return nil, nil, pluginlife.ErrOperation
+	}
+	bound.mu.Lock()
+	if bound.check != nil {
+		bound.mu.Unlock()
+		return nil, nil, pluginlife.ErrRetired
+	}
+	bound.check, bound.confirm, bound.settlement = check, confirm, settlement
+	bound.mu.Unlock()
+	call, cancel := context.WithCancel(ctx)
+	return call, func() (bool, error) {
+		bound.mu.Lock()
+		bound.closed = true
+		done, attempted, err := bound.done, bound.attempted, bound.forwardErr
+		bound.mu.Unlock()
+		cancel()
+		if done != nil {
+			<-done
+		}
+		return attempted, err
+	}, nil
+}
+
+func (b *preparedChat) claim(s *Snapshot, consumer *pluginlife.Run, req *core.ChatRequest) bool {
+	// Mark the attempt before validation, which can outlive an adapter that
+	// returns early. Do not run any data conversion under the admission lock.
+	b.mu.Lock()
+	if b.closed || b.used || b.check == nil {
+		b.mu.Unlock()
+		return false
+	}
+	b.attempted, b.forwardErr = true, pluginlife.ErrRetired
+	b.mu.Unlock()
+	input := b.input
+	if s == nil || s != b.snapshot || s.consumer == nil || s.consumer != consumer || input == nil ||
+		req.Model != input.Model || req.Route != input.Route || req.BoundedOutput != input.BoundedOutput ||
+		req.MaxTokens != input.MaxTokens || !prepareChatData(req) {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.used || !reflect.DeepEqual(req.Messages, input.Messages) || !reflect.DeepEqual(req.Tools, input.Tools) {
+		return false
+	}
+	// Use the private copy even if a wrapper edits its input during resolve.
+	req.Messages, req.Tools = input.Messages, input.Tools
+	b.used = true
+	return true
+}
+
+func (b *preparedChat) admit(ctx context.Context) (func(), error) {
+	// A slow access lookup must not hold the reservation open after the
+	// wrapper exits. Only the final checkpoint confirmation runs under mu.
+	if err := b.check(ctx); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.done != nil {
+		return nil, pluginlife.ErrRetired
+	}
+	if err := b.confirm(ctx); err != nil {
+		return nil, err
+	}
+	b.done = make(chan struct{})
+	return func() { close(b.done) }, nil
+}
+
 func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
+	return p.invokeChat(ctx, req, nil)
+}
+
+func (p *Provider) invokeChat(ctx context.Context, req core.ChatRequest, sink *streamSink) (out *core.ChatResponse, err error) {
+	var s *Snapshot
+	var target *Target
+	bound, _ := ctx.Value(preparedChatKey{}).(*preparedChat)
+	if bound == nil {
+		s = p.client.snapshot(ctx)
+	} else {
+		s, _ = ctx.Value(snapshotKey{}).(*Snapshot)
+		if !bound.claim(s, p.client.consumer(), &req) {
+			return nil, pluginlife.ErrRetired
+		}
+		// Only the winning claim can publish its result. Invalid retries and
+		// late calls must not overwrite it. A panic leaves the default failure.
+		defer func() {
+			if err != nil || out != nil {
+				bound.mu.Lock()
+				bound.forwardErr = err
+				bound.mu.Unlock()
+			}
+		}()
+		// A wrapper can hide the effective workload until it forwards.
+		selected, actual, err := p.client.ResolveForTurn(ctx, p.workload, Scope(req.Route))
+		if err != nil {
+			return nil, err
+		}
+		if selected != s || actual.UpstreamModel != req.Model {
+			return nil, pluginlife.ErrRetired
+		}
+		target = &actual
+	}
+	operation := "chat"
+	if sink != nil {
+		operation = "stream"
+		sink.service = s.service
+	}
 	settlement, _ := ctx.Value(settlementKey{}).(*Settlement)
-	return invoke[*core.ChatResponse](ctx, p.client.snapshot(ctx), "chat", chat{
-		workload: p.workload, request: req, timeout: p.timeout, settlement: settlement,
+	out, err = invoke[*core.ChatResponse](ctx, s, operation, chat{
+		workload: p.workload, request: req, timeout: p.timeout, sink: sink, settlement: settlement, bound: bound, target: target,
 	})
+	if sink != nil && sink.err != nil && (err == nil || !errors.Is(err, pluginlife.ErrRetired) && ctx.Err() == nil) {
+		return nil, sink.err
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Stream does not publish to an IM adapter or authorize executing a tool.
@@ -146,25 +381,21 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest) (*core.ChatRe
 // ends with the call, the consumer or the provider, whichever comes first.
 func (p *Provider) Stream(ctx context.Context, req core.ChatRequest, emit func(context.Context, string) error) (*core.ChatResponse, error) {
 	if emit == nil {
+		if bound, ok := ctx.Value(preparedChatKey{}).(*preparedChat); ok {
+			bound.mu.Lock()
+			if !bound.used && !bound.closed {
+				bound.attempted, bound.forwardErr = true, pluginlife.ErrOperation
+			}
+			bound.mu.Unlock()
+		}
 		return nil, pluginlife.ErrOperation
 	}
 	// A transport timeout alone cannot unblock an automatic snapshot read
 	// or a synchronous callback. All three share the request deadline.
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	s := p.client.snapshot(ctx)
-	sink := &streamSink{parent: ctx, service: s.service, emit: emit}
-	result, err := invoke[*core.ChatResponse](ctx, s, "stream", chat{workload: p.workload, request: req, timeout: p.timeout, sink: sink})
-	if err != nil && (errors.Is(err, pluginlife.ErrRetired) || ctx.Err() != nil) {
-		return nil, err
-	}
-	if sink.err != nil {
-		return nil, sink.err
-	}
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
+	sink := &streamSink{parent: ctx, emit: emit}
+	return p.invokeChat(ctx, req, sink)
 }
 
 type streamSink struct {

@@ -3,32 +3,14 @@ package llm
 import (
 	"context"
 	"strings"
-	"sync"
 	"sync/atomic"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 )
-
-// BillingRunState tracks request-level billing context and accumulates consumption across tool loop iterations.
-type BillingRunState struct {
-	mu               sync.Mutex
-	nextCall         uint64
-	pending          int
-	idle             chan struct{}
-	usage            core.Usage
-	Platform         string
-	ExternalID       string
-	DisplayName      string
-	TaskID           string
-	WelcomeGranted   bool
-	TotalBilledMinor int64
-	LastBalanceMinor int64
-	BillingActive    bool
-	IterationsBilled int
-}
 
 // RunContext contains request-local state that tools must not read from the
 // shared Engine, otherwise concurrent sessions can cross-send or mix owners.
@@ -36,6 +18,7 @@ type RunContext struct {
 	// Each host attachment establishes a fresh authority, even within one
 	// session. No replacement context can inherit a pending tool invocation.
 	authority        *byte
+	dialogue         *agentservice.DialogueTurn // Service liveness and in-loop review, never the output callback.
 	ToolHistoryRunID string
 	Turn             *SessionTurn // Sender-local execution authority; SessionID remains the shared sandbox key.
 	SkillState       *SessionContext
@@ -171,6 +154,19 @@ func withRunContext(ctx context.Context, runContext RunContext) context.Context 
 // WithRunContext attaches RunContext to a context.
 func WithRunContext(ctx context.Context, runContext RunContext) context.Context {
 	return withRunContext(ctx, runContext)
+}
+
+// SameToolRequest checks attachment identity without exposing the authority.
+// An independent caller may have no RunContext at all. It cannot add one to
+// an already captured request, or remove one to escape cancellation.
+func SameToolRequest(original, current context.Context) bool {
+	before, had := RunContextFromContext(original)
+	now, has := RunContextFromContext(current)
+	if !had || !has {
+		return had == has
+	}
+	return before.authority != nil && before.authority == now.authority &&
+		(before.Context == nil || before.Context.Err() == nil) && !runCanceled(original)
 }
 
 // RunContextFromContext returns the request-local tool state, if the current

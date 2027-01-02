@@ -58,7 +58,7 @@ func (e *Engine) ReserveSandboxSession(id string) SandboxSessionUse {
 	if e == nil || e.SandboxBackend == nil || id == "" {
 		return SandboxSessionUse{}
 	}
-	ctx := e.Context()
+	ctx := e.sandboxLifetime()
 	s := &e.sandboxSessions
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -67,7 +67,9 @@ func (e *Engine) ReserveSandboxSession(id string) SandboxSessionUse {
 	}
 	if s.sessions == nil {
 		s.sessions = make(map[string]*sandboxSession)
-		context.AfterFunc(ctx, s.cancelReleases)
+		if e.agentRun == nil {
+			context.AfterFunc(ctx, s.cancelReleases)
+		}
 	}
 	entry := s.sessions[id]
 	if entry == nil {
@@ -87,6 +89,13 @@ func (e *Engine) ReserveSandboxSession(id string) SandboxSessionUse {
 			e.scheduleSandboxReleaseLocked(id, entry)
 		}
 	}}
+}
+
+func (e *Engine) sandboxLifetime() context.Context {
+	if e.agentRun != nil {
+		return e.agentRun.Context()
+	}
+	return e.Context()
 }
 
 func (e *Engine) reserveRunSandbox(run RunContext) SandboxSessionUse {
@@ -122,7 +131,7 @@ func (s *sandboxSessions) cancelReleases() {
 }
 
 func (e *Engine) scheduleSandboxReleaseLocked(id string, entry *sandboxSession) {
-	if entry.destination == nil || e.Context().Err() != nil {
+	if entry.destination == nil || e.sandboxLifetime().Err() != nil {
 		delete(e.sandboxSessions.sessions, id)
 		return
 	}
@@ -132,6 +141,11 @@ func (e *Engine) scheduleSandboxReleaseLocked(id string, entry *sandboxSession) 
 }
 
 func (e *Engine) releaseIdleSandbox(id string, entry *sandboxSession, version uint64) {
+	runtime, done, ok := e.enterBackground()
+	if !ok {
+		return
+	}
+	defer done()
 	s := &e.sandboxSessions
 	s.mu.Lock()
 	// Stop can race a timer callback. Verify this callback still owns the
@@ -145,19 +159,14 @@ func (e *Engine) releaseIdleSandbox(id string, entry *sandboxSession, version ui
 	destination := entry.destination
 	s.mu.Unlock()
 
-	runtime := e.Context()
 	var needsRelease bool
-	done, ok := e.Enter()
-	if ok {
-		defer done()
-		if runtime.Err() == nil {
-			ctx, cancel := context.WithTimeout(runtime, sandbox.DefaultExecutionTimeout)
-			err := destination.Release(ctx, id)
-			cancel()
-			needsRelease = err != nil && !errors.Is(err, sandbox.ErrSandboxDestinationChanged)
-			if needsRelease && !errors.Is(err, sandbox.ErrSandboxDisabled) && runtime.Err() == nil {
-				e.Log().Warn(logs.SYSTEM, fmt.Sprintf("释放空闲沙箱会话 %s 失败: %v", id, err))
-			}
+	if !runCanceled(runtime) {
+		ctx, cancel := context.WithTimeout(runtime, sandbox.DefaultExecutionTimeout)
+		err := destination.Release(ctx, id)
+		cancel()
+		needsRelease = err != nil && !errors.Is(err, sandbox.ErrSandboxDestinationChanged)
+		if needsRelease && !errors.Is(err, sandbox.ErrSandboxDisabled) && runtime.Err() == nil {
+			e.Log().Warn(logs.SYSTEM, fmt.Sprintf("释放空闲沙箱会话 %s 失败: %v", id, err))
 		}
 	}
 

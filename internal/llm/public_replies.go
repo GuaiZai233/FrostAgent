@@ -1,11 +1,13 @@
 package llm
 
 import (
-	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"slices"
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/GuaiZai233/FrostAgent/internal/core"
+	"github.com/GuaiZai233/FrostAgent/internal/observation"
 )
 
 // IsPlaceholderFinal reports whether a final model answer has no speakable
@@ -42,6 +44,7 @@ type PublicReplyLog struct {
 	finalAccepted bool
 	finalID       uint64
 	finalMessage  *core.ChatMessage
+	deliveryRef   observation.DeliveryRef
 	// A committed history body can be raw structured JSON. Only separately
 	// recorded ACK text proves that it matches the model's visible response.
 	acknowledgedFinalText *string
@@ -84,6 +87,10 @@ func NewTransientReplyLog() *PublicReplyLog {
 func (p *PublicReplyLog) SetFinalMessage(message *core.ChatMessage) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.setFinalMessageLocked(message)
+}
+
+func (p *PublicReplyLog) setFinalMessageLocked(message *core.ChatMessage) {
 	p.finalMessage = nil
 	if message == nil || message.Role != core.RoleAssistant || len(message.ToolCalls) != 0 {
 		return
@@ -99,18 +106,23 @@ func (p *PublicReplyLog) SetFinalMessage(message *core.ChatMessage) {
 // inherit reasoning/signatures bound to a different provider message.
 func (p *PublicReplyLog) finalMessageForText(text string) core.ChatMessage {
 	message := core.ChatMessage{Role: core.RoleAssistant, Content: text}
-	acknowledged := false
-	if p.acknowledgedFinalText != nil {
-		acknowledged = *p.acknowledgedFinalText == text
-	} else if len(p.texts) > 0 {
-		// Record already proves delivery, regardless of which commit wins.
-		// A distinct final ACK above always takes precedence over fallback.
-		acknowledged = strings.Join(p.texts, "\n") == text
-	}
-	if p.finalMessage != nil && p.finalMessage.Content == text && acknowledged {
+	// A tool may have sent the same archive text as an unsent answer, or
+	// even the literal JSON of a final that was rendered as plain text.
+	if p.finalMessage != nil && p.finalMessage.Content == text && p.acknowledgedFinalText != nil && *p.acknowledgedFinalText == text {
 		message.ProviderState = cloneProviderState(p.finalMessage.ProviderState)
 	}
 	return message
+}
+
+// Awareness already records each sent part for history and compaction. Only
+// after every direct send succeeded can it confirm the assembled final body
+// without publishing a second history entry through RecordFinalProgress.
+func (p *PublicReplyLog) acknowledgeDirectFinal(text string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.closed && p.acknowledgedFinalText == nil {
+		p.acknowledgedFinalText = &text
+	}
 }
 
 // RecordFinalProgress publishes the cumulative confirmed prefix as one history

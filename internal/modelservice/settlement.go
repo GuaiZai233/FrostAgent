@@ -33,16 +33,14 @@ func (s *Settlement) record(usage *core.Usage) {
 }
 
 // Completed distinguishes a successful response without usage from a failed
-// request. An ordinary provider need not participate in modelservice.
+// request. Record a native provider's successful response before settlement I/O
+// so an interrupted waiter can still read this call's counts with Completed(nil, err).
 func (s *Settlement) Completed(resp *core.ChatResponse, err error) (core.Usage, bool) {
+	if err == nil && resp != nil && s.completed.Load() == nil {
+		s.record(resp.Usage)
+	}
 	if counts := s.completed.Load(); counts != nil {
 		return *counts, true
 	}
-	if err != nil || resp == nil {
-		return core.Usage{}, false
-	}
-	if resp.Usage == nil {
-		return core.Usage{}, true
-	}
-	return *resp.Usage, true
+	return core.Usage{}, false
 }

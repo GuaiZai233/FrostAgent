@@ -28,8 +28,8 @@ func registerModelProbe(t *testing.T, rt *Runtime) *atomic.Pointer[pluginlife.Ru
 	graph := rt.assembly.lifecycle
 	script := adapterLoadFixture(t, "extension-model-consumer")
 	def, err := NewControlledExtensionDefinition(ExtensionAdapterConfig{
-		Runtime: rt, Engine: rt.Engine, Hub: rt.assembly.eventHub,
-		Identity: pluginpoc.ExtensionIdentity{Instance: rt.Engine.InstanceID, PluginID: modelConsumerID, ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()},
+		Runtime: rt, Scope: rt.Scope, Hub: rt.assembly.eventHub,
+		Identity: pluginpoc.ExtensionIdentity{Instance: rt.Scope.InstanceID(), PluginID: modelConsumerID, ArtifactID: script.Fixture(), ArtifactDigest: script.Digest()},
 		Spec: pluginpoc.ExtensionSpec{
 			RequiresServices: []string{modelservice.Name},
 			ProvidesServices: []pluginpoc.ExtensionServiceSpec{{Name: "modelprobe", Operations: []string{"chat", "stream", "embed"}}},
@@ -136,7 +136,11 @@ func TestControlledModelExtensionConsumerAcrossProviders(t *testing.T) {
 	if err := m.Enable(info.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	rt := m.instances[info.ID].runtime
+	checkModelConsumerAcrossProviders(t, m, m.instances[info.ID].runtime, official)
+}
+
+func checkModelConsumerAcrossProviders(t *testing.T, m *Manager, rt *Runtime, official *officialModelMock) {
+	t.Helper()
 	graph := rt.assembly.lifecycle
 	t.Cleanup(func() { _ = graph.Close() })
 	probe := registerModelProbe(t, rt)

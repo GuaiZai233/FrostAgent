@@ -6,6 +6,7 @@ import (
 	"maps"
 	"strings"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agent"
 	"github.com/GuaiZai233/FrostAgent/internal/skills"
 )
 
@@ -130,22 +131,55 @@ func (e *Engine) promptTraceSession(ctx context.Context) *SessionContext {
 	return sess
 }
 
+func skillInput(run RunContext, messages []ChatMessage) (string, bool) {
+	if run.TempChat != nil || (run.Turn != nil && run.Turn.completion) {
+		// Neither a temporary chat nor a synthetic completion is a durable
+		// dialogue input. In particular, never drain its lane's slash inputs.
+		return "", false
+	}
+	prompt := run.MemorySource.Content
+	if prompt == "" && run.ActorUserID == "" {
+		prompt = extractLastUserMessage(messages)
+	}
+	return prompt, true
+}
+
+// A superseded input may never reach activateRequestedSkill. Retain only the
+// input on its original lane. The successor must pass access checks before
+// it can activate anything, using the current skill policy.
+func (e *Engine) retainInterruptedSkillInput(run RunContext, messages []ChatMessage) {
+	if !run.Turn.Interrupted() || run.Turn.lane == nil || e.skillPolicy() == nil {
+		return
+	}
+	prompt, ok := skillInput(run, messages)
+	if !ok {
+		return
+	}
+	lane := run.Turn.lane
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	if lane.active == run.Turn && !lane.proactive {
+		lane.skillInputs = append(lane.skillInputs, prompt)
+	}
+}
+
 func (e *Engine) activateRequestedSkill(ctx context.Context, messages []ChatMessage) error {
 	policy := e.skillPolicy()
 	if policy == nil {
 		return nil
 	}
 	run, _ := RunContextFromContext(ctx)
-	if run.TempChat != nil || (run.Turn != nil && run.Turn.completion) {
-		// Neither a temporary chat nor a synthetic completion is a durable
-		// dialogue input. In particular, never drain its lane's slash inputs.
+	prompt, ok := skillInput(run, messages)
+	if !ok {
 		return nil
 	}
-	prompt := run.MemorySource.Content
-	if prompt == "" && run.ActorUserID == "" {
-		prompt = extractLastUserMessage(messages)
-	}
 	turn := e.skillTurn(ctx)
+	turn.CheckAccess = func() error {
+		if stop := e.validateAccess(ctx, run); stop.Decision != agent.Continue {
+			return &deniedIteration{stop}
+		}
+		return nil
+	}
 	if run.Turn != nil && run.Turn.lane != nil {
 		lane := run.Turn.lane
 		lane.mu.Lock()

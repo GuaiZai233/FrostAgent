@@ -53,6 +53,8 @@ type Runtime struct {
 	allowed func(Scope) bool // non-nil for managed demo packages
 	count   func(context.Context, Scope) (string, error)
 
+	toolEnabled func(string) bool
+
 	declared Permissions // P6 only
 	receipts []receipt   // P6 only
 	mu       sync.Mutex
@@ -180,7 +182,17 @@ func (r *Runtime) prepare(registry *toolruntime.Registry, tools []core.Tool) (*C
 			Tool: core.ToolBinding{Definition: tool, Execute: func(ctx context.Context, input core.ToolCall) (core.ToolExecutionResult, error) {
 				return r.execute(ctx, input, local)
 			}},
-			Check: r.check,
+			// The dispatcher repeats this check at VM admission, host calls and
+			// completion. Use the registered name, not a guest-supplied key.
+			Check: func(ctx context.Context) error {
+				if err := r.check(ctx); err != nil {
+					return err
+				}
+				if r.toolEnabled != nil && !r.toolEnabled(name) {
+					return toolruntime.ErrUnavailable
+				}
+				return nil
+			},
 		})
 	}
 	group, err := registry.PreparePlugin(regs...)

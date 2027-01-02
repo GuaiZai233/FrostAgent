@@ -255,7 +255,7 @@ func TestPluginPolicyRetiredReplyConsumesOnlyRequestedMarker(t *testing.T) {
 					}
 				}
 			}
-			if res.Error != nil || res.Content != want || res.FinalMessage == nil || res.FinalMessage.Content != want || rounds != calls {
+			if res.Error != nil || res.Content != want || res.finalMessage == nil || res.finalMessage.Content != want || rounds != calls {
 				t.Fatalf("rounds=%d result=%+v", rounds, res)
 			}
 		})

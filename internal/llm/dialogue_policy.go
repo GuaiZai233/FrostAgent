@@ -10,7 +10,6 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/proactive"
-	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
 func (r *dialogueRun) prepare(ctx context.Context, i int) (agent.Request, agent.Control) {
@@ -201,19 +200,10 @@ func (r *dialogueRun) reviewReply(ctx context.Context, i int, contentStr string)
 	clear(r.startedTools)
 	e := r.engine
 	outputBlocked := false
-	if blocked, decision := e.securityEvaluate(r.runCtx, security.StageModelOutput, security.SourceModelOutput, contentStr, ""); blocked || decision.Action == security.WatchdogFilter {
-		if decision.IsFailure {
-			contentStr = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，模型输出已拦截", decision, r.runCtx.SessionID)
-			e.Log().Warn(logs.SYSTEM, fmt.Sprintf("模型输出因安全审查服务异常被拦截: eval_id=%s", decision.EvaluationID))
-			outputBlocked = true
-		} else if decision.Action == security.WatchdogFilter && decision.SanitizedContent != "" {
-			contentStr = decision.SanitizedContent
-			e.Log().Warn(logs.SYSTEM, fmt.Sprintf("模型输出被安全控制过滤脱敏: category=%s eval_id=%s", decision.Classification.Category, decision.EvaluationID))
-		} else {
-			contentStr = security.ReportRejection(e.Log(), "安全审查拦截：模型输出已拦截", decision, r.runCtx.SessionID)
-			e.Log().Warn(logs.SYSTEM, fmt.Sprintf("模型输出被安全控制拦截: reason=%s eval_id=%s", decision.Reason, decision.EvaluationID))
-			outputBlocked = true
-		}
+	if turn := r.runCtx.dialogue; turn != nil {
+		contentStr, outputBlocked = turn.ReviewReply(ctx, contentStr)
+	} else if gate, ok := e.securityGate(r.runCtx); ok {
+		contentStr, outputBlocked = gate.ReviewReply(reviewContext(ctx), contentStr)
 	}
 	if r.hasRunCtx && r.runCtx.Proactive {
 		contentStr, _ = filterStickerMessages(contentStr)

@@ -21,11 +21,12 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
-// initialize runs before publication. Reverse connections can arrive before
-// StartBackground and must never see Go tools in an opted-in instance.
-func (p *pluginSet) initialize(r *Runtime) {
-	p.runtime = r
-	p.lifecycle = r.assembly.lifecycle
+// Reverse connections can arrive before StartBackground and must never see
+// Go tools in an opted-in instance.
+func (p *pluginSet) initializeSticker(r *Runtime) {
+	if r.Engine == nil && r.stickers == nil {
+		return
+	}
 	entries, err := plugins.Read(context.Background(), p.db, p.instance)
 	if err == nil {
 		for _, e := range entries {
@@ -40,7 +41,9 @@ func (p *pluginSet) initialize(r *Runtime) {
 }
 
 func disableStickers(r *Runtime) {
-	r.Engine.DisableStickerProvider()
+	if r.Engine != nil {
+		r.Engine.DisableStickerProvider()
+	}
 	if r.stickers != nil {
 		r.stickers.stealer.SetPolicy(&sticker.CollectionPolicy{})
 	}
@@ -51,7 +54,7 @@ func disableStickers(r *Runtime) {
 func (p *pluginSet) applyStickerMode(ctx context.Context, r *Runtime, next *plugins.Entry, action string) error {
 	switch action {
 	case "rollback":
-		if r.stickers == nil {
+		if r.Engine == nil || r.stickers == nil {
 			return nil // The saved mode will apply when the backend returns.
 		}
 		if err := r.Engine.RestoreGoStickerProvider(); err != nil {
@@ -133,7 +136,7 @@ type stickerCandidate struct {
 
 func (p *pluginSet) prepareSticker(ctx context.Context, r *Runtime, entry plugins.Entry, pkg plugins.Verified, run *pluginlife.Run) (*stickerCandidate, error) {
 	s := entry.Status()
-	if r.stickers == nil || pkg.ID() != plugins.Sticker || !s.AllSessions || s.StickerMode != plugins.PluginMode || !slices.Equal(s.Grants, pkg.Permissions()) {
+	if r.Engine == nil || r.stickers == nil || pkg.ID() != plugins.Sticker || !s.AllSessions || s.StickerMode != plugins.PluginMode || !slices.Equal(s.Grants, pkg.Permissions()) {
 		return nil, errors.New("sticker activation unavailable")
 	}
 	session, declaration, err := pluginpoc.OpenVerified(ctx, pkg, s.Grants)

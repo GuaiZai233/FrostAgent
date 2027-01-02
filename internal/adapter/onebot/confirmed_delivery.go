@@ -73,6 +73,9 @@ func (c *wsConnection) writeDetachedMessage(ctx context.Context, data []byte) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := c.Context().Err(); err != nil {
+		return err
+	}
 	if c.conn == nil || c.isClosed() {
 		return fmt.Errorf("OneBot 连接已关闭")
 	}
