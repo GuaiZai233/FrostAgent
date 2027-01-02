@@ -432,5 +432,7 @@ func (t *SessionTurn) memoryState(written bool) bool {
 
 func runCanceled(ctx context.Context) bool {
 	run, _ := RunContextFromContext(ctx)
-	return ctx.Err() != nil || run.Turn.Interrupted() || run.subagentLifetime.canceled()
+	// AfterFunc can still be queued when a classifier cancels the caller and
+	// immediately returns. Check the original request before using its result.
+	return ctx.Err() != nil || (run.Context != nil && run.Context.Err() != nil) || run.Turn.Interrupted() || run.subagentLifetime.canceled()
 }
