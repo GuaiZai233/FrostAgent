@@ -2,7 +2,6 @@ package llm
 
 import (
 	"context"
-	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"sync"
 	"time"
@@ -168,15 +167,21 @@ func (t *SessionTurn) WithAuthority(write func() error) error {
 	return write()
 }
 
+// InheritedBilling lets preflight checks use the same ledger that will be
+// handed to this turn by PrepareTurnMessages. Completion turns are separate.
+func (t *SessionTurn) InheritedBilling() *BillingRunState {
+	if t == nil || t.lane == nil || t.completion || t.Interrupted() {
+		return nil
+	}
+	t.lane.mu.Lock()
+	defer t.lane.mu.Unlock()
+	return t.lane.billing
+}
+
 // UnreportedReceipt also covers adapter rejection before PrepareTurnMessages.
 // The terminal owner must not discard an inherited billing ledger on early exit.
 func (t *SessionTurn) UnreportedReceipt(engine *Engine) string {
-	if t == nil || t.lane == nil || t.completion || t.Interrupted() {
-		return ""
-	}
-	t.lane.mu.Lock()
-	state := t.lane.billing
-	t.lane.mu.Unlock()
+	state := t.InheritedBilling()
 	if state == nil || !state.BillingActive {
 		return ""
 	}
@@ -187,25 +192,11 @@ func (t *SessionTurn) UnreportedReceipt(engine *Engine) string {
 	if t.Interrupted() {
 		return ""
 	}
-	receipt := engine.UnreportedBillingReceipt(ctx, state)
+	receipt := engine.Billing().UnreportedReceipt(ctx, state)
 	if t.Interrupted() {
 		return ""
 	}
 	return receipt
-}
-
-// UnreportedBillingReceipt formats the settled usage of state once its pending
-// charges finish, or "" when nothing was billed. Runs that own no SessionTurn,
-// such as temporary conversations, use it as their early-exit fallback.
-func (e *Engine) UnreportedBillingReceipt(ctx context.Context, state *BillingRunState) string {
-	if e == nil || state == nil || !state.BillingActive || !e.waitBilling(ctx, state) {
-		return ""
-	}
-	receipt, usage := state.Receipt(), state.Usage()
-	if receipt.IterationsBilled == 0 && !receipt.WelcomeGranted && usage.TotalTokens == 0 {
-		return ""
-	}
-	return billing.FormatReceipt(receipt.TotalBilledMinor, usage.PromptTokens, usage.CompletionTokens, receipt.LastBalanceMinor, receipt.WelcomeGranted)
 }
 
 func (t *SessionTurn) SkillSession() *SessionContext {
@@ -440,6 +431,11 @@ func (t *SessionTurn) memoryState(written bool) bool {
 }
 
 func runCanceled(ctx context.Context) bool {
+	if lifetime, ok := ctx.Value(agentLifetimeKey{}).(context.Context); ok && lifetime.Err() != nil {
+		return true
+	}
 	run, _ := RunContextFromContext(ctx)
-	return ctx.Err() != nil || run.Turn.Interrupted() || run.subagentLifetime.canceled()
+	// AfterFunc can still be queued when a classifier cancels the caller and
+	// immediately returns. Check the original request before using its result.
+	return ctx.Err() != nil || (run.Context != nil && run.Context.Err() != nil) || run.Turn.Interrupted() || run.subagentLifetime.canceled()
 }

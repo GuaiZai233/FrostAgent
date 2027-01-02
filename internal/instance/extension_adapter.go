@@ -8,12 +8,15 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/events"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginbackup"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
+	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 
 	// Typed bindings for TS consumers.
@@ -23,14 +26,13 @@ import (
 // ExtensionAdapterConfig is the host-owned input for one controlled
 // TypeScript extension definition. Identity, spec, digest-pinned script and
 // explicit capability grants are validated by pluginpoc. The instance adapter
-// only adds the ordinary tool publication seam on a real Runtime Engine.
+// only adds the ordinary tool publication seam on the runtime registry.
 type ExtensionAdapterConfig struct {
-	// Runtime is the single controlled host source for the instance Engine,
-	// event Hub and plugin lifecycle manager. Engine and Hub are the host's
-	// claimed bindings; activation rejects a definition unless they are the
+	// Runtime owns one registry, scope, event Hub and lifecycle manager.
+	// Scope and Hub are the host's claimed bindings. Activation checks they are the
 	// exact objects owned by this Runtime and the Run belongs to its lifecycle.
 	Runtime *Runtime
-	Engine  *llm.Engine
+	Scope   *runtimescope.Scope
 	Hub     *events.Hub
 	Gate    *pluginpoc.CapabilityGate
 
@@ -67,10 +69,8 @@ type ExtensionAdapterConfig struct {
 // mutex in the graph-lock publication callback.
 type extensionAdapterState struct {
 	runtime        *Runtime
-	engine         *llm.Engine
-	hub            *events.Hub
-	lifecycle      *pluginlife.Manager
-	claimedEngine  *llm.Engine
+	assembly       *runtimeAssembly
+	claimedScope   *runtimescope.Scope
 	claimedHub     *events.Hub
 	identity       pluginpoc.ExtensionIdentity
 	sessionAllowed func(ctx context.Context, sessionID, actorPlatform, actorUserID string) bool
@@ -89,53 +89,64 @@ type extensionAdapterTool struct {
 	handle atomic.Pointer[toolruntime.Handle]
 }
 
+// Storage ownership follows the plugin ID, not the service name or source.
+// Reserve omitted native plugins and managed artifacts even when the graph
+// has no definition for them (including while an artifact is uninstalled).
+func (a *runtimeAssembly) controlledDefinition(cfg pluginpoc.ExtensionConfig) (pluginlife.Definition, error) {
+	id := cfg.Identity.PluginID
+	// The agent definitions are not in the default distribution's intent
+	// catalog yet. Do not let an extension claim their storage in the meantime.
+	if id == llm.AgentPluginID || id == agentservice.ConsumerID || slices.Contains(a.protectedIDs, id) || pluginbackup.IsManagedPluginRecord(pluginbackup.MiddlewareID, id) {
+		return pluginlife.Definition{}, pluginpoc.ErrDenied
+	}
+	return pluginpoc.NewExtensionDefinition(cfg)
+}
+
 // NewControlledExtensionDefinition builds one pluginlife definition that runs
 // a pinned TypeScript fixture and publishes its declared tools through the
-// Engine's ordinary extension host. The returned definition owns only its own
+// runtime's ordinary extension host. The returned definition owns only its own
 // generation: failures, aborts and conflicts leave an existing healthy
 // generation, its tools and its capability grant untouched.
 func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.Definition, error) {
 	rt := cfg.Runtime
-	if rt == nil || rt.Engine == nil || rt.Engine.InstanceID == "" || rt.assembly == nil ||
+	if rt == nil || rt.Scope == nil || rt.assembly == nil || rt.assembly.tools == nil ||
 		rt.assembly.eventHub == nil || rt.assembly.lifecycle == nil ||
-		cfg.Engine == nil || cfg.Hub == nil || cfg.Identity.Instance == "" ||
-		cfg.Identity.Instance != cfg.Engine.InstanceID || cfg.SessionAllowed == nil {
+		cfg.Scope == nil || cfg.Hub == nil || cfg.Identity.Instance == "" ||
+		cfg.Identity.Instance != cfg.Scope.InstanceID() || cfg.SessionAllowed == nil {
 		return pluginlife.Definition{}, pluginpoc.ErrInvalid
 	}
-	// The generic JSON binding cannot issue model snapshots. Only the typed
-	// adapter may publish this service after checking all capability grants.
+	// Ordinary JSON services cannot issue model snapshots or authorize agent
+	// tasks. These contracts require a typed binding with host-owned grants.
 	for _, service := range cfg.Spec.ProvidesServices {
-		if service.Name == modelservice.Name {
+		if service.Name == modelservice.Name || service.Name == agentservice.Name {
 			return pluginlife.Definition{}, pluginpoc.ErrDenied
 		}
 	}
 	// The actual host objects always come from one Runtime. The caller's
-	// claimed Engine/Hub are checked against them, together with the Run's
+	// claimed Scope/Hub are checked against them, together with the Run's
 	// lifecycle ownership, before activation can grant capabilities or publish
 	// tools. Keeping that check in Activate preserves a rejecting definition
 	// for mismatched inputs instead of silently substituting a matching host.
 	state := &extensionAdapterState{
 		runtime:        rt,
-		engine:         rt.Engine,
-		hub:            rt.assembly.eventHub,
-		lifecycle:      rt.assembly.lifecycle,
-		claimedEngine:  cfg.Engine,
+		assembly:       rt.assembly,
+		claimedScope:   cfg.Scope,
 		claimedHub:     cfg.Hub,
 		identity:       cfg.Identity,
 		sessionAllowed: cfg.SessionAllowed,
 	}
 	modelVisible := cfg.ModelVisible
-	var bindDependency func(*pluginlife.Run, string) pluginpoc.ExtensionClient
+	var bindDependency pluginpoc.DependencyBinder
 	if slices.Contains(cfg.Spec.RequiresServices, modelservice.Name) || slices.Contains(cfg.Spec.OptionalServices, modelservice.Name) {
 		bindDependency = modelts.BindDependency
 	}
-	def, err := pluginpoc.NewExtensionDefinition(pluginpoc.ExtensionConfig{
+	def, err := state.assembly.controlledDefinition(pluginpoc.ExtensionConfig{
 		Identity:            cfg.Identity,
 		Version:             cfg.Version,
 		Source:              cfg.Source,
 		Spec:                cfg.Spec,
 		Script:              cfg.Script,
-		Hub:                 state.hub,
+		Hub:                 state.assembly.eventHub,
 		Gate:                cfg.Gate,
 		GrantedCapabilities: slices.Clone(cfg.GrantedCapabilities),
 		OnStart:             cfg.OnStart,
@@ -163,23 +174,18 @@ func NewControlledExtensionDefinition(cfg ExtensionAdapterConfig) (pluginlife.De
 // belongs to a different lifecycle graph. Missing identities and pointers never
 // fall back to a global registry; they fail closed.
 func (s *extensionAdapterState) validateHost(run *pluginlife.Run) error {
-	if s == nil || s.runtime == nil || s.runtime.assembly == nil ||
-		s.engine == nil || s.hub == nil || s.lifecycle == nil || run == nil {
+	if s == nil || s.runtime == nil || s.assembly == nil || s.runtime.assembly != s.assembly ||
+		s.claimedScope != s.runtime.Scope || s.claimedScope != s.assembly.scope || s.claimedHub != s.assembly.eventHub {
 		return pluginpoc.ErrDenied
 	}
-	if s.runtime.Engine != s.engine || s.runtime.assembly.eventHub != s.hub ||
-		s.runtime.assembly.lifecycle != s.lifecycle ||
-		s.claimedEngine != s.engine || s.claimedHub != s.hub {
-		return pluginpoc.ErrDenied
-	}
-	if s.identity.Instance == "" || s.identity.PluginID == "" || s.engine.InstanceID == "" ||
-		s.identity.Instance != s.engine.InstanceID {
-		return pluginpoc.ErrDenied
-	}
-	if s.identity.Generation != 0 && s.identity.Generation != run.Generation {
-		return pluginpoc.ErrDenied
-	}
-	if !s.lifecycle.OwnsRun(run) || run.ID() != s.identity.PluginID {
+	return s.assembly.validateExtension(run, s.identity)
+}
+
+func (a *runtimeAssembly) validateExtension(run *pluginlife.Run, identity pluginpoc.ExtensionIdentity) error {
+	if a == nil || a.scope == nil || a.scope.Lifetime().Err() != nil || a.lifecycle == nil || run == nil ||
+		identity.Instance == "" || identity.Instance != a.scope.InstanceID() ||
+		identity.PluginID == "" || identity.PluginID != run.ID() ||
+		(identity.Generation != 0 && identity.Generation != run.Generation) || !a.lifecycle.OwnsRun(run) {
 		return pluginpoc.ErrDenied
 	}
 	return nil
@@ -190,14 +196,14 @@ func (s *extensionAdapterState) validateHost(run *pluginlife.Run) error {
 // session and actor identity, a live generation, and the host callback's
 // approval.
 func (s *extensionAdapterState) checkSession(ctx context.Context, ext *pluginpoc.Extension) error {
-	if s == nil || s.engine == nil || s.hub == nil || s.lifecycle == nil || ctx == nil || ext == nil || !ext.Valid() {
+	if s == nil || s.assembly == nil || ext == nil || !ext.Valid() {
 		return toolruntime.ErrUnavailable
 	}
-	run, ok := s.engine.ExtensionHost().Resolve(ctx)
-	if !ok || run.SessionID == "" || run.ActorPlatform == "" || run.ActorUserID == "" {
+	session, platform, actor, ok := s.assembly.resolveForeground(ctx)
+	if !ok {
 		return toolruntime.ErrUnavailable
 	}
-	if s.sessionAllowed == nil || !s.sessionAllowed(ctx, run.SessionID, run.ActorPlatform, run.ActorUserID) {
+	if s.sessionAllowed == nil || !s.sessionAllowed(ctx, session, platform, actor) {
 		return toolruntime.ErrUnavailable
 	}
 	return nil
@@ -228,16 +234,15 @@ func (s *extensionAdapterState) authorizeCall(ctx context.Context, operation str
 }
 
 func (s *extensionAdapterState) prepareHost(run *pluginlife.Run, ext *pluginpoc.Extension, modelVisible func(context.Context, *pluginpoc.Extension, string) bool) (func(context.Context, *pluginlife.Run) error, error) {
-	if s == nil || s.engine == nil || run == nil || ext == nil {
+	if s == nil || run == nil || ext == nil {
 		return nil, pluginpoc.ErrDenied
 	}
 	if err := s.validateHost(run); err != nil {
 		return nil, err
 	}
-	if ext.Identity().Instance != s.engine.InstanceID || ext.Identity().PluginID != run.ID() {
+	if ext.Identity().Instance != s.identity.Instance || ext.Identity().PluginID != run.ID() {
 		return nil, pluginpoc.ErrDenied
 	}
-	host := s.engine.ExtensionHost()
 	tools := ext.Tools()
 	if len(tools) == 0 {
 		return nil, nil
@@ -291,7 +296,7 @@ func (s *extensionAdapterState) prepareHost(run *pluginlife.Run, ext *pluginpoc.
 		ID:         ext.Identity().PluginID,
 		Generation: run.Generation,
 	}
-	group, err := host.Prepare(owner, registrations...)
+	group, err := s.assembly.tools.PrepareExtension(owner, registrations...)
 	if err != nil {
 		return nil, err
 	}

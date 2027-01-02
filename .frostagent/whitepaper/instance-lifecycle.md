@@ -28,9 +28,47 @@
 
 真实替换验证中，停用原生 `balance` 后 `balance-query` 进入 `waiting`。注册受控 TS provider 后，`balance` 由该 provider 提供，`balance-query` 以新运行代恢复 `active`，真实 `balance_query` 工具返回 provider 结果 `{"balance":777}`。停用该 provider 并重新启用原生 `balance` 后，`balance-query` 恢复原提供方与工具。
 
+### Agent 回复与投递确认（Phase 4C）
+
+`agentservice.Delivery` 是供可信 Go 适配器使用的投递结果。OneBot、Mock 和主动感知从中取得审核后的正文或本地提示、用量和终态。平台仍须复核轮次、中断、静默和投递条件。原始模型消息、请求内对话记录和投递确认标识留在引擎与本轮记录器中。Go 错误保留计费和故障分类，JSON 编码跳过错误详情。
+
+普通 Agent 只分块交付最终可用的正文。不提供思考、工具进度等事件，不透传 `model` 的原始增量。可信 Go 路径 `StreamForDelivery` 复用原 Agent Loop，在完整审核、静默与去重判断、计费收尾之后才调用 `agentservice.ReplySink`。审核改写时只输出替代文字；被拦截的草稿、工具结果、平台回执、费用及错误提示都不是正文分块。普通 `RunForDelivery` 不启用回调。
+
+回调按顺序同步接收 UTF-8 文本，分块边界没有业务含义。回调等待时须观察上下文取消。每块前和最后一块返回后都复核轮次、权限、会话和原模型运行代。中断或回调失败时停止，不重放已消费的部分；原用量保留。成功时 `Delivery` 仍携带完整结果供可信适配器处理，不能把分块和完整结果当作两次回复。这个入口不改变平台发送流程或底层模型流。
+
+平台确认的最终正文必须完整且与模型原文一致，才能在会话中保留对应的模型续接状态。工具消息的确认只证明工具投递成功，即使归档文本恰好与最终答案相同，也不能代替最终正文的确认。脱敏、拦截、改写或部分确认均不能将原文的状态附给另一条消息。迟到确认仍遵循原会话版本及历史提交规则。`MessageSent` 由实际的平台确认触发，复制投递结果无法触发该事件。模型的流式增量也不代表平台已经确认投递。
+
+普通对话和子任务通过可信的 `agentservice.Billing` 处理[预扣与结算](count.md)。`TestPluginAgentBillingWithoutEngine` 在未装配官方 Agent 的实例里验证官方模型与受控 TS 模型之间的切换，覆盖预扣后换代、余额不足和合并回执。`TestPluginAgentBillingRejectsStaleSelection` 验证路由解析后换代、同名模型重启、快照与模型不符、包装器缺少快照时均不会发起旧请求或扣费。两项测试直接使用公共模型服务，不涉及普通对话的 TS Agent 提供方或平台投递。
+
+`TestDialogueBillingAccessAudit` 核对计费开启时权限存储故障的阶段日志、安全提示及真实锁号静默。`TestDialogueBillingInterruptedDraft` 检查上游使用不同角色时，打断后的实际模型输入只保留有效内容。
+
+`TestModelAdmissionReservedInput` 和 `TestModelAdmissionInvalidBeforeHold` 核对普通和流式转发的原始输入，以及首次赠送前的请求校验。`TestModelAdmissionCancelFinalAccess` 验证结算后的权限查询不能阻塞打断或后继回执。`TestModelAdmissionTimeoutCommitting` 验证两笔同账本的调用分别报告各自用量。
+
+`TestModelAdmissionRevokedDuringReview` 覆盖分类期间锁号、模型换代和同一发言者打断。`TestInterruptedSkillWriter` 让另一个技能存储句柄持写锁等待数据库连接，验证读取目录、生成提示、应用激活和清理失效技能时均可取消，过期快照不能修改会话。
+
+`TestModelAdmissionForwardOutcome` 验证失败转发不能用缓存结算，独立统计和响应改写不会覆盖真实用量。`TestModelAdmissionReportAfterForward` 核对模型退役、响应复制、后处理失败和准入前拒绝时的报告。
+
+`TestInterruptedSkillDuringModelSelection` 验证选路或等候技能数据库连接时锁号不会在解锁后的请求中激活排队技能，并覆盖连接等待期间再次打断的交接。`TestModelAdmissionRejectedUsage` 区分被拒绝交付的单次用量与任务链累计用量。`TestModelAdmissionForwardLifetime` 验证包装器提前退出时，未准入的调用失效，已准入的普通或流式调用仍按真实结果结算。
+
+`TestModelAdmissionForward` 验证普通和流式转发共用一次续跑确认，拒绝转发不消费检查点。`TestModelAdmissionDuringSelection` 覆盖普通对话首次快照、首次子任务选路及预扣前选路期间的锁号、打断和超时。`TestModelAdmissionWaits` 验证预扣后选路超时、同一发言者接手、权限检查期间中断和无引擎结算时锁号。`TestModelAdmissionAfterReservation` 验证独立 Go 提供方与公共服务的访问检查、续跑检查点归还、流式转发防重和余额刷新期间的模型停用、撤权与打断。已结算的用量和费用保留，失效的回复草稿和续接状态丢弃。`TestOneBotBillingLockDuringFirstReserveIsSilent` 通过本地 WebSocket 验证预扣期间锁号不会发出空私信、群提醒或充值提示，结算后锁号仅发费用回执。`TestOneBotInjectionAttachmentBalance` 验证同一发言者发图打断旧预扣后，余额足够时可以直接接手，受旧占款影响的拒绝会在占款结束后复查。
+
+### 官方 Agent 的子任务与停用（Phase 4C）
+
+插件每次激活时通过本代 `model` 依赖绑定对话、子任务、视觉与音视频请求，超时分别为 120、120、120、180 秒。`TestAgentPluginModelBindings` 核对四类实际调用的工作负载、调用方和提供方运行代；停用 Agent 或模型再恢复后，旧绑定仍不可用。贴纸与安全分类器使用各自原有的模型消费者，不借用 Agent 的身份。
+
+`AGENT_MAX_ITERATIONS` 默认为 35。未配置有效的 `SUBAGENT_MAX_ITERATIONS` 时，子任务沿用自身定义的步数上限，定义也缺失时使用 12。`SUBAGENT_RUN_TIMEOUT` 默认为 10 分钟。`TestAgentPluginInstanceSettings` 验证实例隔离、无效值回退和重新激活时读取当前设置。现有实例装配复用同一初始化逻辑，不改变设置键和重启规则。
+
+委派请求在受理前遵守发起轮次的取消。受理后的批次由实例和当前 Agent 运行代共同跟踪，普通打断不会撤销已接收的任务。连接关闭、会话重置和实例停止仍按原规则取消。执行超时后，任务仍可在独立的投递期限内汇报。
+
+停用 Agent 或失去必选模型时，旧代停止选路、排队、执行、审核和投递。运行中的完成回调收到取消信号。最后一项退出时才释放批次的沙箱引用与登记。沙箱探测、工具、模型适配器和计费协程可能晚于调用方返回，因此单独登记到同一运行代。已成功的调用仍按真实用量结算，未使用的预扣释放一次。`TestAgentBillingRetiresFinalGuard` 验证最后一次访问检查尚未退出时，已结算的回执与被取消的调用方可先返回。停用仍会等待这次检查和其他本代工作退出，随后撤销空闲定时器。已经开始的沙箱释放也受本代取消和等待约束。
+
+`TestDispatchSubagentsRetiresWithPlugin` 验证直接停用、模型依赖缺失、旧代拒绝和新代恢复。`TestSubagentRetiresDuringSelection` 覆盖选路查询、委派和直接运行。`TestSubagentRetirementWaitsForWorker` 与 `TestSubagentRetirementReleasesReservation` 验证调用方先返回后的收尾、迟到预扣及未使用的预扣。测试在真实插件激活时取得引擎，公开 `agent` 服务目前仍只发布定时操作。
+
 ### 公共模型服务（Phase 4B）
 
 业务契约在 `internal/modelservice`，不在 `pluginlife`。Go 消费者声明依赖 `model`，在运行代内用 `modelservice.ForRun(run)` 取得客户端；提供方以 `modelservice.Provide` 一次发布 `snapshot`、`resolve`、`chat`、`stream`、`embed`。官方 `model-router` 以原生内置插件随二进制编译，默认启用、可停用且不可卸载，只在激活时打开实例的 SQL 路由器并提供 `model` 与可选 `balance-reference`。协议、凭据、目录发布、群组覆盖和记忆输入窗口限制仍由提供方处理；宿主只装配公共客户端，不决定供应商、协议、模型或 Endpoint/凭据。
+
+模型客户端、用量统计和安全分类器在实例装配时独立于 Agent 初始化。选择装配模型能力的发行版不需要创建 `llm.Engine` 就可以注册 Model Router、管理接口和受控 TS 模型提供方。纯 Host 发行版仍可省略模型能力。
 
 LLM 引擎、Agent、子代理、记忆、视觉、分类器和表情等现有消费者通过 `model-consumers` 使用公共 `model` 服务。停用提供方后，必选依赖进入 `waiting`，新调用失败。服务重新发布时，消费者以新运行代恢复。额度工具通过独立的可选服务 `balance-reference` 引用官方凭据。
 
@@ -84,7 +122,11 @@ SQL 快照、目录版本和凭据读取都使用调用上下文。取消不会�
 
 每次查询通过 `Run.Enter` 固定运行代，保留请求中由适配器确定的身份、平台和会话范围。运行代退出会取消查询，等待回调离开，并丢弃迟到结果。群聊和私聊仍隔离，Mock 没有档案读取权限，禁用记忆的临时会话看不到这些工具。工具历史只返回允许给模型的内容。
 
-本次只迁移检索。聊天与工具档案仍由现有记录器写入，沿用原表、备份和恢复流程。停用检索不会清除历史，也不会改变记录策略。社区扩展不能占用这两个保留名称，SDK 没有新增访问原始档案的接口。
+聊天与工具档案由实例运行代的记录器写入，沿用原表、备份和恢复流程。停用检索不会清除历史，也不会改变记录策略。社区扩展不能占用这两个保留名称，SDK 没有新增访问原始档案的接口。
+
+装配 `balance`、`balance-query` 和 `history-tools` 不要求构造官方 Agent。旧引擎与这三个插件共用实例工具注册表，历史查询与写入使用同一份档案。纯 Host 仍不装配这些业务插件。无引擎时，普通扩展的前台授权不包含原生工具权限。可信 Go 适配器必须逐项授权，运行代、实例、会话、操作人、平台、路由和会话版本必须匹配。未授权时不展示也不执行，查询期间撤权会丢弃迟到结果，不重放请求。
+
+无引擎装配在创建工具快照时固定原请求。可信 Go 适配器须为每次请求提供独立授权。执行原生、P7 和普通扩展工具时，以及返回结果前，原请求与当前请求必须仍然有效，且属于同一次授权。即使身份字段相同，重新挂载 `RunContext` 或更换授权也需要新快照。调用方传入的额外策略只能缩小可用范围。
 
 ### 服务冲突与提供方替换
 
@@ -108,6 +150,14 @@ SQL 快照、目录版本和凭据读取都使用调用上下文。取消不会�
 
 实例停止时先取消作用域，关闭生命周期管理器，再关闭事件 Hub 并等待已准入的回调返回。观察总线排空后，宿主逆序释放兼容资源并等待作用域中的任务退出；关闭后不接受新回调。监听器错误、panic 和故障名可被记录，但不会记录事件参数内容。
 
+### 旧受信制品的运行条件
+
+带 `plugins` 标签的发行版可以独立装配 P7。已审批的普通制品通过实例生命周期和工具目录启动、重载和撤销，不要求创建 `llm.Engine`。注册不授予调用权限：Go 侧必须从当前请求解析有效的实例、会话、操作人及会话代，随后仍按保存的审批和会话范围检查。旧 P7 不新增平台字段要求，普通扩展仍要求平台身份。没有可信前台来源时，普通制品可以激活，但不能展示或执行工具。
+
+普通 P7 工具在展示、执行、桥接调用和接收结果时按完整注册名复核 `DISABLED_TOOLS`。停用单个工具不撤销制品审批，也不影响其他插件中本地名相同的工具。已取得的请求快照不能绕过开关。
+
+纯 Host 不装配 P7，不因存在共享工具目录而启动旧 VM；依然可以撤销授权和卸载。旧 Sticker 适配器仍需专用后端和对话策略。缺少这些依赖或未装配 P7 VM 时，已保存的插件模式不变，工具不可用。即使保留原生后端，实例也会在发布前和成功保存插件模式时停用 Go 提供方，只有显式回滚并保存成功后才恢复。
+
 ### 普通扩展工具（方案 C）
 
 旧插件制品继续使用 `plugin__<PluginID>__<LocalName>` 工具命名，不迁移，也不改变旧适配器、显式回滚和投递规则。同一本地名可在不同插件 ID 下共存。旧工具的实例工具开关和已有配置按原名称保留，不因普通扩展或服务迁移而重命名、合并或改写。普通扩展使用实例级共享的模型可见名，名称须符合宿主规定的标识形状，并避开宿主全部工具及别名、`mcp__` 与 `plugin__` 前缀，以及装配兼容层保留的业务名称。新增业务保留名由宿主装配提供，不由扩展抢占。
@@ -118,9 +168,9 @@ SQL 快照、目录版本和凭据读取都使用调用上下文。取消不会�
 
 ### Go 与受控 TypeScript 扩展入口
 
-Go 入口使用正式构建可用的生命周期与工具接缝。插件 `Definition`/`Activate` 获得 `Run`，用 `ProvideService`、`Own`、`Go`、`Every` 等登记服务与资源。宿主适配器通过 `toolruntime.Registry.PrepareExtension` 或 `llm.Engine` 的扩展宿主准备普通工具组，并交给 `Run.Stage` / `StagePrepared` 在提交期发布。Go 到 Go 的服务调用保持原生值传递，不要求经过 JavaScript 引擎或 JSON 序列化。
+Go 入口使用正式构建可用的生命周期与工具接缝。插件 `Definition`/`Activate` 获得 `Run`，用 `ProvideService`、`Own`、`Go`、`Every` 等登记服务与资源。实例装配持有 `toolruntime.Registry`，旧引擎存在时也使用同一份目录。宿主适配器通过 `toolruntime.Registry.PrepareExtension` 准备普通工具组，并交给 `Run.Stage` / `StagePrepared` 在提交期发布。Go 到 Go 的服务调用保持原生值传递，不要求经过 JavaScript 引擎或 JSON 序列化。
 
-TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。该入口只接受 `extension-provider`、`extension-consumer`、`extension-storage`、`extension-storage-fail`、`extension-resources`、`extension-model` 与 `extension-model-consumer` 这几份仓库内固定摘要的 fixture。模型 fixture 使用单独的 `NewControlledModelDefinition` 适配器，在 `CapabilityGate` 与公共 `model` 契约之间显式绑定，只允许 guest 声明并实现宿主核验的操作子集。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对引擎、事件 Hub 和运行代是否属于同一个运行时。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
+TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinition`，接在实例运行时的正式生命周期与工具接缝上。受控制品加载器只接受 `extension-provider`、`extension-consumer`、`extension-storage`、`extension-storage-fail`、`extension-resources`、`extension-model`、`extension-model-consumer` 与 `extension-agent` 这几份仓库内固定摘要的 fixture。模型提供方使用 `NewControlledModelDefinition`，定时 Agent 提供方使用 `NewControlledAgentDefinition`。两个适配器分别绑定公共 `model` 和 [`agent` 的 `scheduled` 操作](scheduled-tasks.md#定时任务的-agent-服务接入phase-4c)。普通扩展不能提供这两个服务。脚本启动声明必须与宿主保存的服务、操作、事件、工具和能力规格一致，否则拒绝。普通扩展构造定义需要宿主运行时和 `SessionAllowed` 授权回调。激活前，宿主核对实例作用域、事件 Hub 和运行代是否属于同一个运行时。受控服务、事件和工具注册无需创建官方引擎；没有可信前台请求来源时，普通扩展工具仍可注册，但对请求不可见、不可执行。仅实例 ID 相同不足以证明归属。工具出现在目录中或被执行前，宿主都要确认请求来自前台，且会话、平台和操作人身份完整，并通过 `SessionAllowed` 检查。缺少字段或未获批准统一按不可用拒绝，handler 不会被调用。
 
 宿主能力使用 `CapabilityGate` 的 `Stage` 与 `Commit`。候选准备只预留授权，不影响活跃旧代。提交失败或中止会保留旧代与旧授权。提交成功后安装新授权并撤销同插件旧代授权。宿主 handler 只拿到宿主签发的 `CapabilityScope`，其中包含实例、插件、制品身份与摘要、运行代和宿主请求标识。调用方上下文值和宿主私有值会被剥离。撤销或取消会立即取消在途调用。handler 即使忽略取消并迟到返回，结果也会被拒收。服务调用、事件 `next`、能力调用和工具执行每次桥接都重新核验身份、运行代、授权与撤销。该入口的内部线路是本阶段私有实验协议，不是长期跨语言契约。它不改变旧 P7 制品信任，也不允许任意目录、任意脚本或未经固定摘要校验的源码安装。普通第三方安装、稳定 SDK/API 兼容承诺和正式跨语言协议均未开放。
 
@@ -191,7 +241,7 @@ TypeScript 已有真实的受控实验适配器 `NewControlledExtensionDefinitio
 - `go test -tags plugins,purego ./internal/instance -run 'ExtensionAdapter|TestNativeBalancePublicServiceReplacement|TestBalancePublicServiceContextBoundaryAndDiscoveryCancellation|TestPluginLegacyEchoArtifactsCoexist|TestBuiltin.*PluginRuntimeLifecycle|TestPluginFullBackup|TestPluginManagementAPI|TestPluginBackupRoundTripPostgresInstance|TestModelManagementReleasesOperationLockForPluginDisable|TestModelExtension|TestControlledModelExtension'`
 - `go test ./internal/toolruntime ./internal/llm -run '^TestExtension'`
 
-`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle（包含 Phase 3B 的 `extension-resources` 与 Phase 4B 的 `extension-model`、`extension-model-consumer`）。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。真实 VM 资源回归通过公共 `files`/`assets` 服务覆盖 1 KiB、3 KiB、8 KiB、2 MiB 与 2 MiB+1 非平凡二进制字节精确往返（大体积数据在 VM 内生成与校验，经 Go 公共客户端互读确认，且包含非零偏移 `Uint8Array` 视图），并验证旧 3/8 KiB Base64 fixture 动作、字节桥接守卫/预算拒绝、配额拒绝与引用隔离；受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
+`pnpm --filter frostagent_core test` 会从源码重新构建并核对所有已提交的受控 fixture bundle（包含 Phase 3B 的 `extension-resources`、Phase 4B 的 `extension-model` 和 `extension-model-consumer`，以及 Phase 4C 的 `extension-agent`）。只有主动修改并审查受控 fixture 源码后才运行 `node libs/frostagent-core/extension-fixture.mjs --write` 重建 fixture，并一同审查结果。这些 fixture 不是生产 Host 制品，不进入旧 `internal/plugins/artifacts` 或旧信任列表。真实 VM 资源回归通过公共 `files`/`assets` 服务覆盖 1 KiB、3 KiB、8 KiB、2 MiB 与 2 MiB+1 非平凡二进制字节精确往返（大体积数据在 VM 内生成与校验，经 Go 公共客户端互读确认，且包含非零偏移 `Uint8Array` 视图），并验证旧 3/8 KiB Base64 fixture 动作、字节桥接守卫/预算拒绝、配额拒绝与引用隔离；受控验证详情与扩展边界见 [SDK README](../../libs/frostagent-core/README.md)。
 
 ### 兼容性与尚未完成的架构目标
 
