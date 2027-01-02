@@ -17,7 +17,7 @@ const (
 	qqGroupUserListMax        = 35
 	qqGroupUserSearchDefault  = 10
 	maxQQGroupMemberResponse  = 8 << 20
-	qqGroupUserListTooLargeZH = "当前群人数过多，请使用group_user_search搜索特定群友的昵称。"
+	qqGroupUserListTooLargeZH = "当前群人数过多，请使用group_member_search搜索特定群友的昵称。"
 )
 
 type qqGroupMember struct {
@@ -29,7 +29,7 @@ type qqGroupMember struct {
 
 // qqGroupUserAction reports whether the action is one of the member lookups.
 func qqGroupUserAction(action string) bool {
-	return action == "group_user_count" || action == "group_user_list" || action == "group_user_search"
+	return action == "group_member_count" || action == "group_member_list" || action == "group_member_search"
 }
 
 // readQQGroupUsers serves the read-only member lookups. The group is always the
@@ -53,13 +53,13 @@ func (c *wsConnection) readQQGroupUsers(ctx context.Context, event model.OneBotE
 func runQQGroupUsers(groupID int64, request tools.QQRequest, call func(model.OneBotAction) (oneBotAPIResponse, error)) (core.PlatformActionResult, error) {
 	var payload any
 	switch request.Action {
-	case "group_user_count":
+	case "group_member_count":
 		count, err := qqGroupMemberCount(groupID, call)
 		if err != nil {
 			return core.PlatformActionResult{}, err
 		}
-		payload = map[string]any{"status": "ok", "group_user_count": count}
-	case "group_user_list":
+		payload = map[string]any{"status": "ok", "group_member_count": count}
+	case "group_member_list":
 		members, err := loadQQGroupMembers(groupID, call)
 		if err != nil {
 			return core.PlatformActionResult{}, err
@@ -67,8 +67,8 @@ func runQQGroupUsers(groupID int64, request tools.QQRequest, call func(model.One
 		if len(members) > qqGroupUserListMax {
 			return core.PlatformActionResult{}, fmt.Errorf("%s", qqGroupUserListTooLargeZH)
 		}
-		payload = map[string]any{"status": "ok", "group_user_count": len(members), "users": members}
-	case "group_user_search":
+		payload = map[string]any{"status": "ok", "group_member_count": len(members), "users": members}
+	case "group_member_search":
 		members, err := loadQQGroupMembers(groupID, call)
 		if err != nil {
 			return core.PlatformActionResult{}, err

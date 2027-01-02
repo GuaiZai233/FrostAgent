@@ -30,7 +30,14 @@ func TestQQDiscoveryAndPreparation(t *testing.T) {
 	if len(definition) > 1500 {
 		t.Fatalf("QQ schema grew to %d bytes", len(definition))
 	}
-	for _, capability := range []string{"", "read_forward", "group_user_count", "group_user_list", "group_user_search", "send", "forward_bundle", "forward_message", "poke", "reaction", "recall"} {
+	root, err := tool.ExecuteResult(context.Background(), `{"action":"discover"}`)
+	if err != nil || root.PlatformActionPayload != "" || !json.Valid([]byte(root.Content)) {
+		t.Fatalf("discovery: %+v %v", root, err)
+	}
+	for _, capability := range []string{"read_forward", "group_member_count", "group_member_list", "group_member_search", "send", "forward_bundle", "forward_message", "poke", "reaction", "recall"} {
+		if !strings.Contains(string(definition), `"`+capability+`"`) || !strings.Contains(root.Content, `"`+capability+`"`) {
+			t.Errorf("%s missing from schema or discover", capability)
+		}
 		args, _ := json.Marshal(map[string]any{"action": "discover", "capability": capability})
 		result, err := tool.ExecuteResult(context.Background(), string(args))
 		if err != nil || result.PlatformActionPayload != "" || !json.Valid([]byte(result.Content)) {
@@ -112,14 +119,14 @@ func TestQQRejectsInvalidRequestsAndRawActions(t *testing.T) {
 		`{"action":"reaction","arguments":{"target_group_id":"42","message_id":"101","emoji_id":"14"}}`,
 		`{"action":"recall","arguments":{"target_group_id":"42","message_id":"101"}}`,
 		`{"action":"read_forward","arguments":{}}`,
-		`{"action":"group_user_search","arguments":{}}`,
-		`{"action":"group_user_search","arguments":{"query":"   "}}`,
-		`{"action":"group_user_search","arguments":{"query":"a","limit":21}}`,
-		`{"action":"group_user_search","arguments":{"query":"a","limit":-1}}`,
-		`{"action":"group_user_search","arguments":{"query":"a","target_group_id":"42"}}`,
-		`{"action":"group_user_list","arguments":{"target_group_id":"42"}}`,
-		`{"action":"group_user_list","arguments":{"query":"a"}}`,
-		`{"action":"group_user_count","arguments":{"limit":5}}`,
+		`{"action":"group_member_search","arguments":{}}`,
+		`{"action":"group_member_search","arguments":{"query":"   "}}`,
+		`{"action":"group_member_search","arguments":{"query":"a","limit":21}}`,
+		`{"action":"group_member_search","arguments":{"query":"a","limit":-1}}`,
+		`{"action":"group_member_search","arguments":{"query":"a","target_group_id":"42"}}`,
+		`{"action":"group_member_list","arguments":{"target_group_id":"42"}}`,
+		`{"action":"group_member_list","arguments":{"query":"a"}}`,
+		`{"action":"group_member_count","arguments":{"limit":5}}`,
 		`{"action":"read_forward","arguments":{"message_id":"101","forward_id":"arbitrary"}}`,
 		`{"action":"read_forward","arguments":{"message_id":"101","target_group_id":"42"}}`,
 		`{"action":"read_forward","arguments":{"message_id":"101","forward_index":-1}}`,
@@ -133,6 +140,41 @@ func TestQQRejectsInvalidRequestsAndRawActions(t *testing.T) {
 		result, err := QQTool().ExecuteResult(qqTestContext(), raw)
 		if err == nil || result.PlatformActionPayload != "" {
 			t.Errorf("accepted invalid request %s: %+v %v", raw, result, err)
+		}
+	}
+}
+
+func TestQQDiscoveryHelpBudget(t *testing.T) {
+	tool := QQTool()
+	if n := len(tool.Description()); n > 350 {
+		t.Errorf("QQ description grew to %d bytes", n)
+	}
+	for capability, maxBytes := range map[string]int{"send": 1400, "read_forward": 700} {
+		result, err := tool.ExecuteResult(qqTestContext(), `{"action":"discover","capability":"`+capability+`"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Only measure static guidance, not the instance's target lists.
+		var help struct{ Parameters string }
+		if err := json.Unmarshal([]byte(result.Content), &help); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(help.Parameters); n == 0 || n > maxBytes {
+			t.Errorf("%s help: %d bytes, want 1..%d", capability, n, maxBytes)
+		}
+		required := []string{"has_more", "offset=next_offset"}
+		if capability == "send" {
+			required = []string{"1..50", "/sandbox/", "HTTP(S)", "Never retry unknown delivery"}
+		}
+		for _, rule := range required {
+			if !strings.Contains(help.Parameters, rule) {
+				t.Errorf("%s help missing %q", capability, rule)
+			}
+		}
+		for _, detail := range []string{"NapCat", "Ark", "transfer", "inline", "MiB"} {
+			if strings.Contains(help.Parameters, detail) {
+				t.Errorf("%s help exposes backend detail %q", capability, detail)
+			}
 		}
 	}
 }
@@ -331,9 +373,9 @@ func TestQQBuildNativeComponents(t *testing.T) {
 
 func TestQQGroupUserActionsReturnOrdinaryToolOutput(t *testing.T) {
 	for _, raw := range []string{
-		`{"action":"group_user_count","arguments":{}}`,
-		`{"action":"group_user_list","arguments":{}}`,
-		`{"action":"group_user_search","arguments":{"query":"fixture","limit":5}}`,
+		`{"action":"group_member_count","arguments":{}}`,
+		`{"action":"group_member_list","arguments":{}}`,
+		`{"action":"group_member_search","arguments":{"query":"fixture","limit":5}}`,
 	} {
 		calls := 0
 		ctx := llm.WithRunContext(context.Background(), llm.RunContext{PlatformActionHook: func(_ context.Context, payload string) (core.PlatformActionResult, error) {
@@ -349,7 +391,7 @@ func TestQQGroupUserActionsReturnOrdinaryToolOutput(t *testing.T) {
 		t.Fatal("proactive turn reached platform")
 		return core.PlatformActionResult{}, nil
 	}})
-	if _, err := QQTool().ExecuteResult(proactive, `{"action":"group_user_list","arguments":{}}`); err == nil {
+	if _, err := QQTool().ExecuteResult(proactive, `{"action":"group_member_list","arguments":{}}`); err == nil {
 		t.Fatal("proactive turn read group users")
 	}
 }
