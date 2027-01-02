@@ -154,7 +154,9 @@ func (r *dialogueRun) result(out agent.Result) AgentRunResult {
 		result.LLMFailed = true
 		result.Content = log.ReportError(logs.LLM_RESPONSE, "LLM 响应失败：模型达到输出长度上限，未能生成可见回复", out.Error, session)
 	case agent.Exhausted:
-		if r.runCtx.Proactive {
+		// The service must not present a local iteration notice as an answer.
+		// Legacy direct adapters still get their original rendered notice.
+		if r.runCtx.Proactive || r.runCtx.dialogue != nil {
 			result.Silent, result.Error = true, ErrMaxIterationsReached
 		} else {
 			result.Content = log.ReportError(logs.SYSTEM, "智能体运行失败：达到最大迭代次数，未能得出最终答案", ErrMaxIterationsReached, session)

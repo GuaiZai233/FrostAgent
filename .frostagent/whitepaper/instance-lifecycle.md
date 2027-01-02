@@ -28,6 +28,16 @@
 
 真实替换验证中，停用原生 `balance` 后 `balance-query` 进入 `waiting`。注册受控 TS provider 后，`balance` 由该 provider 提供，`balance-query` 以新运行代恢复 `active`，真实 `balance_query` 工具返回 provider 结果 `{"balance":777}`。停用该 provider 并重新启用原生 `balance` 后，`balance-query` 恢复原提供方与工具。
 
+### 普通对话服务（Phase 4C）
+
+可信 Go 适配器通过 `agentservice.Client.Dialogue` 提交一条直接用户文本、现有会话 ID、发言者与路由范围。官方 Agent 在同一运行代发布 `dialogue` 和 `scheduled`，用原有循环构建模型请求并处理工具。替代提供方可以只实现其中一项；缺少操作时返回 `pluginlife.ErrOperation`，不会转给另一实现。会话 ID 在这个单轮入口用于标识请求，不会导入历史或检查点。
+
+服务核对调用双方的运行代，做入口审核，并将审核后的输入和临时警告交给提供方。启用计费时，官方插件要求配置计费客户端并传入与发言者匹配的可信账本。共享工具仍须满足原注册和授权条件；即使在参数审核或可用性检查期间关闭实例工具，执行前也会复核开关。
+
+提供方在循环中用本轮 `ReviewReply` 审核完整候选。只有与最后一次审核结果一致的允许正文才能交付，不能复用上一次重试或另一轮的审核。提供方返回后，服务关闭审核回调，再按下述规则交付完整结果或分块，提供方拿不到消费者的输出回调。达到迭代上限返回 `agentservice.ErrMaxIterationsReached`，不把本地错误提示当作正文。
+
+`TestAgentPluginDialogueSwitch` 用同一客户端切换官方与替代 Go Agent。`TestPluginScheduledAgentService` 让普通对话和定时预览共用客户端，在官方 Agent 下切换 Go 与 TS **模型**。这不是普通对话的 TS Agent 替换测试，生产平台入口也尚未切换。
+
 ### Agent 回复与投递确认（Phase 4C）
 
 `agentservice.Delivery` 是供可信 Go 适配器使用的投递结果。OneBot、Mock 和主动感知从中取得审核后的正文或本地提示、用量和终态。平台仍须复核轮次、中断、静默和投递条件。原始模型消息、请求内对话记录和投递确认标识留在引擎与本轮记录器中。Go 错误保留计费和故障分类，JSON 编码跳过错误详情。
@@ -62,7 +72,7 @@
 
 停用 Agent 或失去必选模型时，旧代停止选路、排队、执行、审核和投递。运行中的完成回调收到取消信号。最后一项退出时才释放批次的沙箱引用与登记。沙箱探测、工具、模型适配器和计费协程可能晚于调用方返回，因此单独登记到同一运行代。已成功的调用仍按真实用量结算，未使用的预扣释放一次。`TestAgentBillingRetiresFinalGuard` 验证最后一次访问检查尚未退出时，已结算的回执与被取消的调用方可先返回。停用仍会等待这次检查和其他本代工作退出，随后撤销空闲定时器。已经开始的沙箱释放也受本代取消和等待约束。
 
-`TestDispatchSubagentsRetiresWithPlugin` 验证直接停用、模型依赖缺失、旧代拒绝和新代恢复。`TestSubagentRetiresDuringSelection` 覆盖选路查询、委派和直接运行。`TestSubagentRetirementWaitsForWorker` 与 `TestSubagentRetirementReleasesReservation` 验证调用方先返回后的收尾、迟到预扣及未使用的预扣。测试在真实插件激活时取得引擎，公开 `agent` 服务目前仍只发布定时操作。
+`TestDispatchSubagentsRetiresWithPlugin` 验证直接停用、模型依赖缺失、旧代拒绝和新代恢复。`TestSubagentRetiresDuringSelection` 覆盖选路查询、委派和直接运行。`TestSubagentRetirementWaitsForWorker` 与 `TestSubagentRetirementReleasesReservation` 验证调用方先返回后的收尾、迟到预扣及未使用的预扣。这些子任务测试在真实插件激活时取得引擎，不通过公开 `agent` 服务发起委派。
 
 ### 公共模型服务（Phase 4B）
 

@@ -29,7 +29,15 @@ type dialogueServices struct {
 
 func (s dialogueServices) invoke(ctx context.Context, invocation *toolruntime.Invocation, call ToolCall) (core.ToolExecutionResult, error) {
 	return s.engine.executeRecordedTool(ctx, recordedTool{execute: func(worker context.Context) (core.ToolExecutionResult, error) {
-		result, err := invocation.ExecuteGuarded(worker, s.events, func() error { return s.checkToolAccess(worker) })
+		result, err := invocation.ExecuteGuarded(worker, s.events, func() error {
+			if err := s.checkToolAccess(worker); err != nil {
+				return err
+			}
+			if run, ok := RunContextFromContext(worker); ok && run.dialogue != nil && !s.engine.ToolEnabled(call.Function.Name) {
+				return toolruntime.ErrUnavailable
+			}
+			return nil
+		})
 		if payload := invocation.StagedMessage(); err == nil && payload != "" {
 			result.MessagePayload = payload
 		}

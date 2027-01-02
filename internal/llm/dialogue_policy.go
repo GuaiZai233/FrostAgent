@@ -200,7 +200,9 @@ func (r *dialogueRun) reviewReply(ctx context.Context, i int, contentStr string)
 	clear(r.startedTools)
 	e := r.engine
 	outputBlocked := false
-	if gate, ok := e.securityGate(r.runCtx); ok {
+	if turn := r.runCtx.dialogue; turn != nil {
+		contentStr, outputBlocked = turn.ReviewReply(ctx, contentStr)
+	} else if gate, ok := e.securityGate(r.runCtx); ok {
 		contentStr, outputBlocked = gate.ReviewReply(reviewContext(ctx), contentStr)
 	}
 	if r.hasRunCtx && r.runCtx.Proactive {

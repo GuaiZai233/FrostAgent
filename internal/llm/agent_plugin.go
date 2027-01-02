@@ -5,19 +5,23 @@ import (
 	"time"
 
 	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
+	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/modelservice"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/runtimescope"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
+	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
 )
 
 const AgentPluginID = "agent"
 
-// AgentPlugin currently provides the isolated scheduled operation. Each
-// activation owns its engine and model dependency, not the instance scope.
+// Each activation owns its engine and model dependency. The shared tool
+// registry keeps its own registrations and access policies across activations.
 type AgentPlugin struct {
-	Scope    *runtimescope.Scope
-	Security *security.Controller
+	Scope         *runtimescope.Scope
+	Security      *security.Controller
+	BillingClient *billing.Client
+	Tools         *toolruntime.Registry
 }
 
 // InitAgentRuntime reads the instance limits and binds workloads to the model
@@ -37,7 +41,13 @@ func (e *Engine) InitAgentRuntime() {
 func (p AgentPlugin) newEngine(run *pluginlife.Run) (*Engine, error) {
 	engine := &Engine{
 		agentRun: run, Scope: p.Scope, InstanceID: p.Scope.InstanceID(), Security: p.Security,
-		Models: modelservice.ForRun(run),
+		Models: modelservice.ForRun(run), BillingClient: p.BillingClient, BillingConfig: billing.LoadConfig(p.Scope.Getenv),
+	}
+	if p.Tools != nil {
+		if err := p.Tools.BindInstance(engine.InstanceID); err != nil {
+			return nil, err
+		}
+		engine.toolRegistry = p.Tools
 	}
 	engine.InitAgentRuntime()
 	if err := run.Own(func() error {
@@ -47,6 +57,21 @@ func (p AgentPlugin) newEngine(run *pluginlife.Run) (*Engine, error) {
 		return nil, err
 	}
 	return engine, nil
+}
+
+// dialogue accepts one direct text input. The adapter cannot inject a system
+// message, a model snapshot, a checkpoint or a platform send hook. Only the
+// service can stream the result, after the existing loop finishes settlement.
+func (e *Engine) dialogue(ctx context.Context, turn agentservice.DialogueTurn) agentservice.Delivery {
+	if e.BillingConfig.Enabled != (turn.Billing != nil) || e.BillingConfig.Enabled && e.BillingClient == nil {
+		return agentservice.Delivery{Silent: true, Error: pluginlife.ErrOperation}
+	}
+	run := RunContext{
+		dialogue: &turn, Context: ctx, SessionID: turn.SessionID, InstanceID: e.InstanceID,
+		ActorPlatform: turn.Actor.Platform, ActorUserID: turn.Actor.UserID, IncomingUserMessage: true,
+		RouteScope: turn.Scope, SecurityNotice: turn.Warning, Billing: turn.Billing,
+	}
+	return e.RunForDelivery([]ChatMessage{{Role: "user", Content: turn.Text}}, run, NewTransientReplyLog())
 }
 
 type agentLifetimeKey struct{}
@@ -103,7 +128,7 @@ func (p AgentPlugin) Definition(version string) pluginlife.Definition {
 			if err != nil {
 				return err
 			}
-			return agentservice.Provide(run, engine.InstanceID, engine.Security, engine.Log(), engine.prepareScheduled)
+			return agentservice.ProvideDialogue(run, engine.InstanceID, engine.Security, engine.Log(), engine.dialogue, engine.prepareScheduled)
 		},
 	}
 }

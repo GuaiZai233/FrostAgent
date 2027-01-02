@@ -17,7 +17,7 @@ const (
 )
 
 // Client follows the dependency of a single plugin run. Only LegacyConsumer
-// updates its binding between requests from the instance-owned scheduler.
+// updates its binding between requests from instance-owned adapters.
 type Client struct {
 	run atomic.Pointer[pluginlife.Run]
 }
@@ -107,9 +107,13 @@ func Provide(run *pluginlife.Run, instance string, controller *security.Controll
 	if prepare == nil {
 		return pluginlife.ErrOperation
 	}
-	return ProvideGuarded(run, instance, controller, logger, func(ctx context.Context, scope modelservice.Scope, _ func() error) (string, ScheduledHandler, error) {
+	return ProvideGuarded(run, instance, controller, logger, prepare.guarded(), func() bool { return true }, nil)
+}
+
+func (prepare PrepareScheduled) guarded() GuardedPrepare {
+	return func(ctx context.Context, scope modelservice.Scope, _ func() error) (string, ScheduledHandler, error) {
 		return prepare(ctx, scope)
-	}, func() bool { return true }, nil)
+	}
 }
 
 // A guarded binding also checks the original request before nested calls.
@@ -122,46 +126,50 @@ func ProvideGuarded(run *pluginlife.Run, instance string, controller *security.C
 		return pluginlife.ErrOperation
 	}
 	return run.ProvideService(Name, map[string]pluginlife.Handler{
-		"scheduled": func(ctx context.Context, value any) (any, error) {
-			req, ok := value.(*scheduledRequest)
-			if !ok || req == nil {
-				return nil, pluginlife.ErrOperation
-			}
-			if !req.service.MatchesCall(ctx, run) || !req.used.CompareAndSwap(false, true) {
-				return nil, pluginlife.ErrRetired
-			}
-			live := func() error {
-				if !valid() {
-					return pluginlife.ErrRetired
-				}
-				return req.live()
-			}
-			if err := live(); err != nil {
-				return nil, err
-			}
-			if revoked != nil {
-				call, cancel := context.WithCancel(ctx)
-				defer cancel()
-				go func() {
-					select {
-					case <-call.Done():
-					case <-revoked:
-						cancel()
-					}
-				}()
-				ctx = call
-			}
-			model, handle, err := prepare(ctx, req.input.Scope, live)
-			req.model = model
-			if err != nil {
-				return nil, err
-			}
-			// Restored tasks keep their IDs but must not share an access record.
-			actor := security.Principal{Platform: "system", UserID: instance + "/" + req.input.TaskID}
-			gate := NewGate(controller, logger, actor, instance, "", req.input.Preview)
-			out, err := runScheduled(ctx, req.input, &gate, model, handle, live)
-			req.usage = out.Usage
-			return scheduledReply{out.Output, out.Silent}, err
-		},
+		"scheduled": scheduledOperation(run, instance, controller, logger, prepare, valid, revoked),
 	})
+}
+
+func scheduledOperation(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, prepare GuardedPrepare, valid func() bool, revoked <-chan struct{}) pluginlife.Handler {
+	return func(ctx context.Context, value any) (any, error) {
+		req, ok := value.(*scheduledRequest)
+		if !ok || req == nil {
+			return nil, pluginlife.ErrOperation
+		}
+		if !req.service.MatchesCall(ctx, run) || !req.used.CompareAndSwap(false, true) {
+			return nil, pluginlife.ErrRetired
+		}
+		live := func() error {
+			if !valid() {
+				return pluginlife.ErrRetired
+			}
+			return req.live()
+		}
+		if err := live(); err != nil {
+			return nil, err
+		}
+		if revoked != nil {
+			call, cancel := context.WithCancel(ctx)
+			defer cancel()
+			go func() {
+				select {
+				case <-call.Done():
+				case <-revoked:
+					cancel()
+				}
+			}()
+			ctx = call
+		}
+		model, handle, err := prepare(ctx, req.input.Scope, live)
+		req.model = model
+		if err != nil {
+			return nil, err
+		}
+		// Restored tasks keep their IDs but must not share an access record.
+		actor := security.Principal{Platform: "system", UserID: instance + "/" + req.input.TaskID}
+		gate := NewGate(controller, logger, actor, instance, "", req.input.Preview)
+		out, err := runScheduled(ctx, req.input, &gate, model, handle, live)
+		req.usage = out.Usage
+		return scheduledReply{out.Output, out.Silent}, err
+	}
 }

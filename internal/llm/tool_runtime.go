@@ -125,7 +125,13 @@ func (e *Engine) dialogueTools(ctx context.Context, r *toolruntime.Registry) (to
 			// for both entry points; this guards the actual model catalog path as
 			// well while leaving explicitly visible tools independent of the
 			// execution switch.
-			if r.HasExtension(name) && (run.Proactive || run.Mock || run.TempChat != nil || run.InstanceID != e.InstanceID) {
+			if r.HasExtension(name) {
+				if run.Proactive || run.Mock || run.TempChat != nil || run.InstanceID != e.InstanceID {
+					return false
+				}
+			} else if run.dialogue != nil && !e.ToolEnabled(name) {
+				// The shared registry was not built by this engine. Its owner's
+				// policy cannot replace the instance's execution switch.
 				return false
 			}
 			if name != SubagentToolName {

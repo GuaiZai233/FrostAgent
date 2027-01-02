@@ -15,6 +15,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/pluginpoc"
 	"github.com/GuaiZai233/FrostAgent/internal/scheduledtasks"
+	"github.com/GuaiZai233/FrostAgent/internal/security"
 )
 
 // Keep one real scheduler across provider changes. The instance supplies only
@@ -46,8 +47,23 @@ func TestPluginScheduledAgentService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	input := agentservice.DialogueInput{SessionID: "private:fixture", Actor: security.Principal{Platform: "fixture", UserID: "actor"}, Text: "fixture dialogue"}
+	dialogue := func(want string, usage int) {
+		t.Helper()
+		var stream strings.Builder
+		out := client.Dialogue(ctx, input, func(_ context.Context, text string) error {
+			stream.WriteString(text)
+			return nil
+		})
+		if out.Error != nil || out.Silent || out.Content != want || stream.String() != want || out.Usage.TotalTokens != usage || rt.Engine != nil {
+			t.Fatalf("dialogue: %+v stream=%q host engine=%t", out, stream.String(), rt.Engine != nil)
+		}
+	}
 	missing := func() {
 		t.Helper()
+		if out := client.Dialogue(ctx, input, nil); !errors.Is(out.Error, pluginlife.ErrRetired) || out.Content != "" {
+			t.Fatalf("dialogue unavailable: %+v", out)
+		}
 		if res, err := service.Preview(ctx, task.ID); !errors.Is(err, pluginlife.ErrRetired) || res.Output != "" {
 			t.Fatalf("agent unavailable: %+v, %v", res, err)
 		}
@@ -78,6 +94,7 @@ func TestPluginScheduledAgentService(t *testing.T) {
 	adapterWaitState(t, graph, agentservice.ConsumerID, pluginlife.Active)
 	before, _ := graph.ServiceStatus(agentservice.Name)
 	preview("official-reply", modelFixtureOfficialMD, 3)
+	dialogue("official-reply", 3)
 	if err := graph.Disable(modelrouter.PluginID); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +108,7 @@ func TestPluginScheduledAgentService(t *testing.T) {
 		t.Fatal("agent did not recover with a new generation")
 	}
 	preview("ts-reply", modelFixtureTSModel, 5)
+	dialogue("ts-reply", 5)
 	if err := graph.Disable(llm.AgentPluginID); err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +140,9 @@ func TestPluginScheduledAgentService(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapterWaitState(t, graph, llm.AgentPluginID, pluginlife.Disabled)
+	if out := client.Dialogue(ctx, input, nil); !errors.Is(out.Error, pluginlife.ErrOperation) || out.Content != "" {
+		t.Fatal("scheduled-only agent fell back to another implementation")
+	}
 	preview("FIXTURE INSTRUCTION", "", 0)
 	if err := graph.Disable(other.ID); err != nil {
 		t.Fatal(err)
@@ -131,7 +152,8 @@ func TestPluginScheduledAgentService(t *testing.T) {
 	}
 	adapterWaitState(t, graph, agentservice.ConsumerID, pluginlife.Active)
 	preview("official-reply", modelFixtureOfficialMD, 3)
-	if requests, tokens := modelUsageTotals(t, rt); requests != 3 || tokens != 11 || official.calls.Load() != 2 || ts.calls.Load() != 1 {
+	dialogue("official-reply", 3)
+	if requests, tokens := modelUsageTotals(t, rt); requests != 6 || tokens != 22 || official.calls.Load() != 4 || ts.calls.Load() != 2 {
 		t.Fatalf("unexpected model calls: requests=%d tokens=%d official=%d TS=%d", requests, tokens, official.calls.Load(), ts.calls.Load())
 	}
 }

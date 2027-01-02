@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/GuaiZai233/FrostAgent/internal/agent"
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/chathistory"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
@@ -53,7 +54,7 @@ const (
 )
 
 // ErrMaxIterationsReached indicates the agent exhausted its allowed iterations without a final response.
-var ErrMaxIterationsReached = errors.New("达到最大迭代次数，未能得出最终答案")
+var ErrMaxIterationsReached = agentservice.ErrMaxIterationsReached
 
 // IsStaySilentTool reports whether the tool name matches stay_silent.
 func IsStaySilentTool(name string) bool {

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/GuaiZai233/FrostAgent/internal/agentservice"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
 	"github.com/GuaiZai233/FrostAgent/internal/memory"
@@ -17,6 +18,7 @@ type RunContext struct {
 	// Each host attachment establishes a fresh authority, even within one
 	// session. No replacement context can inherit a pending tool invocation.
 	authority        *byte
+	dialogue         *agentservice.DialogueTurn // Service liveness and in-loop review, never the output callback.
 	ToolHistoryRunID string
 	Turn             *SessionTurn // Sender-local execution authority; SessionID remains the shared sandbox key.
 	SkillState       *SessionContext
