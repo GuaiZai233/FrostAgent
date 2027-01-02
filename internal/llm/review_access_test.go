@@ -17,9 +17,9 @@ import (
 )
 
 func TestModelAdmissionRevokedDuringReview(t *testing.T) {
-	for _, mode := range []string{"lock", "retire", "interrupt"} {
+	for _, mode := range []string{"lock", "retire", "reset and retire", "interrupt"} {
 		for _, target := range []string{"free reply", "paid reply", "tool", "report"} {
-			if target == "report" && mode == "interrupt" {
+			if target == "report" && mode == "interrupt" || target != "report" && mode == "reset and retire" {
 				continue
 			}
 			t.Run(mode+"/"+target, func(t *testing.T) {
@@ -88,7 +88,12 @@ func TestModelAdmissionRevokedDuringReview(t *testing.T) {
 					if err := e.Security.Access.Lock(runActor(run), "fixture"); err != nil {
 						t.Fatal(err)
 					}
-				case "retire":
+				case "retire", "reset and retire":
+					if mode == "reset and retire" {
+						if err := e.SessionManager.ResetSession(run.SessionID); err != nil {
+							t.Fatal(err)
+						}
+					}
 					if err := life.Disable("fixture-provider"); err != nil {
 						t.Fatal(err)
 					}

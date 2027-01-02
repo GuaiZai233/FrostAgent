@@ -430,14 +430,69 @@ func TestSubagentRetirementReleasesReservation(t *testing.T) {
 	}
 }
 
+func TestAgentBillingRetiresAdmissionGuard(t *testing.T) {
+	for _, stage := range []string{"reserve", "dispatch"} {
+		t.Run(stage, func(t *testing.T) {
+			_, graph, current := registerJobEngine(t, new(jobSession), security.NewController(t.TempDir()))
+			e := current()
+			ledger := trackForward(t, e, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered, release := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			adapter := injectionProvider(func(context.Context, core.ChatRequest) (*core.ChatResponse, error) {
+				t.Error("canceled admission reached the model")
+				return nil, context.Canceled
+			})
+			result := make(chan error, 1)
+			go func() {
+				call, err := e.Billing().PrepareWithAccess(ctx, ledger.state, adapter, core.ChatRequest{}, "fixture", func(context.Context) error {
+					if stage == "reserve" || ledger.holds.Load() != 0 {
+						close(entered)
+						<-release
+					}
+					return nil
+				})
+				if err == nil {
+					_, err, _ = call.Chat(nil)
+				}
+				result <- err
+			}()
+			receiveInjection(t, entered)
+			cancel()
+			if err := receiveInjection(t, result); !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			wait, stop := context.WithTimeout(t.Context(), time.Second)
+			defer stop()
+			if !ledger.state.Wait(wait) || ledger.holds.Load() != ledger.releases.Load() || ledger.commits.Load() != 0 {
+				t.Fatal("canceled guard still owns the ledger")
+			}
+			disabled := make(chan error, 1)
+			go func() { disabled <- graph.Disable(AgentPluginID) }()
+			receiveInjection(t, e.agentRun.Context().Done())
+			select {
+			case <-disabled:
+				t.Fatal("retired before canceled guard exited")
+			case <-time.After(40 * time.Millisecond):
+			}
+			resume()
+			if err := receiveInjection(t, disabled); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestAgentBillingRetiresFinalGuard(t *testing.T) {
-	for _, mode := range []string{"free", "billed"} {
+	for _, mode := range []string{"free", "billed", "handoff"} {
 		t.Run(mode, func(t *testing.T) {
 			_, graph, current := registerJobEngine(t, new(jobSession), security.NewController(t.TempDir()))
 			e := current()
 			var state *BillingRunState
 			var ledger *forwardLedger
-			if mode == "billed" {
+			if mode != "free" {
 				ledger = trackForward(t, e, nil)
 				state = ledger.state
 			}
@@ -449,20 +504,33 @@ func TestAgentBillingRetiresFinalGuard(t *testing.T) {
 			entered, release := make(chan context.Context, 1), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(release) })
 			defer resume()
-			call, err := e.Billing().PrepareWithAccess(t.Context(), state, adapter, core.ChatRequest{}, "fixture", func(ctx context.Context) error {
+			access := func(ctx context.Context) error {
 				if called.Load() {
 					entered <- ctx
 					<-release
 				}
 				return nil
-			})
+			}
+			var interrupted func(context.Context) bool
+			if mode == "handoff" {
+				access = nil
+				var checks atomic.Int32
+				interrupted = func(ctx context.Context) bool {
+					if called.Load() && checks.Add(1) == 2 {
+						entered <- ctx
+						<-release
+					}
+					return false
+				}
+			}
+			call, err := e.Billing().PrepareWithAccess(t.Context(), state, adapter, core.ChatRequest{}, "fixture", access)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer call.Cancel()
 			result := make(chan error, 1)
 			go func() {
-				out, err, _ := call.Chat(nil)
+				out, err, _ := call.Chat(interrupted)
 				if out != nil {
 					t.Error("retired guard released a draft")
 				}
