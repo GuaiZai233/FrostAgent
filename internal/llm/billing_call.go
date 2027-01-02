@@ -7,7 +7,7 @@ type BillingRunState = agentservice.BillingRunState
 type BillingReceipt = agentservice.BillingReceipt
 
 func (e *Engine) Billing() agentservice.Billing {
-	return agentservice.NewBilling(e.BillingClient, e.BillingConfig, e.Log())
+	return agentservice.NewBilling(e.BillingClient, e.BillingConfig, e.Log()).TrackWorkers(e.agentRun)
 }
 
 // billingEnabledFor reports whether model calls in this run are billed.

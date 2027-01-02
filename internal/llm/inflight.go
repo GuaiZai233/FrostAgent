@@ -60,17 +60,22 @@ func (e *Engine) executeInterruptibleTool(ctx context.Context, tool ToolExecutor
 		result core.ToolExecutionResult
 		err    error
 	}
+	worker, leave, ok := e.enterAgent(ctx)
+	if !ok {
+		return core.ToolExecutionResult{}, context.Canceled
+	}
 	done := make(chan response, 1)
 	run, _ := RunContextFromContext(ctx)
 	sandboxUse := e.reserveRunSandbox(run)
 	go func() {
 		// An interrupted turn may stop waiting while the tool still uses the sandbox.
+		defer leave()
 		defer sandboxUse.Done()
-		if !sandboxUse.Wait(ctx) || runCanceled(ctx) {
+		if !sandboxUse.Wait(worker) || runCanceled(worker) {
 			done <- response{err: context.Canceled}
 			return
 		}
-		result, err := executeToolRecovered(ctx, tool, call)
+		result, err := executeToolRecovered(worker, tool, call)
 		done <- response{result, err}
 	}()
 	select {

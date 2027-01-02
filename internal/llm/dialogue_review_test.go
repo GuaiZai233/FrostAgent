@@ -151,7 +151,10 @@ func registerReviewEngine(t *testing.T, graph *pluginlife.Manager, p AgentPlugin
 	var current atomic.Pointer[Engine]
 	d := p.Definition("test")
 	d.Activate = func(_ context.Context, run *pluginlife.Run) error {
-		e := p.newEngine(run)
+		e, err := p.newEngine(run)
+		if err != nil {
+			return err
+		}
 		current.Store(e)
 		return agentservice.Provide(run, e.InstanceID, e.Security, e.Log(), e.prepareScheduled)
 	}

@@ -18,11 +18,12 @@ import (
 // same claim. After preparation the caller must either Chat or Cancel.
 type PreparedCall struct {
 	call *pendingCall
-	stop func() bool
+	stop func()
 }
 
 type pendingCall struct {
 	claimed     atomic.Bool
+	leave       func()
 	finished    chan struct{}
 	holdClosed  bool // read only after finished closes
 	ctx         context.Context
@@ -58,15 +59,25 @@ func (b Billing) PrepareWithAccess(ctx context.Context, state *BillingRunState, 
 		return PreparedCall{}, err
 	}
 	call := &pendingCall{ctx: ctx, billing: b, state: state, provider: provider, available: available, access: access, request: request}
-	if state == nil {
-		return PreparedCall{call: call}, nil
+	var reserveReq billing.LLMReserveRequest
+	if state != nil {
+		// Finish reading the prompt and assigning the idempotency key before
+		// a canceled caller can return and let its successor take over.
+		call.price = b.config.Price(request.Model)
+		reserveReq, err = b.reservationRequest(ctx, state, request, call.price, label)
+		if err != nil {
+			return PreparedCall{}, err
+		}
 	}
-	// Finish reading the prompt and assigning the idempotency key before
-	// a canceled caller can return and let its successor take over.
-	call.price = b.config.Price(request.Model)
-	reserveReq, err := b.reservationRequest(ctx, state, request, call.price, label)
-	if err != nil {
-		return PreparedCall{}, err
+	if b.run != nil {
+		var ok bool
+		call.leave, ok = b.run.Enter()
+		if !ok {
+			return PreparedCall{}, pluginlife.ErrRetired
+		}
+	}
+	if state == nil {
+		return call.prepared(), nil
 	}
 	// Track the entire interval from reservation through settlement.
 	prior := state.beginCall(call)
@@ -96,24 +107,52 @@ func (b Billing) PrepareWithAccess(ctx context.Context, state *BillingRunState, 
 			}
 			return PreparedCall{}, err
 		}
-		return PreparedCall{call: call, stop: context.AfterFunc(ctx, call.cancel)}, nil
+		return call.prepared(), nil
 	case <-ctx.Done():
 		return PreparedCall{}, ctx.Err()
 	}
 }
 
+// Only arm cancellation after the reservation worker hands over ownership.
+// An in-flight reservation may still produce an ID that must be released.
+func (c *pendingCall) prepared() PreparedCall {
+	if c.state == nil && c.leave == nil {
+		return PreparedCall{call: c}
+	}
+	if c.billing.run == nil {
+		stop := context.AfterFunc(c.ctx, c.cancel)
+		return PreparedCall{call: c, stop: func() { stop() }}
+	}
+	retire := context.AfterFunc(c.billing.run.Context(), c.cancel)
+	stop := context.AfterFunc(c.ctx, func() { retire(); c.cancel() })
+	return PreparedCall{call: c, stop: func() { stop(); retire() }}
+}
+
+// A native caller can supply a context independent of the plugin. Link the
+// worker separately so its cleanup cannot cancel a successful handoff.
+func (c *pendingCall) workerContext() (context.Context, func()) {
+	if c.billing.run == nil {
+		return c.ctx, func() {}
+	}
+	ctx, cancel := context.WithCancel(c.ctx)
+	stop := context.AfterFunc(c.billing.run.Context(), cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
 func (c *pendingCall) reserve(req billing.LLMReserveRequest, label string, prior []*pendingCall) (string, error) {
+	ctx, stop := c.workerContext()
+	defer stop()
 	for attempt := 0; ; attempt++ {
-		if err := c.check(c.ctx, nil); err != nil {
+		if err := c.check(ctx, nil); err != nil {
 			return "", err
 		}
 		if attempt > 0 {
 			c.state.numberReservation(&req)
 		}
-		id, err := c.billing.reserve(c.ctx, c.state, req, label)
+		id, err := c.billing.reserve(ctx, c.state, req, label)
 		// Retry one explicit refusal only when an interrupted predecessor
 		// actually closed a hold. Recheck access before issuing a new ID.
-		if attempt > 0 || !errors.Is(err, billing.ErrInsufficientFunds) || !waitForHolds(c.ctx, prior) {
+		if attempt > 0 || !errors.Is(err, billing.ErrInsufficientFunds) || !waitForHolds(ctx, prior) {
 			return id, err
 		}
 	}
@@ -131,7 +170,7 @@ func (p PreparedCall) Cancel() {
 }
 
 func (c *pendingCall) cancel() {
-	if !c.claimed.CompareAndSwap(false, true) || c.state == nil {
+	if !c.claimed.CompareAndSwap(false, true) {
 		return
 	}
 	if c.reservation == "" {
@@ -227,6 +266,10 @@ func checkInterruption(ctx context.Context, interrupted func(context.Context) bo
 	return ctx.Err()
 }
 
+func (c *pendingCall) retired() bool {
+	return (c.billing.run != nil && !c.billing.run.Active()) || (c.available != nil && !c.available())
+}
+
 // The service strips caller values and links its own cancellation. Check both
 // lifetimes around the potentially blocking access lookup, including retries.
 func (c *pendingCall) check(ctx context.Context, interrupted func(context.Context) bool) (err error) {
@@ -241,7 +284,7 @@ func (c *pendingCall) check(ctx context.Context, interrupted func(context.Contex
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.available != nil && !c.available() {
+	if c.retired() {
 		return pluginlife.ErrRetired
 	}
 	if c.access != nil {
@@ -255,7 +298,7 @@ func (c *pendingCall) check(ctx context.Context, interrupted func(context.Contex
 	} else if err := c.ctx.Err(); err != nil {
 		return err
 	}
-	if c.available != nil && !c.available() {
+	if c.retired() {
 		return pluginlife.ErrRetired
 	}
 	if err := ctx.Err(); err != nil {
@@ -293,8 +336,10 @@ func (a *ModelAdmission) Close() bool {
 	return a.started
 }
 
-func (c *pendingCall) dispatch(ctx context.Context, settlement *modelservice.Settlement, interrupted func(context.Context) bool, admission *ModelAdmission) (resp *core.ChatResponse, err error) {
+func (c *pendingCall) dispatch(settlement *modelservice.Settlement, interrupted func(context.Context) bool, admission *ModelAdmission) (resp *core.ChatResponse, err error) {
 	defer recoverProvider(&resp, &err)
+	ctx, stop := c.workerContext()
+	defer stop()
 	check := func(call context.Context) error {
 		if err := c.check(call, interrupted); err != nil {
 			// A retired selection follows the same settlement path as a failed
@@ -373,11 +418,9 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 	}
 	done := make(chan result, 1)
 	go func() {
-		if c.state != nil {
-			defer c.endCall()
-		}
+		defer c.endCall()
 		var settlement modelservice.Settlement
-		resp, err := c.dispatch(ctx, &settlement, interrupted, admission)
+		resp, err := c.dispatch(&settlement, interrupted, admission)
 		if err == nil && resp == nil {
 			err = errors.New("provider returned no response")
 		}

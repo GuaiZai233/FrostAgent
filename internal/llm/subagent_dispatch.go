@@ -94,8 +94,12 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 	if len(tasks) == 0 || len(tasks) > subagentDispatchMaxBatch {
 		return nil, fmt.Errorf("一次须委派 1 到 %d 个子Agent任务", subagentDispatchMaxBatch)
 	}
-	engineCtx := e.Context()
-	if engineCtx.Err() != nil || subagentScopeCanceled(run.SubagentScope) {
+	ctx, leave, ok := e.enterAgent(ctx)
+	if !ok {
+		return nil, context.Canceled
+	}
+	defer leave()
+	if e.Context().Err() != nil || subagentScopeCanceled(run.SubagentScope) {
 		return nil, context.Canceled
 	}
 	snapshot, _, err := e.resolveSubagentTarget(ctx, run)
@@ -150,7 +154,7 @@ func (e *Engine) DispatchSubagents(ctx context.Context, tasks []SubagentDispatch
 	if runCanceled(ctx) || run.subagentLifetime.canceled() {
 		return nil, context.Canceled
 	}
-	batchDone, ok := e.Scope.Enter()
+	engineCtx, batchDone, ok := e.enterBackground()
 	if !ok {
 		return nil, context.Canceled
 	}
@@ -266,7 +270,7 @@ func (e *Engine) runSubagentJob(engineCtx context.Context, workers chan struct{}
 				}
 			}
 		}()
-		return e.RunSubagent(ctx, job.def, job.task)
+		return e.runSubagent(ctx, job.def, job.task)
 	}()
 	if err != nil || runCanceled(ctx) {
 		return

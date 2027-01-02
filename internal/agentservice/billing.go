@@ -8,6 +8,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/billing"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 )
 
 // Billing belongs to the trusted caller. No provider or guest supplies the
@@ -16,6 +17,7 @@ type Billing struct {
 	client *billing.Client
 	config billing.Config
 	log    *logs.Store
+	run    *pluginlife.Run
 }
 
 func NewBilling(client *billing.Client, config billing.Config, log *logs.Store) Billing {
@@ -23,6 +25,13 @@ func NewBilling(client *billing.Client, config billing.Config, log *logs.Store) 
 		log = logs.General
 	}
 	return Billing{client: client, config: config, log: log}
+}
+
+// TrackWorkers keeps a plugin generation alive until its model and settlement
+// workers finish. Retiring the run cancels outstanding model work.
+func (b Billing) TrackWorkers(run *pluginlife.Run) Billing {
+	b.run = run
+	return b
 }
 
 // BillingRunState tracks request-level billing context and accumulates consumption across tool loop iterations.
@@ -109,7 +118,13 @@ func waitForHolds(ctx context.Context, prior []*pendingCall) bool {
 }
 
 func (c *pendingCall) endCall() {
+	if c.leave != nil {
+		defer c.leave()
+	}
 	b := c.state
+	if b == nil {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.pending, c)

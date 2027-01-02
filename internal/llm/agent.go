@@ -338,24 +338,11 @@ func (e *Engine) RunMessagesWithContext(
 	messages []ChatMessage,
 	runContext RunContext,
 ) AgentRunResult {
-	ctx := e.Context()
-	if e.agentRun != nil {
-		done, ok := e.agentRun.Enter()
-		if !ok {
-			return AgentRunResult{Silent: true, SilenceReason: "agent_retired", Error: pluginlife.ErrRetired}
-		}
-		defer done()
-		// Keep the instance scope, but stop this engine's turns when the
-		// plugin is disabled even while the rest of the instance is live.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-		stop := context.AfterFunc(e.agentRun.Context(), cancel)
-		defer stop()
-		if !e.agentRun.Active() {
-			return AgentRunResult{Silent: true, SilenceReason: "agent_retired", Error: pluginlife.ErrRetired}
-		}
+	ctx, leave, ok := e.enterAgent(e.Context())
+	if !ok {
+		return AgentRunResult{Silent: true, SilenceReason: "agent_retired", Error: pluginlife.ErrRetired}
 	}
+	defer leave()
 	if !runContext.Mock && runContext.SessionID != "" && e.SessionManager != nil {
 		if session, ok := e.SessionManager.Get(runContext.SessionID); ok {
 			if err := session.(*SessionContext).RecoveryError(); err != nil {

@@ -99,7 +99,15 @@ func (e *Engine) SubagentRouteError(runCtx RunContext) error {
 	if ctx == nil {
 		ctx = e.Context()
 	}
+	ctx, leave, ok := e.enterAgent(ctx)
+	if !ok {
+		return context.Canceled
+	}
+	defer leave()
 	_, _, err := e.resolveSubagentTarget(ctx, runCtx)
+	if runCanceled(ctx) {
+		return context.Canceled
+	}
 	return err
 }
 
@@ -189,9 +197,14 @@ func (e *Engine) subagentAccess(ctx context.Context, runCtx RunContext) error {
 // hold the run past its deadline. After the deadline the probe's result is
 // ignored and the run gets no sandbox.
 func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, workDir string) bool {
+	probe, leave, ok := e.enterAgent(ctx)
+	if !ok {
+		return false
+	}
 	done := make(chan bool, 1)
 	sandboxUse := e.reserveRunSandbox(runCtx)
 	go func() {
+		defer leave()
 		defer sandboxUse.Done()
 		// A panicking backend must not take the process down from a goroutine
 		// the task worker's recovery cannot see.
@@ -201,11 +214,11 @@ func (e *Engine) probeSubagentSandbox(ctx context.Context, runCtx RunContext, wo
 				done <- false
 			}
 		}()
-		if !sandboxUse.Wait(ctx) {
+		if !sandboxUse.Wait(probe) || runCanceled(probe) {
 			done <- false
 			return
 		}
-		done <- e.prepareSubagentWorkDir(ctx, runCtx, workDir)
+		done <- e.prepareSubagentWorkDir(probe, runCtx, workDir)
 	}()
 	select {
 	case ready := <-done:
@@ -343,7 +356,16 @@ func (e *Engine) sessionEpoch(sessionID string) uint64 {
 // Model calls are billed and tool calls pass the same security gates and
 // tool history as the main loop. The returned error is non-nil only when the
 // parent run was canceled; every other failure is described in the report.
-func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, task SubagentTask) (report SubagentReport, retErr error) {
+func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, task SubagentTask) (SubagentReport, error) {
+	ctx, leave, ok := e.enterAgent(parent)
+	if !ok {
+		return SubagentReport{Agent: def.Name}, context.Canceled
+	}
+	defer leave()
+	return e.runSubagent(ctx, def, task)
+}
+
+func (e *Engine) runSubagent(parent context.Context, def subagent.Definition, task SubagentTask) (report SubagentReport, retErr error) {
 	runCtx, hasRunCtx := RunContextFromContext(parent)
 	report = SubagentReport{Agent: def.Name}
 	fail := func(format string, args ...any) (SubagentReport, error) {

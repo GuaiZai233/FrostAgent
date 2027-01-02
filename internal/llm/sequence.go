@@ -431,6 +431,9 @@ func (t *SessionTurn) memoryState(written bool) bool {
 }
 
 func runCanceled(ctx context.Context) bool {
+	if lifetime, ok := ctx.Value(agentLifetimeKey{}).(context.Context); ok && lifetime.Err() != nil {
+		return true
+	}
 	run, _ := RunContextFromContext(ctx)
 	// AfterFunc can still be queued when a classifier cancels the caller and
 	// immediately returns. Check the original request before using its result.

@@ -44,6 +44,14 @@
 
 `TestModelAdmissionForward` 验证普通和流式转发共用一次续跑确认，拒绝转发不消费检查点。`TestModelAdmissionDuringSelection` 覆盖普通对话首次快照、首次子任务选路及预扣前选路期间的锁号、打断和超时。`TestModelAdmissionWaits` 验证预扣后选路超时、同一发言者接手、权限检查期间中断和无引擎结算时锁号。`TestModelAdmissionAfterReservation` 验证独立 Go 提供方与公共服务的访问检查、续跑检查点归还、流式转发防重和余额刷新期间的模型停用、撤权与打断。已结算的用量和费用保留，失效的回复草稿和续接状态丢弃。`TestOneBotBillingLockDuringFirstReserveIsSilent` 通过本地 WebSocket 验证预扣期间锁号不会发出空私信、群提醒或充值提示，结算后锁号仅发费用回执。`TestOneBotInjectionAttachmentBalance` 验证同一发言者发图打断旧预扣后，余额足够时可以直接接手，受旧占款影响的拒绝会在占款结束后复查。
 
+### 官方 Agent 的子任务与停用（Phase 4C）
+
+插件激活时，引擎从本代的必选 `model` 依赖取得对话和子任务提供方。委派请求在受理前遵守发起轮次的取消。受理后的批次由实例和当前 Agent 运行代共同跟踪，普通打断不会撤销已接收的任务。连接关闭、会话重置和实例停止仍按原规则取消。执行超时后，任务仍可在独立的投递期限内汇报。
+
+停用 Agent 或失去必选模型时，旧代停止选路、排队、执行、审核和投递。运行中的完成回调收到取消信号。最后一项退出时才释放批次的沙箱引用与登记。沙箱探测、工具、模型适配器和计费协程可能晚于调用方返回，因此单独登记到同一运行代。已成功的调用仍按真实用量结算，未使用的预扣释放一次。停用会等待这些工作退出，随后撤销空闲定时器。已经开始的沙箱释放也受本代取消和等待约束。
+
+`TestDispatchSubagentsRetiresWithPlugin` 验证直接停用、模型依赖缺失、旧代拒绝和新代恢复。`TestSubagentRetiresDuringSelection` 覆盖选路查询、委派和直接运行。`TestSubagentRetirementWaitsForWorker` 与 `TestSubagentRetirementReleasesReservation` 验证调用方先返回后的收尾、迟到预扣及未使用的预扣。测试在真实插件激活时取得引擎，公开 `agent` 服务目前仍只发布定时操作。
+
 ### 公共模型服务（Phase 4B）
 
 业务契约在 `internal/modelservice`，不在 `pluginlife`。Go 消费者声明依赖 `model`，在运行代内用 `modelservice.ForRun(run)` 取得客户端；提供方以 `modelservice.Provide` 一次发布 `snapshot`、`resolve`、`chat`、`stream`、`embed`。官方 `model-router` 以原生内置插件随二进制编译，默认启用、可停用且不可卸载，只在激活时打开实例的 SQL 路由器并提供 `model` 与可选 `balance-reference`。协议、凭据、目录发布、群组覆盖和记忆输入窗口限制仍由提供方处理；宿主只装配公共客户端，不决定供应商、协议、模型或 Endpoint/凭据。

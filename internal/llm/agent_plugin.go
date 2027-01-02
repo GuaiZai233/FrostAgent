@@ -20,12 +20,62 @@ type AgentPlugin struct {
 	Security *security.Controller
 }
 
-func (p AgentPlugin) newEngine(run *pluginlife.Run) *Engine {
+func (p AgentPlugin) newEngine(run *pluginlife.Run) (*Engine, error) {
 	models := modelservice.ForRun(run)
-	return &Engine{
+	engine := &Engine{
 		agentRun: run, Scope: p.Scope, InstanceID: p.Scope.InstanceID(), Security: p.Security,
 		Models: models, ModelName: modelservice.Name, Provider: models.Dialogue(120 * time.Second),
+		SubagentProvider: models.Subagent(),
 	}
+	if err := run.Own(func() error {
+		engine.sandboxSessions.cancelReleases()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return engine, nil
+}
+
+type agentLifetimeKey struct{}
+
+// enterAgent keeps caller values and deadlines. The original generation signal
+// also lets runCanceled reject late results before the AfterFunc has run.
+func (e *Engine) enterAgent(parent context.Context) (context.Context, func(), bool) {
+	if e.agentRun == nil {
+		return parent, func() {}, true
+	}
+	done, ok := e.agentRun.Enter()
+	if !ok {
+		return nil, nil, false
+	}
+	lifetime := e.agentRun.Context()
+	ctx, cancel := context.WithCancel(context.WithValue(parent, agentLifetimeKey{}, lifetime))
+	stop := context.AfterFunc(lifetime, cancel)
+	leave := func() {
+		stop()
+		cancel()
+		done()
+	}
+	if !e.agentRun.Active() {
+		leave()
+		return nil, nil, false
+	}
+	return ctx, leave, true
+}
+
+// Background work belongs to both the instance and the generation. It must
+// not inherit the initiating turn's cancellation or request-local values.
+func (e *Engine) enterBackground() (context.Context, func(), bool) {
+	done, ok := e.Scope.Enter()
+	if !ok {
+		return nil, nil, false
+	}
+	ctx, leave, ok := e.enterAgent(e.Context())
+	if !ok {
+		done()
+		return nil, nil, false
+	}
+	return ctx, func() { leave(); done() }, true
 }
 
 func (p AgentPlugin) Definition(version string) pluginlife.Definition {
@@ -36,7 +86,10 @@ func (p AgentPlugin) Definition(version string) pluginlife.Definition {
 			if p.Scope == nil || p.Scope.Lifetime().Err() != nil || p.Security == nil {
 				return pluginlife.ErrOperation
 			}
-			engine := p.newEngine(run)
+			engine, err := p.newEngine(run)
+			if err != nil {
+				return err
+			}
 			return agentservice.Provide(run, engine.InstanceID, engine.Security, engine.Log(), engine.prepareScheduled)
 		},
 	}
