@@ -162,11 +162,13 @@ func TestQQDiscoveryHelpBudget(t *testing.T) {
 		if n := len(help.Parameters); n == 0 || n > maxBytes {
 			t.Errorf("%s help: %d bytes, want 1..%d", capability, n, maxBytes)
 		}
+		required := []string{"has_more", "offset=next_offset"}
 		if capability == "send" {
-			for _, required := range []string{"1..50", "/sandbox/", "HTTP(S)", "Never retry unknown delivery"} {
-				if !strings.Contains(help.Parameters, required) {
-					t.Errorf("send help missing %q", required)
-				}
+			required = []string{"1..50", "/sandbox/", "HTTP(S)", "Never retry unknown delivery"}
+		}
+		for _, rule := range required {
+			if !strings.Contains(help.Parameters, rule) {
+				t.Errorf("%s help missing %q", capability, rule)
 			}
 		}
 		for _, detail := range []string{"NapCat", "Ark", "transfer", "inline", "MiB"} {
