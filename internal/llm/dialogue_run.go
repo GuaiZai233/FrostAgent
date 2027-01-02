@@ -21,6 +21,7 @@ type dialogueRun struct {
 	runCtx                            RunContext
 	hasRunCtx                         bool
 	billingActive                     bool
+	turnUsage                         core.Usage // Successful calls in this service invocation only.
 	rejectedUsage                     core.Usage // One terminal model call rejected after execution.
 	modelName                         string
 	messages                          []ChatMessage
@@ -133,7 +134,10 @@ func (r *dialogueRun) appendMessage(msg core.ChatMessage, historyRef string) {
 func (r *dialogueRun) result(out agent.Result) AgentRunResult {
 	result := AgentRunResult{Content: out.Content, Error: out.Error, finalMessage: out.FinalMessage,
 		OutputBlocked: out.OutputBlocked, MemoryWritten: out.MemoryWritten, Usage: out.Usage}
-	if !out.OmitUsage {
+	if r.runCtx.dialogue != nil {
+		result.Usage = r.turnUsage
+	}
+	if r.runCtx.dialogue != nil || !out.OmitUsage {
 		result.Usage.PromptTokens += r.rejectedUsage.PromptTokens
 		result.Usage.CompletionTokens += r.rejectedUsage.CompletionTokens
 		result.Usage.TotalTokens += r.rejectedUsage.TotalTokens
@@ -177,10 +181,9 @@ func (r *dialogueRun) finalize(ctx context.Context, result *AgentRunResult, memo
 		}
 		runCtx.Turn.saveTranscript(result.checkpoint())
 	}
-	if r.billingActive {
-		if e.Billing().Wait(ctx, runCtx.Billing) {
-			result.Usage = runCtx.Billing.Usage()
-		}
+	// Settle for both paths. Only legacy adapters report the whole task chain.
+	if r.billingActive && e.Billing().Wait(ctx, runCtx.Billing) && runCtx.dialogue == nil {
+		result.Usage = runCtx.Billing.Usage()
 	}
 	// Receipt I/O can outlive the actor's access or the model generation.
 	// Keep the ledger and any real tool deliveries, never a rejected draft.

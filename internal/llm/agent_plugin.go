@@ -128,7 +128,10 @@ func (p AgentPlugin) Definition(version string) pluginlife.Definition {
 			if err != nil {
 				return err
 			}
-			return agentservice.ProvideDialogue(run, engine.InstanceID, engine.Security, engine.Log(), engine.dialogue, engine.prepareScheduled)
+			// A required provider retires before the graph detaches its consumers.
+			// Keep checking this generation even after the engine returns.
+			model := run.ServiceByName(modelservice.Name)
+			return agentservice.ProvideDialogue(run, engine.InstanceID, engine.Security, engine.Log(), engine.dialogue, engine.prepareScheduled, model.Available)
 		},
 	}
 }

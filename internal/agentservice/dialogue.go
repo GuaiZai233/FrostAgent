@@ -96,17 +96,19 @@ func (c *Client) Dialogue(ctx context.Context, in DialogueInput, emit ReplySink)
 
 // ProvideDialogue publishes both operations in one generation. Scheduled is
 // optional: a dialogue provider must not silently inherit another agent's jobs.
-func ProvideDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled PrepareScheduled) error {
+// valid checks the binding's original dependencies through the last handoff.
+// Providers without dependencies can pass run.Active.
+func ProvideDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled PrepareScheduled, valid func() bool) error {
 	var prepare GuardedPrepare
 	if scheduled != nil {
 		prepare = scheduled.guarded()
 	}
-	return provideDialogue(run, instance, controller, logger, handle, prepare, func() bool { return true }, nil)
+	return provideDialogue(run, instance, controller, logger, handle, prepare, valid, nil)
 }
 
 // ProvideGuardedDialogue binds both operations to one provider grant. The
-// adapter must check ownership when binding. Keep checking the grant after
-// the last VM call, through final review and the last output callback.
+// adapter must check ownership when binding. valid must check both the grant
+// and the original dependencies through review and the last output callback.
 func ProvideGuardedDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled GuardedPrepare, valid func() bool, revoked <-chan struct{}) error {
 	if valid == nil || revoked == nil {
 		return pluginlife.ErrOperation
@@ -127,7 +129,7 @@ func ProvideGuardedDialogue(run *pluginlife.Run, instance string, controller *se
 }
 
 func provideDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled GuardedPrepare, valid func() bool, revoked <-chan struct{}) error {
-	if run == nil || strings.TrimSpace(instance) == "" || controller == nil || handle == nil {
+	if run == nil || strings.TrimSpace(instance) == "" || controller == nil || handle == nil || valid == nil {
 		return pluginlife.ErrOperation
 	}
 	ops := map[string]pluginlife.Handler{

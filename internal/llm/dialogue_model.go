@@ -91,5 +91,12 @@ func (r *dialogueRun) callModel(ctx context.Context, i int, chatReq core.ChatReq
 		}
 		return agent.ModelResult{Control: agent.Control{Decision: agent.ModelFailure, Error: err}}
 	}
+	// The legacy loop can omit usage when interrupted, even after settlement.
+	// Record successful service calls before the next cancellation check.
+	if runCtx.dialogue != nil && resp.Usage != nil {
+		r.turnUsage.PromptTokens += resp.Usage.PromptTokens
+		r.turnUsage.CompletionTokens += resp.Usage.CompletionTokens
+		r.turnUsage.TotalTokens += resp.Usage.TotalTokens
+	}
 	return agent.ModelResult{Response: resp, SettlementError: commitErr}
 }

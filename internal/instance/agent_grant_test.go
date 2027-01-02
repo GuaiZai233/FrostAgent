@@ -79,7 +79,9 @@ func TestPluginDialogueGrant(t *testing.T) {
 				text, blocked := turn.ReviewReply(call, resp.Message.Content.(string))
 				return agentservice.Delivery{Content: text, OutputBlocked: blocked, Usage: usage}
 			}
-			return true, agentservice.ProvideGuardedDialogue(run, id, rt.security, rt.Scope.Log(), handle, nil, ext.Valid, ext.GrantDone())
+			model := run.ServiceByName(modelservice.Name)
+			valid := func() bool { return ext.Valid() && model.Available() }
+			return true, agentservice.ProvideGuardedDialogue(run, id, rt.security, rt.Scope.Log(), handle, nil, valid, ext.GrantDone())
 		},
 	})
 	must(err)

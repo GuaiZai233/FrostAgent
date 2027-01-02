@@ -38,7 +38,9 @@
 
 受撤权约束的可信绑定用 `ProvideGuardedDialogue` 将同一提供方的操作绑定到原授权。撤销授权不等于停用插件：即使插件仍为 `active`，也会取消等待中的入口审核、模型调用、回复审核和分块回调。服务同步复核授权，拒绝迟到的正文和后续调用，保留已完成的用量。`TestPluginDialogueGrant` 用真实 `CapabilityGate` 撤权并重新激活，验证旧授权不能撤销新代；对话处理仍在 Go 测试绑定内，定时脚本拿不到普通对话内容。
 
-`TestAgentPluginDialogueSwitch` 用同一客户端切换官方与替代 Go Agent。`TestPluginScheduledAgentService` 让普通对话和定时预览共用客户端，在官方 Agent 下切换 Go 与 TS **模型**。这不是普通对话的 TS Agent 替换测试，生产平台入口也尚未切换。
+官方 Agent 固定本代依赖的模型服务。交付完整回复前、每块前和末块返回后都复核原模型代，不等待停用信号逐级传到 Agent。即使审核时取消，`Delivery.Usage` 也保留本轮已确认的模型用量；共用账本仍按任务链累计，不能把其他轮次的消耗计入本轮。`TestAgentPluginDialogueModelRetiresDuringOutput` 和 `TestAgentPluginDialogueTurnUsage` 分别覆盖这两个边界。
+
+`TestAgentPluginDialogueSwitch` 用同一客户端切换官方与不依赖模型的替代 Go Agent。`TestPluginScheduledAgentService` 让普通对话和定时预览共用客户端，在官方 Agent 下切换 Go 与 TS **模型**。这不是普通对话的 TS Agent 替换测试，生产平台入口也尚未切换。
 
 ### Agent 回复与投递确认（Phase 4C）
 
