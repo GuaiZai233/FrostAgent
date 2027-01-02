@@ -486,6 +486,14 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 	// cannot feed unreviewed content back to the model.
 	pendingFinal, reportReviewed := -1, false
 	defer func() {
+		// A reset forbids checkpoint writes, but must not skip validation of
+		// the returned report (including legacy calls with no explicit epoch).
+		if runCtx.modelRetired() {
+			keep = false
+			if reportReviewed {
+				report.Status, report.Report = SubagentStatusFailed, "子Agent模型调用失败：模型服务已停用。"
+			}
+		}
 		if e.subagentEpochStale(runCtx) || e.sessionEpoch(runCtx.SessionID) != originEpoch {
 			return
 		}
@@ -495,14 +503,6 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 		if claimed != nil && !admission.Close() {
 			report.Resumable = e.subagentRuns.restore(*claimed, time.Now())
 			return
-		}
-		if runCtx.modelRetired() {
-			// Never persist an answer or return a report from a retired
-			// model. A pre-admission claim was restored unchanged above.
-			keep = false
-			if reportReviewed {
-				report.Status, report.Report = SubagentStatusFailed, "子Agent模型调用失败：模型服务已停用。"
-			}
 		}
 		if !keep {
 			if storable {
@@ -1062,11 +1062,11 @@ func (e *Engine) runSubagentTool(request toolRequest, runCtx RunContext, workDir
 	// principal locked during it must not start afterwards. The call counts as
 	// started only once these checks pass.
 	stillAvailable := func() error {
-		if err := e.subagentAccess(ctx, runCtx); err != nil || runCtx.modelRetired() || e.subagentEpochStale(runCtx) {
-			return errSubagentAccessRevoked
-		}
 		if !available() {
 			return errSubagentToolUnavailable
+		}
+		if err := e.subagentAccess(ctx, runCtx); err != nil || runCtx.modelRetired() || e.subagentEpochStale(runCtx) || runCanceled(ctx) {
+			return errSubagentAccessRevoked
 		}
 		return nil
 	}
@@ -1079,7 +1079,10 @@ func (e *Engine) runSubagentTool(request toolRequest, runCtx RunContext, workDir
 		return unavailable()
 	}
 	tool := recordedTool{execute: func(ctx context.Context) (core.ToolExecutionResult, error) {
-		return invocation.ExecuteWhen(ctx, func() error {
+		return invocation.ExecuteGuarded(ctx, nil, func() error {
+			if err := stillAvailable(); err != nil {
+				return err
+			}
 			if !markStarted() {
 				return errSubagentSealed
 			}

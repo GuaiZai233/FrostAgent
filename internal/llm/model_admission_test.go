@@ -24,6 +24,7 @@ import (
 
 type admissionSession struct {
 	turnModelSession
+	caps    []string
 	capture func()
 	resolve func(context.Context) error
 	respond func(*core.ChatResponse)
@@ -37,7 +38,11 @@ func (s *admissionSession) Resolve(ctx context.Context, w modelservice.Workload,
 			return modelservice.Target{}, err
 		}
 	}
-	return s.turnModelSession.Resolve(ctx, w, scope)
+	target, err := s.turnModelSession.Resolve(ctx, w, scope)
+	if s.caps != nil {
+		target.Capabilities = s.caps
+	}
+	return target, err
 }
 
 func (s *admissionSession) Chat(ctx context.Context, w modelservice.Workload, req core.ChatRequest, timeout time.Duration, emit func(context.Context, string) error) (*core.ChatResponse, error) {

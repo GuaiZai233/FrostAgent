@@ -104,7 +104,7 @@ func (b Billing) PrepareWithAccess(ctx context.Context, state *BillingRunState, 
 
 func (c *pendingCall) reserve(req billing.LLMReserveRequest, label string, prior []*pendingCall) (string, error) {
 	for attempt := 0; ; attempt++ {
-		if err := c.check(c.ctx, nil); err != nil {
+		if err := c.checkAdmission(c.ctx, nil); err != nil {
 			return "", err
 		}
 		if attempt > 0 {
@@ -227,6 +227,31 @@ func checkInterruption(ctx context.Context, interrupted func(context.Context) bo
 	return ctx.Err()
 }
 
+// Before reservation or dispatch the permission callback owns no money and
+// cannot start a model. An uncooperative callback must not keep a canceled
+// call on the ledger. Only this waiter can advance to the actual operation.
+func (c *pendingCall) checkAdmission(ctx context.Context, interrupted func(context.Context) bool) error {
+	if c.access == nil && interrupted == nil {
+		return c.check(ctx, nil)
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.check(ctx, interrupted) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return err
+		}
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.ctx.Done():
+		return c.ctx.Err()
+	}
+}
+
 // The service strips caller values and links its own cancellation. Check both
 // lifetimes around the potentially blocking access lookup, including retries.
 func (c *pendingCall) check(ctx context.Context, interrupted func(context.Context) bool) (err error) {
@@ -296,7 +321,7 @@ func (a *ModelAdmission) Close() bool {
 func (c *pendingCall) dispatch(ctx context.Context, settlement *modelservice.Settlement, interrupted func(context.Context) bool, admission *ModelAdmission) (resp *core.ChatResponse, err error) {
 	defer recoverProvider(&resp, &err)
 	check := func(call context.Context) error {
-		if err := c.check(call, interrupted); err != nil {
+		if err := c.checkAdmission(call, interrupted); err != nil {
 			// A retired selection follows the same settlement path as a failed
 			// service lookup, including release before reporting the failure.
 			if errors.Is(err, pluginlife.ErrRetired) {
