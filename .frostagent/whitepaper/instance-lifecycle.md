@@ -36,6 +36,8 @@
 
 提供方在循环中用本轮 `ReviewReply` 审核完整候选。只有与最后一次审核结果一致的允许正文才能交付，不能复用上一次重试或另一轮的审核。提供方返回后，服务关闭审核回调，再按下述规则交付完整结果或分块，提供方拿不到消费者的输出回调。达到迭代上限返回 `agentservice.ErrMaxIterationsReached`，不把本地错误提示当作正文。
 
+受撤权约束的可信绑定用 `ProvideGuardedDialogue` 将同一提供方的操作绑定到原授权。撤销授权不等于停用插件：即使插件仍为 `active`，也会取消等待中的入口审核、模型调用、回复审核和分块回调。服务同步复核授权，拒绝迟到的正文和后续调用，保留已完成的用量。`TestPluginDialogueGrant` 用真实 `CapabilityGate` 撤权并重新激活，验证旧授权不能撤销新代；对话处理仍在 Go 测试绑定内，定时脚本拿不到普通对话内容。
+
 `TestAgentPluginDialogueSwitch` 用同一客户端切换官方与替代 Go Agent。`TestPluginScheduledAgentService` 让普通对话和定时预览共用客户端，在官方 Agent 下切换 Go 与 TS **模型**。这不是普通对话的 TS Agent 替换测试，生产平台入口也尚未切换。
 
 ### Agent 回复与投递确认（Phase 4C）

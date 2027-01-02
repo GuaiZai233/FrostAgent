@@ -97,6 +97,36 @@ func (c *Client) Dialogue(ctx context.Context, in DialogueInput, emit ReplySink)
 // ProvideDialogue publishes both operations in one generation. Scheduled is
 // optional: a dialogue provider must not silently inherit another agent's jobs.
 func ProvideDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled PrepareScheduled) error {
+	var prepare GuardedPrepare
+	if scheduled != nil {
+		prepare = scheduled.guarded()
+	}
+	return provideDialogue(run, instance, controller, logger, handle, prepare, func() bool { return true }, nil)
+}
+
+// ProvideGuardedDialogue binds both operations to one provider grant. The
+// adapter must check ownership when binding. Keep checking the grant after
+// the last VM call, through final review and the last output callback.
+func ProvideGuardedDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled GuardedPrepare, valid func() bool, revoked <-chan struct{}) error {
+	if valid == nil || revoked == nil {
+		return pluginlife.ErrOperation
+	}
+	// Don't wait for the cancellation goroutine to see a closed signal.
+	active := func() bool {
+		if !valid() {
+			return false
+		}
+		select {
+		case <-revoked:
+			return false
+		default:
+			return true
+		}
+	}
+	return provideDialogue(run, instance, controller, logger, handle, scheduled, active, revoked)
+}
+
+func provideDialogue(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, handle DialogueHandler, scheduled GuardedPrepare, valid func() bool, revoked <-chan struct{}) error {
 	if run == nil || strings.TrimSpace(instance) == "" || controller == nil || handle == nil {
 		return pluginlife.ErrOperation
 	}
@@ -109,13 +139,18 @@ func ProvideDialogue(run *pluginlife.Run, instance string, controller *security.
 			if !r.service.MatchesCall(ctx, run) || !r.used.CompareAndSwap(false, true) {
 				return nil, pluginlife.ErrRetired
 			}
+			if revoked != nil {
+				call, cancel := watchRevocation(ctx, revoked)
+				defer cancel()
+				ctx = call
+			}
 			gate := NewGate(controller, logger, r.input.Actor, instance, r.input.SessionID, false)
-			out := r.invoke(ctx, gate, handle)
+			out := r.invoke(ctx, gate, handle, valid)
 			return dialogueReply{out}, nil
 		},
 	}
 	if scheduled != nil {
-		ops["scheduled"] = scheduledOperation(run, instance, controller, logger, scheduled.guarded(), func() bool { return true }, nil)
+		ops["scheduled"] = scheduledOperation(run, instance, controller, logger, scheduled, valid, revoked)
 	}
 	return run.ProvideService(Name, ops)
 }
@@ -126,10 +161,10 @@ type dialogueLifetime struct{ context.Context }
 
 func (dialogueLifetime) Value(any) any { return nil }
 
-func (r *dialogueRequest) invoke(ctx context.Context, gate Gate, handle DialogueHandler) Delivery {
+func (r *dialogueRequest) invoke(ctx context.Context, gate Gate, handle DialogueHandler, valid func() bool) Delivery {
 	service, parentErr := r.service, r.parentErr
 	live := func() error {
-		if !service.Available() {
+		if !valid() || !service.Available() {
 			return pluginlife.ErrRetired
 		}
 		if err := parentErr(); err != nil {

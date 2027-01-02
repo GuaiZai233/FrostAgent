@@ -130,6 +130,25 @@ func ProvideGuarded(run *pluginlife.Run, instance string, controller *security.C
 	})
 }
 
+// Revocation can occur without retiring the provider. Wake blocked work as
+// well as checking the original grant synchronously at admission boundaries.
+func watchRevocation(ctx context.Context, revoked <-chan struct{}) (context.Context, context.CancelFunc) {
+	call, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-call.Done():
+		case <-revoked:
+			cancel()
+		}
+	}()
+	return call, func() {
+		cancel()
+		<-done
+	}
+}
+
 func scheduledOperation(run *pluginlife.Run, instance string, controller *security.Controller, logger *logs.Store, prepare GuardedPrepare, valid func() bool, revoked <-chan struct{}) pluginlife.Handler {
 	return func(ctx context.Context, value any) (any, error) {
 		req, ok := value.(*scheduledRequest)
@@ -149,15 +168,8 @@ func scheduledOperation(run *pluginlife.Run, instance string, controller *securi
 			return nil, err
 		}
 		if revoked != nil {
-			call, cancel := context.WithCancel(ctx)
+			call, cancel := watchRevocation(ctx, revoked)
 			defer cancel()
-			go func() {
-				select {
-				case <-call.Done():
-				case <-revoked:
-					cancel()
-				}
-			}()
 			ctx = call
 		}
 		model, handle, err := prepare(ctx, req.input.Scope, live)
