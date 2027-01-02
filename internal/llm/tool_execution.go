@@ -29,7 +29,7 @@ type dialogueServices struct {
 
 func (s dialogueServices) invoke(ctx context.Context, invocation *toolruntime.Invocation, call ToolCall) (core.ToolExecutionResult, error) {
 	return s.engine.executeRecordedTool(ctx, recordedTool{execute: func(worker context.Context) (core.ToolExecutionResult, error) {
-		result, err := invocation.ExecuteObserved(worker, s.events)
+		result, err := invocation.ExecuteGuarded(worker, s.events, func() error { return s.checkToolAccess(worker) })
 		if payload := invocation.StagedMessage(); err == nil && payload != "" {
 			result.MessagePayload = payload
 		}
@@ -161,7 +161,13 @@ func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string
 			return toolruntime.ErrUnavailable
 		}
 		if len(pending) > 0 {
-			return pending[0].AdmitDelivery(ctx, pending[1:]...)
+			if err := pending[0].AdmitDelivery(ctx, pending[1:]...); err != nil {
+				return err
+			}
+			if err := s.checkToolAccess(ctx); err != nil {
+				return err
+			}
+			return pending[0].CheckCurrent(ctx, pending[1:]...)
 		}
 		return nil
 	}
@@ -244,12 +250,24 @@ func (s dialogueServices) deliverToolResult(ctx context.Context, toolName string
 			if denied != nil {
 				return denied
 			}
+			if err := s.checkToolAccess(ctx); err != nil {
+				return err
+			}
+			if err := pending[0].CheckCurrent(ctx, pending[1:]...); err != nil {
+				return err
+			}
 			err = run.CheckedSendHook(result.MessagePayload, func() error {
 				// The adapter may hold its write lock here. No SQL or file I/O.
 				if runCanceled(ctx) || run.modelRetired() {
 					return context.Canceled
 				}
-				return recheck()
+				if err := recheck(); err != nil {
+					return err
+				}
+				if runCanceled(ctx) || run.modelRetired() {
+					return context.Canceled
+				}
+				return nil
 			})
 		} else {
 			if err := admit(); err != nil {

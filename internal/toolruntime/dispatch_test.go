@@ -280,6 +280,30 @@ func TestConcurrentRegistryViews(t *testing.T) {
 	}
 }
 
+func TestExecutionGuardRunsUnlockedAndRechecksRegistration(t *testing.T) {
+	var r Registry
+	reg := fixture("probe")
+	reg.Tool.Execute = func(context.Context, core.ToolCall) (core.ToolExecutionResult, error) {
+		t.Fatal("retired executor was invoked")
+		return core.ToolExecutionResult{}, nil
+	}
+	h := mustRegister(t, &r, reg)
+	ctx, s := r.Snapshot(t.Context(), nil)
+	inv := bind(t, s, "probe")
+	checked := false
+	_, err := inv.ExecuteGuarded(ctx, nil, func() error {
+		checked = true
+		// A writer must be able to retire and replace this registration while
+		// a caller is checking access, even with the same name and owner.
+		h.Dispose()
+		mustRegister(t, &r, reg)
+		return nil
+	})
+	if !checked || !errors.Is(err, ErrUnavailable) || !errors.Is(inv.CheckCurrent(ctx), ErrUnavailable) {
+		t.Fatalf("retired registration: checked=%t err=%v", checked, err)
+	}
+}
+
 func TestPairRechecksAllRegistrationsAfterPolicy(t *testing.T) {
 	var r Registry
 	text, sticker := fixture("text"), fixture("sticker")
