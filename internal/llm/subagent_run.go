@@ -496,6 +496,14 @@ func (e *Engine) RunSubagent(parent context.Context, def subagent.Definition, ta
 			report.Resumable = e.subagentRuns.restore(*claimed, time.Now())
 			return
 		}
+		if runCtx.modelRetired() {
+			// Never persist an answer or return a report from a retired
+			// model. A pre-admission claim was restored unchanged above.
+			keep = false
+			if reportReviewed {
+				report.Status, report.Report = SubagentStatusFailed, "子Agent模型调用失败：模型服务已停用。"
+			}
+		}
 		if !keep {
 			if storable {
 				e.subagentRuns.markUnsaved(storeKey)
@@ -807,7 +815,8 @@ loop:
 	// deadline never passes); a rejection only counts while the deadline holds,
 	// otherwise it may just mean the review ran out of time.
 	passed := e.gateSubagentReport(ctx, runCtx, &report, warn)
-	if runCanceled(parent) {
+	if runCanceled(parent) || e.subagentEpochStale(runCtx) {
+		report.Report = ""
 		return report, context.Canceled
 	}
 	if passed || ctx.Err() == nil {
@@ -1053,7 +1062,7 @@ func (e *Engine) runSubagentTool(request toolRequest, runCtx RunContext, workDir
 	// principal locked during it must not start afterwards. The call counts as
 	// started only once these checks pass.
 	stillAvailable := func() error {
-		if err := e.subagentAccess(ctx, runCtx); err != nil {
+		if err := e.subagentAccess(ctx, runCtx); err != nil || runCtx.modelRetired() || e.subagentEpochStale(runCtx) {
 			return errSubagentAccessRevoked
 		}
 		if !available() {

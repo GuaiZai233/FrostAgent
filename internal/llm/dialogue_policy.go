@@ -201,7 +201,7 @@ func (r *dialogueRun) reviewReply(ctx context.Context, i int, contentStr string)
 	e := r.engine
 	outputBlocked := false
 	if gate, ok := e.securityGate(r.runCtx); ok {
-		contentStr, outputBlocked = gate.ReviewReply(e.Context(), contentStr)
+		contentStr, outputBlocked = gate.ReviewReply(reviewContext(ctx), contentStr)
 	}
 	if r.hasRunCtx && r.runCtx.Proactive {
 		contentStr, _ = filterStickerMessages(contentStr)

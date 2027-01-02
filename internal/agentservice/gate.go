@@ -131,6 +131,13 @@ func (g Gate) Evaluate(ctx context.Context, stage security.WatchdogStage, source
 			EvaluationID: d.EvaluationID, ErrorType: security.ErrorType(err), SafeSummary: security.SafeErrorSummary(err),
 		}
 	}
+	// A pass, warning or replacement is usable only while the principal still
+	// has access. Preserve the original decision and audit for a real block.
+	if !security.Blocks(d.Action) {
+		if err := g.CheckAccess(ctx); err != nil {
+			return g.accessDenied(stage, err)
+		}
+	}
 	return d
 }
 

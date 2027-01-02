@@ -366,17 +366,19 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 		return nil, errors.New("no pending model call"), nil
 	}
 	ctx := c.ctx
+	var settlement modelservice.Settlement
+	rejected := func(cause error) error {
+		if usage, ok := settlement.Completed(nil, cause); ok {
+			return &RejectedResponse{cause: cause, usage: usage}
+		}
+		return cause
+	}
 	type result struct {
 		response       *core.ChatResponse
-		usage          core.Usage
 		err, commitErr error
 	}
 	done := make(chan result, 1)
 	go func() {
-		if c.state != nil {
-			defer c.endCall()
-		}
-		var settlement modelservice.Settlement
 		resp, err := c.dispatch(ctx, &settlement, interrupted, admission)
 		if err == nil && resp == nil {
 			err = errors.New("provider returned no response")
@@ -384,47 +386,50 @@ func (p PreparedCall) ChatWithAdmission(interrupted func(context.Context) bool, 
 		usage, completed := settlement.Completed(resp, err)
 		var denied *admissionDenied
 		if !completed && errors.As(err, &denied) {
-			// No model was invoked. Release in this worker without holding a
-			// subagent slot. Wait still covers the outstanding reservation.
+			// A slow release must not occupy a subagent slot.
 			done <- result{err: denied.error}
-			if c.reservation != "" {
-				c.release(billing.ReasonRequestCancelled)
+			if c.state != nil {
+				defer c.endCall()
+				if c.reservation != "" {
+					c.release(billing.ReasonRequestCancelled)
+				}
 			}
 			return
-		}
-		if completed && err != nil {
-			err = &RejectedResponse{cause: err, usage: usage}
-		} else if completed {
-			resp = withSettledUsage(resp, usage)
 		}
 		var commitErr error
 		if c.state != nil {
 			commitErr = c.settle(ctx, usage, completed, err)
+			// Receipt ownership ends with settlement. A caller may already be
+			// canceled and its successor must not wait on the delivery guard.
+			c.endCall()
 		}
-		done <- result{response: resp, usage: usage, err: err, commitErr: commitErr}
+		if err != nil {
+			done <- result{err: rejected(err), commitErr: commitErr}
+			return
+		}
+		// This repeatable guard can block. Keep it in the worker so a canceled
+		// caller can leave without authorizing a late result or a second claim.
+		if err := c.check(ctx, interrupted); err != nil {
+			failure := &RejectedResponse{cause: err, usage: usage}
+			if calls := resp.Message.ToolCalls; len(calls) > 0 {
+				failure.tool, failure.hasTool = calls[0].Function.Name, true
+			}
+			done <- result{err: failure, commitErr: commitErr}
+			return
+		}
+		done <- result{response: withSettledUsage(resp, usage), commitErr: commitErr}
 	}()
 	select {
 	case value := <-done:
-		if value.err != nil {
-			if err := checkInterruption(ctx, interrupted); err != nil {
-				return nil, err, value.commitErr
-			}
-			return nil, value.err, value.commitErr
+		if err := checkInterruption(ctx, interrupted); err != nil {
+			return nil, rejected(err), value.commitErr
 		}
-		// Settlement can outlive access or the selected generation. Keep the
-		// actual charge, but never repeat the one-shot checkpoint admission.
-		if err := c.check(ctx, interrupted); err != nil {
-			rejected := &RejectedResponse{cause: err, usage: core.Usage{
-				PromptTokens: value.usage.PromptTokens, CompletionTokens: value.usage.CompletionTokens, TotalTokens: value.usage.TotalTokens,
-			}}
-			if calls := value.response.Message.ToolCalls; len(calls) > 0 {
-				rejected.tool, rejected.hasTool = calls[0].Function.Name, true
-			}
-			return nil, rejected, value.commitErr
+		if value.err == nil && c.available != nil && !c.available() {
+			return nil, rejected(pluginlife.ErrRetired), value.commitErr
 		}
-		return value.response, nil, value.commitErr
+		return value.response, value.err, value.commitErr
 	case <-ctx.Done():
-		return nil, ctx.Err(), nil
+		return nil, rejected(ctx.Err()), nil
 	}
 }
 
