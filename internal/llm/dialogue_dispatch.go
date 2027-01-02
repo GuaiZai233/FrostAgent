@@ -9,6 +9,7 @@ import (
 	"github.com/GuaiZai233/FrostAgent/internal/agent"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/logs"
+	"github.com/GuaiZai233/FrostAgent/internal/pluginlife"
 	"github.com/GuaiZai233/FrostAgent/internal/security"
 	"github.com/GuaiZai233/FrostAgent/internal/timesleep"
 	"github.com/GuaiZai233/FrostAgent/internal/toolruntime"
@@ -72,18 +73,20 @@ func (d dialogueDispatcher) Dispatch(ctx context.Context, pending []core.ToolCal
 			{Content: contentToText(stickerResult.Content), HistoryRefID: stickerResult.ToolHistoryRefID},
 		}}
 	}
-	if blocked, decision := e.securityEvaluate(r.runCtx, security.StageToolArgument, security.SourceToolArgument, tc.Function.Arguments, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
-		var content string
-		if decision.IsFailure {
-			content = security.ReportRejection(e.Log(), "安全审查失败：服务暂时不可用，该工具调用已被阻止", decision, r.runCtx.SessionID)
-			e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具入参因安全审查服务异常被阻止: tool=%s eval_id=%s", tc.Function.Name, decision.EvaluationID))
-		} else {
-			content = security.ReportRejection(e.Log(), "安全审查拦截：该工具调用已被阻止", decision, r.runCtx.SessionID)
-			e.Log().Warn(logs.SYSTEM, fmt.Sprintf("工具入参被安全控制拦截: tool=%s reason=%s eval_id=%s", tc.Function.Name, decision.Reason, decision.EvaluationID))
+	if gate, ok := e.securityGate(r.runCtx); ok {
+		review := gate.ReviewArguments(reviewContext(ctx), tc.Function.Name, tc.Function.Arguments)
+		if runCanceled(ctx) || r.epochChanged() {
+			return agent.ToolResult{Control: agent.Canceled()}
 		}
-		return agent.ToolResult{Replies: []agent.ToolReply{{Content: content}}}
-	} else if decision.Action == security.WatchdogWarn && r.hasRunCtx {
-		mergeSecurityNotice(&r.runCtx, decision.WarningNotice)
+		if review.Rejected {
+			return agent.ToolResult{Replies: []agent.ToolReply{{Content: review.Replacement}}}
+		}
+		if r.hasRunCtx {
+			mergeSecurityNotice(&r.runCtx, review.Warning)
+		}
+	}
+	if r.runCtx.modelRetired() {
+		return agent.ToolResult{Control: agent.Control{Decision: agent.Cancel, Reason: "model_retired", Error: pluginlife.ErrRetired}}
 	}
 	toolCallLog := formatToolCallLog(tc.Function.Name, tc.Function.Arguments)
 	e.Log().InfoWithConsoleSummary(logs.TOOL, toolCallLog, "【智能体调用工具】"+tc.Function.Name, r.runCtx.SessionID)
@@ -173,12 +176,14 @@ func (d dialogueDispatcher) commit(ctx context.Context, tc ToolCall, execution c
 	if execution.PlatformActionPayload != "" && execution.PlatformActionPayload != toolResult && len(execution.PlatformActionPayload) <= maxDeliveryPayloadBytes {
 		securityContent += "\n" + execution.PlatformActionPayload
 	}
-	if blocked, decision := e.securityEvaluateContext(ctx, r.runCtx, security.StageToolResult, security.SourceToolResult, securityContent, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
+	if review := r.reviewToolResult(ctx, tc.Function.Name, securityContent); review.Rejected {
 		historyRestricted = true
-		toolResult = e.isolatedToolResult(tc.Function.Name, r.runCtx.SessionID, decision)
+		toolResult = review.Replacement
 		toolSucceeded = false
-	} else if decision.Action == security.WatchdogWarn && r.hasRunCtx {
-		mergeSecurityNotice(&r.runCtx, decision.WarningNotice)
+	}
+	if r.runCtx.modelRetired() || runCanceled(ctx) || r.epochChanged() {
+		out.Control = agent.Canceled()
+		return finishDialogueTool(ctx, e, execution, "", true, out)
 	}
 	toolResultLog := formatToolResultLog(tc.Function.Name, toolResult)
 	e.Log().InfoWithConsoleSummary(logs.TOOL, toolResultLog, "【工具执行结果】...")
@@ -207,11 +212,9 @@ func (d dialogueDispatcher) commit(ctx context.Context, tc ToolCall, execution c
 			// 产生于结果审查之后：先收敛到模型可见窗口，再过一遍结果安全审查，
 			// 通过后才允许进入模型上下文与历史记录；被拦下时记录保持受限。
 			toolResult = truncateUTF8(toolResult, MaxToolOutputBytes, "\n...(工具输出过长，已截断)")
-			if blocked, decision := e.securityEvaluateContext(ctx, r.runCtx, security.StageToolResult, security.SourceToolResult, toolResult, tc.Function.Name); blocked || decision.Action == security.WatchdogFilter {
+			if review := r.reviewToolResult(ctx, tc.Function.Name, toolResult); review.Rejected {
 				historyRestricted = true
-				toolResult = e.isolatedToolResult(tc.Function.Name, r.runCtx.SessionID, decision)
-			} else if decision.Action == security.WatchdogWarn && r.hasRunCtx {
-				mergeSecurityNotice(&r.runCtx, decision.WarningNotice)
+				toolResult = review.Replacement
 			}
 		}
 	}

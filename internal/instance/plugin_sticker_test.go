@@ -46,6 +46,7 @@ func TestPluginStickerAbsentFromAgentCandidate(t *testing.T) {
 	admin := enableStickerPlugin(t, m, id)
 	item := m.instances[id]
 	candidate, err := buildRuntime(candidateHost(m, item, item.config, true), func(b *runtimeBuild) error {
+		b.managedPlugins = true
 		b.Engine = &llm.Engine{InstanceID: id, Scope: b.Scope}
 		return nil
 	})
@@ -60,6 +61,50 @@ func TestPluginStickerAbsentFromAgentCandidate(t *testing.T) {
 	if !admin.do(nil, 200).Active {
 		t.Fatal("candidate changed the published generation")
 	}
+}
+
+func TestPluginStickerOptInWithoutManagedVM(t *testing.T) {
+	m := testManager(t)
+	m.buildRuntime = managedRuntimeBuilder(func(b *runtimeBuild) error {
+		if err := configureLegacy(b); err != nil {
+			return err
+		}
+		b.managedPlugins = false
+		return nil
+	})
+	id := create(t, m, "sticker-no-vm").ID
+	if err := m.Enable(id, true); err != nil {
+		t.Fatal(err)
+	}
+	check := func(offered bool) {
+		t.Helper()
+		stickerDialogue(t, m.instances[id].runtime, stickerRun(id), "", "", offered)
+	}
+	check(true)
+	ordinary := pluginAdmin{t, m, id, plugins.Bundled}
+	ordinary.action("install")
+	ordinary.grant(plugins.Echo)
+	if s := ordinary.action("enable"); !s.Enabled || s.Active {
+		t.Fatalf("sticker backend started an unselected VM: %+v", s)
+	}
+	ordinary.do(map[string]any{"action": "reload", "confirm": true}, 400)
+	a := pluginAdmin{t, m, id, plugins.Sticker}
+	s := a.do(map[string]any{"action": "install", "version": "1.0.0"}, 200)
+	a.do(map[string]any{"action": "grant", "grants": s.Permissions, "sessions": []string{}, "allSessions": true, "confirm": true}, 200)
+	a.do(map[string]any{"action": "enable", "confirm": true}, 200)
+	for _, restart := range []bool{false, true} {
+		if restart {
+			if err := m.Restart(id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s := a.do(nil, 200); !s.Enabled || s.Active || s.StickerMode != plugins.PluginMode {
+			t.Fatalf("unexpected opt-in without managed VM: %+v", s)
+		}
+		check(false)
+	}
+	a.do(map[string]any{"action": "rollback", "confirm": true}, 200)
+	check(true)
 }
 
 func TestPluginStickerDeclarationContract(t *testing.T) {

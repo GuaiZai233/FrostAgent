@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/GuaiZai233/FrostAgent/internal/actionscat"
+	"github.com/GuaiZai233/FrostAgent/internal/adapter/onebot"
 	"github.com/GuaiZai233/FrostAgent/internal/adapter/wsclient"
 	"github.com/GuaiZai233/FrostAgent/internal/core"
 	"github.com/GuaiZai233/FrostAgent/internal/llm"
@@ -19,11 +20,14 @@ func configureLegacy(b *runtimeBuild) error {
 	if b.enabled && err != nil {
 		return fmt.Errorf("OneBot connection: %w", err)
 	}
-	return configureLegacyAgent(b, connection, newRuntimeModels(b), newRuntimeSandbox(b))
+	b.managedPlugins = true
+	initRuntimeModels(b)
+	initRuntimeNativeTools(b)
+	return configureLegacyAgent(b, connection, newRuntimeSandbox(b))
 }
 
-func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, models *runtimeModels, factory sandbox.BackendFactory) error {
-	r, scope := b.Runtime, b.Scope
+func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, factory sandbox.BackendFactory) error {
+	r, scope, models := b.Runtime, b.Scope, b.models
 	mem, err := newRuntimeMemory(b, models.client)
 	if err != nil {
 		return fmt.Errorf("memory: %w", err)
@@ -35,14 +39,20 @@ func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, models *r
 	if err != nil {
 		return fmt.Errorf("stickers: %w", err)
 	}
-	r.stickers, r.classifier = stickers, models.classifier
+	r.stickers = stickers
 	skills := initSkills(b, backend, mem.sessions)
 	dispatcher := core.NewDefaultDispatcher()
-	engine := newRuntimeAgent(b, models, mem, skills, backend, dispatcher)
+	engine := newRuntimeAgent(b, mem, skills, backend, dispatcher)
 	r.Engine = engine
 	initAgentTools(b, engine)
 	initManagement(b, actions, dispatcher)
-	scheduled := initPlatform(b, connection, actions, dispatcher)
+	ob := onebot.NewAdapter(engine)
+	ob.SetIncomingDispatcher(actions)
+	ob.SetStealer(stickers.stealer)
+	// The default distribution binds its existing engine at assembly. Service
+	// errors never cause the scheduler to switch implementations.
+	scheduled := initPlatform(b, connection, ob, dispatcher, engine.RunScheduledAgent)
+	b.tools = append(b.tools, tools.ScheduleTaskTool(scheduled, scope))
 	initRuntimeInfo(b, actions, backend)
 	initStorageUsage(b, engine)
 	engine.Awareness = &llm.AwarenessService{
@@ -56,17 +66,10 @@ func configureLegacyAgent(b *runtimeBuild, connection wsclient.Config, models *r
 		if checkpoints := engine.SessionManager.Checkpoints; checkpoints != nil {
 			scope.Go(func() { checkpoints.Run(scope.Context()) })
 		}
-		if history := engine.ChatHistory; history != nil {
-			scope.Go(func() { history.Run(scope.Context()) })
-		}
 		if engine.MemoryEmbeddings != nil && scope.Context().Err() == nil {
 			engine.MemoryEmbeddings.Start()
 		}
 		scope.Go(func() { engine.Awareness.Run(scope.Context()) })
-		scope.Go(func() { scheduled.Run(scope.Context()) })
-		if !connection.Disabled && connection.Mode == wsclient.Forward {
-			scope.Go(func() { r.Onebot.RunClient(scope.Context()) })
-		}
 	}
 	return nil
 }

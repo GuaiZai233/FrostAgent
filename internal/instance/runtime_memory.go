@@ -28,7 +28,7 @@ func newRuntimeMemory(d *runtimeBuild, models *modelservice.Client) (*runtimeMem
 	db, instanceID, scope, dir := d.db, d.instanceID, d.Scope, d.dir
 	memoryProvider := models.MemoryExtract()
 	memoryConfig := memory.DefaultConfig()
-	memoryConfig.ReflectTimeout = durationFromEnv(scope,
+	memoryConfig.ReflectTimeout = scope.PositiveDuration(
 		"MEMORY_REFLECTION_TIMEOUT",
 		memoryConfig.ReflectTimeout,
 	)
@@ -51,9 +51,9 @@ func newRuntimeMemory(d *runtimeBuild, models *modelservice.Client) (*runtimeMem
 	if err := sessionManager.EnablePersistence(checkpoints); err != nil {
 		scope.Log().Warn(logs.SYSTEM, "会话快照恢复不完整，已恢复可读取的记录；请检查存储状态")
 	}
-	groupCompactBufferSize := positiveIntFromEnv(scope, "GROUP_COMPACT_BUFFER_SIZE", 20)
-	groupCompactMaxBufferSize := positiveIntFromEnv(scope, "GROUP_COMPACT_MAX_BUFFER_SIZE", 0)
-	groupCompactMinInterval := durationFromEnv(scope, "GROUP_COMPACT_MIN_INTERVAL", 30*time.Second)
+	groupCompactBufferSize := scope.PositiveInt("GROUP_COMPACT_BUFFER_SIZE", 20)
+	groupCompactMaxBufferSize := scope.PositiveInt("GROUP_COMPACT_MAX_BUFFER_SIZE", 0)
+	groupCompactMinInterval := scope.PositiveDuration("GROUP_COMPACT_MIN_INTERVAL", 30*time.Second)
 	groupCompactor := llm.NewGroupCompactor(
 		models.GroupCompact(),
 		groupSummaryStore,
